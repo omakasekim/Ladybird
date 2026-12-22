@@ -3,9 +3,13 @@
 
 pub mod atlas;
 pub mod boxdraw;
+pub mod color;
+mod display;
 pub mod glyphs;
 pub mod image;
 pub mod painter;
+#[cfg(test)]
+mod quality_tests;
 #[cfg(test)]
 mod strict_test;
 pub mod text;
@@ -134,6 +138,10 @@ impl Batch {
 struct Globals {
     size: [f32; 2],
     gamma: [f32; 2],
+    /// linear (1/0), contrast dark, contrast light, Display P3 target (1/0).
+    text: [f32; 4],
+    /// Default background under glyphs (output space).
+    text_bg: [f32; 4],
 }
 
 pub struct FrameStats {
@@ -189,6 +197,10 @@ pub struct Renderer {
     pub images: image::ImageAtlas,
     pub present_mode: wgpu::PresentMode,
     pub gamma: [f32; 2],
+    /// Text blending (linear light + contrast), set from the display scale.
+    pub text: color::TextTuning,
+    /// The surface is Display P3: every sRGB colour is converted on output.
+    pub p3: bool,
     /// Globals last written to the GPU: rewritten only when they change (perf).
     sent_globals: Option<Globals>,
 }
@@ -268,6 +280,28 @@ fn surface_adapter(window: Arc<Window>) -> anyhow::Result<(wgpu::Surface<'static
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+/// Surface colour space: Display P3 on macOS when the display covers P3 and the surface
+/// offers it for our format (theme colours are then converted in the shader), else Auto (sRGB).
+/// `LADYBIRD_COLOR_SPACE=srgb` forces sRGB, `=p3` skips the display check (still needs support).
+fn pick_color_space(
+    macos: bool,
+    supported: wgpu::SurfaceColorSpaces,
+    gamut: Option<wgpu::DisplayGamut>,
+    env: Option<&str>,
+) -> wgpu::SurfaceColorSpace {
+    let p3_ok = supported.contains(wgpu::SurfaceColorSpaces::DISPLAY_P3);
+    let want = match env {
+        Some("srgb") => false,
+        Some("p3") => true,
+        _ => macos && gamut == Some(wgpu::DisplayGamut::DisplayP3),
+    };
+    if want && p3_ok {
+        wgpu::SurfaceColorSpace::DisplayP3
+    } else {
+        wgpu::SurfaceColorSpace::Auto
+    }
+}
+
 fn make_offscreen_tex(
     device: &wgpu::Device,
     width: u32,
@@ -452,6 +486,7 @@ impl Renderer {
                 );
             }
         };
+        let screen_p3 = display::screen_covers_p3(&window);
         let (surface, adapter) = surface_adapter(window)?;
         lap("instance+surface+adapter");
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
@@ -506,6 +541,24 @@ impl Renderer {
                 .copied()
                 .unwrap_or(wgpu::CompositeAlphaMode::Auto)
         };
+        let gamut = surface
+            .display_hdr_info(&adapter)
+            .coarse
+            .and_then(|c| c.gamut)
+            .or(match screen_p3 {
+                Some(true) => Some(wgpu::DisplayGamut::DisplayP3),
+                Some(false) => Some(wgpu::DisplayGamut::Srgb),
+                None => None,
+            });
+        let color_space = pick_color_space(
+            cfg!(target_os = "macos"),
+            caps.color_spaces(format),
+            gamut,
+            std::env::var("LADYBIRD_COLOR_SPACE").ok().as_deref(),
+        );
+        if tr {
+            eprintln!("lb-trace color space {color_space:?} (display gamut {gamut:?})");
+        }
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -516,7 +569,7 @@ impl Renderer {
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
-            color_space: Default::default(),
+            color_space,
         };
         surface.configure(&device, &config);
 
@@ -539,6 +592,8 @@ impl Renderer {
             images: res.images,
             present_mode,
             gamma: [0.82, 1.12],
+            text: color::TextTuning::for_scale(1.0),
+            p3: color_space == wgpu::SurfaceColorSpace::DisplayP3,
             sent_globals: None,
         })
     }
@@ -648,8 +703,15 @@ impl Renderer {
             images: res.images,
             present_mode,
             gamma: [0.82, 1.12],
+            text: color::TextTuning::for_scale(1.0),
+            p3: false,
             sent_globals: None,
         })
+    }
+
+    /// Retune text for the window's scale factor (Retina needs less contrast than 1x).
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        self.text = color::TextTuning::for_scale(scale);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -829,9 +891,22 @@ impl Renderer {
     pub fn render(&mut self, clear: [f32; 4], batches: &mut [&mut Batch]) -> FrameStats {
         let t0 = Instant::now();
         let mut uploaded = self.flush_glyphs();
+        let clear = if self.p3 {
+            color::srgb_to_p3(clear)
+        } else {
+            clear
+        };
+        let t = &self.text;
         let g = Globals {
             size: [self.config.width as f32, self.config.height as f32],
             gamma: self.gamma,
+            text: [
+                if t.linear { 1.0 } else { 0.0 },
+                t.contrast_dark,
+                t.contrast_light,
+                if self.p3 { 1.0 } else { 0.0 },
+            ],
+            text_bg: [clear[0], clear[1], clear[2], 1.0],
         };
         if self.sent_globals != Some(g) {
             self.queue

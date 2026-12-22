@@ -6,7 +6,7 @@ use crate::conn::Conn;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
 use lb_remote::pin::KnownServers;
-use lb_remote::registry::{Registry, ServerEntry, Transport, valid_name};
+use lb_remote::registry::{ClipboardSync, Registry, ServerEntry, Transport, valid_name};
 use lb_remote::ssh::{self, SshSpec};
 use lb_remote::url::WsUrl;
 use serde_json::{Value, json};
@@ -23,6 +23,19 @@ pub struct ConnectArgs {
     /// Name for servers.json (default: the host part).
     #[arg(long, global = true)]
     pub name: Option<String>,
+    /// Clipboard sharing with this server: off, receive (default: its copies reach this
+    /// machine, nothing copied here is sent) or both. Reconnecting keeps the stored value.
+    #[arg(long, global = true, value_name = "off|receive|both")]
+    pub clipboard_sync: Option<String>,
+}
+
+/// The `--clipboard-sync` value, else what servers.json already has for `name`, else receive.
+fn clipboard_policy(arg: Option<&str>, reg: &Registry, name: &str) -> Result<ClipboardSync> {
+    match arg {
+        Some(a) => ClipboardSync::parse(a)
+            .ok_or_else(|| anyhow!("--clipboard-sync takes off, receive or both, not {a:?}")),
+        None => Ok(reg.get(name).map(|e| e.clipboard_sync).unwrap_or_default()),
+    }
 }
 
 #[derive(Subcommand)]
@@ -156,6 +169,8 @@ fn connected_line(name: &str, target: &str, info: &Value, sessions: usize) -> St
 
 pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
     let home = ctx.home()?;
+    // Reject a bad --clipboard-sync before any ssh or network work.
+    clipboard_policy(args.clipboard_sync.as_deref(), &Registry::default(), "")?;
     match args.sub {
         Some(ConnectSub::Ssh {
             target,
@@ -185,6 +200,7 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
 
             let local_sock_str = local_sock.to_string_lossy().into_owned();
             let mut reg = Registry::load(&home)?;
+            let clipboard_sync = clipboard_policy(args.clipboard_sync.as_deref(), &reg, &name)?;
             reg.upsert(ServerEntry {
                 name: name.clone(),
                 transport: Transport::Ssh {
@@ -192,6 +208,7 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
                     ssh: spec,
                 },
                 added_at: lb_remote::now_s(),
+                clipboard_sync,
             })?;
             reg.save(&home)?;
 
@@ -246,6 +263,7 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
             };
             let stored_url = parsed.with_token(None);
             let mut reg = Registry::load(&home)?;
+            let clipboard_sync = clipboard_policy(args.clipboard_sync.as_deref(), &reg, &name)?;
             reg.upsert(ServerEntry {
                 name: name.clone(),
                 transport: Transport::Ws {
@@ -254,6 +272,7 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
                     fingerprint: pinned_fp.clone(),
                 },
                 added_at: lb_remote::now_s(),
+                clipboard_sync,
             })?;
             reg.save(&home)?;
             let v = json!({
@@ -420,6 +439,35 @@ pub fn known(ctx: &Ctx, cmd: Option<KnownCmd>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_policy_defaults_to_receive_and_is_kept_on_reconnect() {
+        let mut reg = Registry::default();
+        assert_eq!(
+            clipboard_policy(None, &reg, "a").unwrap(),
+            ClipboardSync::Receive
+        );
+        assert!(clipboard_policy(Some("all"), &reg, "a").is_err());
+        reg.upsert(ServerEntry {
+            name: "a".into(),
+            transport: Transport::Ws {
+                url: "ws://a".into(),
+                token: None,
+                fingerprint: None,
+            },
+            added_at: 0,
+            clipboard_sync: ClipboardSync::Both,
+        })
+        .unwrap();
+        assert_eq!(
+            clipboard_policy(None, &reg, "a").unwrap(),
+            ClipboardSync::Both
+        );
+        assert_eq!(
+            clipboard_policy(Some("off"), &reg, "a").unwrap(),
+            ClipboardSync::Off
+        );
+    }
 
     #[test]
     fn default_names() {

@@ -553,3 +553,55 @@ fn mirror_terminal_sends_no_graphics_replies() {
     assert!(replies(&ev).is_empty());
     assert!(t.graphics().image(1).is_some());
 }
+
+#[test]
+fn real_cell_pixels_size_images() {
+    let mut t = Terminal::new(40, 10, 50);
+    t.set_cell_pixels(10, 20);
+    // Kitty: 20x40 px with no c/r = 2x2 cells of 10x20 (would be 3x3 at the 8x16 default).
+    t.feed(&apc(
+        "a=T,f=32,s=20,v=40,i=1,q=2",
+        &rgba(20, 40, [1, 2, 3, 255]),
+    ));
+    let p = t.graphics().placements()[0].clone();
+    assert_eq!((p.cols, p.rows), (2, 2));
+    // Sixel: 4x12 px -> 1x1; 21x24 px (4 bands of 6) -> 3x2 at 10x20.
+    t.feed(b"\x1b[5;1H\x1bPq#1;2;100;0;0#1!21~-!21~-!21~-!21~\x1b\\");
+    let p = t.graphics().placements().last().cloned().unwrap();
+    let img = t.graphics().image(p.image_id).unwrap();
+    assert_eq!((img.data.width, img.data.height), (21, 24));
+    assert_eq!((p.cols, p.rows), (3, 2));
+    // iTerm2: a 30x20 px PNG -> 3x1 cells.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 30, 20);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[7u8; 30 * 20 * 3]).unwrap();
+    }
+    t.feed(b"\x1b[1;1H");
+    let seq = format!("\x1b]1337;File=inline=1:{}\x07", b64(&png_bytes));
+    t.feed(seq.as_bytes());
+    let p = t.graphics().placements().last().cloned().unwrap();
+    assert_eq!((p.cols, p.rows), (3, 1));
+    // XTSMGRAPHICS geometry and CSI 14 t follow the cell size: 40x10 cells of 10x20.
+    let ev = t.feed(b"\x1b[?2;1S\x1b[14t");
+    assert_eq!(replies(&ev), vec!["\x1b[?2;0;400;200S", "\x1b[4;200;400t"]);
+    // Reset keeps it; zero is clamped to 1.
+    t.reset();
+    assert_eq!(t.cell_pixels(), (10, 20));
+    t.feed(&apc(
+        "a=T,f=32,s=20,v=40,i=2,q=2",
+        &rgba(20, 40, [1, 2, 3, 255]),
+    ));
+    assert_eq!(
+        (
+            t.graphics().placements()[0].cols,
+            t.graphics().placements()[0].rows
+        ),
+        (2, 2)
+    );
+    t.set_cell_pixels(0, 0);
+    assert_eq!(t.cell_pixels(), (1, 1));
+}

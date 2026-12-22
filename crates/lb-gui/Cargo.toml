@@ -22,13 +22,18 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 arboard = { version = "3", default-features = false }
 tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 unicode-width = "0.2"
+parking_lot = "0.12"
+# Screen readers (VoiceOver, Narrator, Orca). The adapter stays dormant until assistive tech
+# asks for the tree, so it costs nothing otherwise.
+accesskit = "0.25"
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 # Linux/BSD/Windows: OpenGL/GLES fallback when Vulkan/DX12 has no adapter; Wayland clipboard;
 # desktop notifications over D-Bus (pure Rust zbus, no libdbus).
@@ -39,14 +44,17 @@ wgpu = { version = "31", default-features = false, features = ["gles"] }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 fontdb = { version = "0.23", default-features = false, features = ["fontconfig"] }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06", "accesskit_unix", "async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSThread", "NSProcessInfo", "NSBundle", "NSGeometry", "NSError"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSThread", "NSProcessInfo", "NSBundle", "NSGeometry", "NSError", "NSUserDefaults", "NSArray"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSMenu", "NSMenuItem", "NSDockTile", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSColor", "NSEvent", "NSButton", "NSControl", "NSTextInputContext"] }
 objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 
 [dev-dependencies]
+# Validates the accessibility tree the way the platform adapters read it (tests only).
+accesskit_consumer = "0.39"
 tempfile = "3"
 tiny-skia = "0.11"

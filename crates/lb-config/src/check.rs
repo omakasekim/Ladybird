@@ -90,6 +90,8 @@ fn schema_key_for_setting(key: &str) -> &str {
     match key {
         "font_fallback" => "font.fallback",
         "font_ligatures" => "font.ligatures",
+        "font_features" => "font.features",
+        "font_weight" => "font.weight",
         other => other,
     }
 }
@@ -132,6 +134,14 @@ fn validate_type(key: &str, val: &Value, kind: &str) -> Option<String> {
             if !val.is_string() {
                 return Some(format!(
                     "setting {key}: expected string, got {}",
+                    json_type_name(val)
+                ));
+            }
+        }
+        "number|null" => {
+            if !(val.is_number() || val.is_null()) {
+                return Some(format!(
+                    "setting {key}: expected number|null, got {}",
                     json_type_name(val)
                 ));
             }
@@ -211,10 +221,12 @@ fn validate_range(key: &str, val: &Value) -> Option<String> {
 }
 
 fn format_unknown_key(key: &str) -> String {
-    let candidates = SETTINGS
-        .iter()
-        .map(|d| d.key)
-        .chain(["font_fallback", "font_ligatures"]);
+    let candidates = SETTINGS.iter().map(|d| d.key).chain([
+        "font_fallback",
+        "font_ligatures",
+        "font_features",
+        "font_weight",
+    ]);
     let mut best: Option<(usize, &str)> = None;
     for cand in candidates {
         let dist = edit_distance(key, cand);

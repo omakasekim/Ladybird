@@ -117,6 +117,9 @@ pub struct PaneRt {
     /// Turns kitty graphics file transmissions into direct ones before anything sees the
     /// output, so no terminal (and no remote GUI) reads files (graphics agent; docs/graphics.md).
     gfx_files: Mutex<lb_term::graphics::FileRewriter>,
+    /// Real cell size in pixels from the GUI (`pane.resize` `cell_w`/`cell_h`); `None` until
+    /// a client sends one. Fills the PTY winsize pixel fields and the terminal's image sizing.
+    cell_px: Mutex<Option<(u16, u16)>>,
 }
 
 impl PaneRt {
@@ -144,6 +147,7 @@ impl PaneRt {
             dirty: AtomicBool::new(false),
             flush: Mutex::new((None, Duration::ZERO)),
             gfx_files: Mutex::new(lb_term::graphics::FileRewriter::default()),
+            cell_px: Mutex::new(None),
         })
     }
 
@@ -366,15 +370,42 @@ impl PaneRt {
         Ok(total)
     }
 
+    /// Set the real cell size in pixels (clamped to 1..=1024). Returns true when it changed;
+    /// the next [`PaneRt::resize`] reports it to the program.
+    pub fn set_cell_px(&self, w: u16, h: u16) -> bool {
+        let px = (w.clamp(1, 1024), h.clamp(1, 1024));
+        let mut c = self.cell_px.lock();
+        if *c == Some(px) {
+            return false;
+        }
+        *c = Some(px);
+        drop(c);
+        self.inner.lock().term.set_cell_pixels(px.0, px.1);
+        true
+    }
+
+    /// Cell size in pixels set by [`PaneRt::set_cell_px`], if any.
+    pub fn cell_px(&self) -> Option<(u16, u16)> {
+        *self.cell_px.lock()
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         let cols = cols.clamp(2, 1000);
         let rows = rows.clamp(1, 500);
+        // Pixel fields for TIOCGWINSZ (sixel and image tools size from them); 0 when unknown.
+        let (pixel_width, pixel_height) = match self.cell_px() {
+            Some((w, h)) => (
+                (u32::from(cols) * u32::from(w)).min(u32::from(u16::MAX)) as u16,
+                (u32::from(rows) * u32::from(h)).min(u32::from(u16::MAX)) as u16,
+            ),
+            None => (0, 0),
+        };
         if let Some(io) = self.io.lock().as_ref() {
             let _ = io.master.resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             });
         }
         self.inner.lock().term.resize(cols, rows);

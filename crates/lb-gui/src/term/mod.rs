@@ -1,14 +1,18 @@
 //! One attached pane: its client-side terminal (lb_term), cached per-row instances, cursor,
 //! selection, search highlights and preedit.
 
+pub mod cursor_anim;
 pub mod keys;
 pub mod open;
+pub mod pane_term;
 
 use std::time::Instant;
 
 use lb_term::palette::Palette;
 use lb_term::search::Search;
 use lb_term::{CellFlags, CursorShape, Damage, SelectionRect, Terminal};
+
+pub use pane_term::PaneTerm;
 
 use crate::render::glyphs::GlyphCache;
 use crate::render::text::{CellMetrics, Style};
@@ -50,7 +54,8 @@ pub struct PaneView {
     #[allow(dead_code)]
     pub id: String,
     pub num: u32,
-    pub term: Terminal,
+    /// The terminal, shared with this pane's parse thread when one runs (see pane_term.rs).
+    pub term: PaneTerm,
     pub batch: Batch,
     rows: Vec<Vec<Inst>>,
     row_dirty: Vec<bool>,
@@ -82,6 +87,8 @@ pub struct PaneView {
     ligs: Vec<(usize, crate::render::text::Ligature)>,
     /// Draw programming ligatures (setting `font.ligatures`, off by default).
     ligatures: bool,
+    /// Smooth cursor glide (setting `cursor_smooth`); `None` when off.
+    cursor_anim: Option<cursor_anim::CursorAnim>,
     pub has_snapshot: bool,
     /// Palette overrides may have changed (OSC 4/10/11).
     pub palette_dirty: bool,
@@ -95,7 +102,7 @@ impl PaneView {
             server: server.to_string(),
             id: id.to_string(),
             num: lb_proto::model::pane_number(id).unwrap_or(0),
-            term,
+            term: PaneTerm::new(term),
             batch: Batch::default(),
             rows: Vec::new(),
             row_dirty: Vec::new(),
@@ -122,6 +129,7 @@ impl PaneView {
             lig_chars: Vec::new(),
             ligs: Vec::new(),
             ligatures: false,
+            cursor_anim: None,
             has_snapshot: false,
             palette_dirty: false,
         }
@@ -135,14 +143,29 @@ impl PaneView {
         }
     }
 
+    /// Turn the smooth cursor on or off.
+    pub fn set_cursor_smooth(&mut self, on: bool) {
+        if on != self.cursor_anim.is_some() {
+            self.cursor_anim = on.then(cursor_anim::CursorAnim::default);
+        }
+    }
+
+    /// The cursor is gliding: draw another frame soon.
+    pub fn cursor_animating(&self) -> bool {
+        self.cursor_anim
+            .is_some_and(|a| a.animating_at(Instant::now()))
+    }
+
     pub fn set_palette(&mut self, p: Palette) {
         self.base_palette = p;
-        self.palette = self.base_palette.with_overrides(&self.term);
+        self.palette = self.base_palette.with_overrides(&self.term.lock());
         self.all_dirty = true;
     }
 
-    pub fn refresh_palette(&mut self) {
-        let p = self.base_palette.with_overrides(&self.term);
+    /// Re-apply the program's palette overrides (OSC 4/10/11); `t` is this pane's locked
+    /// terminal.
+    fn refresh_palette(&mut self, t: &Terminal) {
+        let p = self.base_palette.with_overrides(t);
         if p != self.palette {
             self.palette = p;
             self.all_dirty = true;
@@ -155,7 +178,8 @@ impl PaneView {
     }
 
     pub fn grid_size(&self) -> (u16, u16) {
-        (self.term.cols(), self.term.rows())
+        let t = self.term.lock();
+        (t.cols(), t.rows())
     }
 
     /// Resize the local terminal. Returns true when the grid changed.
@@ -163,7 +187,7 @@ impl PaneView {
         if (cols, rows) == self.grid_size() || cols == 0 || rows == 0 {
             return false;
         }
-        self.term.resize(cols, rows);
+        self.term.lock().resize(cols, rows);
         self.all_dirty = true;
         true
     }
@@ -178,15 +202,17 @@ impl PaneView {
     ) -> (usize, usize, bool) {
         let x = (p.0 - self.rect.x - st.pad_x).max(0.0);
         let y = (p.1 - self.rect.y - st.pad_y).max(0.0);
-        let col = ((x / cell.w) as usize).min(self.term.cols().saturating_sub(1) as usize);
-        let row = ((y / cell.h) as usize).min(self.term.rows().saturating_sub(1) as usize);
+        let (cols, rows) = self.grid_size();
+        let col = ((x / cell.w) as usize).min(cols.saturating_sub(1) as usize);
+        let row = ((y / cell.h) as usize).min(rows.saturating_sub(1) as usize);
         let right = (x / cell.w).fract() >= 0.5;
         (row, col, right)
     }
 
     /// Should this pane's frame be held back (DEC 2026 synchronized update in progress)?
-    pub fn holding(&mut self, now: Instant) -> bool {
-        if self.term.in_sync_update() {
+    /// `in_sync_update` is read by the caller, under its lock.
+    pub fn holding_sync(&mut self, in_sync_update: bool, now: Instant) -> bool {
+        if in_sync_update {
             let s = *self.sync_started.get_or_insert(now);
             return now.duration_since(s).as_millis() < 150;
         }
@@ -200,20 +226,20 @@ impl PaneView {
         }
     }
 
-    fn update_search_rows(&mut self) {
+    fn update_search_rows(&mut self, t: &Terminal) {
         let mut rows = std::mem::take(&mut self.search_rows);
         let before = rows.clone();
         let mut cur = None;
         if let Some(s) = &mut self.search {
-            s.search.visible(&self.term, &mut rows);
+            s.search.visible(t, &mut rows);
             if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
-                let top = self.term.viewport_to_abs(0);
-                if m.start.0 >= top && m.start.0 < top + self.term.rows() as i64 {
+                let top = t.viewport_to_abs(0);
+                if m.start.0 >= top && m.start.0 < top + t.rows() as i64 {
                     let r = (m.start.0 - top) as usize;
                     let e = if m.end.0 == m.start.0 {
                         m.end.1
                     } else {
-                        self.term.cols() as usize - 1
+                        t.cols() as usize - 1
                     };
                     cur = Some((r, m.start.1, e));
                 }
@@ -232,7 +258,9 @@ impl PaneView {
         self.current_row = cur;
     }
 
-    /// Rebuild the rows that changed plus the overlay (cursor, preedit, block marks).
+    /// Rebuild the rows that changed plus the overlay (cursor, preedit, block marks). The app
+    /// uses [`build_with`](Self::build_with); this locks by itself (tests, benches).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build(
         &mut self,
         glyphs: &mut GlyphCache,
@@ -241,10 +269,52 @@ impl PaneView {
         cursor_on: bool,
         failed_lines: &[i64],
     ) {
+        // One lock for the whole build: the damaged rows are read under it. The parse thread
+        // waits at most this long (the build of the damaged rows only).
+        let shared = self.term.clone_handle();
+        let mut t = shared.lock();
+        self.build_locked(&mut t, glyphs, st, focused, cursor_on, failed_lines);
+    }
+
+    /// [`build`](Self::build) with this pane's terminal already locked by the caller
+    /// (`self.term.clone_handle().try_lock_for(..)`), so a frame can skip a pane whose parse
+    /// thread holds the lock instead of waiting for it.
+    pub fn build_with(
+        &mut self,
+        t: &mut Terminal,
+        glyphs: &mut GlyphCache,
+        st: &ViewStyle,
+        focused: bool,
+        cursor_on: bool,
+        failed_lines: &[i64],
+    ) {
+        self.build_locked(t, glyphs, st, focused, cursor_on, failed_lines);
+    }
+
+    /// [`build_images`](Self::build_images) with the terminal locked by the caller.
+    pub fn build_images_with(
+        &mut self,
+        t: &Terminal,
+        atlas: &mut crate::render::image::ImageAtlas,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+    ) {
+        self.build_images_locked(t, atlas, cell, st);
+    }
+
+    fn build_locked(
+        &mut self,
+        t: &mut Terminal,
+        glyphs: &mut GlyphCache,
+        st: &ViewStyle,
+        focused: bool,
+        cursor_on: bool,
+        failed_lines: &[i64],
+    ) {
         let cell = glyphs.fonts.cell;
-        let nrows = self.term.rows() as usize;
+        let nrows = t.rows() as usize;
         if self.palette_dirty {
-            self.refresh_palette();
+            self.refresh_palette(t);
         }
         if self.last_gen != glyphs.generation
             || self.last_cell != Some(cell)
@@ -264,7 +334,7 @@ impl PaneView {
         self.row_dirty.resize(nrows, false);
         let mut damaged = std::mem::take(&mut self.damaged);
         damaged.clear();
-        match self.term.damage() {
+        match t.damage() {
             Damage::Full => self.all_dirty = true,
             Damage::Partial(it) => damaged.extend(it.map(|d| d.0)),
         }
@@ -272,8 +342,8 @@ impl PaneView {
             self.mark_row(r);
         }
         self.damaged = damaged;
-        self.term.reset_damage();
-        let sel = self.term.selection_rect();
+        t.reset_damage();
+        let sel = t.selection_rect();
         if sel != self.last_sel {
             for s in [self.last_sel, sel].into_iter().flatten() {
                 let a = s.start.0.max(0) as usize;
@@ -290,7 +360,7 @@ impl PaneView {
             }
             self.last_hover = self.hover;
         }
-        self.update_search_rows();
+        self.update_search_rows(t);
         if self.all_dirty {
             self.row_dirty.iter_mut().for_each(|d| *d = true);
         }
@@ -300,7 +370,7 @@ impl PaneView {
             for r in first..nrows {
                 if self.row_dirty[r] {
                     let mut v = std::mem::take(&mut self.rows[r]);
-                    self.build_row(r, &mut v, glyphs, &cell, st, sel.as_ref());
+                    self.build_row(t, r, &mut v, glyphs, &cell, st, sel.as_ref());
                     self.rows[r] = v;
                     self.row_dirty[r] = false;
                 }
@@ -338,9 +408,9 @@ impl PaneView {
         if glyphs.generation != gen_before {
             self.all_dirty = true;
             self.last_gen = glyphs.generation;
-            return self.build(glyphs, st, focused, cursor_on, failed_lines);
+            return self.build_locked(t, glyphs, st, focused, cursor_on, failed_lines);
         }
-        self.build_overlay(glyphs, &cell, st, focused, cursor_on, failed_lines);
+        self.build_overlay(t, glyphs, &cell, st, focused, cursor_on, failed_lines);
         self.batch.scissor = Some([
             self.rect.x.max(0.0) as u32,
             self.rect.y.max(0.0) as u32,
@@ -349,8 +419,10 @@ impl PaneView {
         ]);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_row(
         &mut self,
+        t: &Terminal,
         r: usize,
         out: &mut Vec<Inst>,
         glyphs: &mut GlyphCache,
@@ -379,18 +451,26 @@ impl PaneView {
             }
         };
         let hover = self.hover.filter(|h| h.0 == r);
-        let ncols = self.term.cols() as usize;
+        let ncols = t.cols() as usize;
         let mut last_bg: Option<[f32; 4]> = None;
         let mut ligs = std::mem::take(&mut self.ligs);
         ligs.clear();
         if self.ligatures {
-            self.find_ligatures(r, ncols, glyphs, &mut ligs);
+            self.find_ligatures(t, r, ncols, glyphs, &mut ligs);
         }
         let mut lig_i = 0;
         let mut lig_skip_to = 0;
-        for (c_col, cv) in self.term.row(r).enumerate().take(ncols) {
+        // Selected glyphs keep their colour unless it would not read on the selection.
+        let mut sel_text = sel.map(|_| {
+            crate::theme::contrast::SelText::new(
+                rgb(self.palette.fg),
+                st.selection,
+                rgb(default_bg),
+            )
+        });
+        for (c_col, cv) in t.row(r).enumerate().take(ncols) {
             let mut bg;
-            let fgf;
+            let mut fgf;
             if cv.is_spacer() {
                 // The spacer half of a wide char shares its background.
                 bg = last_bg;
@@ -406,6 +486,9 @@ impl PaneView {
             }
             if sel.is_some_and(|s| s.contains(r, c_col)) {
                 bg = Some(st.selection);
+                if let Some(t) = &mut sel_text {
+                    fgf = t.color(fgf);
+                }
             }
             if self
                 .search_rows
@@ -440,6 +523,8 @@ impl PaneView {
                 bold: cv.flags.contains(CellFlags::BOLD),
                 italic: cv.flags.contains(CellFlags::ITALIC),
             };
+            // Glyphs pushed for this cell learn its background (render: linear-light text).
+            let glyphs_from = fg_insts.len();
             // A ligature starting here replaces the glyphs of the cells it covers.
             while lig_i < ligs.len() && ligs[lig_i].0 < c_col {
                 lig_i += 1;
@@ -460,7 +545,7 @@ impl PaneView {
                 && !cv.flags.contains(CellFlags::HIDDEN)
             {
                 if cv.has_extra {
-                    if let Some(extra) = self.term.cell_extra(r, c_col)
+                    if let Some(extra) = t.cell_extra(r, c_col)
                         && !extra.zerowidth.is_empty()
                     {
                         if let Some(e) = glyphs.cluster(cv.c, &extra.zerowidth, style, wide) {
@@ -471,6 +556,12 @@ impl PaneView {
                     }
                 } else if let Some(e) = glyphs.cell(cv.c, style, wide) {
                     fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
+                }
+            }
+            if fg_insts.len() > glyphs_from {
+                let packed = crate::render::color::pack_cell_bg(bg, rgb(default_bg));
+                for g in &mut fg_insts[glyphs_from..] {
+                    g.p[3] = packed;
                 }
             }
             // Decorations.
@@ -526,12 +617,13 @@ impl PaneView {
     /// cached in `Fonts`, and rows are only rebuilt when they change.
     fn find_ligatures(
         &mut self,
+        t: &Terminal,
         r: usize,
         ncols: usize,
         glyphs: &mut GlyphCache,
         out: &mut Vec<(usize, crate::render::text::Ligature)>,
     ) {
-        let cur = self.term.cursor();
+        let cur = t.cursor();
         let cursor_col = (cur.row == Some(r)).then_some(cur.col);
         let mut chars = std::mem::take(&mut self.lig_chars);
         let mut run_start = 0;
@@ -550,7 +642,7 @@ impl PaneView {
             }
             chars.clear();
         };
-        for (col, cv) in self.term.row(r).enumerate().take(ncols) {
+        for (col, cv) in t.row(r).enumerate().take(ncols) {
             let plain = cv.c.is_ascii_graphic()
                 && !cv.is_spacer()
                 && !cv.has_extra
@@ -585,14 +677,27 @@ impl PaneView {
     /// [`build`](Self::build): appends to the per-frame overlay part of the batch. Images with
     /// z >= 0 are drawn over the text. Images with z < 0 are drawn first and the rows they
     /// cover are drawn again on top, so text (and non-default cell backgrounds) stay above them.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_images(
         &mut self,
         atlas: &mut crate::render::image::ImageAtlas,
         cell: &CellMetrics,
         st: &ViewStyle,
     ) {
+        let shared = self.term.clone_handle();
+        let t = shared.lock();
+        self.build_images_locked(&t, atlas, cell, st);
+    }
+
+    fn build_images_locked(
+        &mut self,
+        t: &Terminal,
+        atlas: &mut crate::render::image::ImageAtlas,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+    ) {
         use crate::render::image::{CellSpace, Layer, push_images};
-        if self.term.graphics().is_empty() {
+        if t.graphics().is_empty() {
             return;
         }
         let space = CellSpace {
@@ -611,14 +716,7 @@ impl PaneView {
             let gen_before = atlas.generation;
             let start = self.batch.insts.len();
             let mut below = Vec::new();
-            push_images(
-                atlas,
-                &self.term,
-                self.num,
-                &space,
-                Layer::Below,
-                &mut below,
-            );
+            push_images(atlas, t, self.num, &space, Layer::Below, &mut below);
             if !below.is_empty() {
                 let nrows = self.rows.len() as f32;
                 let mut covered = vec![false; self.rows.len()];
@@ -639,7 +737,7 @@ impl PaneView {
             }
             push_images(
                 atlas,
-                &self.term,
+                t,
                 self.num,
                 &space,
                 Layer::Above,
@@ -653,8 +751,10 @@ impl PaneView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_overlay(
         &mut self,
+        t: &Terminal,
         glyphs: &mut GlyphCache,
         cell: &CellMetrics,
         st: &ViewStyle,
@@ -665,8 +765,8 @@ impl PaneView {
         let out = &mut self.batch.insts;
         // Failed command blocks: a thin mark in the left padding.
         if !failed_lines.is_empty() {
-            let top = self.term.viewport_to_abs(0);
-            let rows = self.term.rows() as i64;
+            let top = t.viewport_to_abs(0);
+            let rows = t.rows() as i64;
             let w = (st.pad_x * 0.3).clamp(1.0, 4.0);
             for &l in failed_lines {
                 if l >= top && l < top + rows {
@@ -681,12 +781,15 @@ impl PaneView {
                 }
             }
         }
-        let cur = self.term.cursor();
+        let cur = t.cursor();
         let Some(row) = cur.row else { return };
-        let cx = self.rect.x + st.pad_x + cur.col as f32 * cell.w;
-        let cy = self.rect.y + st.pad_y + row as f32 * cell.h;
+        let mut cx = self.rect.x + st.pad_x + cur.col as f32 * cell.w;
+        let mut cy = self.rect.y + st.pad_y + row as f32 * cell.h;
         // IME preedit: drawn at the cursor, underlined, caret after it.
         if !self.preedit.is_empty() {
+            if let Some(a) = &mut self.cursor_anim {
+                a.reset();
+            }
             let bg = rgb(self.palette.bg);
             let fg = rgb(self.palette.fg);
             let mut x = cx;
@@ -730,8 +833,16 @@ impl PaneView {
         if !cur.visible || (focused && !cursor_on) {
             return;
         }
+        // Smooth cursor: draw at the glide position (its own text only once it lands).
+        let mut gliding = false;
+        if let Some(a) = &mut self.cursor_anim {
+            let (c, r) = a.update((cur.col, row), Instant::now());
+            cx = self.rect.x + st.pad_x + c * cell.w;
+            cy = self.rect.y + st.pad_y + r * cell.h;
+            gliding = a.animating();
+        }
         let thick = (cell.underline_thick * 2.0).max(2.0);
-        let cv = self.term.row(row).nth(cur.col);
+        let cv = t.row(row).nth(cur.col);
         let wide = cv.is_some_and(|c| c.flags.contains(CellFlags::WIDE_CHAR));
         let w = if wide { cell.w * 2.0 } else { cell.w };
         let shape = if focused {
@@ -749,6 +860,7 @@ impl PaneView {
             CursorShape::Block => {
                 out.push(Inst::fill(cx, cy, w, cell.h, color));
                 if let Some(cv) = cv
+                    && !gliding
                     && cv.c != ' '
                     && cv.c != '\0'
                 {
@@ -757,7 +869,10 @@ impl PaneView {
                         italic: cv.flags.contains(CellFlags::ITALIC),
                     };
                     if let Some(e) = glyphs.cell(cv.c, style, wide) {
-                        out.push(Inst::glyph(cx, cy + cell.baseline, &e, st.cursor_text));
+                        let mut g = Inst::glyph(cx, cy + cell.baseline, &e, st.cursor_text);
+                        g.p[3] =
+                            crate::render::color::pack_cell_bg(Some(color), rgb(self.palette.bg));
+                        out.push(g);
                     }
                 }
             }

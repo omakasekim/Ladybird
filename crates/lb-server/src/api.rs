@@ -98,7 +98,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "pane.resize",
         "Set the pane's terminal size",
-        r#"{"target":"pane","cols":"int","rows":"int"}"#,
+        r#"{"target":"pane","cols":"int","rows":"int","cell_w?":"int","cell_h?":"int"}"#,
     ),
     (
         "pane.input",
@@ -143,7 +143,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "run",
         "Run a command in a new tab or split",
-        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","target?":"pane to split (default: the active pane)","env?":"{string:string}","resume?":"[string]","agent?":"claude|codex|gemini|aider|other","lineage?":"{parent, block?, label?, origin?}"}"#,
+        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","target?":"pane to split (default: the active pane)","env?":"{string:string}","resume?":"[string]","agent?":"claude|codex|gemini|aider|other","lineage?":"{parent?, block?, label?, origin?, worktree?: {name, path, branch, repo, base?}}"}"#,
     ),
     (
         "wait",
@@ -222,6 +222,81 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "Rebuild an exported session as a new session (commands run only with run=true)",
         r#"{"doc":"session.export result","name?":"string","run?":"bool (default false)"}"#,
     ),
+    (
+        "presence.set",
+        "Report this connection's display name, focused pane and cursor (event `presence`)",
+        r#"{"name?":"string","focus?":"pane|null","cursor?":"[col,row]|null"}"#,
+    ),
+    (
+        "presence.list",
+        "Clients attached to panes, with names, roles and focus",
+        "{}",
+    ),
+    (
+        "share.create",
+        "Mint a scoped share token (viewer with read_only, else controller); shown once",
+        r#"{"session?":"id|name","pane?":"pane","read_only?":"bool","expires_s?":"int","label?":"string"}"#,
+    ),
+    (
+        "share.list",
+        "Share tokens (never the tokens themselves)",
+        "{}",
+    ),
+    (
+        "share.revoke",
+        "Delete a share token and close its connections",
+        r#"{"id":"share id or label"}"#,
+    ),
+    (
+        "pane.tap",
+        "Receive `pane.input_tap` events with the input written to a pane (owner only)",
+        r#"{"target":"pane","on?":"bool (default true)"}"#,
+    ),
+    (
+        "pane.feed",
+        "Write terminal output into a pane through the import sanitizer (replay)",
+        r#"{"target":"pane","data?":"string","data_b64?":"base64","flush?":"bool"}"#,
+    ),
+    (
+        "history.search",
+        "Search the command history (OSC 133 blocks), newest first",
+        r#"{"query?":"string (all terms, substring)","regex?":"bool","output?":"bool (also match output; include it)","cwd?":"string","under?":"bool (cwd prefix)","exit?":"int","failed?":"bool","host?":"string","pane?":"string","session?":"string","since?":"unix s","until?":"unix s","before_id?":"int","limit?":"int (100, max 10000)","unique?":"bool"}"#,
+    ),
+    (
+        "history.get",
+        "One history entry with its stored output",
+        r#"{"id":"int"}"#,
+    ),
+    (
+        "history.delete",
+        "Delete history entries by id, or by filter (same filters as history.search)",
+        r#"{"id?":"int","query?":"string","...":"filters"}"#,
+    ),
+    (
+        "history.prune",
+        "Apply retention (history.retention_days, history.max_mb) now",
+        "{}",
+    ),
+    (
+        "history.stats",
+        "History store size, entry count, dropped records",
+        "{}",
+    ),
+    (
+        "history.private",
+        "Mark a pane private: its commands' output is never stored (toggle when `on` is absent)",
+        r#"{"target":"pane","on?":"bool"}"#,
+    ),
+    (
+        "search.scrollback",
+        "Regex search over the live scrollback of every pane (off the I/O loop)",
+        r#"{"pattern":"regex","literal?":"bool","case_sensitive?":"bool","panes?":"[pane]","session?":"id|name","limit?":"int (200, max 10000)"}"#,
+    ),
+    (
+        "pane.reveal",
+        "Focus a pane and ask GUIs to scroll it to an absolute line (event pane.reveal)",
+        r#"{"target":"pane","line":"int (absolute, from search.scrollback)"}"#,
+    ),
 ];
 
 pub const BUILTIN_ACTIONS: &[&str] = &[
@@ -267,6 +342,7 @@ pub const BUILTIN_ACTIONS: &[&str] = &[
     "hints.open",
     "context.copy",
     "context.send",
+    "history.open",
 ];
 
 fn s<'a>(p: &'a Value, k: &str) -> ApiResult<&'a str> {
@@ -364,13 +440,15 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
             let srv = srv.clone();
             let conn = conn.clone();
             tokio::spawn(async move {
+                let before = srv.journal.changes();
                 let r = call(&srv, Some(&conn), &req.method, req.params).await;
-                respond(&conn, id, r);
+                respond_durable(&srv, &conn, id, r, before, &req.method);
             });
         }
         _ => {
+            let before = srv.journal.changes();
             let r = call(srv, Some(conn), &req.method, req.params).await;
-            respond(conn, id, r);
+            respond_durable(srv, conn, id, r, before, &req.method);
         }
     }
 }
@@ -382,11 +460,35 @@ pub async fn input_b64(srv: &Arc<Server>, target: &str, b64: &str) -> ApiResult<
         .pane_rt(num)
         .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
     rt.inner.lock().tracker.on_input(std::time::Instant::now());
+    srv.shares.tap_b64(num, b64);
     match rt.write_input_b64(b64).await {
         Ok(n) => Ok(json!({ "written": n })),
         Err("bad base64") => Err(ApiErr::bad("bad base64")),
         Err(e) => Err(ApiErr::conflict(e)),
     }
+}
+
+/// Reply once the model changes made while handling the request are in the journal (durability
+/// layer, journal.rs): an acknowledged mutation survives `kill -9`.
+fn respond_durable(
+    srv: &Arc<Server>,
+    conn: &Arc<ConnQueue>,
+    id: u64,
+    r: ApiResult<Value>,
+    before: u64,
+    method: &str,
+) {
+    let after = srv.journal.changes();
+    let seq = if after > before && !crate::journal::read_only(method) {
+        after
+    } else {
+        0
+    };
+    let msg = match r {
+        Ok(v) => json!({ "id": id, "result": v }),
+        Err(e) => json!({ "id": id, "error": e.to_rpc() }),
+    };
+    srv.journal.reply(conn, seq, msg.to_string().into());
 }
 
 pub fn respond(conn: &ConnQueue, id: u64, r: ApiResult<Value>) {
@@ -410,6 +512,7 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
             json!({ "id": id, "result": { "pane": pane, "snapshot_b64": B64.encode(&snap) } });
         conn.push_json(msg.to_string().into());
     });
+    srv.shares.presence_dirty.notify_one();
     Ok(())
 }
 
@@ -728,6 +831,14 @@ pub async fn call(
                 .and_then(Value::as_u64)
                 .ok_or_else(|| ApiErr::bad("missing `rows`"))?
                 .clamp(1, 500) as u16;
+            // Optional real cell size in pixels (GUI font metrics); both or neither.
+            let cell = match (
+                p.get("cell_w").and_then(Value::as_u64),
+                p.get("cell_h").and_then(Value::as_u64),
+            ) {
+                (Some(w), Some(h)) => Some((w.clamp(1, 1024) as u16, h.clamp(1, 1024) as u16)),
+                _ => None,
+            };
             let changed = {
                 let mut m = srv.model.lock();
                 match m.panes.get_mut(&num) {
@@ -739,10 +850,17 @@ pub async fn call(
                     _ => false,
                 }
             };
+            let rt = srv.pane_rt(num);
+            let cell_changed = match (&rt, cell) {
+                (Some(rt), Some((w, h))) => rt.set_cell_px(w, h),
+                _ => false,
+            };
+            if (changed || cell_changed)
+                && let Some(rt) = &rt
+            {
+                rt.resize(cols, rows);
+            }
             if changed {
-                if let Some(rt) = srv.pane_rt(num) {
-                    rt.resize(cols, rows);
-                }
                 srv.changed();
             }
             Ok(json!({}))
@@ -761,6 +879,7 @@ pub async fn call(
                 .pane_rt(num)
                 .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
             rt.inner.lock().tracker.on_input(std::time::Instant::now());
+            srv.shares.tap(num, &data);
             if !rt.write_input(&data).await {
                 return Err(ApiErr::conflict("pane process is not running"));
             }
@@ -770,6 +889,7 @@ pub async fn call(
             let num = srv.resolve(s(&p, "target")?)?;
             if let (Some(c), Some(rt)) = (conn, srv.pane_rt(num)) {
                 rt.detach(c);
+                srv.shares.presence_dirty.notify_one();
             }
             Ok(json!({}))
         }
@@ -891,6 +1011,7 @@ pub async fn call(
                     label,
                     origin: None,
                     forked_at: now_s(),
+                    worktree: None,
                 });
             }
             let pane = srv.start_pane(num, Vec::new(), None)?;
@@ -1234,6 +1355,69 @@ pub async fn call(
                 .await
                 .map_err(|e| ApiErr::internal(e.to_string()))?
         }
+        "history.search" | "history.get" | "history.delete" | "history.prune" | "history.stats" => {
+            let h = srv
+                .history
+                .get()
+                .cloned()
+                .ok_or_else(|| ApiErr::internal("history is unavailable"))?;
+            let m = method.to_owned();
+            tokio::task::spawn_blocking(move || match m.as_str() {
+                "history.search" => h.search(crate::history::Query::from_params(&p)?),
+                "history.get" => h.get(
+                    p.get("id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| ApiErr::bad("missing int param `id`"))?,
+                ),
+                "history.delete" => {
+                    let id = p.get("id").and_then(Value::as_i64);
+                    let mut q = crate::history::Query::from_params(&p)?;
+                    if id.is_none() && p.get("all").and_then(Value::as_bool) == Some(true) {
+                        q.since_ms = Some(0);
+                    }
+                    h.delete(q, id)
+                }
+                "history.prune" => h.prune(),
+                _ => h.stats(),
+            })
+            .await
+            .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        "history.private" => {
+            let num = srv.resolve(s(&p, "target")?)?;
+            let h = srv
+                .history
+                .get()
+                .ok_or_else(|| ApiErr::internal("history is unavailable"))?;
+            let id = format!("p{num}");
+            let on = p
+                .get("on")
+                .and_then(Value::as_bool)
+                .unwrap_or(!h.is_private(&id));
+            h.set_private(&id, on);
+            Ok(json!({ "pane": id, "private": on }))
+        }
+        "search.scrollback" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::search::scrollback(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        "pane.reveal" => {
+            let num = srv.resolve(s(&p, "target")?)?;
+            let line = p
+                .get("line")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiErr::bad("missing int param `line`"))?;
+            let id = format!("p{num}");
+            {
+                let mut m = srv.model.lock();
+                focus_in_model(&mut m, &id);
+            }
+            srv.changed();
+            srv.emit("pane.reveal", json!({ "pane": id, "line": line }));
+            Ok(json!({ "pane": id, "line": line }))
+        }
         "themes.list" => {
             let home = srv.home.clone();
             let themes = tokio::task::spawn_blocking(move || crate::luahost::themes(&home))
@@ -1241,6 +1425,8 @@ pub async fn call(
                 .unwrap_or_default();
             Ok(json!({ "themes": themes }))
         }
+        "presence.set" | "presence.list" | "share.create" | "share.list" | "share.revoke"
+        | "pane.tap" | "pane.feed" => crate::share::call(srv, conn, method, &p).await,
         _ => Err(ApiErr::not_found(format!("unknown method {method}"))),
     }
 }

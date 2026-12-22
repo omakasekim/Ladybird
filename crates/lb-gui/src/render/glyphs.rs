@@ -16,6 +16,21 @@ pub struct GlyphEntry {
     pub color: bool,
 }
 
+/// Horizontal subpixel positions per pixel for UI (proportional) text.
+pub const SUBPIXEL_BINS: u8 = 4;
+
+/// Split a fractional pen into the whole pixel to draw at and the subpixel bin (0..BINS) the
+/// glyph is rasterized for. A fraction that rounds up to a full pixel moves to the next one.
+pub fn subpixel_bin(pen_x: f32) -> (f32, u8) {
+    let x = pen_x.floor();
+    let b = ((pen_x - x) * SUBPIXEL_BINS as f32).round() as u8;
+    if b >= SUBPIXEL_BINS {
+        (x + 1.0, 0)
+    } else {
+        (x, b)
+    }
+}
+
 pub struct Upload {
     pub color: bool,
     pub x: u32,
@@ -33,7 +48,7 @@ pub struct GlyphCache {
     clusters: HashMap<String, Vec<(Style, bool, Option<GlyphEntry>)>>,
     cluster_key: String,
     ligatures: HashMap<(usize, u16, Style, u32), Option<GlyphEntry>>,
-    ui: HashMap<(u32, u16, u32), Option<GlyphEntry>>,
+    ui: HashMap<(u32, u16, u32, u8), Option<GlyphEntry>>,
     uploads: Vec<Upload>,
     mask_grow: Option<u32>,
     color_grow: Option<u32>,
@@ -241,22 +256,40 @@ impl GlyphCache {
         e
     }
 
-    /// UI glyph for `c` at `size` physical px. Returns (entry, advance).
+    /// UI glyph for `c` at `size` physical px, rasterized at a whole-pixel pen. Returns
+    /// (entry, advance).
+    #[cfg(test)]
     pub fn ui(&mut self, c: char, weight: UiWeight, size: f32) -> (Option<GlyphEntry>, f32) {
+        let (e, adv, _) = self.ui_at(c, weight, size, 0.0);
+        (e, adv)
+    }
+
+    /// UI glyph for `c` with its pen at `pen_x` (physical px, fractional): proportional text
+    /// keeps its true advances instead of snapping every glyph to a whole pixel. The pen's
+    /// fraction is quantized to [`SUBPIXEL_BINS`] horizontal positions, each rasterized once.
+    /// Returns (entry, advance, x): draw the entry with `Inst::glyph(x, baseline, ..)`.
+    pub fn ui_at(
+        &mut self,
+        c: char,
+        weight: UiWeight,
+        size: f32,
+        pen_x: f32,
+    ) -> (Option<GlyphEntry>, f32, f32) {
+        let (x, bin) = subpixel_bin(pen_x);
         let Some((face, g)) = self.fonts.ui_glyph(c, weight) else {
-            return (None, size * 0.5);
+            return (None, size * 0.5, x);
         };
         let adv = self.fonts.advance(face, g, size);
-        let key = (face as u32, g, (size * 4.0).round() as u32);
+        let key = (face as u32, g, (size * 4.0).round() as u32, bin);
         if let Some(e) = self.ui.get(&key) {
-            return (*e, adv);
+            return (*e, adv, x);
         }
         let e = self
             .fonts
-            .raster_ui(face, g, size, 0.0)
+            .raster_ui(face, g, size, bin as f32 / SUBPIXEL_BINS as f32)
             .and_then(|r| self.place(r));
         self.ui.insert(key, e);
-        (e, adv)
+        (e, adv, x)
     }
 
     pub fn ui_advance(&mut self, c: char, weight: UiWeight, size: f32) -> f32 {
@@ -270,6 +303,45 @@ impl GlyphCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subpixel_bins_quantize_the_pen() {
+        assert_eq!(subpixel_bin(10.0), (10.0, 0));
+        assert_eq!(subpixel_bin(10.2), (10.0, 1));
+        assert_eq!(subpixel_bin(10.5), (10.0, 2));
+        assert_eq!(subpixel_bin(10.74), (10.0, 3));
+        assert_eq!(subpixel_bin(10.9), (11.0, 0));
+        assert_eq!(subpixel_bin(-0.3), (-1.0, 3));
+    }
+
+    #[test]
+    fn ui_glyphs_are_cached_per_subpixel_bin() {
+        let fonts = Fonts::new("Menlo", 14.0, None);
+        let mut cache = GlyphCache::new(fonts, 512, 1024, 256, 512);
+        let (a0, adv, x0) = cache.ui_at('o', UiWeight::Regular, 13.0, 20.0);
+        let (a2, _, x2) = cache.ui_at('o', UiWeight::Regular, 13.0, 20.5);
+        let a0 = a0.expect("glyph");
+        let a2 = a2.expect("glyph");
+        assert!(adv > 0.0);
+        assert_eq!((x0, x2), (20.0, 20.0));
+        assert_ne!(a0.uv, a2.uv, "half-pixel bin is a separate raster");
+        let ups = cache.take_uploads();
+        let d0 = &ups
+            .iter()
+            .find(|u| u.x == a0.uv[0] as u32 && u.y == a0.uv[1] as u32)
+            .unwrap()
+            .data;
+        let d2 = &ups
+            .iter()
+            .find(|u| u.x == a2.uv[0] as u32 && u.y == a2.uv[1] as u32)
+            .unwrap()
+            .data;
+        assert_ne!(d0, d2, "the raster itself is shifted");
+        // Same bin again: cache hit, no upload. `ui` is bin 0.
+        assert_eq!(cache.ui_at('o', UiWeight::Regular, 13.0, 31.45).0, Some(a2));
+        assert_eq!(cache.ui('o', UiWeight::Regular, 13.0).0, Some(a0));
+        assert!(cache.take_uploads().is_empty());
+    }
 
     #[test]
     fn ligature_raster_spans_cells_and_caches_separately() {

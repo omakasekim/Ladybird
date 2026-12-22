@@ -95,7 +95,7 @@ Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to re
 
 ## MCP (if your client has the `ladybird` MCP server)
 
-`lb mcp` exposes the same control as tools: `list_panes`, `run` (with `wait: true` for output), `wait` (optionally `states: ["waiting","done","failed"]`), `capture`, `send`, `set_status`, `notify`, `fork_pane`, `session_tree`, `pending_prompts`. Prefer the tools when they are available; `set_status`/`notify`/`fork_pane` default to your own pane. Setup for Claude Code, Codex, Gemini CLI and agy: docs/mcp.md (`claude mcp add --scope user ladybird -- lb mcp`).
+`lb mcp` exposes the same control as tools: `list_panes`, `run` (with `wait: true` for output), `wait` (optionally `states: ["waiting","done","failed"]`), `capture`, `send`, `set_status`, `notify`, `fork_pane`, `session_tree`, `pending_prompts`, plus `spawn_agent` (with `worktree: true`), `finish_agent`, `plan_run`, `plan_status`, `plan_cancel`. Prefer the tools when they are available; `set_status`/`notify`/`fork_pane` default to your own pane. Setup for Claude Code, Codex, Gemini CLI and agy: docs/mcp.md (`claude mcp add --scope user ladybird -- lb mcp`).
 
 ## Orchestrating Another Agent
 
@@ -143,6 +143,48 @@ lb diff diff-1                                  # just the unified diff from tha
    - Coordinator: `lb wait NAME --timeout N` (returns when the pane is done or failed, or its process exits), then `lb capture NAME -n N`, `git diff` in a shell pane plus `lb diff`, review, and `lb close NAME` for panes it spawned.
    - `lb wait` returns immediately if the pane is already done. Send the prompt first, then wait; if in doubt, check `lb ls --json` for `.status.state == "working"` before waiting.
 
+## Parallel Agents: Worktrees and Plans
+
+Give every parallel agent its own git worktree. Then agents never edit the same checkout, and each one resumes its own conversation after a server restart:
+
+```bash
+lb agent spawn claude --label fix-a --worktree --prompt 'Fix A. Commit, then: lb status done --reason "<summary>"'
+lb agent spawn codex  --label fix-b --worktree --prompt-file b.md      # branch lb/fix-b, dir <repo>/.ladybird/worktrees/fix-b
+lb agent wait fix-a --state done,failed --timeout 1800
+lb agent finish fix-a              # report: commits ahead, uncommitted files
+lb agent finish fix-a --merge      # merge into the main checkout's branch (never switches it; aborts on conflict)
+lb agent finish fix-b --pr         # push (never forced) + gh pr create; needs gh
+lb agent finish fix-b --discard    # refuses unmerged work unless --force
+lb agent worktrees                 # what lb created
+```
+
+`--commit [MSG]` commits leftover changes before `--merge`/`--pr`. `--into BRANCH` picks the target branch.
+
+For a whole pipeline, write a plan (docs/plans.md). Tasks run in panes as their dependencies succeed:
+
+```toml
+name = "feature"
+[[task]]
+id = "impl"
+agent = "claude"
+prompt = "Implement X, commit, then run: lb status done"
+worktree = true
+timeout = 3600
+[[task]]
+id = "test"
+command = "cargo test 2>&1 | tail -3"
+depends_on = ["impl"]
+retries = 1
+success = { regex = 'test result: ok' }   # or { exit_code = [0] } / { status = "done" }
+```
+
+```bash
+lb plan run feature.toml --detach      # prints the plan id
+lb plan status feature --watch         # live table; --json for scripts
+lb plan cancel feature
+lb plan resume feature                 # after the runner died; server restarts are handled live
+```
+
 ## Session Tree and Session Files
 
 ```bash
@@ -173,26 +215,22 @@ set -euo pipefail
 repo="${PWD}"
 brief='When finished, run: lb status done --reason "<one-line summary>". If blocked, run: lb status waiting --reason "<why>" and lb notify "Blocked" "<why>".'
 
-# Two agents in labelled splits, each in its own git worktree.
-git worktree add -q ../wt-a && git worktree add -q ../wt-b
-lb run --label worker-a --split right --cwd "${repo}/../wt-a" -- claude
-lb run --label worker-b --split below --cwd "${repo}/../wt-b" -- codex
-sleep 3   # let the TUIs start
-
-lb send worker-a "Fix the parser edge case in src/parse.rs. ${brief}" --enter
-lb send worker-b "Add regression tests for the parser. ${brief}" --enter
+# Two agents in labelled splits, each in its own git worktree (branches lb/worker-a, lb/worker-b).
+lb agent spawn claude --label worker-a --split right --cwd "${repo}" --worktree \
+  --prompt "Fix the parser edge case in src/parse.rs. Commit your work. ${brief}"
+lb agent spawn codex --label worker-b --split below --cwd "${repo}" --worktree \
+  --prompt "Add regression tests for the parser. Commit your work. ${brief}"
 
 rc=0
 for w in worker-a worker-b; do
   lb wait "${w}" --timeout 1800 || rc=$?
 done
 
-# Collect clean diffs through a shell pane (command blocks need a shell).
-for wt in wt-a wt-b; do
-  lb run --wait --label "diff-${wt}" --cwd "${repo}/../${wt}" -- 'git diff' >/dev/null || true
-  printf '=== %s ===\n' "${wt}"
-  lb diff "diff-${wt}" || echo "(no changes)"
-  lb close "diff-${wt}"
+# Review each branch, then merge it home (or --pr / --discard).
+for w in worker-a worker-b; do
+  lb agent finish "${w}"                       # commits ahead, uncommitted files
+  git -C "${repo}" log --oneline "main..lb/${w}"
+  lb agent finish "${w}" --merge --commit || echo "${w}: not merged (see message)"
 done
 
 [ "${rc}" -eq 0 ] || lb notify "Workers finished with errors" "exit ${rc}"

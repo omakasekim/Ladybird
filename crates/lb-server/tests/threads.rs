@@ -1,10 +1,12 @@
 //! Threading model (perf): panes share the I/O loops and the parse pool, so the server's
 //! thread count does not grow with the number of panes (it used to be 4 threads per pane).
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 mod common;
 use common::*;
 use serde_json::json;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 fn threads(pid: u32) -> usize {
     let out = std::process::Command::new("ps")
         .args(["-M", "-p", &pid.to_string()])
@@ -17,7 +19,15 @@ fn threads(pid: u32) -> usize {
         .saturating_sub(1)
 }
 
-#[cfg(target_os = "macos")]
+/// Linux: one /proc/<pid>/task entry per thread. Exits are watched with pidfds there (no waiter
+/// thread per pane), so the same bound holds.
+#[cfg(target_os = "linux")]
+fn threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
 #[test]
 fn fifty_panes_use_a_handful_of_threads() {
     let home = Home::new("threads");

@@ -110,7 +110,7 @@ impl App {
         if !v.preedit.is_empty() {
             return;
         }
-        let modes = v.term.modes();
+        let modes = v.term.lock().modes();
         // Unbound cmd chords stay out of the terminal unless the app asked for all keys.
         if self.mods.super_key() && modes.kitty_flags == 0 {
             return;
@@ -131,12 +131,15 @@ impl App {
             // Drawing here would spend this refresh slot and delay the echo by one interval.
             let mut changed = false;
             if pressed {
-                changed = v.term.display_offset() != 0;
-                v.term.scroll_to_bottom();
-                v.term.selection_clear();
+                changed = v.term.lock().display_offset() != 0;
+                v.term.lock().scroll_to_bottom();
+                v.term.lock().selection_clear();
             }
             let num = v.num;
             self.net.input(&k.0, num, &out);
+            if pressed {
+                self.note_key_sent(&k, now);
+            }
             if self.trace.on {
                 self.trace.key_at.get_or_insert(now);
             }
@@ -281,6 +284,7 @@ impl App {
             "palette.open" => self.toggle_overlay(Overlay::Palette),
             "activity.toggle" => self.toggle_overlay(Overlay::Activity),
             "settings.open" => self.toggle_overlay(Overlay::Settings),
+            "history.open" => self.toggle_overlay(Overlay::History),
             "sidebar.toggle" => self.state.sidebar_open = !self.state.sidebar_open,
             "mode.enter" => {
                 self.state.mode = args
@@ -291,7 +295,10 @@ impl App {
             "mode.exit" => self.state.mode = None,
             "copy" => {
                 if let Some(k) = self.focused_key()
-                    && let Some(t) = self.panes.get(&k).and_then(|v| v.term.selection_text())
+                    && let Some(t) = self
+                        .panes
+                        .get(&k)
+                        .and_then(|v| v.term.lock().selection_text())
                 {
                     self.set_clipboard(&t, true);
                 }
@@ -313,7 +320,7 @@ impl App {
                 if let Some(k) = self.focused_key()
                     && let Some(v) = self.panes.get_mut(&k)
                 {
-                    v.term.clear_history();
+                    v.term.lock().clear_history();
                     v.invalidate();
                     let num = v.num;
                     // Ask the shell to redraw its prompt; the server keeps its own copy.
@@ -381,10 +388,75 @@ impl App {
             Overlay::Picker => &mut o.picker,
             Overlay::Activity => &mut o.activity,
             Overlay::Settings => &mut o.settings,
+            Overlay::History => &mut o.history,
         };
         *slot = !*slot;
+        if matches!(which, Overlay::History) && self.state.overlays.history {
+            self.load_history();
+        }
         if matches!(which, Overlay::Picker) && self.state.overlays.picker {
             self.refresh_previews();
+        }
+    }
+
+    /// Ask the focused pane's server for recent unique commands (history finder).
+    fn load_history(&mut self) {
+        let server = self
+            .state
+            .focus
+            .as_ref()
+            .map(|f| f.server.clone())
+            .unwrap_or_else(|| super::LOCAL.to_string());
+        let h = &mut self.state.history;
+        h.generation += 1;
+        h.rows.clear();
+        h.error = None;
+        h.loading = true;
+        let generation = h.generation;
+        let id = self.net.call(
+            &server,
+            "history.search",
+            json!({ "limit": 1000, "unique": true }),
+        );
+        self.calls.insert(id, Pending::History(generation));
+    }
+
+    /// `Intent::PasteCommand`: type a history command into the focused pane. The body goes
+    /// through the paste encoder (bracketed only when the pane asks for it); multi-line
+    /// commands are refused unless bracketed paste is on, so no line runs by itself.
+    fn paste_command(&mut self, text: &str) {
+        let Some(k) = self.focused_key() else { return };
+        let (body, run) = match text.strip_suffix('\r') {
+            Some(b) => (b, true),
+            None => (text, false),
+        };
+        let body = crate::model::sanitize_command(body);
+        let bracketed = self
+            .panes
+            .get(&k)
+            .is_some_and(|v| v.term.lock().modes().bracketed_paste);
+        if body.contains('\n') && !bracketed {
+            self.state.activity.insert(
+                0,
+                crate::model::ActivityItem {
+                    at: self.state.now,
+                    server: k.0.clone(),
+                    pane: Some(k.1.clone()),
+                    title: "Multi-line command not pasted".into(),
+                    body: "The program in this pane does not accept bracketed paste.".into(),
+                    status: None,
+                    read: false,
+                    progress: None,
+                },
+            );
+            self.state.activity.truncate(200);
+            return;
+        }
+        if !body.is_empty() {
+            self.paste_to(&k, body.as_bytes(), false);
+        }
+        if run {
+            self.paste_to(&k, b"\r", true);
         }
     }
 
@@ -452,11 +524,16 @@ impl App {
             Intent::SetOverlay { which, open } => {
                 let o = &mut self.state.overlays;
                 let was = o.picker;
+                let was_history = o.history;
                 match which {
                     Overlay::Palette => o.palette = open,
                     Overlay::Picker => o.picker = open,
                     Overlay::Activity => o.activity = open,
                     Overlay::Settings => o.settings = open,
+                    Overlay::History => o.history = open,
+                }
+                if !was_history && self.state.overlays.history {
+                    self.load_history();
                 }
                 if !was && self.state.overlays.picker {
                     self.refresh_previews();
@@ -543,6 +620,10 @@ impl App {
                 self.context(what, to);
             }
             Intent::ContextClose => self.state.context = None,
+            Intent::PasteCommand { text } => {
+                self.state.overlays.history = false;
+                self.paste_command(&text);
+            }
         }
         self.redraw();
     }
@@ -584,8 +665,8 @@ impl App {
     pub(crate) fn paste_to(&mut self, k: &PaneKey, bytes: &[u8], raw: bool) {
         let (num, modes) = match self.panes.get_mut(k) {
             Some(v) => {
-                v.term.scroll_to_bottom();
-                (v.num, Some(v.term.modes()))
+                v.term.lock().scroll_to_bottom();
+                (v.num, Some(v.term.lock().modes()))
             }
             None => (lb_proto::model::pane_number(&k.1).unwrap_or(0), None),
         };
@@ -652,14 +733,14 @@ impl App {
         match lb_term::search::Search::new(&pattern, Some(case)) {
             Ok(mut s) => {
                 // First chunk now (the visible part), the rest incrementally.
-                let done = s.step(&v.term, 2000);
+                let done = s.step(&v.term.lock(), 2000);
                 sv.total = s.count();
                 sv.busy = !done;
                 sv.error = None;
                 // Nearest match above the cursor becomes current (the incremental path does
                 // the same when it finishes).
                 let current = if done {
-                    s.nearest_from((v.term.cursor_abs_line(), 0), false)
+                    s.nearest_from((v.term.lock().cursor_abs_line(), 0), false)
                 } else {
                     None
                 };
@@ -681,15 +762,16 @@ impl App {
         let Some(s) = &mut v.search else { return };
         let at = match s.current.and_then(|i| s.search.matches().get(i).copied()) {
             Some(m) => m.start,
-            None => (v.term.cursor_abs_line(), 0),
+            None => (v.term.lock().cursor_abs_line(), 0),
         };
         s.current = s.search.nearest_from(at, d > 0);
         if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
-            let rows = v.term.rows() as i64;
-            let top = v.term.viewport_to_abs(0);
+            let mut t = v.term.lock();
+            let rows = t.rows() as i64;
+            let top = t.viewport_to_abs(0);
             if m.start.0 < top || m.start.0 >= top + rows {
-                v.term
-                    .scroll_to_abs_line((m.start.0 - rows / 2).max(v.term.first_abs_line()));
+                let first = t.first_abs_line();
+                t.scroll_to_abs_line((m.start.0 - rows / 2).max(first));
             }
         }
         if let Some(sv) = &mut self.state.search {
@@ -705,8 +787,7 @@ impl App {
         let Some(v) = self.panes.get_mut(&k) else {
             return;
         };
-        let top = v.term.viewport_to_abs(0);
-        let blocks = v.term.blocks();
+        let (top, blocks) = v.term.with(|t| (t.viewport_to_abs(0), t.blocks()));
         let target = if next {
             blocks.iter().map(|b| b.prompt_line).find(|&l| l > top)
         } else {
@@ -717,8 +798,8 @@ impl App {
                 .find(|&l| l < top)
         };
         match target {
-            Some(l) => v.term.scroll_to_abs_line(l),
-            None if next => v.term.scroll_to_bottom(),
+            Some(l) => v.term.lock().scroll_to_abs_line(l),
+            None if next => v.term.lock().scroll_to_bottom(),
             None => {}
         }
         v.invalidate();
@@ -727,13 +808,13 @@ impl App {
     fn last_block_output(&self) -> Option<String> {
         let k = self.focused_key()?;
         let v = self.panes.get(&k)?;
-        let b = v
-            .term
+        let t = v.term.lock();
+        let b = t
             .blocks()
             .into_iter()
             .rev()
             .find(|b| b.output_end.is_some())?;
-        v.term.block_output(b.id)
+        t.block_output(b.id)
     }
 
     fn context(&mut self, what: ContextWhat, to: Option<(String, String)>) {
@@ -746,12 +827,14 @@ impl App {
             .map(|p| p.cwd.clone())
             .unwrap_or_default();
         let text = match what {
-            ContextWhat::LastOutput => self
-                .last_block_output()
-                .or_else(|| self.panes.get(&k).map(|v| v.term.text(false, Some(50)))),
+            ContextWhat::LastOutput => self.last_block_output().or_else(|| {
+                self.panes
+                    .get(&k)
+                    .map(|v| v.term.lock().text(false, Some(50)))
+            }),
             ContextWhat::Cwd => Some(cwd.clone()),
             ContextWhat::Selection => self.panes.get(&k).and_then(|v| {
-                let sel = v.term.selection_text()?;
+                let sel = v.term.lock().selection_text()?;
                 let header = self.selection_file_header(v, &cwd);
                 Some(match header {
                     Some(h) => format!("{h}\n{sel}"),
@@ -772,9 +855,10 @@ impl App {
     /// `path:line-line` when the selection lies in the output of a `cat`/`bat`/`head`/`nl`
     /// of one file (line numbers counted from the block's first output line).
     fn selection_file_header(&self, v: &crate::term::PaneView, cwd: &str) -> Option<String> {
-        let (a, b) = v.term.selection_abs_lines()?;
+        let (a, b) = v.term.lock().selection_abs_lines()?;
         let block = v
             .term
+            .lock()
             .blocks()
             .into_iter()
             .find(|bl| bl.output_start <= a && bl.output_end.is_none_or(|e| b <= e))?;
@@ -801,7 +885,7 @@ impl App {
     pub(crate) fn row_text_map(v: &crate::term::PaneView, row: usize) -> (String, Vec<usize>) {
         let mut s = String::new();
         let mut cols = Vec::new();
-        for (c, cv) in v.term.row(row).enumerate() {
+        for (c, cv) in v.term.lock().row(row).enumerate() {
             if cv.is_spacer() {
                 continue;
             }
@@ -844,18 +928,20 @@ impl App {
         col: usize,
     ) -> Option<(usize, usize, Target)> {
         let v = self.panes.get(k)?;
-        if let Some(uri) = v.term.hyperlink_at(row, col) {
+        let t = v.term.lock();
+        if let Some(uri) = t.hyperlink_at(row, col) {
             // Extent of the same hyperlink on this row.
             let mut a = col;
-            while a > 0 && v.term.hyperlink_at(row, a - 1).as_deref() == Some(uri.as_str()) {
+            while a > 0 && t.hyperlink_at(row, a - 1).as_deref() == Some(uri.as_str()) {
                 a -= 1;
             }
             let mut b = col;
-            while (b + 1) < v.term.cols() as usize
-                && v.term.hyperlink_at(row, b + 1).as_deref() == Some(uri.as_str())
+            while (b + 1) < t.cols() as usize
+                && t.hyperlink_at(row, b + 1).as_deref() == Some(uri.as_str())
             {
                 b += 1;
             }
+            drop(t);
             let t = match uri.strip_prefix("file://") {
                 Some(p) => {
                     let p = p.find('/').map(|i| &p[i..]).unwrap_or(p);
@@ -869,6 +955,7 @@ impl App {
             };
             return Some((a, b, t));
         }
+        drop(t);
         Self::row_links(v, row)
             .into_iter()
             .find(|(a, b, _)| col >= *a && col <= *b)
@@ -988,7 +1075,8 @@ impl App {
             let Some(v) = self.panes.get(&k) else {
                 continue;
             };
-            for row in 0..v.term.rows() as usize {
+            let rows = v.term.lock().rows() as usize;
+            for row in 0..rows {
                 for (a, _b, t) in Self::row_links(v, row) {
                     targets.push((k.clone(), row, a, t));
                 }

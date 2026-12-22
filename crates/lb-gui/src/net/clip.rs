@@ -5,7 +5,22 @@
 //! in the event), so our own echoes are recognised and never mirrored again, even when the user has
 //! copied something newer in the meantime.
 
+use lb_remote::registry::ClipboardSync;
 use serde_json::{Value, json};
+
+/// Servers a clipboard text may be sent to: online ones whose policy `sends()`
+/// (docs/SECURITY.md, "Clipboard policy": receive-only unless a server is set to `both`),
+/// except `origin`, where the text came from.
+pub fn send_targets<'a>(
+    servers: impl IntoIterator<Item = (&'a str, ClipboardSync, bool)>,
+    origin: Option<&str>,
+) -> Vec<String> {
+    servers
+        .into_iter()
+        .filter(|(id, policy, online)| *online && policy.sends() && Some(*id) != origin)
+        .map(|(id, _, _)| id.to_string())
+        .collect()
+}
 
 pub struct ClipSync {
     id: String,
@@ -67,6 +82,24 @@ impl ClipSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security regression (SECURITY.md, "Clipboard policy"): local copies only go to servers
+    /// set to `both`; offline servers and the origin get nothing.
+    #[test]
+    fn only_both_servers_receive_copies() {
+        use ClipboardSync::*;
+        let servers = [
+            ("r1", Receive, true),
+            ("r2", Both, true),
+            ("r3", Off, true),
+            ("r4", Both, false),
+            ("r5", Both, true),
+        ];
+        assert_eq!(send_targets(servers, None), ["r2", "r5"]);
+        assert_eq!(send_targets(servers, Some("r2")), ["r5"]);
+        assert!(Receive.receives() && Both.receives() && !Off.receives());
+        assert!(ClipboardSync::default() == Receive);
+    }
 
     #[test]
     fn echo_and_repeats_are_dropped() {

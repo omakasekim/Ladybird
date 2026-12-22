@@ -5,7 +5,8 @@ use super::Ctx;
 use super::data;
 use super::style::*;
 use super::widgets::{self, hit};
-use crate::model::{Conn, Focus, Intent, ServerView};
+use crate::i18n::{self, K};
+use crate::model::{AppState, Conn, Focus, Intent, ServerView};
 use crate::theme::Resolved;
 use crate::ui::{Icon, Rect, Weight};
 use lb_proto::model::{Pane, StatusState};
@@ -43,6 +44,79 @@ fn conn_color(t: &Resolved, c: &Conn) -> crate::ui::Rgba {
     }
 }
 
+/// Agent panes (`agent` set, the `lb agent ls` rule) by state, across every server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentCounts {
+    pub working: usize,
+    pub waiting: usize,
+    pub done: usize,
+    pub failed: usize,
+    /// Every agent pane, idle ones included.
+    pub total: usize,
+}
+
+impl AgentCounts {
+    /// Display order: working, waiting, done, failed.
+    pub fn by_state(&self) -> [(StatusState, usize); 4] {
+        [
+            (StatusState::Working, self.working),
+            (StatusState::Waiting, self.waiting),
+            (StatusState::Done, self.done),
+            (StatusState::Failed, self.failed),
+        ]
+    }
+}
+
+pub fn agent_counts(state: &AppState) -> AgentCounts {
+    let mut c = AgentCounts::default();
+    for p in state
+        .servers
+        .values()
+        .flat_map(|sv| sv.panes.values())
+        .filter(|p| p.agent.is_some())
+    {
+        c.total += 1;
+        match p.status.state {
+            StatusState::Working => c.working += 1,
+            StatusState::Waiting => c.waiting += 1,
+            StatusState::Done => c.done += 1,
+            StatusState::Failed => c.failed += 1,
+            StatusState::Idle => {}
+        }
+    }
+    c
+}
+
+/// The waiting agent pane after the focused one, in sidebar order (local servers first, then
+/// sessions, tabs and layout order), wrapping around. `None` when no agent is waiting.
+pub fn next_waiting(state: &AppState) -> Option<Focus> {
+    let mut list: Vec<Focus> = Vec::new();
+    for sv in data::servers(state) {
+        for s in &sv.sessions {
+            for tab in &s.tabs {
+                data::for_each_pane(&tab.layout, &mut |id| {
+                    if sv.panes.get(id).is_some_and(|p| {
+                        p.agent.is_some() && p.status.state == StatusState::Waiting
+                    }) {
+                        list.push(Focus {
+                            server: sv.id.clone(),
+                            session: s.id.clone(),
+                            tab: tab.id.clone(),
+                            pane: id.to_string(),
+                        });
+                    }
+                });
+            }
+        }
+    }
+    let cur = state.focus.as_ref().and_then(|f| {
+        list.iter()
+            .position(|w| w.server == f.server && w.pane == f.pane)
+    });
+    let i = cur.map_or(0, |i| (i + 1) % list.len());
+    list.into_iter().nth(i)
+}
+
 impl Sidebar {
     pub fn draw(&mut self, cx: &mut Ctx, area: Rect) {
         let t = cx.t;
@@ -69,11 +143,25 @@ impl Sidebar {
         let focus = state.focus.as_ref();
         let mut chosen: Option<Focus> = None;
 
+        // Agents overview: per-state counts; a click cycles through waiting agents.
+        let counts = agent_counts(state);
+        if counts.total > 0 {
+            if let Some(r) = cur.next(HEAD)
+                && self.agents_overview(cx, r, &counts)
+            {
+                chosen = next_waiting(state);
+            }
+            cur.y += 4.0;
+        }
+
         // Attention groups.
         for (label, pred) in [
-            ("Needs you", data::needs_you as fn(StatusState) -> bool),
-            ("Working", |s| s == StatusState::Working),
-            ("Done", |s| s == StatusState::Done),
+            (
+                i18n::t(K::NeedsYou),
+                data::needs_you as fn(StatusState) -> bool,
+            ),
+            (i18n::t(K::Working), |s| s == StatusState::Working),
+            (i18n::t(K::Done), |s| s == StatusState::Done),
         ] {
             let count = cx
                 .state
@@ -102,7 +190,7 @@ impl Sidebar {
 
         // Tree.
         if let Some(r) = cur.next(HEAD) {
-            self.header(cx, r, "Sessions", None);
+            self.header(cx, r, i18n::t(K::Sessions), None);
         }
         for sv in data::servers(cx.state) {
             if let Some(r) = cur.next(ROW) {
@@ -214,6 +302,57 @@ impl Sidebar {
         }
     }
 
+    /// "Agents" label, then a coloured dot and count per non-empty state, right aligned.
+    /// Returns true when clicked.
+    fn agents_overview(&mut self, cx: &mut Ctx, r: Rect, c: &AgentCounts) -> bool {
+        use std::fmt::Write;
+        let t = cx.t;
+        let h = hit(cx.input, r);
+        if h.hover && c.waiting > 0 {
+            cx.p.rect(r, RADIUS_SM, t.hover);
+        }
+        let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
+        let y = r.center_v(lh);
+        cx.p.text(
+            r.x + 8.0,
+            y,
+            i18n::t(K::Agents),
+            FONT_XS,
+            Weight::Medium,
+            t.text_faint,
+        );
+        let mut x = r.right() - 8.0;
+        for (st, n) in c.by_state().into_iter().rev() {
+            if n == 0 {
+                continue;
+            }
+            self.scratch.clear();
+            let _ = write!(self.scratch, "{n}");
+            let w = cx.m.width(cx.p, &self.scratch, FONT_XS, Weight::Medium);
+            x -= w;
+            let strong = st == StatusState::Waiting;
+            cx.p.text(
+                x,
+                y,
+                &self.scratch,
+                FONT_XS,
+                Weight::Medium,
+                if strong { t.text } else { t.text_muted },
+            );
+            widgets::dot(
+                cx.p,
+                x - 4.0 - DOT * 0.5,
+                r.y + r.h * 0.5,
+                DOT,
+                t.status(st),
+                None,
+            );
+            x -= 4.0 + DOT + 10.0;
+        }
+        self.scratch.clear();
+        h.clicked
+    }
+
     fn server_row(&mut self, cx: &mut Ctx, r: Rect, sv: &ServerView) {
         let t = cx.t;
         let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
@@ -224,8 +363,8 @@ impl Sidebar {
         );
         let state = match &sv.conn {
             Conn::Online => "",
-            Conn::Connecting => "connecting",
-            Conn::Offline(_) => "offline",
+            Conn::Connecting => i18n::t(K::Connecting),
+            Conn::Offline(_) => i18n::t(K::Offline),
         };
         let sw = if state.is_empty() {
             0.0
@@ -408,8 +547,8 @@ mod tests {
     use super::*;
     use crate::chrome::testing::*;
     use crate::chrome::text::Measurer;
-    use crate::model::AppState;
     use crate::ui::Input;
+    use lb_proto::model::Agent;
 
     fn frame(
         sb: &mut Sidebar,
@@ -428,10 +567,10 @@ mod tests {
             t: &t,
             out: &mut out,
             keys: true,
-            window: Rect::new(0.0, 0.0, 1000.0, 700.0),
+            window: Rect::new(0.0, 0.0, 1000.0, 800.0),
             redraw_in: None,
         };
-        sb.draw(&mut cx, Rect::new(0.0, 36.0, SIDEBAR_W, 664.0));
+        sb.draw(&mut cx, Rect::new(0.0, 36.0, SIDEBAR_W, 764.0));
         (p, out)
     }
 
@@ -533,6 +672,128 @@ mod tests {
         let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
         assert!(!p.has_text("Needs you"));
         assert!(!p.has_text("Working"));
+        assert!(p.has_text("Sessions"));
+    }
+
+    /// The fixture plus a waiting agent on the remote server.
+    fn two_waiting() -> AppState {
+        let mut st = fixture();
+        if let Some(sv) = st.servers.get_mut("build") {
+            sv.sessions[0].tabs.push(tab("t2", "review", &["p2"]));
+            sv.panes.insert(
+                "p2".into(),
+                pane("p2", "reviewer", StatusState::Waiting, Some(Agent::Claude)),
+            );
+        }
+        st
+    }
+
+    #[test]
+    fn agent_counts_span_servers() {
+        let mut st = two_waiting();
+        if let Some(sv) = st.servers.get_mut("local") {
+            sv.panes.insert(
+                "p6".into(),
+                pane("p6", "pi", StatusState::Failed, Some(Agent::Codex)),
+            );
+            sv.panes.insert(
+                "p7".into(),
+                pane("p7", "idle", StatusState::Idle, Some(Agent::Codex)),
+            );
+        }
+        let c = agent_counts(&st);
+        assert_eq!(
+            c,
+            AgentCounts {
+                working: 1,
+                waiting: 2,
+                done: 0,
+                failed: 1,
+                total: 5,
+            }
+        );
+        // Non-agent panes (p3 working, p4 failed, remote p1 done) are not counted.
+        assert_eq!(agent_counts(&fixture()).total, 2);
+    }
+
+    #[test]
+    fn next_waiting_cycles_and_wraps() {
+        let mut st = two_waiting();
+        // Focus is local p1 (waiting): next is the remote one.
+        let f = next_waiting(&st).unwrap();
+        assert_eq!(
+            (f.server.as_str(), f.tab.as_str(), f.pane.as_str()),
+            ("build", "t2", "p2")
+        );
+        st.focus = Some(f);
+        // Wraps back to the local one.
+        let f = next_waiting(&st).unwrap();
+        assert_eq!((f.server.as_str(), f.pane.as_str()), ("local", "p1"));
+        // Focus on a non-waiting pane: first waiting in order.
+        st.focus = data::focus_pane(&st.servers["local"], "p3");
+        assert_eq!(next_waiting(&st).unwrap().pane, "p1");
+        st.focus = None;
+        assert_eq!(next_waiting(&st).unwrap().pane, "p1");
+        // Only one waiting and it is focused: stays on it.
+        let st1 = fixture();
+        assert_eq!(next_waiting(&st1).unwrap().pane, "p1");
+        // Nobody waiting.
+        let mut none = fixture();
+        for sv in none.servers.values_mut() {
+            for p in sv.panes.values_mut() {
+                if p.status.state == StatusState::Waiting {
+                    p.status.state = StatusState::Working;
+                }
+            }
+        }
+        assert_eq!(next_waiting(&none), None);
+    }
+
+    #[test]
+    fn overview_draws_counts_and_cycles_on_click() {
+        let st = two_waiting();
+        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
+        let (p, out) = frame(&mut sb, &mut m, &st, &Input::default());
+        assert!(out.is_empty());
+        let texts = p.texts();
+        let first = texts.iter().position(|t| *t == "Agents").expect("overview");
+        assert!(first < texts.iter().position(|t| *t == "Needs you").unwrap());
+        // Drawn right to left: failed/done are zero and skipped, then waiting 2, working 1.
+        assert_eq!(&texts[first + 1..first + 3], &["2", "1"]);
+        let t = Resolved::default();
+        let (_, y) = p.text_pos("Agents").unwrap();
+        let dots_on_row = |c| {
+            p.ops
+                .iter()
+                .any(|o| matches!(o, Op::Rect(r, _, col) if *col == c && r.y < y + 16.0 && r.y > y - 8.0 && r.w <= DOT + 0.1))
+        };
+        assert!(dots_on_row(t.waiting), "{}", p.dump());
+        assert!(dots_on_row(t.working));
+        let click = Input {
+            mouse: (60.0, y + 4.0),
+            clicked: true,
+            down: true,
+            ..Default::default()
+        };
+        let (_, out) = frame(&mut sb, &mut m, &st, &click);
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Focus(f) if f.server == "build" && f.pane == "p2")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn overview_hidden_without_agents() {
+        let mut st = fixture();
+        for sv in st.servers.values_mut() {
+            for p in sv.panes.values_mut() {
+                p.agent = None;
+            }
+        }
+        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
+        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        assert!(!p.has_text("Agents"));
         assert!(p.has_text("Sessions"));
     }
 }

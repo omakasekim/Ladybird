@@ -29,6 +29,8 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "BSL-1.0",
+    # Public-domain dedication, no conditions (notify, used by lb-server; added v0.3.0).
+    "CC0-1.0",
 ]
 
 [licenses.private]

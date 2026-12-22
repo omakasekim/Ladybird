@@ -6,6 +6,7 @@ use super::data;
 use super::style::*;
 use super::widgets::{self, Edit, TextInput, hit, state_fill};
 use super::{ChromeLayout, Ctx};
+use crate::i18n::{self, K};
 use crate::model::{Intent, Overlay};
 use crate::theme::{mix, with_alpha};
 use crate::ui::{Icon, Painter, Rect, Rgba, Weight};
@@ -110,6 +111,12 @@ fn draw_edge_fade(p: &mut dyn Painter, x: f32, y: f32, h: f32, bg: Rgba, from_le
 }
 
 impl TabBar {
+    /// Rect of tab `ti` (index into the session's tabs) on the last frame, logical px.
+    pub fn tab_rect(&self, ti: usize) -> Option<Rect> {
+        let pos = self.order.iter().position(|&o| o == ti)?;
+        self.rects.get(pos).copied()
+    }
+
     pub fn editing(&self) -> bool {
         self.rename.is_some()
     }
@@ -365,7 +372,7 @@ impl TabBar {
                         input,
                         field_r.inset(4.0, 0.0),
                         t,
-                        "Tab name",
+                        i18n::t(K::TabName),
                         true,
                         FONT_SM,
                     );

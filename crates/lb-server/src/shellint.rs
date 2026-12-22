@@ -287,6 +287,50 @@ fn detect_shell(argv0: &str) -> Option<Shell> {
     }
 }
 
+/// Whether bash started with these arguments (after argv[0]) is an interactive shell, following
+/// bash's own rule: interactive with `-i`, or with neither `-c` nor a script operand (`-s` reads
+/// commands from stdin, which is the pane's tty). Options that take a value (`-o`, `-O`,
+/// `--rcfile`, `--init-file`) skip it; `--` ends the options.
+fn bash_is_interactive(args: &[String]) -> bool {
+    let mut it = args.iter();
+    let (mut command, mut stdin, mut forced) = (false, false, false);
+    while let Some(arg) = it.next() {
+        let a = arg.as_str();
+        if a == "--" || a == "-" {
+            // The next word, if any, is the script.
+            return forced || stdin || (it.next().is_none() && !command);
+        }
+        if a == "--rcfile" || a == "--init-file" {
+            it.next();
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        if let Some(flags) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) {
+            for (i, f) in flags.chars().enumerate() {
+                match f {
+                    'c' => command = true,
+                    's' => stdin = true,
+                    'i' => forced = true,
+                    'o' | 'O' => {
+                        // The value is the rest of this word, or the next word.
+                        if i + 1 == flags.len() {
+                            it.next();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        // First operand: the script (or, with -c, the command string; with -s, a parameter).
+        return forced || stdin;
+    }
+    forced || stdin || !command
+}
+
 /// Given the argv the server is about to spawn, return (new argv, extra env vars) that inject the integration.
 /// `getenv` reads the server's environment (pass |k| std::env::var(k).ok()). Unknown programs: argv unchanged, no env.
 pub fn inject(
@@ -312,6 +356,11 @@ pub fn inject(
             (argv.to_vec(), env)
         }
         Shell::Bash => {
+            // `bash script.sh`, `bash -c cmd`: not interactive, so no rcfile and no `-i` (forcing
+            // `-i` would make a script run with job control, aliases and the user's bashrc).
+            if !bash_is_interactive(&argv[1..]) {
+                return (argv.to_vec(), Vec::new());
+            }
             let rcfile = shell_dir
                 .join("bash")
                 .join("ladybird.bash")
@@ -673,7 +722,7 @@ mod tests {
         .unwrap();
 
         let script = r#"__lb_update_ps1; printf 'VAR=%s\nPC=%s\nPS1_COUNT=%s\n' "$USERRC" "$PROMPT_COMMAND" "$(printf '%s' "$PS1" | awk '{print gsub(/133;B/, "")}')""#;
-        let (argv, env) = inject(&lb_home.path, &s(&["bash", "-c", script]), &|_| None);
+        let (argv, env) = inject(&lb_home.path, &s(&["bash", "-i", "-c", script]), &|_| None);
 
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
@@ -711,7 +760,11 @@ mod tests {
         fs::create_dir_all(&weird_dir).unwrap();
         install(&lb_home.path).unwrap();
 
-        let (argv, env) = inject(&lb_home.path, &s(&["bash", "-c", "__lb_osc7"]), &|_| None);
+        let (argv, env) = inject(
+            &lb_home.path,
+            &s(&["bash", "-i", "-c", "__lb_osc7"]),
+            &|_| None,
+        );
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .current_dir(&weird_dir)
@@ -751,7 +804,7 @@ eval "$PROMPT_COMMAND"
 (exit 3)
 eval "$PROMPT_COMMAND"
 "#;
-        let (argv, env) = inject(&lb_home.path, &s(&["bash", "-c", script]), &|_| None);
+        let (argv, env) = inject(&lb_home.path, &s(&["bash", "-i", "-c", script]), &|_| None);
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..])
             .env_remove("LADYBIRD_BASH_LOGIN")
@@ -948,6 +1001,43 @@ eval "$PROMPT_COMMAND"
                 stdout.contains(marker),
                 "missing marker {marker:?} in pty output: {stdout:?}"
             );
+        }
+    }
+
+    /// Security regression (SECURITY.md, bash -i): a non-interactive `bash script.sh` or
+    /// `bash -c cmd` must run exactly as given, without `--rcfile … -i`.
+    #[test]
+    fn bash_scripts_are_not_made_interactive() {
+        let home = Path::new("/h");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        let no_env = |_: &str| None;
+        for argv in [
+            &["bash", "script.sh"][..],
+            &["bash", "script.sh", "-i"],
+            &["bash", "-c", "echo hi"],
+            &["bash", "-lc", "echo hi"],
+            &["/bin/bash", "-e", "-o", "pipefail", "run.sh", "arg"],
+            &["bash", "--norc", "--", "run.sh"],
+            &["-bash", "-c", "true"],
+            &["bash", "--rcfile", "x", "script.sh"],
+        ] {
+            let (out, env) = inject(home, &s(argv), &no_env);
+            assert_eq!(out, s(argv), "{argv:?} was rewritten");
+            assert!(env.is_empty(), "{argv:?}");
+        }
+        for argv in [
+            &["bash"][..],
+            &["bash", "-l"],
+            &["bash", "-i", "script.sh"],
+            &["bash", "-s", "arg"],
+            &["bash", "-o", "vi"],
+            &["bash", "--norc"],
+            &["bash", "-ic", "echo"],
+            &["bash", "--"],
+        ] {
+            let (out, _) = inject(home, &s(argv), &no_env);
+            assert!(out.iter().any(|a| a == "--rcfile"), "{argv:?} not injected");
+            assert!(out.iter().any(|a| a == "-i"), "{argv:?}");
         }
     }
 }

@@ -87,12 +87,12 @@ impl App {
                 if let Some((row, col, right)) = self.cell_under(&k)
                     && let Some(v) = self.panes.get_mut(&k)
                 {
-                    v.term.selection_update(row, col, right);
+                    v.term.lock().selection_update(row, col, right);
                     // Auto-scroll when dragging past the edges.
                     if self.mouse.1 < v.rect.y {
-                        v.term.scroll(1);
+                        v.term.lock().scroll(1);
                     } else if self.mouse.1 > v.rect.y + v.rect.h {
-                        v.term.scroll(-1);
+                        v.term.lock().scroll(-1);
                     }
                     self.redraw();
                 }
@@ -127,7 +127,7 @@ impl App {
             && self
                 .panes
                 .get(&k)
-                .is_some_and(|v| v.term.modes().mouse_motion)
+                .is_some_and(|v| v.term.lock().modes().mouse_motion)
         {
             self.report_mouse(&k, TButton::None, MouseAction::Move);
         }
@@ -182,7 +182,7 @@ impl App {
         let Some(v) = self.panes.get(k) else {
             return false;
         };
-        let modes = v.term.modes();
+        let modes = v.term.lock().modes();
         let mods = crate::term::keys::mods_of(self.mods);
         let mut out = Vec::new();
         if lb_term::input::encode_mouse(b, a, col, row, mods, &modes, &mut out) {
@@ -209,11 +209,11 @@ impl App {
                     if self
                         .panes
                         .get(&k)
-                        .and_then(|v| v.term.selection_text())
+                        .and_then(|v| v.term.lock().selection_text())
                         .is_some_and(|t| t.is_empty())
                         && let Some(v) = self.panes.get_mut(&k)
                     {
-                        v.term.selection_clear();
+                        v.term.lock().selection_clear();
                     }
                 }
                 _ => {
@@ -290,7 +290,7 @@ impl App {
         let modes = self
             .panes
             .get(&k)
-            .map(|v| v.term.modes())
+            .map(|v| v.term.lock().modes())
             .unwrap_or_default();
         // cmd+click opens links.
         if button == MouseButton::Left
@@ -342,10 +342,10 @@ impl App {
         if let Some((row, col, right)) = self.cell_under(&k)
             && let Some(v) = self.panes.get_mut(&k)
         {
-            if self.mods.shift_key() && v.term.selection_rect().is_some() {
-                v.term.selection_update(row, col, right);
+            if self.mods.shift_key() && v.term.lock().selection_rect().is_some() {
+                v.term.lock().selection_update(row, col, right);
             } else {
-                v.term.selection_start(kind, row, col, right);
+                v.term.lock().selection_start(kind, row, col, right);
             }
             self.drag = Drag::Select(k);
             self.redraw();
@@ -378,7 +378,7 @@ impl App {
             return;
         }
         v.scroll_acc -= lines as f32 * cell_h;
-        let modes = v.term.modes();
+        let modes = v.term.lock().modes();
         let num = v.num;
         let mut out = Vec::new();
         if modes.mouse && !self.mods.shift_key() {
@@ -396,7 +396,7 @@ impl App {
             self.net.input(&k.0, num, &out);
             return;
         }
-        v.term.scroll(lines);
+        v.term.lock().scroll(lines);
         self.redraw();
     }
 

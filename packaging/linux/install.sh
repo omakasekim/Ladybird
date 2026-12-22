@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 app=dev.ladybird.Ladybird
-files="bin/ladybird bin/ladybirdd bin/lb share/applications/$app.desktop share/metainfo/$app.metainfo.xml share/icons/hicolor/scalable/apps/$app.svg"
+files="bin/ladybird bin/ladybirdd bin/lb bin/lb-probe share/applications/$app.desktop share/metainfo/$app.metainfo.xml share/icons/hicolor/scalable/apps/$app.svg"
 for s in 16 32 64 128 256 512; do files="$files share/icons/hicolor/${s}x${s}/apps/$app.png"; done
 
 if [ "$uninstall" = 1 ]; then
@@ -30,7 +30,7 @@ else
         mkdir -p "$(dirname "$prefix/$f")"
         cp -f "$here/$f" "$prefix/$f"
     done
-    chmod 755 "$prefix/bin/ladybird" "$prefix/bin/ladybirdd" "$prefix/bin/lb" 2>/dev/null || true
+    chmod 755 "$prefix/bin/ladybird" "$prefix/bin/ladybirdd" "$prefix/bin/lb" "$prefix/bin/lb-probe" 2>/dev/null || true
     # Point the desktop entry at the installed binary when the prefix is not on PATH.
     if ! command -v ladybird >/dev/null 2>&1 || [ "$(command -v ladybird)" != "$prefix/bin/ladybird" ]; then
         sed -i "s|^Exec=ladybird|Exec=$prefix/bin/ladybird|; s|^TryExec=ladybird|TryExec=$prefix/bin/ladybird|" \

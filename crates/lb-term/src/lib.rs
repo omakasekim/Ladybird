@@ -99,6 +99,10 @@ pub struct Block {
     pub exit_code: Option<i32>,
     /// Command text typed after the prompt, when known.
     pub command: Option<String>,
+    /// The typed command started with a space (HISTCONTROL=ignorespace style opt-out: the
+    /// server's command history does not record it).
+    #[serde(default)]
+    pub space_prefixed: bool,
 }
 
 /// Our alacritty event listener. Events are rare, so an uncontended mutex is fine and keeps
@@ -459,6 +463,7 @@ impl Terminal {
         t.replies = self.replies;
         t.extra.graphemes = self.extra.graphemes;
         t.gfx.limits = self.gfx.limits;
+        t.gfx.cell_px = self.gfx.cell_px;
         *self = t;
     }
 
@@ -691,9 +696,17 @@ impl Terminal {
         self.query_colors = c;
     }
 
-    /// Cell size in pixels, used to answer `CSI 14 t`.
+    /// Cell size in pixels: answers `CSI 14 t` and sizes images (kitty, sixel, iTerm2) in
+    /// cells. Zero is clamped to 1. Default 8x16 until set.
     pub fn set_cell_pixels(&mut self, w: u16, h: u16) {
-        self.cell_px = (w, h);
+        let px = (w.max(1), h.max(1));
+        self.cell_px = px;
+        self.gfx.cell_px = px;
+    }
+
+    /// Cell size in pixels last set by [`Terminal::set_cell_pixels`] (default 8x16).
+    pub fn cell_pixels(&self) -> (u16, u16) {
+        self.cell_px
     }
 
     /// Inside a DEC 2026 synchronized update: the GUI should not present this pane yet.
@@ -975,6 +988,27 @@ impl Terminal {
         Some(self.text_abs(start, end))
     }
 
+    /// A command block by id (finished or open), without cloning the list.
+    pub fn block(&self, id: u64) -> Option<&Block> {
+        self.shell
+            .open
+            .as_ref()
+            .filter(|b| b.id == id)
+            .or_else(|| self.shell.blocks.iter().rev().find(|b| b.id == id))
+    }
+
+    /// Logical lines (soft wraps joined, trailing blanks trimmed) starting in absolute lines
+    /// `start..=end`, each with its first absolute line. A line wrapping past `end` is finished
+    /// (up to 64 more rows). Returns the absolute line after the last row read, so a caller can
+    /// read a big scrollback in chunks and drop the lock between them.
+    pub fn for_each_line_abs(&self, start: i64, end: i64, f: impl FnMut(i64, &str)) -> i64 {
+        let top = self.top_abs();
+        let first = self.first_abs_line().max(start);
+        let next =
+            snapshot::for_each_line(&self.term, (first - top) as i32, (end - top) as i32, top, f);
+        next as i64 + top
+    }
+
     /// Text of absolute lines `start..=end`, soft-wraps joined.
     pub fn text_abs(&self, start: i64, end: i64) -> String {
         let top = self.top_abs();
@@ -1007,6 +1041,7 @@ impl Terminal {
                     output_end: None,
                     exit_code: None,
                     command: None,
+                    space_prefixed: false,
                 });
                 self.shell.cmd_at = None;
             }
@@ -1030,11 +1065,12 @@ impl Terminal {
                     // Drop the prompt part on the first line.
                     let skip: usize = t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
                     t.replace_range(..skip, "");
-                    t.trim().to_owned()
+                    (t.starts_with([' ', '\t']), t.trim().to_owned())
                 });
                 if let Some(b) = self.shell.open.as_mut() {
                     b.output_start = if col == 0 { line } else { line + 1 };
-                    b.command = command.filter(|c| !c.is_empty());
+                    b.space_prefixed = command.as_ref().is_some_and(|c| c.0);
+                    b.command = command.map(|c| c.1).filter(|c| !c.is_empty());
                     out.push(TermEvent::CommandStart { block: b.id });
                 }
             }

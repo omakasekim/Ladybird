@@ -33,7 +33,7 @@ out=${OUT_DIR:-$repo/dist}
 glibc=${GLIBC:-2.28}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 pkgs=(-p lb_server -p lb_cli)
-bins=(ladybirdd lb)
+bins=(ladybirdd lb lb-probe)
 if [ "$gui" = 1 ]; then pkgs+=(-p lb_gui); bins+=(ladybird); fi
 
 # Cross builds get their own target dir: a second rustc in the shared one fails with E0514.
@@ -104,6 +104,7 @@ Ladybird $version for Linux ($arch, glibc >= $glibc)
   ./install.sh --uninstall
 
 Run: ladybird (GUI; Wayland or X11, Vulkan or OpenGL), lb (CLI), ladybirdd (server).
+lb-probe is the GPU and font probe that lb doctor runs.
 Optional: systemctl --user enable --now ladybirdd
 TXT
 mkdir -p "$out"

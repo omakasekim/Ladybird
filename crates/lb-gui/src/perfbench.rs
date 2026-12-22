@@ -24,7 +24,7 @@ const SLICE: usize = 128 * 1024;
 const FEED_BUDGET: Duration = Duration::from_millis(8);
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
-fn corpus_path() -> PathBuf {
+pub(crate) fn corpus_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LB_CORPUS") {
         return PathBuf::from(p);
     }
@@ -34,7 +34,7 @@ fn corpus_path() -> PathBuf {
     home.join("Documents/Ladybird/.scratch/perf/mixed100.txt")
 }
 
-fn percentile(sorted: &[f64], pct: usize) -> f64 {
+pub(crate) fn percentile(sorted: &[f64], pct: usize) -> f64 {
     if sorted.is_empty() {
         return 0.0;
     }
@@ -47,7 +47,9 @@ fn make_pane(cell_w: f32, cell_h: f32, theme: &lb_proto::Theme, st: &ViewStyle) 
     let (cols, rows) = layout::grid(rect, cell_w, cell_h, st.pad_x, st.pad_y);
     let pal = Palette::from_theme(theme);
     let mut pane = PaneView::new("local", "p1", cols, rows, pal);
-    pane.term.set_cell_pixels(cell_w as u16, cell_h as u16);
+    pane.term
+        .lock()
+        .set_cell_pixels(cell_w as u16, cell_h as u16);
     pane.rect = rect;
     pane.resize(cols, rows);
     pane
@@ -55,7 +57,7 @@ fn make_pane(cell_w: f32, cell_h: f32, theme: &lb_proto::Theme, st: &ViewStyle) 
 
 fn feed_slice(pane: &mut PaneView, data: &[u8], evs: &mut Vec<TermEvent>) {
     evs.clear();
-    pane.term.feed_into(data, evs);
+    pane.term.lock().feed_into(data, evs);
     for e in evs.drain(..) {
         if !matches!(e, TermEvent::ClipboardSet(_) | TermEvent::Reply(_)) {
             pane.palette_dirty = true;
@@ -142,8 +144,9 @@ fn feed_render_mixed() {
         let due = last_frame_vtime.is_none_or(|prev| virtual_time >= prev + FRAME_INTERVAL);
         if due || off >= corpus.len() {
             let t_frame = Instant::now();
-            let failed: Vec<i64> = if pane.term.has_shell_integration() {
+            let failed: Vec<i64> = if pane.term.lock().has_shell_integration() {
                 pane.term
+                    .lock()
                     .blocks()
                     .iter()
                     .filter(|b| b.exit_code.is_some_and(|c| c != 0))
@@ -397,18 +400,18 @@ fn frame_allocs() {
     let line =
         b"\x1b[32mok\x1b[0m compile 42 files \xed\x95\x9c\xea\xb8\x80 0xdeadbeef warning\r\n";
     let warm: Vec<u8> = line.repeat(400);
-    rig.pane.term.feed(&warm);
+    rig.pane.term.lock().feed(&warm);
     // Warm up: glyph atlas, row caches, GPU buffers.
     for _ in 0..3 {
         rig.frame(true);
-        rig.pane.term.feed(&warm[..line.len() * 60]);
+        rig.pane.term.lock().feed(&warm[..line.len() * 60]);
     }
     rig.frame(true);
     rig.frame(true);
     let idle = rig.frame(true);
-    rig.pane.term.feed(b"one more line\r\n");
+    rig.pane.term.lock().feed(b"one more line\r\n");
     let one = rig.frame(true);
-    rig.pane.term.feed(&warm[..line.len() * 60]);
+    rig.pane.term.lock().feed(&warm[..line.len() * 60]);
     let scroll = rig.frame(true);
     let blink = rig.frame(false);
     for (name, ((ba, bb), (ra, rb), up)) in [

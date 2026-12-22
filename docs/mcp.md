@@ -49,8 +49,16 @@ synchronous, single-binary CLI.
 | `fork_pane` | `target?` (default own pane), `label?`, `direction?`, `block?` | Records the lineage. A Claude Code pane forks as `claude --continue --fork-session` |
 | `session_tree` | `session?` | The fork forest (same as `lb tree --json`) |
 | `pending_prompts` | none | Agents in `waiting`, with the prompt text taken from their screen. Answer one with `send` |
+| `spawn_agent` | `kind`, `prompt?`, `label?`, `worktree?` (true or a name), `base?`, `cwd?`, `split?`, `target?`, `session?`, `args?`, `bin?` | Starts an agent with its resume rule. With `worktree`, in a new git worktree on branch `lb/NAME` (docs/plans.md) |
+| `finish_agent` | `target`, `mode?` (report, merge, pr, discard), `into?`, `commit?`, `keep?`, `force?` | Finishes an agent's worktree. `discard` refuses unmerged work and `merge` refuses a dirty main checkout unless `force`; `pr` never force-pushes and needs `gh` |
+| `plan_run` | `plan` (TOML text) or `path`, `cwd?` | Starts a plan (a DAG of commands and agents) in the background and returns its id |
+| `plan_status` | `id?` (default: the newest) | The plan's state and every task's state, pane, attempt and reason |
+| `plan_cancel` | `id` | Closes the running task panes, and pending tasks never start |
+| `search_history` | `query?`, `regex?`, `output?`, `cwd?`, `under?`, `failed?`, `exit?`, `since?` (30m, 2h, 7d), `unique?`, `limit?` (20, max 200) | Commands recorded from shell integration, newest first, with cwd, exit, time, pane and (with `output`) the first and last output lines. Secrets are excluded or redacted at record time |
+| `search_scrollback` | `pattern`, `case_sensitive?`, `literal?`, `limit?` | Regex over the live scrollback of every pane: pane, absolute line, matching text |
 
-`--read-only` exposes only `list_panes`, `wait`, `capture`, `session_tree` and `pending_prompts`.
+`--read-only` exposes only `list_panes`, `wait`, `capture`, `session_tree`, `pending_prompts`,
+`plan_status`, `search_history` and `search_scrollback`.
 Calling any other tool is a protocol error (`-32602`). Validation and runtime failures (unknown
 pane, timeout) come back as `isError: true` results, so the model can correct itself. Every result
 has `structuredContent` plus the same JSON as text.
@@ -107,7 +115,7 @@ and `--token`, or set `LADYBIRD_SERVER` / `LADYBIRD_TOKEN` in the client's `env`
 
 ```
 → {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"command":"cargo test","label":"tests","split":"right","wait":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
-← {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{...}"}],"structuredContent":{"pane":{"id":"p4","label":"tests",...},"exit_code":0,"state":"done","output":"test result: ok. 42 passed..."},"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"ladybird","version":"0.2.0"}}}}
+← {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{...}"}],"structuredContent":{"pane":{"id":"p4","label":"tests",...},"exit_code":0,"state":"done","output":"test result: ok. 42 passed..."},"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"ladybird","version":"0.3.0"}}}}
 ```
 
 ## 2. Session tree
@@ -176,7 +184,10 @@ Server methods (additive, `lb api` lists them): `pane.fork {target, direction?, 
 ```bash
 lb agent spawn claude|codex|gemini|agy [--prompt TEXT | --prompt-file F] [--label L]
                [--split right|left|below|above|tab] [--target PANE] [--cwd D] [--session S]
-               [--bin PATH] [--no-lineage] [-- EXTRA ARGS]
+               [--bin PATH] [--no-lineage]
+               [--worktree [NAME] [--worktree-root DIR] [--base REF]] [-- EXTRA ARGS]
+lb agent finish PANE|NAME [--merge|--pr|--discard] [--into BRANCH] [--commit [MSG]] [--keep] [--force]
+lb agent worktrees
 lb agent ls [--all]
 lb agent watch [--on-waiting CMD] [--on-failed CMD] [--on-done CMD] [--on-change CMD] [--all] [--count N]
 lb agent pending
@@ -194,7 +205,9 @@ Spawn rules (`EXTRA ARGS` go before the prompt and are kept in the resume comman
 | agy | `agy ARGS [-i PROMPT]` | `agy ARGS --continue` |
 
 `--continue`-style resume picks the most recent conversation in that directory. Give parallel
-agents separate directories (git worktrees) so each one resumes its own conversation.
+agents separate directories: `lb agent spawn ... --worktree [NAME]` creates a git worktree on a
+new branch for each agent, and `lb agent finish NAME --merge|--pr|--discard` brings it home.
+See docs/plans.md for worktrees and for `lb plan`, which runs a DAG of agents and commands.
 
 **Across servers:** `lb --server ws://host:7711 --token T agent spawn ...` starts the agent on
 another server. When it runs inside a pane, the new agent's lineage records the local parent pane

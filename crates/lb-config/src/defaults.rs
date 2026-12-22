@@ -60,6 +60,7 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("font.reset", "Reset font size"),
     ("clear", "Clear screen and scrollback"),
     ("search.open", "Search scrollback"),
+    ("history.open", "Command history"),
     ("block.prev", "Jump to previous command"),
     ("block.next", "Jump to next command"),
     ("block.copy_output", "Copy command output"),
@@ -130,6 +131,8 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
         b(&k("0"), "font.reset"),
         b(&k("k"), "clear"),
         b(&k("f"), "search.open"),
+        // Not ctrl+r: that stays with the shell's own reverse search.
+        b(&k("y"), "history.open"),
         b(&k("up"), "block.prev"),
         b(&k("down"), "block.next"),
         b(&ks("o"), "block.copy_output"),
@@ -241,5 +244,14 @@ mod tests {
                 .map(|b| b.action.as_str()),
             Some("search.open")
         );
+        for (platform, keys) in [(Platform::Mac, "cmd+y"), (Platform::Other, "ctrl+shift+y")] {
+            assert_eq!(
+                default_keymap(platform)
+                    .iter()
+                    .find(|b| b.keys == keys)
+                    .map(|b| b.action.as_str()),
+                Some("history.open")
+            );
+        }
     }
 }

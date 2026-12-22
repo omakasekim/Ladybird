@@ -219,6 +219,23 @@ fn install_api(
                                 }
                             };
                             let ligatures: Option<bool> = f.get("ligatures")?;
+                            let features_v: LV = f.get("features")?;
+                            let features = match features_v {
+                                LV::Nil => None,
+                                LV::Table(t) if t.is_empty() => Some(Value::Array(Vec::new())),
+                                other => {
+                                    let list: Vec<String> = lua.from_value(other)?;
+                                    Some(json!(list))
+                                }
+                            };
+                            let weight: Option<f64> = f.get("weight")?;
+                            if let Some(w) = weight
+                                && !(100.0..=1000.0).contains(&w)
+                            {
+                                return Err(lua_err(format!(
+                                    "font.weight {w} out of range (100..1000)"
+                                )));
+                            }
                             sh.with_builder(|b| {
                                 if family.is_some() {
                                     b.font_family = family;
@@ -232,10 +249,16 @@ fn install_api(
                                 if let Some(lig) = ligatures {
                                     b.settings.insert("font_ligatures".into(), Value::Bool(lig));
                                 }
+                                if let Some(fe) = features {
+                                    b.settings.insert("font_features".into(), fe);
+                                }
+                                if let Some(w) = weight {
+                                    b.settings.insert("font_weight".into(), json!(w));
+                                }
                             });
                         } else {
                             return Err(lua_err(
-                                "font must be a table { family = ..., size = ..., fallback = ..., ligatures = ... }",
+                                "font must be a table { family = ..., size = ..., fallback = ..., ligatures = ..., features = ..., weight = ... }",
                             ));
                         }
                     }

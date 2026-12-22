@@ -1,0 +1,492 @@
+//! A pane's client-side terminal, shared between the UI thread and an optional parse thread.
+//!
+//! Without a parse thread (tests, benches, `LB_PARSE_THREAD=0`) [`PaneTerm::push`] parses inline,
+//! exactly as before. With one ([`PaneTerm::start_parser`]) output bytes are handed to that
+//! thread through a channel and the UI never parses: it only takes the lock briefly to read the
+//! grid (the damaged rows of a frame) or to make a small change (resize, scroll, selection).
+//!
+//! Lock discipline:
+//! - The parser feeds at most [`CHUNK`] bytes per lock hold and releases with
+//!   [`MutexGuard::unlock_fair`], so a waiting UI thread gets the lock next (≤ one chunk of
+//!   parse time, ~0.2 ms at 170 MiB/s), never after a whole flood.
+//! - The UI takes it through [`PaneTerm::lock`] (or [`PaneTerm::with`]) and must not hold it
+//!   across another `lock` of the same pane: re-entrant locking panics instead of deadlocking.
+//!
+//! Wakeups: the parser marks the pane dirty after every chunk and wakes the UI at the end of a
+//! message (an echo is one small message, so it wakes at once) or every [`WAKE_EVERY`] while a
+//! big message is being parsed, and never again until the UI has [`collect`](PaneTerm::collect)ed.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use lb_term::{TermEvent, Terminal};
+use parking_lot::{Mutex, MutexGuard};
+
+/// Bytes parsed per lock hold on the parse thread.
+pub const CHUNK: usize = 32 * 1024;
+/// Most bytes queued on a parse thread; more output waits on the UI side (`held`), so a pane
+/// that floods faster than it parses never delays the bytes of other panes (their echoes).
+pub const QUEUE_LIMIT: usize = 16 * 1024 * 1024;
+/// Longest the UI goes without a wake while one large message is being parsed.
+pub const WAKE_EVERY: Duration = Duration::from_millis(2);
+
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+enum Msg {
+    Data(Vec<u8>),
+    /// Throw the state away, then parse these bytes (a resync snapshot).
+    Reset(Vec<u8>),
+}
+
+struct Shared {
+    term: Mutex<Terminal>,
+    /// Thread token of the UI thread while it holds `term` through [`PaneTerm::lock`].
+    owner: AtomicU64,
+    /// The grid changed since the last collect.
+    dirty: AtomicBool,
+    /// A wake was sent and the UI has not collected since.
+    woken: AtomicBool,
+    /// A reset (snapshot) was applied since the last collect.
+    reset: AtomicBool,
+    /// Events produced by the parser, for the UI.
+    events: Mutex<Vec<TermEvent>>,
+    /// Bytes handed to the parser and not parsed yet.
+    queued: AtomicUsize,
+    /// Messages fully parsed.
+    parsed: AtomicU64,
+    /// The pane is gone: the parser drops what is still queued.
+    closed: AtomicBool,
+}
+
+fn thread_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    ID.with(|i| *i)
+}
+
+/// What [`PaneTerm::collect`] found.
+#[derive(Debug, Default, PartialEq)]
+pub struct Collected {
+    /// The grid changed: the pane needs a frame.
+    pub dirty: bool,
+    /// A snapshot replaced the state: rebuild every row.
+    pub reset: bool,
+}
+
+pub struct PaneTerm {
+    sh: Arc<Shared>,
+    tx: Option<mpsc::Sender<Msg>>,
+    /// Messages sent to the parser (UI side).
+    sent: u64,
+    /// Output waiting for room on the parse thread's queue (UI side), in order.
+    held: std::collections::VecDeque<Msg>,
+    held_bytes: usize,
+}
+
+impl Drop for PaneTerm {
+    fn drop(&mut self) {
+        // The parse thread ends when the channel closes; it skips the rest of its queue.
+        self.sh.closed.store(true, Ordering::Release);
+    }
+}
+
+/// See [`PaneTerm::clone_handle`].
+pub struct TermHandle {
+    sh: Arc<Shared>,
+}
+
+impl TermHandle {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn lock(&self) -> TermGuard<'_> {
+        lock_shared(&self.sh)
+    }
+
+    /// Like [`lock`](Self::lock) but gives up after `wait` (the parse thread holds the lock and
+    /// was preempted, say): a frame then keeps the pane's previous rows.
+    pub fn try_lock_for(&self, wait: Duration) -> Option<TermGuard<'_>> {
+        let me = thread_token();
+        assert!(
+            self.sh.owner.load(Ordering::Acquire) != me,
+            "PaneTerm::lock: this thread already holds the pane lock"
+        );
+        let g = self.sh.term.try_lock_for(wait)?;
+        self.sh.owner.store(me, Ordering::Release);
+        Some(TermGuard {
+            g,
+            owner: &self.sh.owner,
+        })
+    }
+}
+
+fn lock_shared(sh: &Shared) -> TermGuard<'_> {
+    let me = thread_token();
+    assert!(
+        sh.owner.load(Ordering::Acquire) != me,
+        "PaneTerm::lock: this thread already holds the pane lock"
+    );
+    let g = sh.term.lock();
+    sh.owner.store(me, Ordering::Release);
+    TermGuard {
+        g,
+        owner: &sh.owner,
+    }
+}
+
+/// UI-side lock on the terminal (see the module docs).
+pub struct TermGuard<'a> {
+    g: MutexGuard<'a, Terminal>,
+    owner: &'a AtomicU64,
+}
+
+impl std::ops::Deref for TermGuard<'_> {
+    type Target = Terminal;
+    fn deref(&self) -> &Terminal {
+        &self.g
+    }
+}
+
+impl std::ops::DerefMut for TermGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Terminal {
+        &mut self.g
+    }
+}
+
+impl Drop for TermGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.store(0, Ordering::Release);
+    }
+}
+
+impl PaneTerm {
+    pub fn new(term: Terminal) -> PaneTerm {
+        PaneTerm {
+            sh: Arc::new(Shared {
+                term: Mutex::new(term),
+                owner: AtomicU64::new(0),
+                dirty: AtomicBool::new(false),
+                woken: AtomicBool::new(false),
+                reset: AtomicBool::new(false),
+                events: Mutex::new(Vec::new()),
+                queued: AtomicUsize::new(0),
+                parsed: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+            }),
+            tx: None,
+            sent: 0,
+            held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+        }
+    }
+
+    /// Lock the terminal for a short UI read or write.
+    ///
+    /// # Panics
+    /// If this thread already holds this pane's lock (a deadlock otherwise).
+    pub fn lock(&self) -> TermGuard<'_> {
+        lock_shared(&self.sh)
+    }
+
+    /// A lock-only handle to the same terminal (lets a `&mut self` method hold the lock while it
+    /// updates its other fields).
+    pub fn clone_handle(&self) -> TermHandle {
+        TermHandle {
+            sh: self.sh.clone(),
+        }
+    }
+
+    /// Run `f` with the terminal locked.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
+        f(&mut self.lock())
+    }
+
+    /// Whether a parse thread owns parsing for this pane.
+    pub fn threaded(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Start the parse thread. `wake` is called (from that thread) when there is something to
+    /// collect. No-op if one is running or the thread cannot be spawned (parsing stays inline).
+    pub fn start_parser(&mut self, name: &str, wake: Waker) {
+        if self.tx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let sh = self.sh.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("lb-parse-{name}"))
+            .stack_size(1 << 20)
+            .spawn(move || parse_loop(&sh, &rx, &wake));
+        if spawned.is_ok() {
+            self.tx = Some(tx);
+        }
+    }
+
+    /// PTY output for this pane. Parsed inline (events appended to `evs`) without a parse
+    /// thread; queued for the parse thread otherwise (its events come out of `collect`).
+    pub fn push(&mut self, data: Vec<u8>, evs: &mut Vec<TermEvent>) {
+        self.send(Msg::Data(data), evs);
+    }
+
+    /// Reset, then parse `data` (a resync snapshot), in order with earlier output.
+    pub fn push_reset(&mut self, data: Vec<u8>, evs: &mut Vec<TermEvent>) {
+        self.send(Msg::Reset(data), evs);
+    }
+
+    fn send(&mut self, msg: Msg, evs: &mut Vec<TermEvent>) {
+        if self.tx.is_some()
+            && (!self.held.is_empty() || self.sh.queued.load(Ordering::Acquire) > QUEUE_LIMIT)
+        {
+            self.held_bytes += msg_len(&msg);
+            self.held.push_back(msg);
+            return;
+        }
+        self.send_now(msg, evs);
+    }
+
+    /// Move held output to the parse thread while its queue has room. Called on collect.
+    pub fn flush_held(&mut self, evs: &mut Vec<TermEvent>) {
+        while self.sh.queued.load(Ordering::Acquire) <= QUEUE_LIMIT {
+            let Some(m) = self.held.pop_front() else {
+                break;
+            };
+            self.held_bytes -= msg_len(&m);
+            self.send_now(m, evs);
+        }
+    }
+
+    /// Output held on the UI side (see [`QUEUE_LIMIT`]).
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    fn send_now(&mut self, msg: Msg, evs: &mut Vec<TermEvent>) {
+        let msg = match &self.tx {
+            Some(tx) => {
+                let n = msg_len(&msg);
+                self.sh.queued.fetch_add(n, Ordering::AcqRel);
+                match tx.send(msg) {
+                    Ok(()) => {
+                        self.sent += 1;
+                        return;
+                    }
+                    Err(mpsc::SendError(m)) => {
+                        // The parse thread is gone (it panicked): parse here from now on.
+                        self.sh.queued.fetch_sub(n, Ordering::AcqRel);
+                        self.tx = None;
+                        m
+                    }
+                }
+            }
+            None => msg,
+        };
+        let mut t = self.lock();
+        match msg {
+            Msg::Data(d) => t.feed_into(&d, evs),
+            Msg::Reset(d) => {
+                t.reset();
+                t.feed_into(&d, evs);
+                self.sh.reset.store(true, Ordering::Release);
+            }
+        }
+        drop(t);
+        self.sh.dirty.store(true, Ordering::Release);
+        self.sent += 1;
+        self.sh.parsed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// UI side: take what the parser produced since the last call (events appended to `evs`).
+    pub fn collect(&self, evs: &mut Vec<TermEvent>) -> Collected {
+        self.sh.woken.store(false, Ordering::Release);
+        {
+            let mut q = self.sh.events.lock();
+            evs.append(&mut q);
+        }
+        Collected {
+            dirty: self.sh.dirty.swap(false, Ordering::AcqRel),
+            reset: self.sh.reset.swap(false, Ordering::AcqRel),
+        }
+    }
+
+    /// Bytes waiting for the parse thread.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn queued_bytes(&self) -> usize {
+        self.sh.queued.load(Ordering::Acquire)
+    }
+
+    /// Messages pushed so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// Messages fully parsed so far (equal to [`sent`](Self::sent) once the parser is idle).
+    pub fn parsed(&self) -> u64 {
+        self.sh.parsed.load(Ordering::Acquire)
+    }
+
+    /// Block until everything pushed so far is parsed (tests and benches), up to `timeout`.
+    #[allow(dead_code)] // tests and benches
+    pub fn wait_idle(&mut self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        let mut evs = Vec::new();
+        while self.parsed() < self.sent || !self.held.is_empty() {
+            if Instant::now() >= end {
+                return false;
+            }
+            self.flush_held(&mut evs);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        true
+    }
+}
+
+fn msg_len(m: &Msg) -> usize {
+    match m {
+        Msg::Data(d) | Msg::Reset(d) => d.len(),
+    }
+}
+
+fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
+    let mut evs: Vec<TermEvent> = Vec::new();
+    let mut last_wake = Instant::now();
+    let notify = |end_of_msg: bool, last_wake: &mut Instant| {
+        sh.dirty.store(true, Ordering::Release);
+        if (end_of_msg || last_wake.elapsed() >= WAKE_EVERY)
+            && !sh.woken.swap(true, Ordering::AcqRel)
+        {
+            *last_wake = Instant::now();
+            wake();
+        }
+    };
+    while let Ok(msg) = rx.recv() {
+        if sh.closed.load(Ordering::Acquire) {
+            continue;
+        }
+        let (reset, data) = match msg {
+            Msg::Data(d) => (false, d),
+            Msg::Reset(d) => (true, d),
+        };
+        let mut off = 0;
+        loop {
+            let end = (off + CHUNK).min(data.len());
+            {
+                let mut t = sh.term.lock();
+                if reset && off == 0 {
+                    t.reset();
+                }
+                t.feed_into(&data[off..end], &mut evs);
+                MutexGuard::unlock_fair(t);
+            }
+            if reset && off == 0 {
+                sh.reset.store(true, Ordering::Release);
+            }
+            sh.queued.fetch_sub(end - off, Ordering::AcqRel);
+            if !evs.is_empty() {
+                sh.events.lock().append(&mut evs);
+            }
+            off = end;
+            if off >= data.len() || sh.closed.load(Ordering::Acquire) {
+                break;
+            }
+            notify(false, &mut last_wake);
+        }
+        sh.parsed.fetch_add(1, Ordering::AcqRel);
+        notify(true, &mut last_wake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn term() -> PaneTerm {
+        let mut t = Terminal::new(40, 5, 100);
+        t.set_replies(false);
+        PaneTerm::new(t)
+    }
+
+    #[test]
+    fn inline_parse_without_thread() {
+        let mut p = term();
+        let mut evs = Vec::new();
+        p.push(b"hi\x1b]0;title\x07".to_vec(), &mut evs);
+        assert!(!evs.is_empty(), "inline parse returns events at once");
+        assert_eq!(p.lock().cursor().col, 2);
+        assert_eq!(p.parsed(), p.sent());
+        let c = p.collect(&mut evs);
+        assert!(c.dirty);
+    }
+
+    #[test]
+    fn threaded_parse_in_order_with_reset_and_wakes() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        let mut p = term();
+        p.start_parser(
+            "t",
+            Arc::new(move || {
+                w.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        assert!(p.threaded());
+        let mut evs = Vec::new();
+        // Bigger than one chunk, then a reset, then a title (an event).
+        p.push(vec![b'x'; CHUNK * 3 + 7], &mut evs);
+        p.push_reset(b"ab".to_vec(), &mut evs);
+        p.push(b"c\x1b]2;hello\x07".to_vec(), &mut evs);
+        assert!(evs.is_empty(), "threaded push never parses inline");
+        assert!(p.wait_idle(Duration::from_secs(5)));
+        assert_eq!(p.queued_bytes(), 0);
+        let c = p.collect(&mut evs);
+        assert!(c.dirty && c.reset);
+        assert!(
+            evs.iter().any(|e| matches!(e, TermEvent::Title(_))),
+            "{evs:?}"
+        );
+        let t = p.lock();
+        assert_eq!(t.cursor().col, 3, "reset applied before the later bytes");
+        drop(t);
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+        // Nothing new: not dirty.
+        assert_eq!(p.collect(&mut evs), Collected::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "already holds")]
+    fn reentrant_lock_panics() {
+        let p = term();
+        let _a = p.lock();
+        let _b = p.lock();
+    }
+
+    /// The UI gets the lock within about one chunk while the parser floods.
+    #[test]
+    fn ui_lock_is_fair_under_flood() {
+        let mut p = term();
+        p.start_parser("flood", Arc::new(|| {}));
+        let mut evs = Vec::new();
+        let line = b"\x1b[31mflood line 0123456789 abcdefghij\x1b[0m\r\n".repeat(2000);
+        for _ in 0..40 {
+            p.push(line.clone(), &mut evs);
+        }
+        let mut waits = Vec::new();
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let g = p.lock();
+            waits.push(t0.elapsed());
+            drop(g);
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        assert!(p.wait_idle(Duration::from_secs(20)));
+        // A chunk is ~0.2 ms of parsing (more in debug builds). The median, not the worst: a
+        // loaded machine can preempt the parser while it holds the lock. An unfair lock would
+        // make the UI wait for most of the flood (seconds).
+        waits.sort();
+        let median = waits[waits.len() / 2];
+        assert!(median < Duration::from_millis(10), "median wait {median:?}");
+    }
+}

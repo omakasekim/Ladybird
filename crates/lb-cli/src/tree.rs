@@ -349,6 +349,14 @@ fn render_node(node: &Value, prefix: &str, is_last: bool, out: &mut String) {
     if let Some(b) = block {
         let _ = write!(line, "  @{b}");
     }
+    if let Some(wb) = node
+        .pointer("/worktree/branch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let wb: String = wb.chars().filter(|c| !c.is_control()).collect();
+        let _ = write!(line, "  ⎇ {wb}");
+    }
     out.push_str(&line);
     out.push('\n');
 

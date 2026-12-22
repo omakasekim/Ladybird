@@ -72,6 +72,9 @@ lb_term, lb_config, lb_server, lb_cli and lb_gui. Result: 747 passed, 0 failed, 
 - **Default shell:** `$SHELL`, else the passwd entry's shell, else `/bin/sh`. macOS falls back to
   `/bin/zsh`.
 - **Process info:** `/proc` (cwd, argv, foreground process).
+- **PTY exits:** a pidfd per child (`pidfd_open`, Linux 5.3+) sits in the I/O loop's epoll set, so
+  there is no waiter thread per pane. Older kernels or a seccomp filter that refuses the call fall
+  back to one small waiter thread per child.
 
 ### Packaging (`packaging/linux/`)
 

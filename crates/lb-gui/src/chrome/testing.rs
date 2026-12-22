@@ -1,5 +1,7 @@
 //! A fake `Painter` that records every call, for snapshot-style tests of the chrome.
-//! Text metrics are deterministic: 7 px per char at 13 px (scaled by size), line height 1.3 x size.
+//! Text metrics are deterministic: 7 px per cell at 13 px (scaled by size), line height 1.3 x size.
+//! Wide characters (Hangul, CJK) take two cells, as in a real UI font, so layout tests see the
+//! width a Korean label really needs.
 
 use crate::ui::{Icon, Painter, Rect, Rgba, Weight};
 use std::fmt::Write as _;
@@ -24,6 +26,13 @@ pub struct Recorder {
 
 pub fn char_w(size: f32) -> f32 {
     7.0 * size / 13.0
+}
+
+/// Width of `text` in the recorder's metrics: one cell per narrow char, two per wide one.
+pub fn text_w(text: &str, size: f32) -> f32 {
+    use unicode_width::UnicodeWidthChar;
+    let cells: usize = text.chars().map(|c| c.width().unwrap_or(0).max(1)).sum();
+    cells as f32 * char_w(size)
 }
 
 impl Recorder {
@@ -106,11 +115,11 @@ impl Painter for Recorder {
     fn text(&mut self, x: f32, y: f32, text: &str, size: f32, weight: Weight, color: Rgba) -> f32 {
         self.ops
             .push(Op::Text(x, y, text.to_string(), size, weight, color));
-        text.chars().count() as f32 * char_w(size)
+        text_w(text, size)
     }
     fn measure(&mut self, text: &str, size: f32, _weight: Weight) -> (f32, f32) {
         self.measures += 1;
-        (text.chars().count() as f32 * char_w(size), size * 1.3)
+        (text_w(text, size), size * 1.3)
     }
     fn icon(&mut self, r: Rect, icon: Icon, color: Rgba) {
         self.ops.push(Op::Icon(r, icon, color));
@@ -315,6 +324,8 @@ pub fn fixture() -> AppState {
         context: None,
         focused_pane_rect: Some(crate::ui::Rect::new(0.0, 36.0, 1000.0, 664.0)),
         previews: Default::default(),
+        presence: Default::default(),
+        history: Default::default(),
     }
 }
 

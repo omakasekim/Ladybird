@@ -544,7 +544,7 @@ mod tests {
             h: 4.0 * cell.h,
         };
         // Prompt "$ " leaves the cursor at column 2, row 0.
-        v.term.feed(b"$ ");
+        v.term.lock().feed(b"$ ");
         v.preedit = "한".into();
         let c = [1.0, 1.0, 1.0, 1.0];
         let st = crate::term::ViewStyle {
@@ -568,6 +568,6 @@ mod tests {
         });
         assert!(underline.is_some(), "no preedit underline at the cursor");
         // And nothing was sent: preedit is display only.
-        assert_eq!(v.term.cursor().col, 2);
+        assert_eq!(v.term.lock().cursor().col, 2);
     }
 }

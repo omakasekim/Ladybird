@@ -312,3 +312,47 @@ fn ed3_drops_blocks_whose_lines_were_cleared() {
     let last = b.last().map(|b| b.prompt_line);
     assert_eq!(last.and_then(|l| t.abs_line_to_viewport(l)), Some(0));
 }
+
+#[test]
+fn block_space_prefixed_and_lookup() {
+    let mut t = Terminal::new(80, 10, 100);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07 secret-cmd\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\n\x1b]133;D;3\x07");
+    let v = t.blocks();
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v[0].space_prefixed);
+    assert_eq!(v[0].command.as_deref(), Some("secret-cmd"));
+    assert!(!v[1].space_prefixed);
+    let b = t.block(v[1].id).expect("block by id");
+    assert_eq!(b.exit_code, Some(3));
+    assert!(t.block(9999).is_none());
+}
+
+#[test]
+fn for_each_line_abs_joins_wraps_and_chunks() {
+    let mut t = Terminal::new(10, 5, 1000);
+    let mut s = String::new();
+    for i in 0..50 {
+        s.push_str(&format!("line{i:03}\r\n"));
+    }
+    s.push_str("abcdefghijKLMNOPQRSTuv\r\n"); // 22 chars: wraps over 3 rows
+    s.push_str("tail\r\n");
+    t.feed(s.as_bytes());
+    let first = t.first_abs_line();
+    let mut all = Vec::new();
+    let mut at = first;
+    let last = t.cursor_abs_line();
+    // Small chunks: lines are never split across chunks.
+    while at <= last {
+        at = t.for_each_line_abs(at, at + 6, |l, txt| all.push((l, txt.to_string())));
+    }
+    let texts: Vec<&str> = all.iter().map(|(_, t)| t.as_str()).collect();
+    assert!(texts.contains(&"line000"), "{texts:?}");
+    assert!(texts.contains(&"abcdefghijKLMNOPQRSTuv"), "{texts:?}");
+    assert!(texts.contains(&"tail"));
+    let (l, _) = all.iter().find(|(_, t)| t == "line007").unwrap();
+    assert_eq!(*l, first + 7);
+    let (wl, _) = all.iter().find(|(_, t)| t.starts_with("abc")).unwrap();
+    let (tl, _) = all.iter().find(|(_, t)| t == "tail").unwrap();
+    assert_eq!(tl - wl, 3);
+}

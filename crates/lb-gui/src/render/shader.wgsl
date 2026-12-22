@@ -1,10 +1,18 @@
 // One pipeline for everything: instanced quads whose `kind` picks the fragment path.
 // Colours are sRGB values blended in sRGB space (non-sRGB target), premultiplied alpha.
+// Text is the exception: its coverage is corrected so the blend gives the luminance of a
+// linear-light mix (see text_alpha and render/color.rs, which mirrors it on the CPU).
 
 struct Globals {
     size: vec2<f32>,
-    // Text contrast: coverage exponent for light-on-dark (x) and dark-on-light (y).
+    // Legacy sRGB text: coverage exponent for light-on-dark (x) and dark-on-light (y).
     gamma: vec2<f32>,
+    // x: 1 = linear-light text, 0 = legacy; y/z: contrast for dark/light text; w: 1 = the
+    // target is Display P3 (convert every sRGB colour on output).
+    text: vec4<f32>,
+    // Background assumed under glyphs that don't carry their own (sRGB, already the frame's
+    // clear colour).
+    text_bg: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -56,7 +64,7 @@ fn vs(v: VIn) -> VOut {
     o.px = px;
     o.tc = v.uv.xy + corner * v.uv.zw;
     o.pos = vec4<f32>(px.x / g.size.x * 2.0 - 1.0, 1.0 - px.y / g.size.y * 2.0, 0.0, 1.0);
-    o.color = v.color;
+    o.color = vec4<f32>(out_rgb(v.color.rgb), v.color.a);
     o.rect = v.rect;
     o.p = v.p;
     o.clip = v.clip;
@@ -78,6 +86,73 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn to_lin(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn to_enc1(c: f32) -> f32 {
+    return select(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+}
+
+fn to_enc(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(to_enc1(c.r), to_enc1(c.g), to_enc1(c.b));
+}
+
+// sRGB-encoded colour as Display P3-encoded (same transfer, linear 3x3; greys unchanged).
+fn srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
+    let l = to_lin(c);
+    let p = vec3<f32>(
+        dot(l, vec3<f32>(0.8224621, 0.177538, 0.0)),
+        dot(l, vec3<f32>(0.0331942, 0.9668058, 0.0)),
+        dot(l, vec3<f32>(0.0170827, 0.0723974, 0.9105199)),
+    );
+    return to_enc(clamp(p, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn out_rgb(c: vec3<f32>) -> vec3<f32> {
+    if (g.text.w > 0.5) {
+        return srgb_to_p3(c);
+    }
+    return c;
+}
+
+// Premultiplied colour (textures) to the output space.
+fn out_pm(c: vec4<f32>) -> vec4<f32> {
+    if (g.text.w > 0.5 && c.a > 0.0) {
+        return vec4<f32>(srgb_to_p3(c.rgb / c.a) * c.a, c.a);
+    }
+    return c;
+}
+
+fn unpack_bg(p: f32) -> vec3<f32> {
+    let v = u32(p + 0.5) - 1u;
+    return vec3<f32>(f32((v >> 16u) & 255u), f32((v >> 8u) & 255u), f32(v & 255u)) / 255.0;
+}
+
+// Alpha for glyph coverage `cov` of sRGB `fg` over `bg`, such that the hardware's encoded-space
+// blend reproduces the luminance of the linear-light mix (with contrast enhancement: dark text
+// is lifted more, since linear blending thins it).
+fn text_alpha(cov: f32, fg: vec3<f32>, bg: vec3<f32>) -> f32 {
+    // Luminance weights of the output primaries (BT.709, or Display P3).
+    var w3 = vec3<f32>(0.2126, 0.7152, 0.0722);
+    if (g.text.w > 0.5) {
+        w3 = vec3<f32>(0.2289746, 0.6917385, 0.0792869);
+    }
+    let fl = dot(to_lin(fg), w3);
+    let bl = dot(to_lin(bg), w3);
+    let fe = to_enc1(fl);
+    let be = to_enc1(bl);
+    let k = max(mix(g.text.y, g.text.z, fe), 0.0);
+    let c = cov * (k + 1.0) / (cov * k + 1.0);
+    let goal = to_enc1(mix(bl, fl, c));
+    let d = fe - be;
+    let a_lin = clamp((goal - be) / select(d, 1.0, abs(d) < 1e-6), 0.0, 1.0);
+    let w = smoothstep(0.02, 0.06, abs(d));
+    return mix(c, a_lin, w);
 }
 
 @fragment
@@ -110,17 +185,26 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     }
     if (kind == MASK) {
         var cov = textureLoad(tmask, vec2<i32>(floor(i.tc)), 0).r;
-        // Light text on dark backgrounds gets slightly heavier coverage, dark text lighter, so
-        // stems keep a similar weight in both themes when blending in sRGB space.
-        let l = luma(i.color.rgb);
-        let e = mix(g.gamma.y, g.gamma.x, l);
-        cov = pow(cov, e);
+        if (g.text.x > 0.5) {
+            // i.color and g.text_bg are in the output space; so is the unpacked background.
+            var bg = g.text_bg.rgb;
+            if (i.p.w > 0.5) {
+                bg = out_rgb(unpack_bg(i.p.w));
+            }
+            cov = text_alpha(cov, i.color.rgb, bg);
+        } else {
+            // Legacy: light text on dark backgrounds gets slightly heavier coverage, dark text
+            // lighter, so stems keep a similar weight in both themes in sRGB space.
+            let l = luma(i.color.rgb);
+            let e = mix(g.gamma.y, g.gamma.x, l);
+            cov = pow(cov, e);
+        }
         let al = i.color.a * cov;
         return vec4<f32>(i.color.rgb * al, al);
     }
     if (kind == COLOR) {
         let c = textureLoad(tcolor, vec2<i32>(floor(i.tc)), 0);
-        return c * i.color.a;
+        return out_pm(c) * i.color.a;
     }
     if (kind == IMAGE) {
         // Bilinear, clamped half a texel inside the image's atlas rect (no bleeding).
@@ -129,7 +213,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let hi = max(i.seg.xy + i.seg.zw - vec2<f32>(0.5, 0.5), lo);
         let t = clamp(i.tc, lo, hi) / dim;
         let c = textureSampleLevel(timage, simage, t, 0.0);
-        return vec4<f32>(c.rgb * c.a, c.a) * i.color.a;
+        return out_pm(vec4<f32>(c.rgb * c.a, c.a)) * i.color.a;
     }
     if (kind == CURL) {
         let thick = max(i.p.y, 1.0);

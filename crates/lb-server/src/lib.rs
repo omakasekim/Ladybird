@@ -3,13 +3,19 @@
 
 pub mod api;
 pub mod conn;
+pub mod crash;
 pub mod git;
+pub mod history;
+pub mod journal;
 pub mod layout;
+pub mod logfile;
 pub mod luahost;
 pub mod net;
 pub mod procinfo;
 pub mod pty;
+pub mod search;
 pub mod server;
+pub mod share;
 pub mod shellint;
 pub mod tcpfwd;
 pub mod term;
@@ -31,8 +37,10 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
+/// Log to stderr and to the rotating `logs/ladybirdd.log` (JSON lines, see logfile.rs).
 pub fn log(msg: &str) {
     eprintln!("[ladybirdd {}] {msg}", server::now_s());
+    logfile::write("info", msg);
 }
 
 /// `$LADYBIRD_HOME` or `~/.ladybird`.
@@ -54,12 +62,12 @@ fn random_token() -> std::io::Result<String> {
 
 /// Windows: the profile directory's ACL already limits access to the user.
 #[cfg(windows)]
-fn make_private_dir(p: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(p: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(p)
 }
 
 #[cfg(unix)]
-fn make_private_dir(p: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(p: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -81,6 +89,9 @@ pub fn run_blocking(opts: Options) -> anyhow::Result<()> {
 pub async fn run(opts: Options) -> anyhow::Result<()> {
     let home = opts.home.clone();
     make_private_dir(&home)?;
+    if let Err(e) = logfile::init(&home) {
+        eprintln!("ladybirdd: log file: {e}");
+    }
     // Single instance per home.
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -103,6 +114,10 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         log(&format!("shell integration files: {e}"));
     }
     server::spawn_lua(&srv);
+    {
+        let settings = srv.config.read().result.settings.clone();
+        let _ = srv.history.set(history::History::open(&home, &settings));
+    }
     watch::spawn(&srv);
     {
         let weak = Arc::downgrade(&srv);
@@ -180,6 +195,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     tokio::spawn(server::persister(srv.clone()));
     tokio::spawn(server::scroll_flusher(srv.clone()));
     tokio::spawn(server::ticker(srv.clone()));
+    tokio::spawn(share::presence_broadcaster(srv.clone()));
+    tokio::spawn(share::reaper(srv.clone()));
     {
         let s = srv.clone();
         tokio::spawn(async move {
@@ -230,6 +247,11 @@ fn shutdown(srv: &Server) {
         log(&format!("save state: {e}"));
     }
     srv.flush_scrollback(true);
+    if let Some(h) = srv.history.get() {
+        // Barrier: queued records reach the database, then the writer stops.
+        let _ = h.stats();
+        h.close();
+    }
     let rts: Vec<_> = srv.panes.lock().values().cloned().collect();
     for rt in rts {
         rt.kill();

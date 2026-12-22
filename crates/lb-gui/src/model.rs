@@ -52,6 +52,50 @@ pub struct Overlays {
     pub picker: bool,
     pub activity: bool,
     pub settings: bool,
+    /// Command history finder (`history.open`).
+    pub history: bool,
+}
+
+/// One `history.search` entry (newest first in [`HistoryView::rows`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct HistoryRow {
+    pub id: i64,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub exit: Option<i32>,
+    /// Unix ms.
+    pub start: i64,
+    pub duration_ms: Option<i64>,
+    /// With `unique`: how many runs.
+    pub count: Option<u32>,
+}
+
+/// The command history list loaded for the finder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HistoryView {
+    pub rows: Vec<HistoryRow>,
+    /// `history.search` in flight.
+    pub loading: bool,
+    /// Shown as the only row (older server, request failed).
+    pub error: Option<String>,
+    /// Bumped on every change so the finder rebuilds its rows.
+    pub generation: u64,
+}
+
+/// A history command made safe to type into a pane: C0/C1 controls and DEL removed except
+/// tab and newline, CR LF folded to LF, trailing newlines dropped.
+pub fn sanitize_command(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    for c in cmd.chars() {
+        let ctl = matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}');
+        if !ctl || c == '\t' || c == '\n' {
+            out.push(c);
+        }
+    }
+    let keep = out.trim_end_matches('\n').len();
+    out.truncate(keep);
+    out
 }
 
 /// A pending Lua `ladybird.ui.pick` / `ui.input` request.
@@ -94,6 +138,35 @@ pub struct AppState {
     pub focused_pane_rect: Option<crate::ui::Rect>,
     /// Last non-empty text lines (up to 3) per pane, keyed by `"<server>/<pane id>"`.
     pub previews: std::collections::HashMap<String, Vec<String>>,
+    /// Multiplayer presence per server (`presence` events; empty on older servers).
+    pub presence: BTreeMap<ServerId, Presence>,
+    /// Command history for the history finder (`history.search`).
+    pub history: HistoryView,
+}
+
+/// Who else is connected to one server (the `presence` event replaces `clients` wholesale).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Presence {
+    /// Our own connection id (from `presence.set`), excluded from the badges.
+    pub own: Option<u64>,
+    pub clients: Vec<PresenceClient>,
+    /// Last focus we told this server about (so `presence.set` is sent only on change).
+    pub sent_focus: Option<String>,
+    /// The server answered `presence.set` with an error (older server): stop sending.
+    pub unsupported: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct PresenceClient {
+    pub conn: u64,
+    pub name: String,
+    /// "owner" | "controller" | "viewer"
+    pub role: String,
+    pub label: Option<String>,
+    pub panes: Vec<String>,
+    pub focus: Option<String>,
+    pub cursor: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -184,6 +257,10 @@ pub enum Intent {
         to: Option<(ServerId, String)>,
     },
     ContextClose,
+    /// Type a history command into the focused pane (sanitized; a trailing "\r" runs it).
+    PasteCommand {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,4 +269,5 @@ pub enum Overlay {
     Picker,
     Activity,
     Settings,
+    History,
 }

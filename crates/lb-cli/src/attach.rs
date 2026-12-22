@@ -1,4 +1,7 @@
-//! `lb attach`: raw TTY passthrough to one pane using binary frames. Detach with ctrl+\.
+//! `lb attach`: TTY passthrough to one pane using binary frames. Detach with ctrl+\.
+//! Pane output goes through [`filter::Filter`] unless `--raw` is given (docs/SECURITY.md).
+
+mod filter;
 
 use crate::conn::{Conn, Incoming, Transport};
 use anyhow::{Context, Result, bail};
@@ -78,7 +81,44 @@ enum End {
     Closed,
 }
 
-pub fn run(mut conn: Conn, target: &str, home_flag: Option<&std::path::Path>) -> Result<i32> {
+/// Pane output on its way to the user's terminal: filtered, or untouched with `--raw`.
+struct Sink<'a, W: Write> {
+    out: &'a mut W,
+    filter: Option<filter::Filter>,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> Sink<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match &mut self.filter {
+            Some(f) => {
+                self.buf.clear();
+                f.feed(data, &mut self.buf);
+                self.out.write_all(&self.buf)?;
+            }
+            None => self.out.write_all(data)?,
+        }
+        self.out.flush()
+    }
+
+    /// Undo modes and colours the pane may have left on in the user's terminal.
+    fn finish(&mut self) {
+        let reset = match &self.filter {
+            Some(f) => f.reset_bytes(),
+            None => filter::Filter::new().reset_bytes(),
+        };
+        let _ = self.out.write_all(&reset);
+        let _ = self.out.write_all(b"\r\n");
+        let _ = self.out.flush();
+    }
+}
+
+pub fn run(
+    mut conn: Conn,
+    target: &str,
+    home_flag: Option<&std::path::Path>,
+    raw_output: bool,
+) -> Result<i32> {
     if !is_tty() {
         bail!("lb attach needs an interactive terminal");
     }
@@ -116,23 +156,27 @@ pub fn run(mut conn: Conn, target: &str, home_flag: Option<&std::path::Path>) ->
     let raw = RawMode::enter()?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(b"\x1b[H\x1b[2J")?;
+    let mut sink = Sink {
+        out: &mut stdout,
+        filter: (!raw_output).then(filter::Filter::new),
+        buf: Vec::new(),
+    };
     if let Some(snap) = attached.get("snapshot_b64").and_then(Value::as_str)
         && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(snap)
     {
-        stdout.write_all(&bytes)?;
+        sink.write(&bytes)?;
     }
-    stdout.flush()?;
 
     let end = match &conn.transport {
         #[cfg(unix)]
-        Transport::Unix { .. } => run_unix(&mut conn, &pane_id, pane_num, &mut stdout)?,
+        Transport::Unix { .. } => run_unix(&mut conn, &pane_id, pane_num, &mut sink),
         #[cfg(windows)]
         Transport::Unix { .. } => bail!("internal: windows attach must use WebSocket"),
-        Transport::Ws(_) => run_polling(&mut conn, &pane_id, pane_num, &mut stdout)?,
+        Transport::Ws(_) => run_polling(&mut conn, &pane_id, pane_num, &mut sink),
     };
+    sink.finish();
     drop(raw);
-    let _ = stdout.write_all(b"\x1b[0m\r\n");
-    let _ = stdout.flush();
+    let end = end?;
     match end {
         End::Detached => {
             eprintln!("[detached from {pane_id}]");
@@ -198,7 +242,12 @@ fn resize_frame(id: u64, pane_id: &str, cols: u16, rows: u16) -> Option<Vec<u8>>
 }
 
 #[cfg(unix)]
-fn run_unix(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Write) -> Result<End> {
+fn run_unix(
+    conn: &mut Conn,
+    pane_id: &str,
+    pane_num: u32,
+    out: &mut Sink<'_, impl Write>,
+) -> Result<End> {
     let Transport::Unix { stream, .. } = &conn.transport else {
         bail!("internal: unix attach on another transport");
     };
@@ -272,8 +321,7 @@ fn run_unix(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Write)
             }
         };
         if let Some(data) = output_bytes(&msg, pane_num, pane_id) {
-            out.write_all(&data)?;
-            out.flush()?;
+            out.write(&data)?;
         } else if let Incoming::Json(v) = &msg
             && let Some(code) = is_exit_for(v, pane_id)
         {
@@ -283,7 +331,12 @@ fn run_unix(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Write)
 }
 
 /// WebSocket: this thread owns the socket and polls; stdin and SIGWINCH arrive over a channel.
-fn run_polling(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Write) -> Result<End> {
+fn run_polling(
+    conn: &mut Conn,
+    pane_id: &str,
+    pane_num: u32,
+    out: &mut Sink<'_, impl Write>,
+) -> Result<End> {
     enum Cmd {
         Input(Vec<u8>),
         Detach,
@@ -368,8 +421,7 @@ fn run_polling(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Wri
         match conn.recv() {
             Ok(Some(msg)) => {
                 if let Some(data) = output_bytes(&msg, pane_num, pane_id) {
-                    out.write_all(&data)?;
-                    out.flush()?;
+                    out.write(&data)?;
                 } else if let Incoming::Json(v) = &msg
                     && let Some(code) = is_exit_for(v, pane_id)
                 {

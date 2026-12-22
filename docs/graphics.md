@@ -54,10 +54,15 @@ The image is fitted into the `c x r` box with its aspect ratio kept and centred.
 
 ## Sizing
 
-Images are measured in cells with a fixed 8 x 16 px graphics cell, the same size the server
-answers to `CSI 14 t`. The server's terminal and every GUI mirror then agree on how many cells
-an image covers and where the cursor ends up, whatever font size each GUI uses. The GUI scales
-the image into those cells.
+Images are measured in cells of the GUI's real cell size in physical pixels (font metrics,
+rounded). The GUI sends it with every `pane.resize` as `cell_w`/`cell_h` (also when only the
+font changed and the grid did not) and sets the same value on its mirror terminals, so the
+server's terminal and the mirrors agree on how many cells an image covers and where the cursor
+ends up. The server also answers `CSI 14 t` and XTSMGRAPHICS geometry from it and fills the PTY
+winsize pixel fields (`cols * cell_w`, `rows * cell_h`) that sixel tools read with `TIOCGWINSZ`.
+Until a client sends a cell size (old clients, `lb attach`) the cell is 8 x 16 px and the
+winsize pixel fields are 0. With several GUIs on one pane the last `pane.resize` wins, as for
+the grid size. The GUI scales the image into its cells.
 
 ## Limits
 
@@ -125,4 +130,3 @@ their placeholder cells are ordinary text. Image numbers (`I=`) are not kept.
 - Sixel display mode (`DECSDM`, `CSI ? 80 h`): sixels always scroll; the cursor ends on the
   line below the image, at the column where it started.
 - iTerm2 downloads (`inline=0`) and the `File=` protocol's `doNotMoveCursor`.
-- Real pixel sizes per pane (the fixed 8 x 16 graphics cell is used everywhere).

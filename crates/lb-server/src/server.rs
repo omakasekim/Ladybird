@@ -261,7 +261,8 @@ pub struct Server {
     pub conns: Mutex<Vec<Arc<ConnQueue>>>,
     next_conn: AtomicU64,
     pub state_dirty: Notify,
-    pub persist_dirty: Notify,
+    /// Write-ahead journal of the model (crash-only persistence).
+    pub journal: Arc<crate::journal::Journal>,
     pub scroll_dirty: Notify,
     pub tick: Notify,
     pub ticker_idle: AtomicBool,
@@ -272,6 +273,10 @@ pub struct Server {
     next_ui: AtomicU64,
     pub uploads: upload::Uploads,
     pub git: OnceLock<git::GitWorker>,
+    /// Command history store (history.rs); unset in unit tests that build a bare Server.
+    pub history: OnceLock<Arc<crate::history::History>>,
+    /// Share tokens, presence and input taps (share.rs).
+    pub shares: crate::share::Shares,
     pub shutting: AtomicBool,
     pub shutdown: Notify,
     pub rt: tokio::runtime::Handle,
@@ -280,12 +285,14 @@ pub struct Server {
 
 impl Server {
     pub fn new(home: PathBuf, token: String, rt: tokio::runtime::Handle) -> Server {
+        let journal = Arc::new(crate::journal::Journal::new(&home));
         Server {
             #[cfg(unix)]
             socket: home.join("ladybird.sock"),
             #[cfg(windows)]
             socket: std::path::PathBuf::from(crate::windows::pipe_name(&home)),
             uploads: upload::Uploads::new(home.join("uploads")),
+            shares: crate::share::Shares::load(&home),
             home,
             token,
             started_at: now_s(),
@@ -299,7 +306,7 @@ impl Server {
             conns: Mutex::new(Vec::new()),
             next_conn: AtomicU64::new(0),
             state_dirty: Notify::new(),
-            persist_dirty: Notify::new(),
+            journal,
             scroll_dirty: Notify::new(),
             tick: Notify::new(),
             ticker_idle: AtomicBool::new(true),
@@ -308,6 +315,7 @@ impl Server {
             ui_pending: Mutex::new(HashMap::new()),
             next_ui: AtomicU64::new(0),
             git: OnceLock::new(),
+            history: OnceLock::new(),
             shutting: AtomicBool::new(false),
             shutdown: Notify::new(),
             rt,
@@ -333,6 +341,7 @@ impl Server {
                 rt.detach(c);
             }
         }
+        self.shares.forget_conn(c.id);
     }
 
     pub fn conn_by_id(&self, id: u64) -> Option<Arc<ConnQueue>> {
@@ -350,10 +359,11 @@ impl Server {
             .ok_or_else(|| ApiErr::not_found(format!("no pane {target}")))
     }
 
-    /// Model changed: coalesced `state.changed` + debounced save.
+    /// Model changed (call after releasing the model lock): coalesced `state.changed` + a
+    /// journal commit (batched, see journal.rs).
     pub fn changed(&self) {
         self.state_dirty.notify_one();
-        self.persist_dirty.notify_one();
+        self.journal.note_change();
     }
 
     /// Default pane command: `settings.shell` (argv array) or `$SHELL -l`.
@@ -396,6 +406,13 @@ impl Server {
             let msg: Arc<str> = json!({ "event": kind, "data": &data }).to_string().into();
             let mut pane_session: Option<Option<String>> = None;
             for (c, session) in targets {
+                // Share-token connections get a filtered view, or nothing.
+                if let Some(g) = c.grant.get() {
+                    if let Some(m) = crate::share::scoped_event(self, g, kind, &data) {
+                        c.push_json(m);
+                    }
+                    continue;
+                }
                 if let Some(want) = session
                     && kind != "state.changed"
                 {
@@ -664,6 +681,9 @@ impl Server {
     /// Close a pane: kill its process, remove it from the layout.
     pub fn close_pane(&self, num: u32) -> bool {
         let removed = self.model.lock().remove_pane(num);
+        if let Some(h) = self.history.get() {
+            h.forget_pane(num);
+        }
         let rt = self.panes.lock().remove(&num);
         if let Some(rt) = &rt {
             rt.kill();
@@ -822,7 +842,12 @@ impl Server {
                 );
             }
             // Tracker effects were applied by the parser; the status is published from there.
-            TermEvent::Status { .. } | TermEvent::CommandStart { .. } => {}
+            TermEvent::Status { .. } => {}
+            TermEvent::CommandStart { .. } => {
+                if let Some(h) = self.history.get() {
+                    h.on_command_start(self, rt);
+                }
+            }
             TermEvent::Resume(cmd) => {
                 // OSC 7711 resume= is program output, so anything `cat`ed could set it; only the
                 // program actually running may name itself (docs/SECURITY.md, "Resume").
@@ -863,7 +888,12 @@ impl Server {
                     self.changed();
                 }
             }
-            TermEvent::CommandEnd { .. } => self.git_refresh(num),
+            TermEvent::CommandEnd { block, exit_code } => {
+                if let Some(h) = self.history.get() {
+                    h.on_command_end(self, rt, block, exit_code);
+                }
+                self.git_refresh(num);
+            }
             TermEvent::Progress { .. } | TermEvent::Reply(_) => {}
         }
     }
@@ -961,12 +991,9 @@ impl Server {
 
     // ---------- persistence ----------
 
+    /// Snapshot the model and start a fresh journal (shutdown).
     pub fn save_state(&self) -> std::io::Result<()> {
-        let bytes = {
-            let m = self.model.lock();
-            serde_json::to_vec_pretty(&*m).map_err(std::io::Error::other)?
-        };
-        write_atomic(&self.home.join("state.json"), &bytes, 0o600)
+        self.journal.compact(&self.model)
     }
 
     /// Write scrollback snapshots of panes that changed (all panes when `all`).
@@ -993,22 +1020,13 @@ impl Server {
         deferred
     }
 
-    /// Rebuild sessions from `state.json` and respawn panes.
+    /// Rebuild sessions from the last snapshot plus the journal, and respawn panes.
     pub fn restore(self: &Arc<Self>) {
-        let Ok(raw) = std::fs::read(self.home.join("state.json")) else {
+        let Some(loaded) = crate::journal::load(&self.home) else {
             return;
         };
-        let mut model: Model = match serde_json::from_slice(&raw) {
-            Ok(m) => m,
-            Err(e) => {
-                crate::log(&format!("state.json unreadable ({e}); starting empty"));
-                let _ = std::fs::rename(
-                    self.home.join("state.json"),
-                    self.home.join("state.json.bad"),
-                );
-                return;
-            }
-        };
+        self.journal.set_loaded_gen(loaded.generation);
+        let mut model = loaded.model;
         // Repair layouts and drop dangling references.
         for s in &mut model.sessions {
             for t in &mut s.tabs {
@@ -1463,21 +1481,9 @@ pub async fn state_broadcaster(srv: Arc<Server>) {
     }
 }
 
+/// Commits model changes to the journal (see journal.rs).
 pub async fn persister(srv: Arc<Server>) {
-    loop {
-        srv.persist_dirty.notified().await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        if srv.shutting.load(Ordering::SeqCst) {
-            return;
-        }
-        let s = srv.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = s.save_state() {
-                crate::log(&format!("save state: {e}"));
-            }
-        })
-        .await;
-    }
+    crate::journal::writer(srv).await
 }
 
 pub async fn scroll_flusher(srv: Arc<Server>) {

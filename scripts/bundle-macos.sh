@@ -77,7 +77,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
 	cargo build --manifest-path "${CARGO_TOML}" --release -p lb_gui -p lb_server -p lb_cli
 fi
 
-BINARIES=(ladybird ladybirdd lb)
+BINARIES=(ladybird ladybirdd lb lb-probe)
 for bin in "${BINARIES[@]}"; do
 	if [[ ! -f "${TARGET_DIR}/${bin}" ]]; then
 		printf 'Error: missing binary: %s\n' "${TARGET_DIR}/${bin}" >&2

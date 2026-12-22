@@ -6,6 +6,7 @@
 use super::Ctx;
 use super::style::*;
 use super::widgets::hit;
+use crate::i18n::{self, K};
 use crate::model::{AppState, Intent};
 use crate::ui::{Rect, Weight};
 
@@ -84,8 +85,8 @@ impl Toast {
         let w = MAX_W.min(cx.window.w - 2.0 * PAD * 2.0).max(120.0);
         let text_w = w - 2.0 * PAD;
         let (title, color) = match &what {
-            Shown::Error(_) => ("Config error", t.failed),
-            Shown::Reloaded => ("Config reloaded", t.text),
+            Shown::Error(_) => (i18n::t(K::ConfigError), t.failed),
+            Shown::Reloaded => (i18n::t(K::ConfigReloaded), t.text),
         };
         if let Shown::Error(msg) = &what
             && self.lines.is_empty()

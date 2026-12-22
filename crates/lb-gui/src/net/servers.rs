@@ -9,6 +9,7 @@ pub struct Registered {
     /// What the GUI shows as the server's address.
     pub display: String,
     pub endpoint: Endpoint,
+    pub clipboard_sync: lb_remote::registry::ClipboardSync,
 }
 
 /// Endpoints for every registered server. A missing file is no servers; a corrupt one is reported.
@@ -18,7 +19,8 @@ pub fn load(home: &Path) -> Result<Vec<Registered>, String> {
     Ok(reg
         .servers
         .into_iter()
-        .map(|e| match e.transport {
+        .map(|e| (e.clipboard_sync, e))
+        .map(|(clipboard_sync, e)| match e.transport {
             Transport::Ssh { socket, ssh } => Registered {
                 name: e.name,
                 display: format!("ssh://{}", ssh.target),
@@ -26,6 +28,7 @@ pub fn load(home: &Path) -> Result<Vec<Registered>, String> {
                     socket: socket.into(),
                     spec: Box::new(ssh),
                 },
+                clipboard_sync,
             },
             Transport::Ws {
                 url,
@@ -40,6 +43,7 @@ pub fn load(home: &Path) -> Result<Vec<Registered>, String> {
                     home: home.to_path_buf(),
                     fingerprint,
                 },
+                clipboard_sync,
             },
         })
         .collect())

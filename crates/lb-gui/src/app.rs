@@ -9,6 +9,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mouse;
+pub(crate) mod parse;
 mod sched;
 #[cfg(windows)]
 pub mod windows;
@@ -53,6 +54,14 @@ pub enum UserEvent {
     Menu(String),
     /// A link target was checked off-thread: (path, exists, open it now).
     Checked(String, bool, bool),
+    /// Assistive tech asked for the tree, ran an action, or went away (a11y/).
+    A11y(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for UserEvent {
+    fn from(e: accesskit_winit::Event) -> Self {
+        UserEvent::A11y(e)
+    }
 }
 
 /// What to do with a response.
@@ -66,6 +75,11 @@ pub(crate) enum Pending {
     },
     /// `pane.capture` for the session picker's preview of a pane.
     Preview(PaneKey),
+    /// `history.search` for the history finder; the value is `HistoryView::generation` at
+    /// request time (stale answers are dropped).
+    History(u64),
+    /// `presence.set`: the result carries our connection id.
+    Presence,
     Ignore,
 }
 
@@ -146,6 +160,9 @@ pub struct App {
     pub(crate) clipboard: Option<arboard::Clipboard>,
     /// Clipboard sync state (last text, our source id for echo suppression).
     pub(crate) last_clip: crate::net::clip::ClipSync,
+    /// Clipboard policy per registered server id (servers.json `clipboard_sync`); servers not in
+    /// it (added in Settings) use the default, receive-only.
+    pub(crate) clip_policy: HashMap<String, lb_remote::registry::ClipboardSync>,
     pub(crate) home: PathBuf,
     pub(crate) base_font: f32,
     pub(crate) first_frame: bool,
@@ -163,6 +180,10 @@ pub struct App {
     pub(crate) config_from_server: bool,
     pub(crate) pumped: bool,
     pub(crate) pump_again: bool,
+    /// Parse threads and the echo fast path (app/parse.rs).
+    pub(crate) parse: parse::ParseState,
+    /// Screen reader bridge (dormant until assistive tech connects).
+    pub(crate) a11y: crate::a11y::A11y,
 }
 
 pub fn ladybird_home() -> PathBuf {
@@ -200,6 +221,8 @@ fn default_state() -> AppState {
         context: None,
         focused_pane_rect: None,
         previews: Default::default(),
+        presence: Default::default(),
+        history: Default::default(),
     }
 }
 
@@ -318,6 +341,7 @@ impl App {
             hover_tip: None,
             clipboard: None,
             last_clip: crate::net::clip::ClipSync::new(),
+            clip_policy: HashMap::new(),
             home,
             ime_fix: ime::CommitKey::default(),
             system_dark: None,
@@ -351,6 +375,8 @@ impl App {
             config_from_server: false,
             pumped: false,
             pump_again: false,
+            a11y: Default::default(),
+            parse: parse::ParseState::new(),
         }
     }
 
@@ -435,6 +461,7 @@ impl App {
     /// A server from servers.json. Not written to gui-servers.json (`lb connect` / `lb disconnect` own it).
     fn add_registered(&mut self, r: crate::net::servers::Registered) {
         let id = format!("x-{}", r.name);
+        self.clip_policy.insert(id.clone(), r.clipboard_sync);
         self.state.servers.insert(
             id.clone(),
             ServerView {
@@ -447,6 +474,26 @@ impl App {
             },
         );
         self.net.connect(id, r.endpoint);
+    }
+
+    /// The clipboard policy for `server`: the local server is this machine, so it shares both
+    /// ways; remote servers use their servers.json setting, receive-only by default.
+    pub(crate) fn clipboard_policy(&self, server: &str) -> lb_remote::registry::ClipboardSync {
+        if server == LOCAL {
+            return lb_remote::registry::ClipboardSync::Both;
+        }
+        self.clip_policy.get(server).copied().unwrap_or_default()
+    }
+
+    /// Online servers (other than `origin`) that clipboard text may be sent to.
+    pub(crate) fn clipboard_targets(&self, origin: Option<&str>) -> Vec<String> {
+        let list: Vec<(&str, lb_remote::registry::ClipboardSync, bool)> = self
+            .state
+            .servers
+            .keys()
+            .map(|s| (s.as_str(), self.clipboard_policy(s), self.server_online(s)))
+            .collect();
+        crate::net::clip::send_targets(list, origin)
     }
 
     pub(crate) fn save_remotes(&self) {
@@ -489,7 +536,20 @@ impl App {
     }
 
     /// Re-create fonts at the current size/scale/family and invalidate everything.
+    /// Real cell size in physical pixels, rounded: sent as `pane.resize` `cell_w`/`cell_h` and
+    /// given to every terminal (server and mirror use the same value to size images).
+    pub(crate) fn cell_px(&self) -> Option<(u16, u16)> {
+        self.r.as_ref().map(|r| {
+            let c = r.glyphs.fonts.cell;
+            (
+                c.w.round().clamp(1.0, 1024.0) as u16,
+                c.h.round().clamp(1.0, 1024.0) as u16,
+            )
+        })
+    }
+
     pub(crate) fn reload_fonts(&mut self) {
+        let old_cell = self.cell_px();
         let px = self.font_px();
         let family = self
             .state
@@ -507,10 +567,22 @@ impl App {
                     missing.join(", ")
                 );
             }
+            if let Some(c) = &self.state.config {
+                r.glyphs.fonts.apply_settings(&c.settings);
+            }
+            r.set_scale_factor(self.state.scale);
             r.glyphs.clear();
         }
-        for p in self.panes.values_mut() {
+        let cell = self.cell_px();
+        for (k, p) in self.panes.iter_mut() {
             p.invalidate();
+            if let Some((w, h)) = cell {
+                p.term.lock().set_cell_pixels(w, h);
+                // Same grid but a new cell size still needs a pane.resize for the server.
+                if old_cell != cell {
+                    self.force_resize.insert(k.clone());
+                }
+            }
         }
         self.layout_tab = None;
         self.redraw();
@@ -647,6 +719,7 @@ impl App {
                 .find(|r| r.pane == p)
                 .map(|r| Rect::new(r.rect.x / s, r.rect.y / s, r.rect.w / s, r.rect.h / s))
         });
+        self.presence_focus();
     }
 
     pub(crate) fn server_online(&self, s: &str) -> bool {
@@ -665,11 +738,12 @@ impl App {
             .collect();
         for k in due {
             if let Some(((cols, rows), _)) = self.resize_pending.remove(&k) {
-                let id = self.net.call(
-                    &k.0,
-                    "pane.resize",
-                    serde_json::json!({ "target": k.1, "cols": cols, "rows": rows }),
-                );
+                let mut req = serde_json::json!({ "target": k.1, "cols": cols, "rows": rows });
+                if let Some((w, h)) = self.cell_px() {
+                    req["cell_w"] = w.into();
+                    req["cell_h"] = h.into();
+                }
+                let id = self.net.call(&k.0, "pane.resize", req);
                 self.calls.insert(id, Pending::Ignore);
             }
         }
@@ -688,6 +762,8 @@ impl App {
     fn frame(&mut self) {
         let t_start = Instant::now();
         self.needs_redraw = false;
+        self.apply_locale();
+        self.parse.urgent = false;
         self.state.now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -715,19 +791,35 @@ impl App {
         let Some(mut r) = self.r.take() else { return };
         // Panes.
         let mut held = false;
+        // A gliding cursor (setting cursor_smooth) asks for frames only while it moves.
+        let mut gliding = false;
+        let smooth = self
+            .state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("cursor_smooth"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let blink = self.cursor_blink_enabled() && self.focused_window;
         let cursor_on = !blink || self.blink_on;
         let order = self.visible_panes();
         for key in &order {
             if let Some(v) = self.panes.get_mut(key) {
-                if v.holding(now) {
+                // One short lock per pane per frame. If its parse thread holds it past
+                // FRAME_LOCK_WAIT (preempted mid-chunk), keep the pane's last rows this frame
+                // rather than stall the others (and the echo of a key).
+                let handle = v.term.clone_handle();
+                let Some(mut t) = handle.try_lock_for(parse::FRAME_LOCK_WAIT) else {
+                    held = true;
+                    continue;
+                };
+                if v.holding_sync(t.in_sync_update(), now) {
                     held = true;
                     continue;
                 }
                 let focused = Some(key) == focus_key.as_ref() && self.focused_window;
-                let failed: Vec<i64> = if v.term.has_shell_integration() {
-                    v.term
-                        .blocks()
+                let failed: Vec<i64> = if t.has_shell_integration() {
+                    t.blocks()
                         .iter()
                         .filter(|b| b.exit_code.is_some_and(|c| c != 0))
                         .map(|b| b.prompt_line)
@@ -735,10 +827,12 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                v.set_ligatures(ligatures);
-                v.build(&mut r.glyphs, &st, focused, cursor_on, &failed);
+                v.set_ligatures(ligatures || r.glyphs.fonts.features_shape_runs());
+                v.set_cursor_smooth(smooth);
+                v.build_with(&mut t, &mut r.glyphs, &st, focused, cursor_on, &failed);
+                gliding |= v.cursor_animating();
                 let cell = r.glyphs.fonts.cell;
-                v.build_images(&mut r.images, &cell, &st);
+                v.build_images_with(&t, &mut r.images, &cell, &st);
             }
         }
         // Core layer: placeholder, dividers, dimming, hints, tooltip.
@@ -794,6 +888,15 @@ impl App {
                             crate::theme::with_alpha(resolved.bg, 0.28),
                         );
                     }
+                }
+            }
+            if let Some(pr) = focus_key
+                .as_ref()
+                .and_then(|k| self.state.presence.get(&k.0))
+            {
+                for r in &self.layout.panes {
+                    let rr = Rect::new(r.rect.x / s, r.rect.y / s, r.rect.w / s, r.rect.h / s);
+                    crate::chrome::presence::draw(&mut p, &resolved, rr, &r.pane, pr);
                 }
             }
             self.draw_hints(&mut p, cell, &resolved);
@@ -884,12 +987,13 @@ impl App {
         if had {
             self.redraw();
         }
-        if held {
+        if held || gliding {
             self.redraw_at = Some(self.redraw_at.map_or(now + Duration::from_millis(16), |t| {
                 t.min(now + Duration::from_millis(16))
             }));
         }
         self.ime_area();
+        self.a11y_frame();
     }
 
     fn ime_area(&self) {
@@ -899,7 +1003,7 @@ impl App {
         let Some(v) = self.panes.get(&key) else {
             return;
         };
-        let cur = v.term.cursor();
+        let cur = v.term.lock().cursor();
         let Some(row) = cur.row else { return };
         let (st_pad, pad_y) = self.pads();
         let cell = r.glyphs.fonts.cell;
@@ -916,6 +1020,8 @@ impl App {
     /// `about_to_wait` always gets to draw a frame (at the display rate) between slices even
     /// during an output flood. Leftovers are picked up next turn (ControlFlow::Poll).
     fn pump(&mut self) {
+        // Parse threads report here (their wake is a UserEvent::Wake too): cheap, every time.
+        self.collect_parsed();
         if self.pumped {
             // Already pumped this turn: come back next turn (the net layer will not wake again
             // for data it already signalled).
@@ -924,6 +1030,11 @@ impl App {
         }
         self.pumped = true;
         self.pump_again = false;
+        // Parsers far behind: leave output in the net queue so its backpressure reaches the
+        // server. A parser wakes us again when it finishes a message.
+        if self.parse_held() > parse::HELD_LIMIT {
+            return;
+        }
         let mut buf = Vec::new();
         self.net.drain(&mut buf);
         self.backlog.extend(buf);
@@ -932,6 +1043,12 @@ impl App {
         const SLICE: usize = 128 * 1024;
         'events: while let Some(ev) = self.backlog.pop_front() {
             match ev {
+                // A parse thread takes it whole (no slicing, no copy, no parsing here).
+                NetEvent::Output { server, pane, data } if self.threaded(&server, pane) => {
+                    self.trace.out_bytes += data.len() as u64;
+                    self.trace.out_events += 1;
+                    self.output_owned(&server, pane, data, false);
+                }
                 // Feed big output in slices so one huge chunk can't hold the next frame back.
                 NetEvent::Output {
                     server,
@@ -1018,7 +1135,7 @@ impl App {
         self.focused_key()
             .and_then(|k| self.panes.get(&k))
             .is_some_and(|v| {
-                let c = v.term.cursor();
+                let c = v.term.lock().cursor();
                 c.visible && c.row.is_some()
             })
     }
@@ -1027,7 +1144,9 @@ impl App {
         let mut attrs = Window::default_attributes()
             .with_title("Ladybird")
             .with_inner_size(LogicalSize::new(960.0, 620.0))
-            .with_min_inner_size(LogicalSize::new(360.0, 200.0));
+            .with_min_inner_size(LogicalSize::new(360.0, 200.0))
+            // Shown right after the accessibility adapter is attached (AccessKit's rule).
+            .with_visible(false);
         #[cfg(target_os = "macos")]
         {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -1045,6 +1164,8 @@ impl App {
         let tr = self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some();
         let tw = Instant::now();
         let window = Arc::new(el.create_window(attrs)?);
+        self.a11y.attach(el, &window, self.proxy.clone());
+        window.set_visible(true);
         if tr {
             eprintln!(
                 "lb-trace window {:.1} ms (since start {:.1} ms)",
@@ -1061,7 +1182,8 @@ impl App {
             eprintln!("lb-trace fonts {:.1} ms", tf.elapsed().as_secs_f64() * 1e3);
         }
         let tg = Instant::now();
-        let r = Renderer::new(window.clone(), fonts)?;
+        let mut r = Renderer::new(window.clone(), fonts)?;
+        r.set_scale_factor(self.state.scale);
         if tr {
             eprintln!("lb-trace gpu {:.1} ms", tg.elapsed().as_secs_f64() * 1e3);
         }
@@ -1080,6 +1202,7 @@ impl App {
         self.r = Some(r);
         self.system_dark = window.theme().map(|t| t == winit::window::Theme::Dark);
         self.window = Some(window);
+        self.apply_locale();
         #[cfg(target_os = "macos")]
         {
             self.install_menu();
@@ -1217,6 +1340,9 @@ impl ApplicationHandler<UserEvent> for App {
                         r.glyphs.fonts.reload(&f, px);
                     }
                     r.glyphs.fonts.set_fallback_families(&fallback);
+                    if let Some(c) = &self.state.config {
+                        r.glyphs.fonts.apply_settings(&c.settings);
+                    }
                     r.glyphs.clear();
                 }
                 for p in self.panes.values_mut() {
@@ -1232,6 +1358,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.menu_action(&action);
             }
+            UserEvent::A11y(e) => self.a11y_event(e),
             UserEvent::Checked(path, exists, open) => {
                 self.exists.insert(path.clone(), exists);
                 if open && exists {
@@ -1243,6 +1370,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let Some(w) = &self.window {
+            self.a11y.process_event(w, &event);
+        }
         match event {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::RedrawRequested => {
@@ -1273,7 +1403,7 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(v) = self.panes.get(&k)
                 {
                     let mut out = Vec::new();
-                    if lb_term::input::encode_focus(f, &v.term.modes(), &mut out) {
+                    if lb_term::input::encode_focus(f, &v.term.lock().modes(), &mut out) {
                         self.net.input(&k.0, v.num, &out);
                     }
                 }
@@ -1316,13 +1446,16 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.pumped = false;
+        self.collect_parsed();
         let now = Instant::now();
         self.flush_resizes(now);
         self.pump_paste();
         self.step_searches();
         if self.needs_redraw && self.window.is_some() {
             let due = self.last_frame + self.frame_interval;
-            if self.paced && now < due {
+            // An echo of a key just sent skips the pacing slot (once per interval).
+            let early = now < due && self.parse.early_frame_ok(now, self.frame_interval);
+            if self.paced && now < due && !early {
                 // At most one frame per display refresh; the rest coalesce into it.
                 self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
             } else {
@@ -1354,10 +1487,12 @@ impl App {
     pub(crate) fn send_text(&mut self, text: &str) {
         let Some(k) = self.focused_key() else { return };
         if let Some(v) = self.panes.get_mut(&k) {
-            v.term.scroll_to_bottom();
+            v.term.lock().scroll_to_bottom();
             let num = v.num;
             self.net.input(&k.0, num, text.as_bytes());
-            self.trace.key_at.get_or_insert(Instant::now());
+            let now = Instant::now();
+            self.note_key_sent(&k, now);
+            self.trace.key_at.get_or_insert(now);
         }
     }
 
@@ -1369,7 +1504,7 @@ impl App {
             if s.search.is_done() {
                 continue;
             }
-            let done = s.search.step(&v.term, 4000);
+            let done = s.search.step(&v.term.lock(), 4000);
             changed = true;
             if Some(k) == focus.as_ref() {
                 if let Some(sv) = &mut self.state.search {
@@ -1377,16 +1512,17 @@ impl App {
                     sv.busy = !done;
                 }
                 if done && s.current.is_none() {
-                    let at = (v.term.cursor_abs_line(), 0);
+                    let at = (v.term.lock().cursor_abs_line(), 0);
                     s.current = s.search.nearest_from(at, false);
                     if let (Some(i), Some(sv)) = (s.current, &mut self.state.search) {
                         sv.current = i + 1;
                     }
                     if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
-                        let rows = v.term.rows() as i64;
-                        let top = v.term.viewport_to_abs(0);
+                        let mut t = v.term.lock();
+                        let rows = t.rows() as i64;
+                        let top = t.viewport_to_abs(0);
                         if m.start.0 < top || m.start.0 >= top + rows {
-                            v.term.scroll_to_abs_line(m.start.0 - rows / 2);
+                            t.scroll_to_abs_line(m.start.0 - rows / 2);
                         }
                     }
                 }

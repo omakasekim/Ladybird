@@ -1,9 +1,14 @@
 //! `ladybird`: the native GUI.
 //! Core (agent C): app.rs, model.rs, ui.rs, render/, term/, layout/, net/, input/.
 //! Chrome (agent D): chrome/, theme/.
+mod a11y;
 mod app;
 mod chrome;
+mod crash;
+mod i18n;
 mod input;
+#[cfg(test)]
+mod latbench;
 mod layout;
 mod model;
 mod net;
@@ -47,6 +52,7 @@ fn main() {
             }
         }
     }
+    crash::install(app::ladybird_home());
     if let Err(e) = app::run() {
         eprintln!("ladybird: {e:#}");
         std::process::exit(1);

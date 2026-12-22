@@ -2,6 +2,7 @@
 
 pub mod frame;
 pub mod model;
+pub mod wal;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -43,6 +43,7 @@ fn main() {
             other => fail(&format!("unknown argument {other}")),
         }
     }
+    lb_server::crash::install(&opts.home, "ladybirdd");
     if let Err(e) = lb_server::run_blocking(opts) {
         eprintln!("ladybirdd: {e:#}");
         std::process::exit(1);

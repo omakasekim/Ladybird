@@ -1,0 +1,1416 @@
+//! Command history (v0.3): every finished OSC 133 block is recorded in
+//! `$LADYBIRD_HOME/history.db` (SQLite, mode 0600): command, cwd, exit code, start and
+//! duration, pane/session/host, git branch, and the first and last lines of its output.
+//!
+//! The PTY path never waits on it. The parse thread copies at most `2 * output_lines` rows of
+//! text under the terminal lock it already holds briefly, then `try_send`s one record into a
+//! bounded queue (full queue: the record is dropped and counted). One writer thread owns the
+//! database: it applies the exclude patterns, redacts secrets, inserts in batched transactions,
+//! prunes by age and size, and answers queries.
+//!
+//! Store choice (measured, docs/agents/history-v3.md): SQLite with FTS5, a trigram index over
+//! commands (substring search) and a word index over output.
+//!
+//! Settings (`ladybird.set { history = { ... } }`, all optional):
+//! `enabled` (true), `retention_days` (365, 0 = forever), `max_mb` (256), `output_lines` (20),
+//! `exclude` (extra regexes; a matching command is not recorded, matches in output are
+//! redacted), `default_excludes` (true: token/password patterns below), `private` (false: true =
+//! never store output for any pane). Per pane: `history.private { target, on }`.
+//! A command typed with a leading space is never recorded.
+
+use crate::pty::PaneRt;
+use crate::server::{ApiErr, ApiResult, Server};
+use parking_lot::Mutex;
+use regex::Regex;
+use rusqlite::{Connection, params_from_iter, types::Value as Sql};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Records waiting for the writer; beyond this they are dropped (never block the parser).
+const QUEUE: usize = 4096;
+/// Most records per transaction.
+const BATCH: usize = 256;
+/// Cap per stored output side (head or tail).
+const MAX_SIDE_BYTES: usize = 8 * 1024;
+/// Cap on a stored command.
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_LIMIT: usize = 10_000;
+/// Prune after this many inserts (and hourly, and at start).
+const PRUNE_EVERY: u64 = 500;
+
+/// Secrets: a command matching one is not recorded; matches in output are replaced.
+pub const DEFAULT_EXCLUDES: &[&str] = &[
+    // key=value / key: value / --password value style assignments of secret-looking names.
+    r"(?i)\b[\w.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?\b\s*[=:]\s*\S+",
+    r"(?i)--(password|passwd|token|secret|api-key)(=|\s+)\S+",
+    r"(?i)\bauthorization:\s*(bearer|basic|token)\s+\S+",
+    r"(?i)\b(bearer)\s+[a-z0-9._~+/-]{20,}=*",
+    // Credentials inside URLs: scheme://user:pass@host
+    r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
+    // Well-known token formats.
+    r"\bgh[pousr]_[A-Za-z0-9]{30,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r"\bglpat-[A-Za-z0-9_-]{20,}\b",
+    r"\bsk-(ant-)?[A-Za-z0-9_-]{20,}\b",
+    r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b",
+    r"\b(AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"\bAIza[0-9A-Za-z_-]{35}\b",
+    r"\bnpm_[A-Za-z0-9]{36}\b",
+    r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+];
+
+/// Settings that the parse thread needs (cheap, no regexes).
+#[derive(Clone, Debug, PartialEq)]
+struct Quick {
+    enabled: bool,
+    private: bool,
+    output_lines: usize,
+}
+
+fn quick(v: &Value) -> Quick {
+    Quick {
+        enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        private: v.get("private").and_then(Value::as_bool).unwrap_or(false),
+        output_lines: v
+            .get("output_lines")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .min(500) as usize,
+    }
+}
+
+/// Writer-side settings.
+struct Cfg {
+    raw: Value,
+    retention_days: u64,
+    max_bytes: u64,
+    exclude: Vec<Regex>,
+}
+
+impl Cfg {
+    fn from(v: &Value) -> Cfg {
+        let mut exclude = Vec::new();
+        if v.get("default_excludes").and_then(Value::as_bool) != Some(false) {
+            exclude.extend(DEFAULT_EXCLUDES.iter().filter_map(|p| Regex::new(p).ok()));
+        }
+        let extra: Vec<&str> = match v.get("exclude") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+            Some(Value::String(s)) => vec![s.as_str()],
+            Some(Value::Object(o)) => o.values().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for p in extra {
+            match regex::RegexBuilder::new(p).size_limit(1 << 20).build() {
+                Ok(r) => exclude.push(r),
+                Err(e) => crate::log(&format!("history.exclude: bad pattern {p:?}: {e}")),
+            }
+        }
+        Cfg {
+            raw: v.clone(),
+            retention_days: v
+                .get("retention_days")
+                .and_then(Value::as_u64)
+                .unwrap_or(365),
+            max_bytes: v
+                .get("max_mb")
+                .and_then(Value::as_f64)
+                .map(|m| (m.max(1.0) * 1024.0 * 1024.0) as u64)
+                .unwrap_or(256 * 1024 * 1024),
+            exclude,
+        }
+    }
+
+    fn excluded(&self, command: &str) -> bool {
+        self.exclude.iter().any(|r| r.is_match(command))
+    }
+
+    fn redact(&self, text: &mut String) {
+        for r in &self.exclude {
+            if r.is_match(text) {
+                *text = r.replace_all(text, "[redacted]").into_owned();
+            }
+        }
+    }
+}
+
+/// `settings.history` (also accepts flat `history.<key>` settings, as `config.set` may write).
+pub fn settings_of(settings: &Value) -> Value {
+    let mut v = settings.get("history").cloned().unwrap_or(Value::Null);
+    if !v.is_object() {
+        v = json!({});
+    }
+    if let (Some(o), Some(all)) = (v.as_object_mut(), settings.as_object()) {
+        for (k, val) in all {
+            if let Some(key) = k.strip_prefix("history.") {
+                o.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    v
+}
+
+/// One finished command, as captured on the parse thread.
+#[derive(Clone, Debug, Default)]
+pub struct Record {
+    pub command: String,
+    pub cwd: Option<String>,
+    pub exit: Option<i32>,
+    pub start_ms: i64,
+    pub dur_ms: Option<i64>,
+    pub pane: String,
+    pub session: Option<String>,
+    pub host: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub tail: String,
+    pub out_lines: i64,
+}
+
+/// Search filters (`history.search` params).
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub query: Option<String>,
+    pub regex: bool,
+    pub output: bool,
+    pub cwd: Option<String>,
+    pub under: bool,
+    pub exit: Option<i64>,
+    pub failed: bool,
+    pub host: Option<String>,
+    pub pane: Option<String>,
+    pub session: Option<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub before_id: Option<i64>,
+    pub limit: usize,
+    pub unique: bool,
+}
+
+impl Query {
+    pub fn from_params(p: &Value) -> ApiResult<Query> {
+        let st = |k: &str| {
+            p.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        let b = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
+        // Times: unix seconds (or ms when > 1e11).
+        let t = |k: &str| {
+            p.get(k).and_then(Value::as_f64).map(|x| {
+                if x > 1e11 {
+                    x as i64
+                } else {
+                    (x * 1000.0) as i64
+                }
+            })
+        };
+        let q = Query {
+            query: st("query"),
+            regex: b("regex"),
+            output: b("output"),
+            cwd: st("cwd"),
+            under: b("under"),
+            exit: p.get("exit").and_then(Value::as_i64),
+            failed: b("failed"),
+            host: st("host"),
+            pane: st("pane"),
+            session: st("session"),
+            since_ms: t("since"),
+            until_ms: t("until"),
+            before_id: p.get("before_id").and_then(Value::as_i64),
+            limit: p
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|l| l as usize)
+                .unwrap_or(100)
+                .clamp(1, MAX_LIMIT),
+            unique: b("unique"),
+        };
+        if q.regex
+            && let Some(r) = &q.query
+        {
+            build_regex(r)?;
+        }
+        Ok(q)
+    }
+}
+
+fn build_regex(r: &str) -> ApiResult<Regex> {
+    regex::RegexBuilder::new(r)
+        .size_limit(1 << 22)
+        .build()
+        .map_err(|e| ApiErr::bad(format!("bad regex: {e}")))
+}
+
+type Reply = mpsc::Sender<Result<Value, String>>;
+
+enum Job {
+    Insert(Box<Record>, Arc<Value>),
+    Search(Box<Query>, Reply),
+    Get(i64, Reply),
+    Delete(Box<Query>, Option<i64>, Reply),
+    Prune(Reply),
+    Stats(Reply),
+}
+
+struct Start {
+    wall_ms: i64,
+    at: Instant,
+    cwd: Option<String>,
+    branch: Option<String>,
+}
+
+pub struct History {
+    tx: Mutex<Option<SyncSender<Job>>>,
+    pub path: PathBuf,
+    starts: Mutex<HashMap<u32, Start>>,
+    private: Mutex<HashSet<String>>,
+    private_path: PathBuf,
+    pub dropped: AtomicU64,
+    pub recorded: AtomicU64,
+    /// Last `settings.history` seen by the parse thread, shared with the writer.
+    settings: Mutex<(Arc<Value>, Quick)>,
+    thread: OnceLock<std::thread::JoinHandle<()>>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl History {
+    /// Open (or create) `home/history.db` and start the writer thread. Errors are logged and
+    /// leave history off; the server runs without it.
+    pub fn open(home: &Path, settings: &Value) -> Arc<History> {
+        let v = settings_of(settings);
+        let h = Arc::new(History {
+            tx: Mutex::new(None),
+            path: home.join("history.db"),
+            starts: Mutex::new(HashMap::new()),
+            private: Mutex::new(load_private(&home.join("history-private.json"))),
+            private_path: home.join("history-private.json"),
+            dropped: AtomicU64::new(0),
+            recorded: AtomicU64::new(0),
+            settings: Mutex::new((Arc::new(v.clone()), quick(&v))),
+            thread: OnceLock::new(),
+        });
+        match open_db(&h.path) {
+            Ok(db) => {
+                let (tx, rx) = mpsc::sync_channel(QUEUE);
+                *h.tx.lock() = Some(tx);
+                let cfg = Cfg::from(&v);
+                let path = h.path.clone();
+                match std::thread::Builder::new()
+                    .name("lb-history".into())
+                    .stack_size(512 * 1024)
+                    .spawn(move || writer(db, rx, cfg, path))
+                {
+                    Ok(j) => {
+                        let _ = h.thread.set(j);
+                    }
+                    Err(e) => {
+                        crate::log(&format!("history: writer thread: {e}"));
+                        *h.tx.lock() = None;
+                    }
+                }
+            }
+            Err(e) => crate::log(&format!("history: {}: {e:#}", h.path.display())),
+        }
+        h
+    }
+
+    /// Stop the writer after it drains the queue (shutdown).
+    pub fn close(&self) {
+        self.tx.lock().take();
+    }
+
+    fn quick(&self, srv: &Server) -> (Arc<Value>, Quick) {
+        let v = {
+            let cfg = srv.config.read();
+            settings_of(&cfg.result.settings)
+        };
+        let mut s = self.settings.lock();
+        if *s.0 != v {
+            let q = quick(&v);
+            *s = (Arc::new(v), q);
+        }
+        (s.0.clone(), s.1.clone())
+    }
+
+    pub fn is_private(&self, pane: &str) -> bool {
+        self.private.lock().contains(pane)
+    }
+
+    pub fn set_private(&self, pane: &str, on: bool) {
+        let list: Vec<String> = {
+            let mut p = self.private.lock();
+            if on {
+                p.insert(pane.to_owned());
+            } else {
+                p.remove(pane);
+            }
+            p.iter().cloned().collect()
+        };
+        let body = serde_json::to_vec(&json!({ "panes": list })).unwrap_or_default();
+        if let Err(e) = crate::server::write_atomic(&self.private_path, &body, 0o600) {
+            crate::log(&format!("history: save private panes: {e}"));
+        }
+    }
+
+    /// A closed pane's private flag and pending start go with it.
+    pub fn forget_pane(&self, num: u32) {
+        self.starts.lock().remove(&num);
+        let id = format!("p{num}");
+        if self.is_private(&id) {
+            self.set_private(&id, false);
+        }
+    }
+
+    /// OSC 133 C (parse thread).
+    pub fn on_command_start(&self, srv: &Server, rt: &PaneRt) {
+        let (cwd, branch) = {
+            let m = srv.model.lock();
+            match m.panes.get(&rt.num) {
+                Some(p) => (
+                    Some(p.cwd.clone()).filter(|c| !c.is_empty()),
+                    p.git.as_ref().and_then(|g| g.branch.clone()),
+                ),
+                None => (None, None),
+            }
+        };
+        self.starts.lock().insert(
+            rt.num,
+            Start {
+                wall_ms: now_ms(),
+                at: Instant::now(),
+                cwd,
+                branch,
+            },
+        );
+    }
+
+    /// OSC 133 D (parse thread): capture the block and queue it. Bounded work, never blocks.
+    pub fn on_command_end(&self, srv: &Server, rt: &PaneRt, block: u64, exit: Option<i32>) {
+        let start = self.starts.lock().remove(&rt.num);
+        let (raw, q) = self.quick(srv);
+        if !q.enabled || self.tx.lock().is_none() {
+            return;
+        }
+        let private = q.private || self.is_private(&rt.id);
+        let n = q.output_lines as i64;
+        let captured = {
+            let g = rt.inner.lock();
+            let t = &g.term;
+            t.block(block).and_then(|b| {
+                if b.space_prefixed {
+                    return None;
+                }
+                let command = b.command.clone()?;
+                let first = t.first_abs_line();
+                let end = b.output_end.unwrap_or(b.output_start - 1);
+                let out_lines = (end - b.output_start + 1).max(0);
+                let (mut head, mut tail) = (String::new(), String::new());
+                if !private && n > 0 && out_lines > 0 {
+                    let s = b.output_start.max(first);
+                    if s <= end {
+                        let head_end = end.min(s + n - 1);
+                        head = t.text_abs(s, head_end);
+                        if end > head_end {
+                            tail = t.text_abs((end - n + 1).max(head_end + 1), end);
+                        }
+                    }
+                }
+                Some((command, head, tail, out_lines))
+            })
+        };
+        let Some((command, head, tail, out_lines)) = captured else {
+            return;
+        };
+        let (session, cwd_now) = {
+            let m = srv.model.lock();
+            let session = m.locate(&rt.id).map(|(si, _)| m.sessions[si].name.clone());
+            let cwd = m.panes.get(&rt.num).map(|p| p.cwd.clone());
+            (session, cwd)
+        };
+        let (start_ms, dur_ms, cwd, branch) = match start {
+            Some(s) => (
+                s.wall_ms,
+                Some(s.at.elapsed().as_millis() as i64),
+                s.cwd,
+                s.branch,
+            ),
+            None => (now_ms(), None, cwd_now.filter(|c| !c.is_empty()), None),
+        };
+        let rec = Record {
+            command,
+            cwd,
+            exit,
+            start_ms,
+            dur_ms,
+            pane: rt.id.clone(),
+            session,
+            host: srv.hostname.clone(),
+            branch,
+            head,
+            tail,
+            out_lines,
+        };
+        self.submit(rec, raw);
+    }
+
+    /// Queue a record (tests and the benchmark use this directly).
+    pub fn submit(&self, rec: Record, settings: Arc<Value>) {
+        let tx = self.tx.lock().clone();
+        let Some(tx) = tx else { return };
+        match tx.try_send(Job::Insert(Box::new(rec), settings)) {
+            Ok(()) => {
+                self.recorded.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn current_settings(&self) -> Arc<Value> {
+        self.settings.lock().0.clone()
+    }
+
+    fn ask(&self, job: impl FnOnce(Reply) -> Job) -> ApiResult<Value> {
+        let tx = self
+            .tx
+            .lock()
+            .clone()
+            .ok_or_else(|| ApiErr::internal("history is unavailable (see server log)"))?;
+        let (rtx, rrx) = mpsc::channel();
+        // Blocking send: queries wait behind queued inserts (read-your-writes), on a blocking
+        // thread, never on the I/O loop.
+        tx.send(job(rtx))
+            .map_err(|_| ApiErr::internal("history writer stopped"))?;
+        match rrx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(ApiErr::internal(e)),
+            Err(_) => Err(ApiErr::internal("history query timed out")),
+        }
+    }
+
+    pub fn search(&self, q: Query) -> ApiResult<Value> {
+        let mut v = self.ask(|r| Job::Search(Box::new(q), r))?;
+        v["dropped"] = json!(self.dropped.load(Ordering::Relaxed));
+        Ok(v)
+    }
+    pub fn get(&self, id: i64) -> ApiResult<Value> {
+        self.ask(|r| Job::Get(id, r))
+    }
+    pub fn delete(&self, q: Query, id: Option<i64>) -> ApiResult<Value> {
+        self.ask(|r| Job::Delete(Box::new(q), id, r))
+    }
+    pub fn prune(&self) -> ApiResult<Value> {
+        self.ask(Job::Prune)
+    }
+    pub fn stats(&self) -> ApiResult<Value> {
+        let mut v = self.ask(Job::Stats)?;
+        v["dropped"] = json!(self.dropped.load(Ordering::Relaxed));
+        v["queued_total"] = json!(self.recorded.load(Ordering::Relaxed));
+        v["path"] = json!(self.path.to_string_lossy());
+        v["enabled"] = json!(self.settings.lock().1.enabled);
+        Ok(v)
+    }
+}
+
+fn load_private(path: &Path) -> HashSet<String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v.get("panes").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS cmd(
+    id INTEGER PRIMARY KEY,
+    command TEXT NOT NULL,
+    cwd TEXT,
+    exit INTEGER,
+    start_ms INTEGER NOT NULL,
+    dur_ms INTEGER,
+    pane TEXT,
+    session TEXT,
+    host TEXT,
+    branch TEXT,
+    out_head TEXT NOT NULL DEFAULT '',
+    out_tail TEXT NOT NULL DEFAULT '',
+    out_lines INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS cmd_start ON cmd(start_ms);
+CREATE INDEX IF NOT EXISTS cmd_cwd ON cmd(cwd);
+CREATE VIRTUAL TABLE IF NOT EXISTS cmd_fts USING fts5(command, content='cmd', content_rowid='id', tokenize='trigram');
+CREATE VIRTUAL TABLE IF NOT EXISTS out_fts USING fts5(out_head, out_tail, content='cmd', content_rowid='id');
+CREATE TRIGGER IF NOT EXISTS cmd_ai AFTER INSERT ON cmd BEGIN
+    INSERT INTO cmd_fts(rowid, command) VALUES (new.id, new.command);
+    INSERT INTO out_fts(rowid, out_head, out_tail) VALUES (new.id, new.out_head, new.out_tail);
+END;
+CREATE TRIGGER IF NOT EXISTS cmd_ad AFTER DELETE ON cmd BEGIN
+    INSERT INTO cmd_fts(cmd_fts, rowid, command) VALUES ('delete', old.id, old.command);
+    INSERT INTO out_fts(out_fts, rowid, out_head, out_tail) VALUES ('delete', old.id, old.out_head, old.out_tail);
+END;
+PRAGMA user_version = 1;
+";
+
+/// Open the database, created 0600 (its -wal/-shm files inherit the mode).
+pub fn open_db(path: &Path) -> anyhow::Result<Connection> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    // auto_vacuum only takes effect before the first table exists.
+    db.execute_batch(
+        "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
+    )?;
+    db.execute_batch(SCHEMA)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for ext in ["-wal", "-shm"] {
+            let p = PathBuf::from(format!("{}{ext}", path.display()));
+            if p.exists() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Ok(db)
+}
+
+fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
+    let mut since_prune = 0u64;
+    if let Err(e) = prune(&db, &cfg) {
+        crate::log(&format!("history: prune: {e}"));
+    }
+    let mut last_prune = Instant::now();
+    let mut batch: Vec<Record> = Vec::with_capacity(BATCH);
+    let mut deferred: Option<Job> = None;
+    loop {
+        let job = match deferred.take() {
+            Some(j) => j,
+            None => match rx.recv_timeout(Duration::from_secs(600)) {
+                Ok(j) => j,
+                Err(RecvTimeoutError::Timeout) => {
+                    if last_prune.elapsed() > Duration::from_secs(3600) {
+                        let _ = prune(&db, &cfg);
+                        last_prune = Instant::now();
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        match job {
+            Job::Insert(r, s) => {
+                if *s != cfg.raw {
+                    cfg = Cfg::from(&s);
+                }
+                push_filtered(&cfg, *r, &mut batch);
+                // Drain what's already queued into the same transaction.
+                while batch.len() < BATCH {
+                    match rx.try_recv() {
+                        Ok(Job::Insert(r, s)) => {
+                            if *s != cfg.raw {
+                                cfg = Cfg::from(&s);
+                            }
+                            push_filtered(&cfg, *r, &mut batch);
+                        }
+                        Ok(other) => {
+                            deferred = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let n = batch.len() as u64;
+                if let Err(e) = insert(&db, &mut batch) {
+                    crate::log(&format!("history: insert: {e}"));
+                }
+                batch.clear();
+                since_prune += n;
+                if since_prune >= PRUNE_EVERY {
+                    since_prune = 0;
+                    let _ = prune(&db, &cfg);
+                    last_prune = Instant::now();
+                }
+            }
+            Job::Search(q, reply) => {
+                let _ = reply.send(search(&db, &q).map_err(|e| e.to_string()));
+            }
+            Job::Get(id, reply) => {
+                let _ = reply.send(get(&db, id).map_err(|e| e.to_string()));
+            }
+            Job::Delete(q, id, reply) => {
+                let _ = reply.send(delete(&db, &q, id).map_err(|e| e.to_string()));
+            }
+            Job::Prune(reply) => {
+                let _ = reply.send(
+                    prune(&db, &cfg)
+                        .map(|n| json!({ "deleted": n }))
+                        .map_err(|e| e.to_string()),
+                );
+            }
+            Job::Stats(reply) => {
+                let _ = reply.send(stats(&db, &path).map_err(|e| e.to_string()));
+            }
+        }
+    }
+    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut i = max;
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        s.truncate(i);
+    }
+}
+
+/// Exclusions and redaction (writer thread, off the PTY path).
+fn push_filtered(cfg: &Cfg, mut r: Record, out: &mut Vec<Record>) {
+    if r.command.trim().is_empty() || cfg.excluded(&r.command) {
+        return;
+    }
+    clip(&mut r.command, MAX_COMMAND_BYTES);
+    clip(&mut r.head, MAX_SIDE_BYTES);
+    // The tail keeps its end.
+    if r.tail.len() > MAX_SIDE_BYTES {
+        let mut i = r.tail.len() - MAX_SIDE_BYTES;
+        while !r.tail.is_char_boundary(i) {
+            i += 1;
+        }
+        r.tail.replace_range(..i, "");
+    }
+    cfg.redact(&mut r.head);
+    cfg.redact(&mut r.tail);
+    out.push(r);
+}
+
+fn insert(db: &Connection, batch: &mut [Record]) -> rusqlite::Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    {
+        let mut st = tx.prepare_cached(
+            "INSERT INTO cmd(command, cwd, exit, start_ms, dur_ms, pane, session, host, branch, out_head, out_tail, out_lines)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for r in batch.iter() {
+            st.execute(rusqlite::params![
+                r.command,
+                r.cwd,
+                r.exit,
+                r.start_ms,
+                r.dur_ms,
+                r.pane,
+                r.session,
+                r.host,
+                r.branch,
+                r.head,
+                r.tail,
+                r.out_lines
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+/// FTS5 phrase: `"..."` with quotes doubled.
+fn phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn like(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('%');
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            o.push('\\');
+        }
+        o.push(c);
+    }
+    o.push('%');
+    o
+}
+
+/// WHERE clause and params for the filters (not the text query when it's a regex).
+fn filters(q: &Query) -> (String, Vec<Sql>) {
+    let mut w: Vec<String> = Vec::new();
+    let mut a: Vec<Sql> = Vec::new();
+    if let Some(text) = q.query.as_deref().filter(|_| !q.regex) {
+        // Every whitespace-separated term must appear (substring, case-insensitive). Terms of 3+
+        // characters go to the trigram index in one MATCH (FTS intersects them); shorter ones
+        // are LIKE filters on the rows that remain.
+        let terms: Vec<&str> = text.split_whitespace().collect();
+        let (long, short): (Vec<&str>, Vec<&str>) =
+            terms.iter().partition(|t| t.chars().count() >= 3);
+        if q.output {
+            for term in &terms {
+                let cmd = if term.chars().count() >= 3 {
+                    a.push(Sql::Text(phrase(term)));
+                    "id IN (SELECT rowid FROM cmd_fts WHERE cmd_fts MATCH ?)"
+                } else {
+                    a.push(Sql::Text(like(term)));
+                    "command LIKE ? ESCAPE '\\'"
+                };
+                a.push(Sql::Text(phrase(term)));
+                w.push(format!(
+                    "({cmd} OR id IN (SELECT rowid FROM out_fts WHERE out_fts MATCH ?))"
+                ));
+            }
+        } else {
+            if !long.is_empty() {
+                let m: Vec<String> = long.iter().map(|t| phrase(t)).collect();
+                w.push("id IN (SELECT rowid FROM cmd_fts WHERE cmd_fts MATCH ?)".into());
+                a.push(Sql::Text(m.join(" ")));
+            }
+            for term in short {
+                w.push("command LIKE ? ESCAPE '\\'".into());
+                a.push(Sql::Text(like(term)));
+            }
+        }
+    }
+    if let Some(c) = &q.cwd {
+        // The same directory may be recorded by its logical ($PWD) or real path (/tmp vs
+        // /private/tmp on macOS): match both.
+        let mut forms = vec![c.trim_end_matches('/').to_owned()];
+        if let Ok(real) = std::fs::canonicalize(c) {
+            let r = real.to_string_lossy().into_owned();
+            if !forms.contains(&r) {
+                forms.push(r);
+            }
+        }
+        if forms[0].is_empty() {
+            forms[0] = "/".into();
+        }
+        let mut alts = Vec::new();
+        for f in forms {
+            alts.push("cwd = ?".to_owned());
+            a.push(Sql::Text(f.clone()));
+            if q.under {
+                let mut l = like(f.trim_end_matches('/'));
+                l.remove(0); // prefix match only
+                l.pop();
+                alts.push("cwd LIKE ? ESCAPE '\\'".to_owned());
+                a.push(Sql::Text(format!("{l}/%")));
+            }
+        }
+        w.push(format!("({})", alts.join(" OR ")));
+    }
+    if let Some(e) = q.exit {
+        w.push("exit = ?".into());
+        a.push(Sql::Integer(e));
+    }
+    if q.failed {
+        w.push("(exit IS NOT NULL AND exit != 0)".into());
+    }
+    for (col, v) in [
+        ("host", &q.host),
+        ("pane", &q.pane),
+        ("session", &q.session),
+    ] {
+        if let Some(v) = v {
+            w.push(format!("{col} = ?"));
+            a.push(Sql::Text(v.clone()));
+        }
+    }
+    if let Some(t) = q.since_ms {
+        w.push("start_ms >= ?".into());
+        a.push(Sql::Integer(t));
+    }
+    if let Some(t) = q.until_ms {
+        w.push("start_ms < ?".into());
+        a.push(Sql::Integer(t));
+    }
+    if let Some(id) = q.before_id {
+        w.push("id < ?".into());
+        a.push(Sql::Integer(id));
+    }
+    let clause = if w.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", w.join(" AND "))
+    };
+    (clause, a)
+}
+
+const COLS: &str =
+    "id, command, cwd, exit, start_ms, dur_ms, pane, session, host, branch, out_lines";
+
+fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?,
+        "command": r.get::<_, String>(1)?,
+        "cwd": r.get::<_, Option<String>>(2)?,
+        "exit": r.get::<_, Option<i64>>(3)?,
+        "start": r.get::<_, i64>(4)?,
+        "duration_ms": r.get::<_, Option<i64>>(5)?,
+        "pane": r.get::<_, Option<String>>(6)?,
+        "session": r.get::<_, Option<String>>(7)?,
+        "host": r.get::<_, Option<String>>(8)?,
+        "branch": r.get::<_, Option<String>>(9)?,
+        "output_lines": r.get::<_, i64>(10)?,
+    }))
+}
+
+fn search(db: &Connection, q: &Query) -> anyhow::Result<Value> {
+    let t = Instant::now();
+    let (clause, args) = filters(q);
+    let re = match (&q.query, q.regex) {
+        (Some(r), true) => Some(build_regex(r).map_err(|e| anyhow::anyhow!(e.message))?),
+        _ => None,
+    };
+    let outcols = if q.output || re.is_some() {
+        ", out_head, out_tail"
+    } else {
+        ", '', ''"
+    };
+    // Regex and unique: stream newest first through the SQL-filtered rows (regex test and
+    // dedupe in Rust), stop at `limit` results.
+    let stream = re.is_some() || q.unique;
+    let sql_limit = if stream { i64::MAX } else { q.limit as i64 };
+    let sql =
+        format!("SELECT {COLS}{outcols} FROM cmd {clause} ORDER BY id DESC LIMIT {sql_limit}");
+    let mut st = db.prepare_cached(&sql)?;
+    let mut rows = st.query(params_from_iter(args.iter()))?;
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut scanned = 0u64;
+    while let Some(r) = rows.next()? {
+        scanned += 1;
+        if scanned > 5_000_000 {
+            break;
+        }
+        if stream {
+            let cmd = r.get_ref(1)?.as_str()?;
+            if q.unique && seen.contains(cmd) {
+                continue;
+            }
+            if let Some(re) = &re {
+                let hit = re.is_match(cmd)
+                    || (q.output
+                        && (re.is_match(r.get_ref(11)?.as_str()?)
+                            || re.is_match(r.get_ref(12)?.as_str()?)));
+                if !hit {
+                    continue;
+                }
+            }
+            if q.unique {
+                seen.insert(cmd.to_owned());
+            }
+        }
+        let mut e = row_json(r)?;
+        if q.output {
+            e["output_head"] = json!(r.get::<_, String>(11)?);
+            e["output_tail"] = json!(r.get::<_, String>(12)?);
+        }
+        out.push(e);
+        if out.len() >= q.limit {
+            break;
+        }
+    }
+    Ok(json!({ "entries": out, "scanned": scanned, "ms": t.elapsed().as_secs_f64() * 1000.0 }))
+}
+
+fn get(db: &Connection, id: i64) -> anyhow::Result<Value> {
+    let mut st = db.prepare_cached(&format!(
+        "SELECT {COLS}, out_head, out_tail FROM cmd WHERE id = ?"
+    ))?;
+    let mut rows = st.query([id])?;
+    let Some(r) = rows.next()? else {
+        anyhow::bail!("no history entry {id}");
+    };
+    let mut e = row_json(r)?;
+    e["output_head"] = json!(r.get::<_, String>(11)?);
+    e["output_tail"] = json!(r.get::<_, String>(12)?);
+    Ok(json!({ "entry": e }))
+}
+
+fn delete(db: &Connection, q: &Query, id: Option<i64>) -> anyhow::Result<Value> {
+    let n = match id {
+        Some(id) => db.execute("DELETE FROM cmd WHERE id = ?", [id])?,
+        None => {
+            if q.regex {
+                anyhow::bail!("delete takes plain queries only");
+            }
+            let (clause, args) = filters(q);
+            if clause.is_empty() {
+                anyhow::bail!("refusing to delete everything without a filter (use all=true)");
+            }
+            db.execute(
+                &format!("DELETE FROM cmd {clause}"),
+                params_from_iter(args.iter()),
+            )?
+        }
+    };
+    let _ = db.execute_batch("PRAGMA incremental_vacuum;");
+    Ok(json!({ "deleted": n }))
+}
+
+fn db_bytes(db: &Connection) -> rusqlite::Result<u64> {
+    let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let free: i64 = db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let size: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(((pages - free).max(0) * size) as u64)
+}
+
+/// Drop entries past the retention age, then the oldest until the database fits `max_bytes`.
+fn prune(db: &Connection, cfg: &Cfg) -> rusqlite::Result<u64> {
+    let mut n = 0u64;
+    if cfg.retention_days > 0 {
+        let cut = now_ms() - (cfg.retention_days as i64) * 86_400_000;
+        n += db.execute("DELETE FROM cmd WHERE start_ms < ?", [cut])? as u64;
+    }
+    for _ in 0..64 {
+        if db_bytes(db)? <= cfg.max_bytes {
+            break;
+        }
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM cmd", [], |r| r.get(0))?;
+        if count == 0 {
+            break;
+        }
+        let k = (count / 10).max(1);
+        n += db.execute(
+            "DELETE FROM cmd WHERE id IN (SELECT id FROM cmd ORDER BY id LIMIT ?)",
+            [k],
+        )? as u64;
+    }
+    if n > 0 {
+        db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
+    Ok(n)
+}
+
+fn stats(db: &Connection, path: &Path) -> anyhow::Result<Value> {
+    let (count, oldest, newest): (i64, Option<i64>, Option<i64>) = db.query_row(
+        "SELECT COUNT(*), MIN(start_ms), MAX(start_ms) FROM cmd",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let file = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+        + std::fs::metadata(format!("{}-wal", path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+    Ok(json!({
+        "count": count,
+        "bytes": db_bytes(db)?,
+        "file_bytes": file,
+        "oldest": oldest,
+        "newest": newest,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lbh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn rec(cmd: &str, cwd: &str, exit: i32, start_ms: i64) -> Record {
+        Record {
+            command: cmd.into(),
+            cwd: Some(cwd.into()),
+            exit: Some(exit),
+            start_ms,
+            dur_ms: Some(5),
+            pane: "p1".into(),
+            session: Some("main".into()),
+            host: "h".into(),
+            branch: Some("main".into()),
+            head: format!("output of {cmd}"),
+            tail: String::new(),
+            out_lines: 1,
+        }
+    }
+
+    fn entries(v: &Value) -> Vec<String> {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["command"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn wait_count(h: &History, n: i64) {
+        let t = Instant::now();
+        while h.stats().unwrap()["count"].as_i64().unwrap() < n {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn db_is_private_and_fts_queries_work() {
+        let d = tmp("fts");
+        let h = History::open(&d, &json!({}));
+        let s = h.current_settings();
+        let now = now_ms();
+        h.submit(
+            rec("cargo build --release", "/w/a", 0, now - 3000),
+            s.clone(),
+        );
+        h.submit(rec("git status", "/w/a/sub", 0, now - 2000), s.clone());
+        h.submit(
+            rec("cargo test -p lb_server", "/w/b", 101, now - 1000),
+            s.clone(),
+        );
+        h.submit(rec("ls", "/w/b", 0, now), s.clone());
+        h.submit(rec("cargo build --release", "/w/a", 0, now), s.clone());
+        let all = h
+            .search(Query {
+                limit: 100,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&all).len(), 5);
+        assert_eq!(entries(&all)[0], "cargo build --release");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["history.db", "history.db-wal"] {
+                let m = std::fs::metadata(d.join(f)).unwrap().permissions().mode();
+                assert_eq!(m & 0o777, 0o600, "{f}");
+            }
+        }
+        let q = |query: &str| Query {
+            query: Some(query.into()),
+            limit: 100,
+            ..Default::default()
+        };
+        // Substring (trigram), case-insensitive, all terms.
+        assert_eq!(entries(&h.search(q("BUILD")).unwrap()).len(), 2);
+        assert_eq!(
+            entries(&h.search(q("cargo lb_ser")).unwrap()),
+            ["cargo test -p lb_server"]
+        );
+        // Short terms use LIKE.
+        assert_eq!(entries(&h.search(q("ls")).unwrap()), ["ls"]);
+        // Odd FTS syntax is just text.
+        assert!(entries(&h.search(q("\"a OR b* NEAR(")).unwrap()).is_empty());
+        // Filters.
+        let f = h
+            .search(Query {
+                failed: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&f), ["cargo test -p lb_server"]);
+        let c = h
+            .search(Query {
+                cwd: Some("/w/a".into()),
+                under: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&c).len(), 3);
+        let c = h
+            .search(Query {
+                cwd: Some("/w/a".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&c).len(), 2);
+        let since = h
+            .search(Query {
+                since_ms: Some(now - 1500),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&since).len(), 3);
+        // Unique: newest first, counted.
+        let u = h
+            .search(Query {
+                unique: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&u).len(), 4);
+        assert_eq!(u["entries"][0]["command"], "cargo build --release");
+        assert_eq!(u["entries"][0]["start"], json!(now));
+        // Regex and output search.
+        let r = h
+            .search(Query {
+                query: Some(r"^cargo (build|test)".into()),
+                regex: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&r).len(), 3);
+        let o = h
+            .search(Query {
+                query: Some("output of git".into()),
+                output: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(entries(&o), ["git status"]);
+        assert_eq!(o["entries"][0]["output_head"], "output of git status");
+        // Get / delete.
+        let id = o["entries"][0]["id"].as_i64().unwrap();
+        assert_eq!(h.get(id).unwrap()["entry"]["command"], "git status");
+        assert_eq!(h.delete(Query::default(), Some(id)).unwrap()["deleted"], 1);
+        assert!(h.get(id).is_err());
+        assert!(entries(&h.search(q("status")).unwrap()).is_empty());
+        h.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn excludes_redaction_and_retention() {
+        let d = tmp("excl");
+        let h = History::open(
+            &d,
+            &json!({ "history": { "exclude": ["^deploy-prod"], "retention_days": 30 } }),
+        );
+        let s = h.current_settings();
+        let now = now_ms();
+        for c in [
+            "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "curl -H 'Authorization: Bearer abc.def.ghi'",
+            "mysql --password=hunter2 db",
+            "git clone https://user:pw@example.com/r.git",
+            "deploy-prod now",
+            "aws s3 ls # AKIAABCDEFGHIJKLMNOP",
+        ] {
+            h.submit(rec(c, "/", 0, now), s.clone());
+        }
+        let mut leak = rec("cat .env", "/", 0, now);
+        leak.head = "API_KEY=sk-ant-0123456789abcdefghijklmn\nok line".into();
+        h.submit(leak, s.clone());
+        h.submit(rec("echo fine", "/", 0, now), s.clone());
+        // Too old for 30 days.
+        h.submit(rec("old command", "/", 0, now - 40 * 86_400_000), s.clone());
+        let all = h
+            .search(Query {
+                limit: 100,
+                output: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let cmds = entries(&all);
+        assert!(cmds.contains(&"cat .env".to_string()), "{cmds:?}");
+        assert!(cmds.contains(&"echo fine".to_string()));
+        assert_eq!(cmds.len(), 3, "{cmds:?}");
+        let env = all["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["command"] == "cat .env")
+            .unwrap();
+        let out = env["output_head"].as_str().unwrap();
+        assert!(!out.contains("sk-ant"), "{out}");
+        assert!(
+            out.contains("[redacted]") && out.contains("ok line"),
+            "{out}"
+        );
+        // Retention: pruning removes the old entry.
+        assert_eq!(h.prune().unwrap()["deleted"], 1);
+        assert_eq!(
+            entries(
+                &h.search(Query {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .unwrap()
+            )
+            .len(),
+            2
+        );
+        h.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn size_cap_prunes_oldest() {
+        let d = tmp("size");
+        let h = History::open(&d, &json!({ "history": { "max_mb": 1 } }));
+        let s = h.current_settings();
+        let now = now_ms();
+        for i in 0..3000 {
+            let mut r = rec(&format!("cmd number {i}"), "/", 0, now + i);
+            r.head = format!("{i} ").repeat(200);
+            h.submit(r, s.clone());
+            if i % 500 == 499 {
+                // Let the writer keep up (the queue is bounded; drops are counted, not here).
+                wait_count(&h, 1);
+                let _ = h.stats();
+            }
+        }
+        h.prune().unwrap();
+        let st = h.stats().unwrap();
+        assert!(st["bytes"].as_u64().unwrap() <= 1024 * 1024, "{st}");
+        let newest = h
+            .search(Query {
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(newest["entries"][0]["command"], "cmd number 2999");
+        assert!(st["count"].as_i64().unwrap() < 3000);
+        h.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Insert/search cost; numbers recorded in docs/agents/history-v3.md.
+    /// `cargo test -p lb_server --release --lib history::tests::bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench() {
+        let d = tmp("bench");
+        let h = History::open(&d, &json!({}));
+        let s = h.current_settings();
+        let n = 100_000;
+        let now = now_ms();
+        let t = Instant::now();
+        let mut submit_max = Duration::ZERO;
+        for i in 0..n {
+            let mut r = rec(
+                &format!("cargo build -p crate{} --release", i % 977),
+                "/w",
+                (i % 9 == 0) as i32,
+                now + i,
+            );
+            r.head = format!("Compiling crate{i} v0.1.0\nwarning: unused {i}\n").repeat(5);
+            r.tail = "Finished release in 3.2s".into();
+            let t1 = Instant::now();
+            h.submit(r, s.clone());
+            submit_max = submit_max.max(t1.elapsed());
+            if i % 2000 == 1999 {
+                let _ = h.stats(); // pace: stay under the queue bound
+            }
+        }
+        let st = h.stats().unwrap();
+        let ins = t.elapsed();
+        println!(
+            "insert {n}: {:?} total, {:.1} us/record end to end, submit() max {:?}, dropped {}, db {:.1} MB",
+            ins,
+            ins.as_secs_f64() * 1e6 / n as f64,
+            submit_max,
+            st["dropped"],
+            st["file_bytes"].as_f64().unwrap() / 1e6
+        );
+        for (label, q) in [
+            (
+                "substring 'crate97 '",
+                Query {
+                    query: Some("crate97 ".into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "term in every row 'cargo'",
+                Query {
+                    query: Some("cargo".into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "2 terms",
+                Query {
+                    query: Some("build crate12".into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unique 1000 (977 distinct: full scan)",
+                Query {
+                    unique: true,
+                    limit: 1000,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unique 100",
+                Query {
+                    unique: true,
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "failed + cwd",
+                Query {
+                    failed: true,
+                    cwd: Some("/w".into()),
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "output words",
+                Query {
+                    query: Some("unused 99999".into()),
+                    output: true,
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+            (
+                "regex",
+                Query {
+                    query: Some(r"crate9\d\d ".into()),
+                    regex: true,
+                    limit: 100,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let t = Instant::now();
+            let v = h.search(q).unwrap();
+            println!(
+                "search {label}: {} hits in {:?}",
+                v["entries"].as_array().unwrap().len(),
+                t.elapsed()
+            );
+        }
+        h.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

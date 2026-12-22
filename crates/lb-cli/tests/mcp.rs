@@ -405,7 +405,10 @@ fn read_only_mode() {
             "wait",
             "capture",
             "session_tree",
-            "pending_prompts"
+            "pending_prompts",
+            "plan_status",
+            "search_history",
+            "search_scrollback"
         ]
     );
     let r = m.request(

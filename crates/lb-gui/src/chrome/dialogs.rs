@@ -4,6 +4,7 @@ use super::Ctx;
 use super::style::*;
 use super::text::Measurer;
 use super::widgets::{self, ButtonKind};
+use crate::i18n::{self, K};
 use crate::model::{Intent, PasteConfirm};
 use crate::ui::{Key, Painter, Rect, Weight};
 use std::fmt::Write as _;
@@ -21,15 +22,13 @@ const BTN_H: f32 = 32.0;
 const BTN_W: f32 = 88.0;
 const BTN_GAP: f32 = 8.0;
 
-const BODY_TEXT: &str = "Large pastes are sent to the pane in chunks.";
-
 /// Formats a byte count using 1024-based units and one decimal place for KB/MB.
 /// Appends to `out` without clearing it.
 pub fn human_size(bytes: usize, out: &mut String) {
     const KIB: usize = 1024;
     const MIB: usize = 1024 * 1024;
     if bytes < KIB {
-        let _ = write!(out, "{bytes} bytes");
+        i18n::fmt_into(out, K::Bytes, &[&bytes.to_string()]);
     } else if bytes < MIB {
         let _ = write!(out, "{:.1} KB", bytes as f64 / KIB as f64);
     } else {
@@ -172,10 +171,10 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
     let mut cy = inner.y;
 
     // Title: "Paste 12.4 MB?"
+    let mut size = String::with_capacity(16);
+    human_size(pc.bytes, &mut size);
     let mut title = String::with_capacity(32);
-    title.push_str("Paste ");
-    human_size(pc.bytes, &mut title);
-    title.push('?');
+    i18n::fmt_into(&mut title, K::PasteTitle, &[&size]);
     let title_y = cy + ((title_h - title_lh) * 0.5).round();
     cx.m.draw_fit(
         cx.p,
@@ -195,7 +194,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
         cx.p,
         inner.x,
         body_y,
-        BODY_TEXT,
+        i18n::t(K::PasteBody),
         FONT_SM,
         Weight::Regular,
         cx.t.text_muted,
@@ -250,7 +249,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
         cx.m,
         cx.input,
         cancel_rect,
-        "Cancel",
+        i18n::t(K::Cancel),
         ButtonKind::Secondary,
         cx.t,
     );
@@ -259,7 +258,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
         cx.m,
         cx.input,
         paste_rect,
-        "Paste",
+        i18n::t(K::Paste),
         ButtonKind::Primary,
         cx.t,
     );
@@ -340,7 +339,7 @@ mod tests {
         let (rec, out) = run(&pc, &Input::default(), true);
         assert!(out.is_empty());
         assert!(rec.has_text("Paste 12.4 MB?"), "texts: {:?}", rec.texts());
-        assert!(rec.has_text(BODY_TEXT));
+        assert!(rec.has_text(i18n::t(K::PasteBody)));
         assert!(rec.has_text("Cancel"));
         assert!(rec.has_text("Paste"));
         assert_eq!(rec.count_shadows(), 1);

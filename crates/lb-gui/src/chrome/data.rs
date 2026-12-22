@@ -232,18 +232,23 @@ pub fn binding_for<'a>(
 
 /// "2m", "3h", "now".
 pub fn ago(now: u64, at: u64, out: &mut String) {
+    use crate::i18n::{self, K};
     use std::fmt::Write;
     out.clear();
     let d = now.saturating_sub(at);
-    let _ = if d < 45 {
-        write!(out, "now")
+    let (k, n) = if d < 45 {
+        out.push_str(i18n::t(K::AgoNow));
+        return;
     } else if d < 3600 {
-        write!(out, "{}m", (d + 30) / 60)
+        (K::AgoMinutes, (d + 30) / 60)
     } else if d < 86400 {
-        write!(out, "{}h", d / 3600)
+        (K::AgoHours, d / 3600)
     } else {
-        write!(out, "{}d", d / 86400)
+        (K::AgoDays, d / 86400)
     };
+    let mut num = String::with_capacity(4);
+    let _ = write!(num, "{n}");
+    i18n::fmt_into(out, k, &[&num]);
 }
 
 #[cfg(test)]

@@ -142,6 +142,53 @@ macOS first. Linux (Wayland and X11) builds, and FreeBSD and Windows type-check
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+**Share and record**<br>
+`lb share` hands out scoped, expiring read-only or controller tokens for one session or pane,
+with presence badges. `lb record` and `lb replay` use asciicast files
+([`docs/sharing.md`](docs/sharing.md)).
+
+</td>
+<td valign="top">
+
+**Parallel agents**<br>
+`lb agent spawn --worktree` gives each agent its own git worktree and branch. `lb plan` runs a
+TOML graph of agent and shell tasks that survives restarts ([`docs/plans.md`](docs/plans.md)).
+
+</td>
+<td valign="top">
+
+**History and search**<br>
+Every command from shell integration is indexed with its directory, exit code and output.
+`lb history`, `lb search` across all panes and servers, and a History finder (cmd+y).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Accessible, in two languages**<br>
+A screen reader tree through AccessKit with live status announcements. The interface is in
+English and Korean and follows the system language.
+
+</td>
+<td valign="top">
+
+**Crash safe**<br>
+A write-ahead journal: an acknowledged change survives `kill -9`. `lb doctor` checks the
+install without starting the server, and crash reports stay on your machine.
+
+</td>
+<td valign="top">
+
+**Sharp text**<br>
+Linear-light glyph blending, subpixel UI text, OpenType features, variable font weights and
+Display P3 output on P3 screens.
+
+</td>
+</tr>
 </table>
 
 ## Quickstart
@@ -191,7 +238,10 @@ lb send repl 'print(42)\n'                   # type into a pane (\n \e \x03 ... 
 lb diff worker                               # the unified diff from a pane's last command
 lb status waiting --reason "need a decision" # report your own status
 lb notify "Build failed" "see pane tests"    # native notification
-lb attach tests                              # raw TTY attach in any terminal; ctrl+\ detaches
+lb attach tests                              # TTY attach in any terminal; ctrl+\ detaches
+lb history --failed --here                   # commands that failed in this directory
+lb search 'panicked at'                      # regex over every pane's scrollback
+lb doctor                                    # check the install and $LADYBIRD_HOME
 lb open src/main.rs:42:9                     # open in your editor ($VISUAL / open_handler)
 lb events --kind pane.status                 # JSON lines, for scripts
 lb do deploy.lua                             # run a Lua script in the server
@@ -301,6 +351,16 @@ table above was not re-run.
 - 6 flooding panes: 16.3-17.2 → 13.4-13.9 s CPU.
 - Offscreen GUI paced feed: 164 MiB/s, so rendering is not the bottleneck.
 - Warm GPU init: 8-9 → 1.3-2.3 ms.
+
+### 0.3.0 changes
+
+Measured for 0.3.0 (see `docs/agents/*-v3.md`); the end-to-end table above was not re-run.
+
+- Key to frame with another pane flooding at 90 MB/s (offscreen, p99): 17.4-176 → 1.3-5.2 ms in
+  three of five runs, about 20 ms in the two runs that hit load spikes on a loaded machine.
+- Text against a linear-light reference (SSIM, 1x): 0.966 → 0.997-0.999.
+- Crash test: 540 kill -9 rounds, all 219,049 acknowledged changes kept.
+- History, 100k commands: most queries 0.2-2.7 ms, full scans 18-19 ms.
 
 ## Architecture
 

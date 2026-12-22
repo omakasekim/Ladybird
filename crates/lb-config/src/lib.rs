@@ -53,6 +53,7 @@ pub fn default_settings() -> Map<String, Value> {
         "copy_on_select": false,
         "option_as_alt": true,
         "cursor_blink": false,
+        "cursor_smooth": false,
         "notifications": true,
         "bold_is_bright": false,
         "theme_light": themes::DEFAULT_LIGHT,
@@ -60,8 +61,14 @@ pub fn default_settings() -> Map<String, Value> {
         "follow_system_appearance": false,
         "font_fallback": [],
         "font_ligatures": false,
+        // OpenType features for the terminal font, e.g. ["calt", "ss01", "-liga", "cv05=2"].
+        "font_features": [],
+        // wght axis of a variable terminal font (100..1000); null = the font's default.
+        "font_weight": Value::Null,
         "padding": 8,
         "line_height": 1.2,
+        // GUI language: "auto" follows the system preferred languages / LANG.
+        "locale": "auto",
     });
     match v {
         Value::Object(m) => m,

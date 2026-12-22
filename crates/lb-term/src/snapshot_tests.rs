@@ -509,3 +509,112 @@ fn snapshot_direct_signature_works_with_none_hooks() {
     b.feed(&snap);
     assert_same_screen(&a, &b, "direct snapshot signature");
 }
+
+// ---- fidelity v3: the parked fuzz/known/snapshot classes ----
+
+#[test]
+fn pending_wrap_on_a_wrapped_row_keeps_the_wrap() {
+    // RI moves the cursor up but keeps its pending wrap; the row it lands on soft-wraps.
+    let (mut a, mut b) = round_trip(2, 9, 0, b"qtle\x1bM");
+    assert!(a.term().grid().cursor.input_needs_wrap);
+    assert_same_screen(&a, &b, "after RI");
+    assert_eq!(b.text(true, None), "qtle");
+    assert!(b.term().grid().cursor.input_needs_wrap);
+    // The next character wraps from row 0 in both.
+    a.feed(b"Z");
+    b.feed(b"Z");
+    assert_same_screen(&a, &b, "after Z");
+    // Scrolled rows under a pending cursor (CSI T), several wrapped rows below it.
+    for input in [
+        &b"\x1b[2;1Htoateason=halfson\x1b[T"[..],
+        b"abcdefgh\x1bM\x1bM",
+        b"\x1b[3;5r\x1b[3;1Habcdefgh\x1bM",
+    ] {
+        let (a, b) = round_trip(4, 8, 3, input);
+        assert_same_screen(&a, &b, &format!("{input:?}"));
+        assert_eq!(
+            a.term().grid().cursor.input_needs_wrap,
+            b.term().grid().cursor.input_needs_wrap,
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn wide_char_pushed_into_the_last_column_survives() {
+    // ICH pushes 한 into the last column and its spacer off the row.
+    for (cols, input) in [
+        (8u16, "-016 한\x1b[H\x1b[2@"),
+        (6, "글 스\x1b[;H\x1b[2@"),
+        (5, "a한한\x1b[H\x1b[@"),
+        (12, "a\tb한\x1b[H\x1b[2@"),
+    ] {
+        let (a, b) = round_trip(cols, 3, 0, input.as_bytes());
+        assert_same_screen(&a, &b, input);
+        let last = a.row_cells(0)[usize::from(cols) - 1].clone();
+        assert!(last.flags.contains(Flags::WIDE_CHAR), "{input}: setup");
+    }
+}
+
+#[test]
+fn pending_wrap_reached_from_the_row_above() {
+    // Fuzz repro: the row below the pending cursor is the scroll region's top (RI there would
+    // scroll), so the pending wrap is set on the row above and carried down with LF.
+    let (a, b) = round_trip(2, 7, 3, b"[\xb92b6\x1b[3r\tf\x0c");
+    assert!(a.term().grid().cursor.input_needs_wrap, "setup");
+    assert_same_screen(&a, &b, "LF path");
+    assert!(b.term().grid().cursor.input_needs_wrap);
+}
+
+#[test]
+fn tab_mark_on_a_wrapped_last_cell_survives() {
+    // Fuzz repro: a tab marks the last cell of a row that then soft-wraps.
+    let (a, b) = round_trip(2, 2, 0, b"1u2\t\x1b[AZ\n3");
+    assert_eq!(a.row_cells(0)[1].c, '\t', "setup");
+    assert_same_screen(&a, &b, "tab + wrap");
+    // The ESC 7 used to rebuild it does not leave a stray saved cursor.
+    assert_eq!(
+        a.term().grid().saved_cursor.point,
+        b.term().grid().saved_cursor.point
+    );
+}
+
+#[test]
+fn narrow_cluster_written_without_autowrap_stays_narrow() {
+    // Fuzz repro: DECAWM off, a flag cluster in the last column stays one narrow cell.
+    let (a, b) = round_trip(
+        10,
+        7,
+        3,
+        "\x1b[?7lXXX9@ ab \u{1F1F0}\u{1F1F7}\nM".as_bytes(),
+    );
+    assert_same_screen(&a, &b, "nowrap cluster");
+    assert!(!b.term().mode().contains(TermMode::LINE_WRAP));
+}
+
+#[test]
+fn unpaired_regional_indicators_side_by_side_do_not_join() {
+    // DECAWM off: the second indicator overwrites the last column instead of pairing.
+    let input = "\x1b[?7labcdefgh\u{1F1F0}x\u{1F1F0}".as_bytes();
+    let (a, b) = round_trip(10, 3, 0, input);
+    let r = a.row_cells(0);
+    assert_eq!((r[8].c, r[9].c), ('\u{1F1F0}', '\u{1F1F0}'), "setup");
+    assert_same_screen(&a, &b, "RI pair");
+}
+
+#[test]
+fn tab_over_a_wide_spacer_at_a_wrapped_row_end() {
+    // Fuzz repro: the tab mark sits in the spacer of a wide char that starts a wrapped row.
+    let (a, b) = round_trip(2, 2, 3, b"ilt[()c \xec\x8a\xa4?\x1b[H\t\t");
+    assert_same_screen(&a, &b, "tab over spacer");
+    assert_eq!(a.text(true, None), b.text(true, None));
+}
+
+#[test]
+fn unpaired_regional_indicators_at_a_wrapped_row_end() {
+    // The pair ends a row that then soft-wraps (autowrap back on before the wrap).
+    let input = "\x1b[?7labcdefgh\u{1F1F0}x\u{1F1F0}\x1b[?7hZ".as_bytes();
+    let (a, b) = round_trip(10, 3, 0, input);
+    assert!(wraps(&a.term().grid()[Line(0)][..]), "setup");
+    assert_same_screen(&a, &b, "RI pair + wrap");
+}

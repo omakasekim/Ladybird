@@ -9,6 +9,7 @@ use lb_term::TermEvent;
 use serde_json::{Value, json};
 
 use super::{App, PaneKey, Pending};
+use crate::i18n::{self, K};
 use crate::model::{ActivityItem, Conn};
 use crate::net::NetEvent;
 use crate::term::PaneView;
@@ -50,6 +51,14 @@ impl App {
                     let id = self.net.call(&server, m, p);
                     self.calls.insert(id, Pending::Ignore);
                 }
+                // Presence is per connection: start fresh and announce ourselves.
+                self.state
+                    .presence
+                    .insert(server.clone(), Default::default());
+                let id = self
+                    .net
+                    .call(&server, "presence.set", json!({ "name": presence_name() }));
+                self.calls.insert(id, Pending::Presence);
                 let id = self.net.call(&server, "state.get", json!({}));
                 self.calls.insert(id, Pending::State);
                 let id = self.net.call(&server, "config.get", json!({}));
@@ -71,7 +80,7 @@ impl App {
                                 at: self.state.now,
                                 server: server.clone(),
                                 pane: None,
-                                title: format!("{} disconnected", sv.name),
+                                title: i18n::f(K::Disconnected, &[&sv.name]),
                                 body: format!(
                                     "{reason} · retrying in {:.0} s",
                                     (retry_in_ms as f32 / 1000.0).ceil()
@@ -96,7 +105,19 @@ impl App {
                         if let Pending::Attach(k) = &pending {
                             self.attaching.remove(k);
                         }
-                        if !matches!(pending, Pending::Ignore) || e.message != "offline" {
+                        if let Pending::History(generation) = pending {
+                            if generation == self.state.history.generation {
+                                history_failed(&mut self.state.history, &e.message);
+                                self.redraw();
+                            }
+                        } else if matches!(pending, Pending::Presence) {
+                            // Older servers lack presence ("unknown method"): stay quiet.
+                            if e.message != "offline"
+                                && let Some(pr) = self.state.presence.get_mut(&server)
+                            {
+                                pr.unsupported = true;
+                            }
+                        } else if !matches!(pending, Pending::Ignore) || e.message != "offline" {
                             // Surface real failures quietly in the activity list.
                             if e.message != "offline" {
                                 self.state.activity.insert(
@@ -105,7 +126,7 @@ impl App {
                                         at: self.state.now,
                                         server: server.clone(),
                                         pane: None,
-                                        title: "Request failed".into(),
+                                        title: i18n::t(K::RequestFailed).into(),
                                         body: e.message,
                                         status: None,
                                         read: true,
@@ -126,11 +147,11 @@ impl App {
             NetEvent::Output { server, pane, data } => {
                 self.trace.out_bytes += data.len() as u64;
                 self.trace.out_events += 1;
-                self.output(&server, pane, &data, false)
+                self.output_owned(&server, pane, data, false)
             }
             NetEvent::Snapshot { server, pane, data } => {
                 self.trace.snapshots += 1;
-                self.output(&server, pane, &data, true)
+                self.output_owned(&server, pane, data, true)
             }
             NetEvent::Upload {
                 server,
@@ -209,7 +230,7 @@ impl App {
             }
             Some(Err(e)) => {
                 self.calls.remove(&id);
-                self.native_notify("Upload failed", &format!("{name}: {e}"));
+                self.native_notify(i18n::t(K::UploadFailed), &format!("{name}: {e}"));
             }
             None => {}
         }
@@ -228,12 +249,12 @@ impl App {
             return;
         };
         if reset {
-            v.term.reset();
+            v.term.lock().reset();
             v.invalidate();
         }
         let mut evs = std::mem::take(&mut self.term_events);
         evs.clear();
-        v.term.feed_into(data, &mut evs);
+        v.term.lock().feed_into(data, &mut evs);
         for e in evs.drain(..) {
             match e {
                 TermEvent::ClipboardSet(text) => self.set_clipboard(&text, true),
@@ -298,13 +319,13 @@ impl App {
                 let (cols, rows) = pane.as_ref().map(|p| (p.cols, p.rows)).unwrap_or((80, 24));
                 let pal = lb_term::palette::Palette::from_theme(&self.state.theme);
                 let mut view = PaneView::new(&key.0, &key.1, cols, rows, pal);
-                if let Some(r) = &self.r {
-                    let c = r.glyphs.fonts.cell;
-                    view.term.set_cell_pixels(c.w as u16, c.h as u16);
+                if let Some((w, h)) = self.cell_px() {
+                    view.term.lock().set_cell_pixels(w, h);
                 }
-                view.term.feed_raw(&snap);
+                view.term.lock().feed_raw(&snap);
                 view.has_snapshot = true;
                 view.palette_dirty = true;
+                self.start_parser(&mut view);
                 self.panes.insert(key.clone(), view);
                 // The next layout pass sizes it to our grid; when that differs from the server's
                 // size a debounced pane.resize follows. Force one now so last-writer-wins
@@ -327,7 +348,49 @@ impl App {
                     .insert(format!("{}/{}", key.0, key.1), lines);
                 self.redraw();
             }
+            Pending::History(generation) => {
+                if generation == self.state.history.generation {
+                    history_loaded(&mut self.state.history, &v);
+                    self.redraw();
+                }
+            }
+            Pending::Presence => {
+                if let Some(conn) = v.get("conn").and_then(|c| c.as_u64()) {
+                    self.state
+                        .presence
+                        .entry(server.to_string())
+                        .or_default()
+                        .own = Some(conn);
+                    self.redraw();
+                }
+            }
             Pending::Ignore => {}
+        }
+    }
+
+    /// Tell the focused pane's server which pane we look at (only on change; older servers skipped).
+    pub(crate) fn presence_focus(&mut self) {
+        let focus = self.focused_key();
+        let mut sends: Vec<(String, Option<String>)> = Vec::new();
+        for (server, pr) in self.state.presence.iter_mut() {
+            let want = focus
+                .as_ref()
+                .filter(|k| &k.0 == server)
+                .map(|k| k.1.clone());
+            if pr.unsupported || pr.sent_focus == want {
+                continue;
+            }
+            pr.sent_focus = want.clone();
+            sends.push((server.clone(), want));
+        }
+        for (server, want) in sends {
+            if !self.server_online(&server) {
+                continue;
+            }
+            let id = self
+                .net
+                .call(&server, "presence.set", json!({ "focus": want }));
+            self.calls.insert(id, Pending::Presence);
         }
     }
 
@@ -363,6 +426,8 @@ impl App {
         let family_changed = self.state.config.as_ref().is_none_or(|old| {
             old.font.family != c.font.family
                 || old.settings.get("font_fallback") != c.settings.get("font_fallback")
+                || old.settings.get("font_features") != c.settings.get("font_features")
+                || old.settings.get("font_weight") != c.settings.get("font_weight")
         });
         let _ = Instant::now;
         if c.font.size > 0.0 {
@@ -414,7 +479,7 @@ impl App {
         qc.ansi.copy_from_slice(&pal.colors[..16]);
         for v in self.panes.values_mut() {
             v.set_palette(pal.clone());
-            v.term.set_query_colors(qc);
+            v.term.lock().set_query_colors(qc);
         }
         self.redraw();
     }
@@ -455,11 +520,14 @@ impl App {
                             .as_ref()
                             .is_some_and(|f| f.server == server)
                             && self.layout.panes.iter().any(|r| r.pane == pane);
-                        let what = if st.state == StatusState::Waiting {
-                            "needs you"
-                        } else {
-                            "failed"
-                        };
+                        let headline = i18n::f(
+                            if st.state == StatusState::Waiting {
+                                K::NeedsYouSuffix
+                            } else {
+                                K::FailedSuffix
+                            },
+                            &[&title],
+                        );
                         let body = st.reason.clone().unwrap_or_default();
                         self.state.activity.insert(
                             0,
@@ -467,7 +535,7 @@ impl App {
                                 at: self.state.now,
                                 server: server.to_string(),
                                 pane: Some(pane.clone()),
-                                title: format!("{title} {what}"),
+                                title: headline.clone(),
                                 body: body.clone(),
                                 status: Some(st.clone()),
                                 read: visible && self.focused_window,
@@ -476,7 +544,7 @@ impl App {
                         );
                         self.state.activity.truncate(200);
                         if !visible || !self.focused_window {
-                            self.native_notify(&format!("{title} {what}"), &body);
+                            self.native_notify(&headline, &body);
                         }
                     }
                     self.update_badge();
@@ -517,7 +585,29 @@ impl App {
                 }
                 self.redraw();
             }
+            "presence" => {
+                let clients = crate::chrome::presence::parse_clients(&data);
+                let pr = self.state.presence.entry(server.to_string()).or_default();
+                if pr.clients != clients {
+                    pr.clients = clients;
+                    self.redraw();
+                }
+            }
             "pane.bell" => {}
+            "pane.reveal" => {
+                // After `lb search --jump` focused the pane: show the hit's absolute line.
+                let pane = data
+                    .get("pane")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or_default();
+                if let Some(line) = data.get("line").and_then(|l| l.as_i64())
+                    && let Some(v) = self.panes.get_mut(&(server.to_string(), pane.to_string()))
+                {
+                    v.term.lock().scroll_to_abs_line(line);
+                    v.invalidate();
+                    self.redraw();
+                }
+            }
             "notify" => {
                 let title = data
                     .get("title")
@@ -551,23 +641,17 @@ impl App {
                 self.redraw();
             }
             "clipboard" => {
+                // A server set to clipboard_sync = "off" never reaches the local clipboard.
                 // Our own mirrors come back tagged with our source id; those stop here (no loops).
-                if let Some(text) = self.last_clip.incoming(&data).map(str::to_string) {
+                if self.clipboard_policy(server).receives()
+                    && let Some(text) = self.last_clip.incoming(&data).map(str::to_string)
+                {
                     self.write_system_clipboard(&text);
                     let params = self.last_clip.params(&text);
-                    // Mirror to the other servers (not the origin).
-                    let others: Vec<String> = self
-                        .state
-                        .servers
-                        .keys()
-                        .filter(|s| s.as_str() != server)
-                        .cloned()
-                        .collect();
-                    for s in others {
-                        if self.server_online(&s) {
-                            let id = self.net.call(&s, "clipboard.set", params.clone());
-                            self.calls.insert(id, Pending::Ignore);
-                        }
+                    // Mirror to the other servers that accept copies ("both"), not the origin.
+                    for s in self.clipboard_targets(Some(server)) {
+                        let id = self.net.call(&s, "clipboard.set", params.clone());
+                        self.calls.insert(id, Pending::Ignore);
                     }
                 }
             }
@@ -674,19 +758,11 @@ impl App {
         }
         self.write_system_clipboard(text);
         if broadcast {
+            // Only to remote servers set to clipboard_sync = "both" (docs/SECURITY.md).
             let params = self.last_clip.params(text);
-            let servers: Vec<String> = self
-                .state
-                .servers
-                .keys()
-                .filter(|s| s.as_str() != super::LOCAL)
-                .cloned()
-                .collect();
-            for s in servers {
-                if self.server_online(&s) {
-                    let id = self.net.call(&s, "clipboard.set", params.clone());
-                    self.calls.insert(id, Pending::Ignore);
-                }
+            for s in self.clipboard_targets(Some(super::LOCAL)) {
+                let id = self.net.call(&s, "clipboard.set", params.clone());
+                self.calls.insert(id, Pending::Ignore);
             }
         }
     }
@@ -713,6 +789,16 @@ pub(crate) fn preview_lines(text: &str) -> Vec<String> {
     v
 }
 
+/// Display name for presence: `LADYBIRD_NAME`, else `$USER`, else "me".
+fn presence_name() -> String {
+    ["LADYBIRD_NAME", "USER"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| "me".into())
+}
+
 #[cfg(test)]
 mod preview_tests {
     #[test]
@@ -721,5 +807,82 @@ mod preview_tests {
         assert_eq!(super::preview_lines(t), ["b", "c", " d"]);
         assert!(super::preview_lines("").is_empty());
         assert_eq!(super::preview_lines("only"), ["only"]);
+    }
+}
+
+/// A `history.search` answer: `{ "entries": [...], "dropped": n }`, newest first.
+pub(crate) fn history_loaded(h: &mut crate::model::HistoryView, v: &Value) {
+    h.loading = false;
+    h.error = None;
+    h.rows = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| serde_json::from_value(e.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    h.generation += 1;
+}
+
+/// A failed `history.search`: an older server lacks the method.
+pub(crate) fn history_failed(h: &mut crate::model::HistoryView, message: &str) {
+    h.loading = false;
+    h.rows.clear();
+    h.error = Some(if message.contains("unknown method") {
+        i18n::t(K::HistoryOldServer).into()
+    } else if message == "offline" {
+        "Server offline".into()
+    } else {
+        format!("History unavailable: {message}")
+    });
+    h.generation += 1;
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::model::HistoryView;
+
+    #[test]
+    fn history_reply_parses_entries_in_order() {
+        let mut h = HistoryView {
+            loading: true,
+            ..Default::default()
+        };
+        let reply = json!({
+            "entries": [
+                { "id": 9, "command": "cargo test", "cwd": "/src", "exit": 1, "start": 2000,
+                  "duration_ms": 12, "pane": "p1", "session": null, "host": "h", "branch": null,
+                  "count": 3 },
+                { "id": 4, "command": "ls", "cwd": null, "exit": null, "start": 1000,
+                  "duration_ms": null, "pane": "p2", "session": "s1", "host": "h", "branch": "main" },
+                { "id": "bad" }
+            ],
+            "dropped": 0
+        });
+        let g = h.generation;
+        history_loaded(&mut h, &reply);
+        assert!(!h.loading);
+        assert!(h.generation > g);
+        assert_eq!(h.rows.len(), 2, "malformed entry skipped");
+        assert_eq!(h.rows[0].command, "cargo test");
+        assert_eq!(h.rows[0].exit, Some(1));
+        assert_eq!(h.rows[0].count, Some(3));
+        assert_eq!(h.rows[1].cwd, None);
+        history_loaded(&mut h, &json!({}));
+        assert!(h.rows.is_empty());
+    }
+
+    #[test]
+    fn history_unknown_method_gives_hint() {
+        let mut h = HistoryView {
+            loading: true,
+            ..Default::default()
+        };
+        history_failed(&mut h, "unknown method history.search");
+        assert!(!h.loading);
+        assert_eq!(h.error.as_deref(), Some("History needs a newer server"));
     }
 }

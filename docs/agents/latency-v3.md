@@ -1,0 +1,9 @@
+- 00:23 start: read CAMPAIGN-3/ARCHITECTURE/perf-v2; corpus regenerated (.scratch/perf/mixed100.txt); plan: PaneTerm (Arc<parking_lot::Mutex<Terminal>>) + parse thread per pane, urgent echo frame, pidfd
+- PaneTerm (term/pane_term.rs) + parse threads (app/parse.rs) + ~60 call sites migrated; latbench.rs (headless A/B harness) written; pidfd in ioloop.rs; Linux clippy (x86_64 + aarch64) clean for lb_server. Waiting on other agents' WIP (a11y, render apply_settings) for lb_gui to compile.
+- Fixes after first bench: per-pane UI-side hold (term/pane_term.rs QUEUE_LIMIT 16 MiB, app HELD_LIMIT 64 MiB) so a flooding pane's backpressure doesn't stall other panes' echoes; frame takes one `try_lock_for(2 ms)` per pane (`PaneView::build_with`) and reuses the pane's last rows if its parser holds the lock (priority inversion under load); parse threads skip queued work once the pane is dropped.
+- Numbers (release, load 5-8 on 10 cores, niced, 60 Hz frames, keys every ~30 ms, 8 s, 1920x1200 offscreen, pane A flooded with mixed100 wrapping):
+  - 90 MB/s flood (server rate): inline (v0.2 path) p50 9.5-16.8 ms, p99 17.4-176 ms; threaded p50 0.65-0.86 ms, p99 1.28 / 1.39 / 5.16 / 19.6 / 21.7 ms over 5 runs (the two >8 ms runs were load spikes; input delay p99 0.55 ms).
+  - unpaced flood (producer faster than any parser): inline p50 2.6-3.6 s (most echoes never framed: 26-43 of 203); threaded p50 18.7 ms, p99 41 ms, bounded by net backpressure hysteresis (8 MiB / parse rate), flood 224 MiB/s threaded vs 214 inline.
+  - perfbench feed_render_mixed paced: 248 / 273 MiB/s (v0.2 baseline 164); unpaced feed 219 / 311 MiB/s. No regression.
+- Tests: lb_gui 348 passed (new: pane_term x4, latbench::echo_frame_stays_fast_under_flood); workspace green; workspace clippy -D warnings clean; Linux x86_64/aarch64 clippy clean for lb_server + lb_gui except access's i18n unused import.
+- DONE.

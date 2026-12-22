@@ -2,6 +2,7 @@
 //! terminal and the chrome. Interaction colours (hover, pressed, scrim, shadow) are derived from
 //! the theme's own background and foreground, so any user theme looks right in light and dark.
 
+pub mod contrast;
 pub mod presets;
 
 /// Built-in themes ("Ladybird Night", "Ladybird Day"), the fallback before `themes.list` arrives.

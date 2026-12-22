@@ -380,7 +380,7 @@ fn new_item(
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
-            &NSString::from_str(title),
+            &NSString::from_str(crate::i18n::menu(title)),
             action,
             &ns_key,
         )

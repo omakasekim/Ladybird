@@ -96,8 +96,10 @@ fn is_red(p: [u8; 4]) -> bool {
 fn kitty_image_lands_in_its_cells() {
     let Some(mut s) = scene(20, 8) else { return };
     // Cursor to row 3, col 4 (1-based 4;5); a 16x32 px image is 2x2 graphics cells.
-    s.v.term.feed(b"\x1b[4;5H");
-    s.v.term.feed(&kitty_rgba("a=T,i=1,q=2", 16, 32, RED));
+    s.v.term.lock().feed(b"\x1b[4;5H");
+    s.v.term
+        .lock()
+        .feed(&kitty_rgba("a=T,i=1,q=2", 16, 32, RED));
     let px = s.frame();
     for (r, c) in [(3, 4), (3, 5), (4, 4), (4, 5)] {
         assert!(is_red(s.cell_px(&px, r, c)), "cell {r},{c} should be red");
@@ -113,20 +115,22 @@ fn kitty_image_lands_in_its_cells() {
 #[test]
 fn image_scrolls_with_the_text() {
     let Some(mut s) = scene(20, 6) else { return };
-    s.v.term.feed(b"\x1b[3;1H");
-    s.v.term.feed(&kitty_rgba("a=T,i=1,q=2,C=1", 8, 16, RED));
+    s.v.term.lock().feed(b"\x1b[3;1H");
+    s.v.term
+        .lock()
+        .feed(&kitty_rgba("a=T,i=1,q=2,C=1", 8, 16, RED));
     let px = s.frame();
     assert!(is_red(s.cell_px(&px, 2, 0)));
     // Three line feeds at the bottom scroll everything up by three rows.
-    s.v.term.feed(b"\x1b[6;1H\n\n\n");
+    s.v.term.lock().feed(b"\x1b[6;1H\n\n\n");
     let px = s.frame();
     assert!(!is_red(s.cell_px(&px, 2, 0)));
     assert!(
-        s.v.term.visible_images().is_empty(),
+        s.v.term.lock().visible_images().is_empty(),
         "row 2 - 3 < 0: scrolled out"
     );
     // Scroll the view back: the image is on row 2 again.
-    s.v.term.scroll(3);
+    s.v.term.lock().scroll(3);
     let px = s.frame();
     assert!(is_red(s.cell_px(&px, 2, 0)));
 }
@@ -136,8 +140,10 @@ fn image_is_clipped_to_its_pane() {
     let Some(mut s) = scene(20, 6) else { return };
     // The pane is only 4 columns wide (a split); the image spans columns 2..6.
     s.v.rect.w = 4.0 * s.cw;
-    s.v.term.feed(b"\x1b[1;3H");
-    s.v.term.feed(&kitty_rgba("a=T,i=1,q=2,c=4,r=1", 8, 8, RED));
+    s.v.term.lock().feed(b"\x1b[1;3H");
+    s.v.term
+        .lock()
+        .feed(&kitty_rgba("a=T,i=1,q=2,c=4,r=1", 8, 8, RED));
     let px = s.frame();
     assert!(is_red(s.cell_px(&px, 0, 2)));
     assert!(is_red(s.cell_px(&px, 0, 3)));
@@ -149,8 +155,9 @@ fn image_is_clipped_to_its_pane() {
 fn negative_z_image_is_under_the_text() {
     let Some(mut s) = scene(10, 3) else { return };
     s.v.term
+        .lock()
         .feed(&kitty_rgba("a=T,i=1,q=2,c=3,r=1,C=1,z=-1", 8, 8, RED));
-    s.v.term.feed("\u{2588}".as_bytes()); // full block in the default fg, cell (0,0)
+    s.v.term.lock().feed("\u{2588}".as_bytes()); // full block in the default fg, cell (0,0)
     let px = s.frame();
     assert!(!is_red(s.cell_px(&px, 0, 0)), "text drawn over the image");
     assert!(is_red(s.cell_px(&px, 0, 1)));
@@ -161,12 +168,13 @@ fn unicode_placeholders_show_the_image() {
     let Some(mut s) = scene(10, 3) else { return };
     // Virtual placement 2x1 cells for image 7, then placeholder cells with fg = 7.
     s.v.term
+        .lock()
         .feed(&kitty_rgba("a=T,U=1,i=7,q=2,c=2,r=1", 16, 8, RED));
-    s.v.term.feed(
+    s.v.term.lock().feed(
         "\x1b[2;3H\x1b[38;5;7m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[39m"
             .as_bytes(),
     );
-    if s.v.term.placeholder_cells(1).is_empty() {
+    if s.v.term.lock().placeholder_cells(1).is_empty() {
         println!("SKIP: placeholder decoding not available");
         return;
     }

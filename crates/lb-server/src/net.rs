@@ -92,6 +92,10 @@ fn run_resyncs(srv: &Server, conn: &Arc<ConnQueue>, pending: &[u32]) -> Option<D
 }
 
 async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, mux: &Arc<TcpMux>, bytes: &[u8]) {
+    // Share-token connections: every request is scope-checked first (share.rs).
+    if let Some(g) = conn.grant.get() {
+        return crate::share::handle_scoped(srv, conn, g, bytes).await;
+    }
     // Per-connection TCP channels live here, next to the transport.
     if let Ok(peek) = serde_json::from_slice::<Peek>(bytes)
         && (peek.method == "tcp.forward" || peek.method == "tcp.close")
@@ -135,12 +139,18 @@ async fn handle_binary(
     match frame::decode_data(payload) {
         Some((KIND_INPUT, pane, data)) => {
             conn.binary.store(true, Ordering::Relaxed);
+            if !crate::share::may_input(srv, conn, pane) {
+                return;
+            }
             if let Some(rt) = srv.pane_rt(pane) {
                 rt.inner.lock().tracker.on_input(std::time::Instant::now());
+                srv.shares.tap(pane, data);
                 rt.write_input(data).await;
             }
         }
-        Some((KIND_TCP, channel, data)) => mux.data(channel, data).await,
+        Some((KIND_TCP, channel, data)) if conn.grant.get().is_none() => {
+            mux.data(channel, data).await
+        }
         _ => conn.binary.store(true, Ordering::Relaxed),
     }
 }
@@ -574,7 +584,13 @@ where
                 return;
             }
             let token = query_param(&head.query, "token").or(bearer).unwrap_or("");
-            if !token_ok(token, &srv.token) {
+            // Owner token, else a scoped share token (hashed, see share.rs).
+            let grant = if token_ok(token, &srv.token) {
+                None
+            } else {
+                srv.shares.check(token)
+            };
+            if grant.is_none() && !token_ok(token, &srv.token) {
                 reply(
                     &mut stream,
                     "401 Unauthorized",
@@ -611,7 +627,7 @@ where
             let ws =
                 WebSocketStream::from_partially_read(stream, head.rest, Role::Server, Some(cfg))
                     .await;
-            ws_conn(srv, ws).await;
+            ws_conn(srv, ws, grant).await;
         }
         _ => reply(&mut stream, "404 Not Found", "text/plain", "not found\n").await,
     }
@@ -646,11 +662,14 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
     }
 }
 
-async fn ws_conn<S>(srv: Arc<Server>, ws: WebSocketStream<S>)
+async fn ws_conn<S>(srv: Arc<Server>, ws: WebSocketStream<S>, grant: Option<crate::share::Grant>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let conn = srv.new_conn();
+    if let Some(g) = grant {
+        let _ = conn.grant.set(g);
+    }
     let (mux, mut tcp_rx) = TcpMux::new();
     let (mut sink, mut stream) = ws.split();
     let writer = {

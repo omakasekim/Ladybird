@@ -47,6 +47,47 @@ pub struct ServerEntry {
     pub transport: Transport,
     #[serde(default)]
     pub added_at: u64,
+    /// Clipboard sharing with this server (docs/SECURITY.md, "Clipboard policy").
+    #[serde(default, skip_serializing_if = "ClipboardSync::is_default")]
+    pub clipboard_sync: ClipboardSync,
+}
+
+/// Which way the GUI shares the clipboard with a remote server. `receive` (the default): copies
+/// made on the server (OSC 52 in its panes, `lb copy` there) reach this machine's clipboard, but
+/// nothing copied here is ever sent to it. `both`: local copies are mirrored to it too. `off`:
+/// neither.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipboardSync {
+    Off,
+    #[default]
+    Receive,
+    Both,
+}
+
+impl ClipboardSync {
+    fn is_default(&self) -> bool {
+        *self == ClipboardSync::Receive
+    }
+
+    /// Clipboard events from the server may be put on the local clipboard.
+    pub fn receives(self) -> bool {
+        self != ClipboardSync::Off
+    }
+
+    /// Local copies (and copies from other servers) may be sent to the server.
+    pub fn sends(self) -> bool {
+        self == ClipboardSync::Both
+    }
+
+    pub fn parse(s: &str) -> Option<ClipboardSync> {
+        match s {
+            "off" => Some(ClipboardSync::Off),
+            "receive" => Some(ClipboardSync::Receive),
+            "both" => Some(ClipboardSync::Both),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -135,6 +176,7 @@ mod tests {
                 ssh: SshSpec::new("me@devbox", None, Path::new("/h/ssh/devbox.ctl")),
             },
             added_at: 5,
+            clipboard_sync: ClipboardSync::Both,
         })
         .unwrap();
         r.upsert(ServerEntry {
@@ -145,6 +187,7 @@ mod tests {
                 fingerprint: None,
             },
             added_at: 6,
+            clipboard_sync: ClipboardSync::default(),
         })
         .unwrap();
         assert!(
@@ -155,7 +198,8 @@ mod tests {
                     token: None,
                     fingerprint: None
                 },
-                added_at: 0
+                added_at: 0,
+                clipboard_sync: ClipboardSync::default(),
             })
             .is_err()
         );
@@ -167,6 +211,9 @@ mod tests {
         assert_eq!(v["servers"][1]["transport"], "ws");
         assert_eq!(v["servers"][1]["token"], "t");
         assert!(v["servers"][1].get("fingerprint").is_none());
+        // The clipboard policy is stored only when it is not the default (receive).
+        assert_eq!(v["servers"][0]["clipboard_sync"], "both");
+        assert!(v["servers"][1].get("clipboard_sync").is_none());
         let back = Registry::load(d.path()).unwrap();
         assert_eq!(back, r);
         // Unknown fields from newer writers are ignored.

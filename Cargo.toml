@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "UNLICENSED"
 publish = false

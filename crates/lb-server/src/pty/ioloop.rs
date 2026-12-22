@@ -6,8 +6,10 @@
 //!   unparsed bytes the pane's read interest is switched off until the parser catches up
 //!   (backpressure to the PTY, as the old blocking reader did by waiting).
 //! - Write: input is queued on the pane (`InQ`) and written here when the fd is writable.
-//! - Exit: kqueue `EVFILT_PROC`/`NOTE_EXIT` on the child; where that is missing (non-kqueue
-//!   platforms) or registration fails, a small waiter thread per child reports the exit.
+//! - Exit: kqueue `EVFILT_PROC`/`NOTE_EXIT` on the child (macOS/BSD), or a pidfd
+//!   (`pidfd_open`, readable on exit) in the same poller on Linux; where neither is available
+//!   (Linux < 5.3, other platforms) or registration fails, a small waiter thread per child
+//!   reports the exit.
 //!   The exit is reported after the PTY hit EOF, or 300 ms after the exit (grandchildren may
 //!   hold the slave open), like before.
 //!
@@ -75,6 +77,9 @@ pub(super) struct Entry {
         allow(dead_code)
     )]
     proc_watch: Option<std::num::NonZeroI32>,
+    /// Linux: the child's pidfd while it is registered with the poller.
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
     done: bool,
 }
 
@@ -100,6 +105,8 @@ impl Entry {
             paused: false,
             writing: false,
             proc_watch: None,
+            #[cfg(target_os = "linux")]
+            pidfd: None,
             done: false,
         }
     }
@@ -202,7 +209,8 @@ fn fd_key(token: u64) -> usize {
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
-        target_os = "dragonfly"
+        target_os = "dragonfly",
+        target_os = "linux"
     )),
     allow(dead_code)
 )]
@@ -377,13 +385,48 @@ fn watch_exit(io: &'static Loop, e: &mut Entry) {
     waiter_thread(io, e);
 }
 
+/// Linux: a pidfd (kernel 5.3+) becomes readable when the child exits; it sits in the same
+/// epoll set as the PTY fds, so no waiter thread is needed. Falls back to the waiter thread when
+/// `pidfd_open` is missing (ENOSYS), refused (seccomp, EPERM) or the poller rejects the fd.
+#[cfg(target_os = "linux")]
+fn watch_exit(io: &'static Loop, e: &mut Entry) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let pid = e.child.as_ref().and_then(|c| c.process_id());
+    if let Some(pid) = pid.filter(|&p| p > 0 && p <= i32::MAX as u32) {
+        // SAFETY: plain syscall with integer arguments; `pid` is our unreaped child, so it
+        // cannot have been reused by another process.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+        if fd >= 0 && fd <= i32::MAX as libc::c_long {
+            // SAFETY: the kernel just returned this fd and nothing else owns it.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            // SAFETY: the fd is deleted from the poller (`unwatch_pidfd`) before it is dropped.
+            let r = unsafe {
+                io.poller.add_with_mode(
+                    fd.as_raw_fd(),
+                    Event::readable(proc_key(e.token)),
+                    PollMode::Oneshot,
+                )
+            };
+            if r.is_ok() {
+                e.pidfd = Some(fd);
+                // It may have exited before the fd was registered (a zombie's pidfd is readable
+                // at once, so this is only the fast path).
+                e.proc_event(io);
+                return;
+            }
+        }
+    }
+    waiter_thread(io, e);
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
     target_os = "freebsd",
     target_os = "netbsd",
     target_os = "openbsd",
-    target_os = "dragonfly"
+    target_os = "dragonfly",
+    target_os = "linux"
 )))]
 fn watch_exit(io: &'static Loop, e: &mut Entry) {
     waiter_thread(io, e);
@@ -537,8 +580,15 @@ impl Entry {
         };
         let code = match r {
             Ok(Some(s)) => exit_code(s),
-            // Not exited (the check right after registering): wait for the event.
-            Ok(None) => return,
+            // Not exited (the check right after registering, or a spurious wake): wait for
+            // the event. A oneshot pidfd must be re-armed for the next one.
+            Ok(None) => {
+                #[cfg(target_os = "linux")]
+                if let Some(fd) = &self.pidfd {
+                    let _ = io.poller.modify(fd, Event::readable(proc_key(self.token)));
+                }
+                return;
+            }
             Err(_) => -1,
         };
         self.exited(io, code);
@@ -565,6 +615,11 @@ impl Entry {
             let _ = io
                 .poller
                 .delete_filter(unsafe { Process::from_pid(pid, ProcessOps::Exit) });
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = self.pidfd.take() {
+            let _ = io.poller.delete(&fd);
+            drop(fd);
         }
         if self.file.is_some() && !self.eof {
             self.deadline = Some(Instant::now() + EOF_GRACE);

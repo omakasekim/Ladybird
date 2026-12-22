@@ -71,6 +71,24 @@ pub static SETTINGS: &[SettingDoc] = &[
         doc: "Enable programming ligatures (stored in settings.font_ligatures).",
     },
     SettingDoc {
+        key: "font.features",
+        kind: "list of strings",
+        default: "{}",
+        doc: "OpenType features for the terminal font: \"calt\", \"ss01\", \"-liga\" (off), \"cv05=2\" (stored in settings.font_features).",
+    },
+    SettingDoc {
+        key: "font.weight",
+        kind: "number|null",
+        default: "nil",
+        doc: "Weight (wght axis, 100..1000) of a variable terminal font; bold is 300 heavier (stored in settings.font_weight).",
+    },
+    SettingDoc {
+        key: "locale",
+        kind: "string",
+        default: "\"auto\"",
+        doc: "GUI language: \"auto\" (system preferred languages, then LANG), \"en\" or \"ko\".",
+    },
+    SettingDoc {
         key: "padding",
         kind: "number",
         default: "8",
@@ -141,6 +159,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         kind: "bool",
         default: "false",
         doc: "Blink the terminal cursor.",
+    },
+    SettingDoc {
+        key: "cursor_smooth",
+        kind: "bool",
+        default: "false",
+        doc: "Glide the cursor to its new cell over about 90 ms (big jumps snap).",
     },
     SettingDoc {
         key: "notifications",
@@ -301,6 +325,8 @@ mod tests {
             "theme" | "font.family" | "font.size" => None,
             "font.fallback" => Some("font_fallback"),
             "font.ligatures" => Some("font_ligatures"),
+            "font.features" => Some("font_features"),
+            "font.weight" => Some("font_weight"),
             other => Some(other),
         }
     }

@@ -26,13 +26,13 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
 - Data dir: `$LADYBIRD_HOME`, default `~/.ladybird/`.
   - `server.json`: `{ "pid", "port", "token", "socket", "version" }`, written by the server at start (mode 0600).
   - `ladybird.sock`: Unix socket (newline-delimited JSON, same messages as WebSocket text frames).
-  - `state.json`: persisted model (sessions, tabs, layouts, pane metadata).
+  - `state.json`: model snapshot (sessions, tabs, layouts, pane metadata); `state.journal`: write-ahead log since the snapshot.
   - `scrollback/<pane-id>.bin`: last 4 MiB of raw PTY output per pane.
   - `uploads/`: files dropped into the GUI.
   - `init.lua`: user config (optional). `themes/*.json`: user themes (optional).
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
   - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401.
-  - `GET /health` → `{"ok":true,"version":"0.2.0"}` (no token).
+  - `GET /health` → `{"ok":true,"version":"0.3.0"}` (no token).
   - `--listen 0.0.0.0` is opt-in (for phones on the LAN / Tailscale); token always required.
 - The Unix socket needs no token (file mode 0600 protects it).
 
@@ -162,7 +162,12 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
 
 ## Persistence and restore
 
-- State saved on every model change (debounced 500 ms) and on shutdown; scrollback flushed every 2 s.
+- Crash-only persistence (`lb-server/src/journal.rs`): every model mutation is appended to a
+  write-ahead journal, `state.journal` (CRC-framed JSON batches, fsynced), and periodically compacted
+  into the `state.json` snapshot (atomic rename, generation-numbered so a crash mid-compaction is
+  safe). A request that changed the model is answered only after its commit is fsynced, so an
+  acknowledged change survives `kill -9` or power loss; recovery replays the journal up to the first
+  torn record. Scrollback is flushed every 2 s.
 - On start the server restores sessions, tabs, layouts and scrollback. Each pane is respawned in its last
   cwd: shells always; other programs only if they have a `resume` command (from the protocol, a known
   agent rule — `claude` → `claude --continue`, `codex` → `codex resume --last`, `gemini` → `gemini --resume`?
@@ -202,6 +207,10 @@ throughput, input latency, startup, idle CPU and memory; and a clean, quiet look
   - chrome primitives (rounded rects, 1px borders, soft shadow, text runs, a small icon set) in the same pass.
 - Emulation in the client uses the same `lb_term` (alacritty_terminal based) as the server. Only **visible**
   panes are attached (and hold a client-side terminal); hidden tabs detach and reattach from a snapshot.
+  - (v0.3, latency) Each attached pane parses on its own thread (`term/pane_term.rs`); the UI thread only
+    forwards output, locks a pane briefly to build its damaged rows, and draws a key's echo in an early
+    frame (`app/parse.rs`), so a flooding pane cannot delay typing in another. `LB_PARSE_THREAD=0` parses
+    on the UI thread instead.
 - Module ownership: core agent (C) owns `app.rs main.rs model.rs render/ term/ layout/ net/ input/`
   and the `ui.rs` primitive API; chrome agent (D) owns `chrome/ theme/` and builds on `ui.rs` only.
 - `ui.rs` (C defines, D consumes) — immediate drawing + hit testing for the chrome:

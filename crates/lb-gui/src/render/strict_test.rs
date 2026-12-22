@@ -51,7 +51,7 @@ fn frame(flags: wgpu::InstanceFlags) -> Option<Vec<u8>> {
         pad_x: 0.0,
         pad_y: 0.0,
     };
-    v.term.feed(
+    v.term.lock().feed(
         "plain \x1b[1;31mbold red\x1b[0m \x1b[38;5;45m256\x1b[0m \x1b[48;2;20;120;60mtrue bg\x1b[0m\r\n\
          \u{250c}\u{2500}\u{2500}\u{2510} \u{d55c}\u{ad6d}\u{c5b4} \u{65e5}\u{672c} \x1b[4munder\x1b[0m \x1b[3mital\x1b[0m\r\n\
          $ "

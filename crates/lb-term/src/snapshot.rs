@@ -61,6 +61,22 @@ fn push_row_text(row: &[Cell], out: &mut String) {
     }
 }
 
+/// A narrow cell whose base is a regional indicator.
+fn ri_base(c: &Cell) -> bool {
+    crate::grapheme::is_regional_indicator(c.c) && !c.flags.intersects(Flags::WIDE_CHAR | SPACERS)
+}
+
+/// A narrow regional indicator with nothing joined to it (half of a flag that never paired).
+/// Writing a regional indicator right after it would pair the two (`grapheme::join`).
+fn standalone_ri(c: &Cell) -> bool {
+    ri_base(c) && (c.extra.is_none() || c.zerowidth().is_none_or(<[char]>::is_empty))
+}
+
+/// Cells `i` and `i + 1` would join if written left to right.
+fn ri_joins(row: &[Cell], i: usize) -> bool {
+    standalone_ri(&row[i]) && row.get(i + 1).is_some_and(ri_base)
+}
+
 fn starts_wide(row: &[Cell]) -> bool {
     row.first()
         .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR))
@@ -95,6 +111,42 @@ pub(crate) fn text_lines(term: &Term<Listener>, from: i32, to: i32) -> String {
         l += 1;
     }
     out
+}
+
+/// Logical lines starting in grid lines `from..=to`, each with its absolute first line
+/// (`top_abs` + grid line). A line wrapping past `to` is finished, up to 64 more rows. Returns
+/// the grid line after the last row read.
+pub(crate) fn for_each_line(
+    term: &Term<Listener>,
+    from: i32,
+    to: i32,
+    top_abs: i64,
+    mut f: impl FnMut(i64, &str),
+) -> i32 {
+    let grid = term.grid();
+    let top = -(grid.history_size() as i32);
+    let bottom = grid.screen_lines() as i32 - 1;
+    let (from, to) = (from.max(top), to.min(bottom));
+    let mut buf = String::new();
+    let mut l = from;
+    let mut start = from;
+    // Inside a logical line that wraps onto the next row.
+    let mut open = false;
+    while l <= bottom && (l <= to || (open && l <= to + 64)) {
+        let row = &grid[Line(l)][..];
+        push_row_text(row, &mut buf);
+        l += 1;
+        open = wraps(row);
+        if !open {
+            f(top_abs + i64::from(start), buf.trim_end());
+            buf.clear();
+            start = l;
+        }
+    }
+    if open {
+        f(top_abs + i64::from(start), buf.trim_end());
+    }
+    l
 }
 
 pub(crate) fn text(term: &Term<Listener>, scrollback: bool, lines: Option<usize>) -> String {
@@ -319,6 +371,14 @@ struct Emitter {
     link: Option<(String, String)>,
     charsets: Charsets,
     active_charset: CharsetIndex,
+    /// A soft-wrapped row ends in a tab-marked cell: the mark is put back (see
+    /// [`Emitter::put_carried_tab`]) once the next row's first write has set the row's WRAPLINE.
+    deferred_tab: bool,
+    /// ESC 7 was used while emitting content, so the saved cursor must be emitted even when it
+    /// is the default one.
+    saved_clobbered: bool,
+    /// Screen rows of the terminal being rebuilt.
+    rows: usize,
 }
 
 impl Emitter {
@@ -391,11 +451,41 @@ impl Emitter {
         }
     }
 
+    /// Write `c` into the last column (the cursor is there, without a pending wrap). A cluster
+    /// left narrow there was written with DECAWM off, where lb_term does not widen it; replayed
+    /// with autowrap on it would widen and wrap, so autowrap is off for that one write.
+    ///
+    /// A lone regional indicator whose left neighbour is another one would pair with it. It is
+    /// written over a blank placeholder in the same cell instead, with autowrap off: with the
+    /// wrap pending, the cell the cursor is on counts as the left neighbour, and the write
+    /// overwrites it.
+    fn put_last_cell(&mut self, row: &[Cell], i: usize) {
+        let c = &row[i];
+        let narrow_cluster = !c.flags.contains(Flags::WIDE_CHAR)
+            && c.extra.is_some()
+            && c.zerowidth().is_some_and(|z| !z.is_empty());
+        let ri_pair = i > 0 && ri_joins(row, i - 1);
+        if narrow_cluster || ri_pair {
+            self.out.extend_from_slice(b"\x1b[?7l");
+        }
+        if ri_pair {
+            let mut blank = c.clone();
+            blank.c = ' ';
+            self.put_cell(&blank);
+        }
+        self.put_cell(c);
+        if narrow_cluster || ri_pair {
+            self.out.extend_from_slice(b"\x1b[?7h");
+        }
+    }
+
     /// Emit one grid row. `pending`: the previous row soft-wrapped into this one, so the first
     /// character must be written at column 0 without moving the cursor (that write performs the
     /// wrap). `next_starts_wide`: the next row begins with a wide char (for leading spacers).
     fn row(&mut self, row: &[Cell], mut pending: bool, next_starts_wide: bool) {
         let cols = row.len();
+        // A tab mark deferred by the previous row, put back after this row's first write.
+        let mut carry_tab = std::mem::take(&mut self.deferred_tab);
         let wrapped = wraps(row);
         // Last significant column.
         let mut end = cols;
@@ -427,15 +517,43 @@ impl Emitter {
             {
                 if c.c == '\t' {
                     // A tab passed over the spacer and marked it.
-                    let _ = write!(self.out, "\x1b[{}G\t", i + 1);
+                    self.tab_mark(i, cols, wrapped);
                     col = usize::MAX;
                 }
                 i += 1;
                 continue;
             }
-            let is_tab = c.c == '\t';
+            // An orphan spacer a tab marked is shown as nothing; replay it as a blank.
+            let is_tab = c.c == '\t' && !c.flags.intersects(SPACERS);
             if !is_tab && !first_after_wrap && cell_is_blank(c) && !(wrapped && i + 1 == cols) {
                 i += 1;
+                continue;
+            }
+            if !first_after_wrap && ri_joins(row, i) {
+                // Two separate regional indicators side by side (left so by DECAWM off or by
+                // overwriting): written left to right they would join into one flag. Write the
+                // run right to left, so each one's left neighbour is still blank.
+                let mut last = i + 1;
+                while last + 1 < cols && ri_joins(row, last) {
+                    last += 1;
+                }
+                for j in (i..=last).rev() {
+                    let _ = write!(self.out, "\x1b[{}G", j + 1);
+                    if j + 1 == cols {
+                        self.put_last_cell(row, j);
+                    } else {
+                        self.put_cell(&row[j]);
+                    }
+                }
+                // The cursor is at i + 1, but the cells after it are written: never move over
+                // them with spaces.
+                col = usize::MAX;
+                if wrapped && last + 1 == cols {
+                    // The next row's first write must find the wrap pending in the last column.
+                    let _ = write!(self.out, "\x1b[{cols}G");
+                    self.put_last_cell(row, cols - 1);
+                }
+                i = last + 1;
                 continue;
             }
             if !first_after_wrap && col != i {
@@ -456,7 +574,10 @@ impl Emitter {
                     set_pen(&mut self.out, &mut self.pen, &Pen::default_pen());
                     self.out.extend_from_slice(b"\x1b[K");
                 }
-                let _ = write!(self.out, "\x1b[{}G\t", i + 1);
+                self.tab_mark(i, cols, wrapped);
+                col = usize::MAX;
+            } else if orphan_wide && i + 1 == cols && !wrapped && Self::wide_at_end_ok(row) {
+                self.wide_at_end(row);
                 col = usize::MAX;
             } else if c.flags.intersects(SPACERS) || (orphan_wide && i + 1 == cols) {
                 // Unrepresentable leftovers (orphan spacers, or a wide char pushed into the last
@@ -469,7 +590,11 @@ impl Emitter {
                 self.put_cell(&blank);
                 col = i + 1;
             } else {
-                self.put_cell(c);
+                if i + 1 == cols && !first_after_wrap {
+                    self.put_last_cell(row, i);
+                } else {
+                    self.put_cell(c);
+                }
                 col = if orphan_wide {
                     // A wide char without its spacer (left by ICH/DCH): the emulator just wrote a
                     // spacer at i + 1. Insert a blank before it and delete it, so the wide char
@@ -484,7 +609,7 @@ impl Emitter {
                 } else if c.flags.contains(Flags::WIDE_CHAR) {
                     if row.get(i + 1).is_some_and(|n| n.c == '\t') {
                         // A tab passed over the spacer and marked it.
-                        let _ = write!(self.out, "\x1b[{}G\t", i + 2);
+                        self.tab_mark(i + 1, cols, wrapped);
                         usize::MAX
                     } else {
                         i + 2
@@ -506,6 +631,7 @@ impl Emitter {
                     set_pen(&mut self.out, &mut self.pen, &Pen::default_pen());
                     self.out.extend_from_slice(b"\x1b[K");
                 }
+                self.put_carried_tab(&mut carry_tab, cols);
             }
             i += if c.flags.contains(Flags::WIDE_CHAR) && !orphan_wide {
                 2
@@ -517,6 +643,91 @@ impl Emitter {
             // Empty row after a wrap: one blank to make the wrap happen.
             let blank = Cell::default();
             self.put_cell(&blank);
+            self.put_carried_tab(&mut carry_tab, cols);
+        }
+        if carry_tab {
+            // No write wrapped into this row (should not happen): keep the mark for later.
+            self.deferred_tab = true;
+        }
+    }
+
+    /// Mark cell `i` (already written as a blank) with a tab. On the last cell of a soft-wrapped
+    /// row the tab would leave the cursor there without the pending wrap the next row needs to
+    /// set WRAPLINE, so the mark is put back after that write instead (not possible on a
+    /// one-row screen, where the row has scrolled away by then).
+    fn tab_mark(&mut self, i: usize, cols: usize, wrapped: bool) {
+        if wrapped && i + 1 == cols && self.rows > 1 {
+            self.deferred_tab = true;
+        } else {
+            let _ = write!(self.out, "\x1b[{}G\t", i + 1);
+        }
+    }
+
+    /// Put back the tab mark of the previous row's last cell (cursor: just after the first write
+    /// on the row below it). Saving and restoring the cursor keeps its position, pending wrap,
+    /// pen and charsets.
+    fn put_carried_tab(&mut self, carry: &mut bool, cols: usize) {
+        if std::mem::take(carry) {
+            let _ = write!(self.out, "\x1b7\x1b[A\x1b[{cols}G\t\x1b8");
+            self.saved_clobbered = true;
+        }
+    }
+
+    /// The last row ended in a deferred tab mark with no row after it: mark it now (the
+    /// cursor is still on that row; its pending wrap is restored with the cursor state later).
+    fn flush_deferred_tab(&mut self, cols: usize) {
+        if std::mem::take(&mut self.deferred_tab) {
+            let _ = write!(self.out, "\x1b[{cols}G\t");
+        }
+    }
+
+    /// Whether [`Self::wide_at_end`] can rebuild this row's last cell. Writing the wide char at
+    /// `cols - 2` overwrites that cell; when it is a wide char's spacer at column 1, alacritty
+    /// would also drop the previous row's leading spacer, so that layout is left to the fallback.
+    fn wide_at_end_ok(row: &[Cell]) -> bool {
+        let cols = row.len();
+        if cols < 2 {
+            return false;
+        }
+        let x = &row[cols - 2];
+        !(x.flags.intersects(SPACERS | Flags::WIDE_CHAR) && cols - 2 <= 1)
+    }
+
+    /// Recreate a wide char sitting alone in the last column (ICH pushed its spacer off the row;
+    /// no write can put a wide char there). Called after cells `0..cols - 1` were written: write
+    /// the wide char one column early (its spacer lands in the last column), insert one blank
+    /// before it so it slides into the last column and the spacer falls off, then rewrite the
+    /// cell that the early write clobbered (and its wide char, if it was a spacer).
+    fn wide_at_end(&mut self, row: &[Cell]) {
+        let cols = row.len();
+        let w = &row[cols - 1];
+        let x = &row[cols - 2];
+        let _ = write!(self.out, "\x1b[{}G", cols - 1);
+        self.put_cell(w);
+        set_pen(&mut self.out, &mut self.pen, &Pen::default_pen());
+        self.set_link(None);
+        let _ = write!(self.out, "\x1b[{}G\x1b[@", cols - 1);
+        if x.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && cols >= 3
+            && row[cols - 3].flags.contains(Flags::WIDE_CHAR)
+        {
+            let _ = write!(self.out, "\x1b[{}G", cols - 2);
+            self.put_cell(&row[cols - 3].clone());
+        } else if x.c == '\t' && !x.flags.intersects(SPACERS) {
+            let mut blank = x.clone();
+            blank.c = ' ';
+            self.put_cell(&blank);
+            let _ = write!(self.out, "\x1b[{}G\t", cols - 1);
+        } else if !cell_is_blank(x) {
+            let mut cell = x.clone();
+            // A spacer without its wide char, or a second orphan wide char (writing it would
+            // put its spacer over the last column): keep it as a blank.
+            if cell.flags.intersects(SPACERS | Flags::WIDE_CHAR) {
+                cell.c = ' ';
+                cell.flags
+                    .remove(SPACERS | Flags::WRAPLINE | Flags::WIDE_CHAR);
+            }
+            self.put_cell(&cell);
         }
     }
 
@@ -668,7 +879,7 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
             if pending {
                 if let Some(wide_at) = pending_wrap_cell(row) {
                     let _ = write!(e.out, "\x1b[{};{}H", cur_screen_row + 1, wide_at + 1);
-                    e.put_cell(&row[wide_at].clone());
+                    e.put_last_cell(row, wide_at);
                 } else {
                     let _ = write!(e.out, "\x1b[{};{}H", cur_screen_row + 1, row.len());
                 }
@@ -698,6 +909,7 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
         }
         l += 1;
     }
+    e.flush_deferred_tab(grid.columns());
     // Visit any remaining image lines still on the rebuilding terminal's screen.
     if gfx_idx < primary.len() {
         let total = bottom - top + 1;
@@ -738,6 +950,52 @@ fn emit_screen(e: &mut Emitter, grid: &Grid<Cell>) {
         );
         pending = wraps(row) && l + 1 < rows;
     }
+    e.flush_deferred_tab(grid.columns());
+}
+
+/// A row whose last cell can be rewritten to set a pending wrap, and from which vertical steps
+/// that keep the pending wrap reach `line`: used when `line` itself soft-wraps, because
+/// rewriting its own last cell would clear `WRAPLINE` (a cursor moved by `RI`, or rows scrolled
+/// under it, keeps its pending wrap on a wrapped row). Returns `(row, cell, steps)`, `steps > 0`
+/// meaning `RI` upwards from a row below, `steps < 0` meaning `LF` downwards from a row above.
+/// No step may scroll (`RI` at the region top, `LF` at its bottom), and with origin mode on the
+/// row must lie inside the region (`CUP` clamps to it).
+fn pending_wrap_via_steps(
+    grid: &Grid<Cell>,
+    line: usize,
+    region: &std::ops::Range<usize>,
+    origin: bool,
+) -> Option<(usize, usize, isize)> {
+    let rows = grid.screen_lines();
+    let mut k = line + 1;
+    while k < rows {
+        if region.start == k || (origin && k >= region.end) {
+            break;
+        }
+        let row = &grid[Line(k as i32)][..];
+        // A wrapped row would lose its WRAPLINE, except the bottom row, whose WRAPLINE no
+        // replay recreates anyway (nothing follows it on screen).
+        if (!wraps(row) || k + 1 == rows)
+            && let Some(w) = pending_wrap_cell(row)
+        {
+            return Some((k, w, (k - line) as isize));
+        }
+        k += 1;
+    }
+    let mut k = line;
+    while k > 0 {
+        k -= 1;
+        if region.end == k + 1 || (origin && k < region.start) {
+            break;
+        }
+        let row = &grid[Line(k as i32)][..];
+        if !wraps(row)
+            && let Some(w) = pending_wrap_cell(row)
+        {
+            return Some((k, w, -((line - k) as isize)));
+        }
+    }
+    None
 }
 
 fn emit_cursor_state(
@@ -745,6 +1003,7 @@ fn emit_cursor_state(
     grid: &Grid<Cell>,
     cursor: &Cursor<Cell>,
     origin_start: Option<usize>,
+    region: &std::ops::Range<usize>,
 ) -> bool {
     let p = cursor.point;
     let cols = grid.columns();
@@ -760,12 +1019,35 @@ fn emit_cursor_state(
         && p.column.0 + 1 == cols
         && p.line.0 >= 0
         && (p.line.0 as usize) < rows
+        && wraps(&grid[p.line][..])
+        && let Some((k, wide_at, steps)) =
+            pending_wrap_via_steps(grid, p.line.0 as usize, region, origin_start.is_some())
+    {
+        let row = &grid[Line(k as i32)][..];
+        e.ensure_ascii_active();
+        let k_row = (cup_row as isize + steps) as usize;
+        let _ = write!(e.out, "\x1b[{k_row};{}H", wide_at + 1);
+        e.put_last_cell(row, wide_at);
+        let step: &[u8] = if steps > 0 { b"\x1bM" } else { b"\n" };
+        for _ in 0..steps.unsigned_abs() {
+            e.out.extend_from_slice(step);
+        }
+        // The row keeps its WRAPLINE: no WRAPLINE fix-up is needed by the caller.
+        set_pen(&mut e.out, &mut e.pen, &Pen::of(tpl));
+        e.set_link(Emitter::cell_link(tpl));
+        e.set_charsets(cursor.charsets);
+        return false;
+    }
+    if cursor.input_needs_wrap
+        && p.column.0 + 1 == cols
+        && p.line.0 >= 0
+        && (p.line.0 as usize) < rows
     {
         let row = &grid[p.line][..];
         if let Some(wide_at) = pending_wrap_cell(row) {
             e.ensure_ascii_active();
             let _ = write!(e.out, "\x1b[{cup_row};{}H", wide_at + 1);
-            e.put_cell(&row[wide_at].clone());
+            e.put_last_cell(row, wide_at);
             done = true;
         }
     }
@@ -809,7 +1091,7 @@ fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Curso
             if wide_at > 0 {
                 let _ = write!(e.out, "\x1b[{wide_at}C");
             }
-            e.put_cell(&row[wide_at].clone());
+            e.put_last_cell(row, wide_at);
             done = true;
         }
     }
@@ -825,10 +1107,11 @@ fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Curso
 }
 
 fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>) {
-    if cursor_is_default(&grid.saved_cursor) {
+    if cursor_is_default(&grid.saved_cursor) && !e.saved_clobbered {
         return;
     }
-    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, None);
+    let full = 0..grid.screen_lines();
+    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, None, &full);
     e.out.extend_from_slice(b"\x1b7");
     // Rewriting row[last] to set input_needs_wrap clears WRAPLINE; restore it if the row wrapped.
     if rewrote_wrap {
@@ -938,6 +1221,9 @@ pub(crate) fn snapshot_with_mode(
         link: None,
         charsets: Charsets::default(),
         active_charset: CharsetIndex::G0,
+        deferred_tab: false,
+        saved_clobbered: false,
+        rows: term.screen_lines(),
     };
     // Program colour overrides.
     {
@@ -977,7 +1263,8 @@ pub(crate) fn snapshot_with_mode(
         term.swap_alt();
         emit_flow(&mut e, term.grid(), gfx);
         // 1049h saves the primary cursor (point, wrap, pen, charsets) into primary.saved_cursor.
-        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None);
+        let full = 0..term.screen_lines();
+        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None, &full);
         term.swap_alt();
         *term.grid_mut() = alt_grid;
         term.selection = selection;
@@ -1013,10 +1300,32 @@ pub(crate) fn snapshot_with_mode(
                 term.grid(),
                 &term.grid().cursor,
                 Some(mode.scroll_region.start),
+                &mode.scroll_region,
             );
         }
+    } else if term.grid().cursor.input_needs_wrap
+        && term.grid().saved_cursor.input_needs_wrap
+        && term.grid().cursor.point == term.grid().saved_cursor.point
+    {
+        // The cursor sits where the saved one does, wrap pending (just restored with ESC 8,
+        // say): restoring it recreates the pending wrap without rewriting a cell, so the row
+        // keeps its WRAPLINE. Pen, link and charsets (which leave the wrap alone) follow.
+        let (saved, cur) = (&term.grid().saved_cursor, &term.grid().cursor);
+        e.out.extend_from_slice(b"\x1b8");
+        e.pen = Pen::of(&saved.template);
+        e.link = Emitter::cell_link(&saved.template);
+        e.charsets = saved.charsets;
+        set_pen(&mut e.out, &mut e.pen, &Pen::of(&cur.template));
+        e.set_link(Emitter::cell_link(&cur.template));
+        e.set_charsets(cur.charsets);
     } else {
-        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None);
+        emit_cursor_state(
+            &mut e,
+            term.grid(),
+            &term.grid().cursor,
+            None,
+            &mode.scroll_region,
+        );
     }
     e.set_active_charset(mode.active_charset);
     let style = term.cursor_style();

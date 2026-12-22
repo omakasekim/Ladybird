@@ -11,6 +11,7 @@ pub mod dialogs;
 pub mod finder;
 pub mod fuzzy;
 pub mod hints;
+pub mod presence;
 pub mod recents;
 pub mod search;
 pub mod settings;
@@ -108,6 +109,7 @@ enum Modal {
     Context(crate::model::ContextPick),
     Settings,
     Palette,
+    History,
     Picker,
     Activity,
 }
@@ -124,6 +126,8 @@ fn top_modal(state: &AppState) -> Option<Modal> {
         Some(Modal::Settings)
     } else if o.palette {
         Some(Modal::Palette)
+    } else if o.history {
+        Some(Modal::History)
     } else if o.picker {
         Some(Modal::Picker)
     } else if o.activity {
@@ -273,6 +277,7 @@ impl Chrome {
                 Modal::UiRequest => self.finder.draw_request(&mut cx, opened),
                 Modal::Palette => self.finder.draw_palette(&mut cx, opened),
                 Modal::Picker => self.finder.draw_picker(&mut cx, opened),
+                Modal::History => self.finder.draw_history(&mut cx, opened),
                 Modal::Settings => self.settings.draw(&mut cx, opened),
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
             }

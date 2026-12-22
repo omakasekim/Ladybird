@@ -54,41 +54,17 @@ pub fn cwd_of(_pid: i32) -> Option<String> {
     None
 }
 
+/// macOS: `KERN_PROCARGS2`, sized by the kernel and cut at the end of argv, never into the
+/// environment (`lb_term::process::parse_procargs2`, docs/SECURITY.md "cmdline_of").
 #[cfg(target_os = "macos")]
 pub fn cmdline_of(pid: i32) -> Option<Vec<String>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut len: libc::size_t = buf.len();
-    // SAFETY: `mib` is a valid 3-element name, `buf` is writable for `len` bytes and the kernel
-    // updates `len` to the number of bytes written (never more than the buffer).
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len < 4 {
-        return None;
-    }
-    buf.truncate(len);
-    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
-    let mut rest = &buf[4..];
-    let end = rest.iter().position(|b| *b == 0)?;
-    rest = &rest[end..];
-    let start = rest.iter().position(|b| *b != 0)?;
-    rest = &rest[start..];
-    let args: Vec<String> = rest
-        .split(|b| *b == 0)
-        .take(argc.min(64))
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    (!args.is_empty()).then_some(args)
+    let mut argv = lb_term::process::process_info(pid)?.argv;
+    argv.truncate(64);
+    (!argv.is_empty()).then_some(argv)
 }
 
+/// Linux: `/proc/<pid>/cmdline` is bounded by the kernel to the argv area (for a process that
+/// overwrote its final argv NUL, setproctitle-style, the kernel returns one string only).
 #[cfg(target_os = "linux")]
 pub fn cmdline_of(pid: i32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;

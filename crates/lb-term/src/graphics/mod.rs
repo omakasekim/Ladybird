@@ -159,8 +159,9 @@ pub struct Graphics {
     /// alacritty's own replies (DA, DSR...): programs send DA1 last as a sentinel.
     pub(crate) listener: Option<crate::Listener>,
     pub limits: Limits,
-    /// Pixel size of one cell used to size images in cells. Fixed so the server terminal and
-    /// GUI mirrors agree (see docs/graphics.md); the same value answers `CSI 14 t`.
+    /// Pixel size of one cell used to size images in cells. Set with
+    /// `Terminal::set_cell_pixels` from the GUI's real cell size (server and GUI mirror get the
+    /// same value, see docs/graphics.md); the same value answers `CSI 14 t`. Default 8x16.
     pub(crate) cell_px: (u16, u16),
     /// Bumped on every change, so renderers can skip unchanged frames.
     revision: u64,

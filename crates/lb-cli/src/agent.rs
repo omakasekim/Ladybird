@@ -120,10 +120,50 @@ pub enum AgentCmd {
         /// Do not record the calling pane ($LADYBIRD_PANE) as the parent in the session tree.
         #[arg(long)]
         no_lineage: bool,
+        /// Run in a new git worktree on branch lb/NAME (default name: the label or the kind).
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        worktree: Option<String>,
+        /// Where worktrees go (default <repo>/.ladybird/worktrees; env LADYBIRD_WORKTREE_ROOT).
+        #[arg(long, value_name = "DIR", requires = "worktree")]
+        worktree_root: Option<String>,
+        /// Commit or branch the worktree starts from (default HEAD).
+        #[arg(long, value_name = "REF", requires = "worktree")]
+        base: Option<String>,
         /// Extra arguments for the agent (kept in the resume command too).
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Finish an agent's worktree: --merge, --pr (needs gh) or --discard; no flag reports.
+    Finish {
+        /// Pane id or label of the agent, or the worktree name.
+        target: String,
+        /// Merge the branch into --into (default: the main checkout's current branch).
+        #[arg(long, conflicts_with_all = ["pr", "discard"])]
+        merge: bool,
+        /// Push the branch (never forced) and open a pull request with gh.
+        #[arg(long, conflicts_with = "discard")]
+        pr: bool,
+        /// Remove the worktree and delete its branch (refuses unmerged work without --force).
+        #[arg(long)]
+        discard: bool,
+        /// Target branch (default: the branch checked out in the main repository).
+        #[arg(long, value_name = "BRANCH")]
+        into: Option<String>,
+        /// Commit uncommitted changes in the worktree first (message default "lb: NAME").
+        #[arg(long, value_name = "MSG", num_args = 0..=1, default_missing_value = "")]
+        commit: Option<String>,
+        /// Remote for --pr.
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        /// Keep the worktree (and branch) after --merge or --pr.
+        #[arg(long)]
+        keep: bool,
+        /// Discard unmerged commits or uncommitted changes; finish while the agent works.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List worktrees created by lb (from $LADYBIRD_HOME/worktrees).
+    Worktrees,
     /// List agent panes with their status.
     #[command(alias = "list")]
     Ls {
@@ -194,21 +234,98 @@ pub fn run(ctx: &Ctx, cmd: AgentCmd) -> Result<i32> {
             session,
             bin,
             no_lineage,
+            worktree,
+            worktree_root,
+            base,
             args,
-        } => spawn(
-            ctx,
-            kind,
-            prompt_file,
-            prompt,
-            label,
-            split,
+        } => {
+            let prompt = match (prompt, prompt_file) {
+                (Some(p), _) => Some(p),
+                (None, Some(path)) => Some(read_prompt_file(&path)?),
+                (None, None) => None,
+            };
+            let res = spawn_agent(
+                ctx,
+                &Spawn {
+                    kind,
+                    prompt,
+                    label,
+                    split,
+                    target,
+                    cwd,
+                    session,
+                    bin,
+                    no_lineage,
+                    worktree,
+                    worktree_root,
+                    base,
+                    args,
+                    env: Vec::new(),
+                },
+            )?;
+            ctx.out(&res, || {
+                let mut s = pane_line(&res);
+                if let Some(p) = res.pointer("/worktree/path").and_then(Value::as_str) {
+                    s.push_str(&format!("\n  worktree {p}"));
+                }
+                s
+            })?;
+            Ok(0)
+        }
+        AgentCmd::Finish {
             target,
-            cwd,
-            session,
-            bin,
-            no_lineage,
-            args,
-        ),
+            merge,
+            pr,
+            discard,
+            into,
+            commit,
+            remote,
+            keep,
+            force,
+        } => {
+            let mode = if merge {
+                crate::worktree::Mode::Merge
+            } else if pr {
+                crate::worktree::Mode::Pr
+            } else if discard {
+                crate::worktree::Mode::Discard
+            } else {
+                crate::worktree::Mode::Report
+            };
+            let opts = crate::worktree::FinishOpts {
+                mode,
+                into,
+                force,
+                keep,
+                commit,
+                remote,
+            };
+            let (v, code) = crate::worktree::finish(ctx, &target, &opts)?;
+            ctx.out(&v, || crate::worktree::human(&v))?;
+            Ok(code)
+        }
+        AgentCmd::Worktrees => {
+            let recs = crate::worktree::records(ctx);
+            let v = json!({ "worktrees": recs });
+            ctx.out(&v, || {
+                if recs.is_empty() {
+                    return "no worktrees".to_string();
+                }
+                recs.iter()
+                    .map(|w| {
+                        format!(
+                            "{:<20} {:<24} {:<6} {}",
+                            w.name,
+                            w.branch,
+                            w.pane.as_deref().unwrap_or("-"),
+                            w.path
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })?;
+            Ok(0)
+        }
         AgentCmd::Ls { all } => ls(ctx, all),
         AgentCmd::Watch {
             on_waiting,
@@ -238,7 +355,7 @@ fn rule_for(kind: Kind) -> &'static Rule {
     RULES.iter().find(|r| r.kind == kind).unwrap_or(&RULES[0])
 }
 
-fn build_spawn_cmd(
+pub(crate) fn build_spawn_cmd(
     kind: Kind,
     bin_override: Option<&str>,
     args: &[String],
@@ -292,41 +409,89 @@ fn local_hostname(ctx: &Ctx) -> Option<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn(
-    ctx: &Ctx,
-    kind: Kind,
-    prompt_file: Option<PathBuf>,
-    prompt: Option<String>,
-    label: Option<String>,
-    split: Option<SplitArg>,
-    target: Option<String>,
-    cwd: Option<String>,
-    session: Option<String>,
-    bin: Option<String>,
-    no_lineage: bool,
-    args: Vec<String>,
-) -> Result<i32> {
-    let prompt_text = match (prompt, prompt_file) {
-        (Some(p), _) => Some(p),
-        (None, Some(path)) => Some(read_prompt_file(&path)?),
-        (None, None) => None,
-    };
+/// Everything `lb agent spawn` takes (also used by plans and MCP).
+pub(crate) struct Spawn {
+    pub kind: Kind,
+    pub prompt: Option<String>,
+    pub label: Option<String>,
+    pub split: Option<SplitArg>,
+    pub target: Option<String>,
+    pub cwd: Option<String>,
+    pub session: Option<String>,
+    pub bin: Option<String>,
+    pub no_lineage: bool,
+    /// `Some("")`: a worktree named after the label (or the kind).
+    pub worktree: Option<String>,
+    pub worktree_root: Option<String>,
+    pub base: Option<String>,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub(crate) fn kind_name(kind: Kind) -> &'static str {
+    rule_for(kind).bin
+}
+
+pub(crate) fn parse_kind(s: &str) -> Option<Kind> {
+    RULES.iter().find(|r| r.bin == s).map(|r| r.kind)
+}
+
+/// Start an agent; returns the `run` result plus `worktree` when one was created.
+pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
     let (command, resume, agent) =
-        build_spawn_cmd(kind, bin.as_deref(), &args, prompt_text.as_deref());
+        build_spawn_cmd(sp.kind, sp.bin.as_deref(), &sp.args, sp.prompt.as_deref());
 
     let mut p = json!({
         "command": command,
         "resume": resume,
         "agent": agent,
     });
-    insert_opt(&mut p, "label", label.clone().map(Value::String));
-    insert_opt(&mut p, "split", split.map(|s| json!(s.as_str())));
-    insert_opt(&mut p, "target", target.map(Value::String));
-    insert_opt(&mut p, "cwd", local_cwd(ctx, cwd).map(Value::String));
-    insert_opt(&mut p, "session", session.map(Value::String));
+    insert_opt(&mut p, "label", sp.label.clone().map(Value::String));
+    insert_opt(&mut p, "split", sp.split.map(|s| json!(s.as_str())));
+    insert_opt(&mut p, "target", sp.target.clone().map(Value::String));
+    insert_opt(&mut p, "session", sp.session.clone().map(Value::String));
+    if !sp.env.is_empty() {
+        let env: serde_json::Map<String, Value> = sp
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        insert_opt(&mut p, "env", Some(Value::Object(env)));
+    }
 
-    if !no_lineage
+    let wt = match &sp.worktree {
+        Some(name) => {
+            if ctx.remote().is_some() {
+                bail!("--worktree needs a local server (git runs on this machine)");
+            }
+            let dir = match &sp.cwd {
+                Some(d) => PathBuf::from(d),
+                None => std::env::current_dir().context("current directory")?,
+            };
+            let name = if !name.is_empty() {
+                name.clone()
+            } else {
+                sp.label
+                    .clone()
+                    .unwrap_or_else(|| kind_name(sp.kind).to_string())
+            };
+            Some(crate::worktree::create(
+                &dir,
+                &name,
+                sp.base.as_deref(),
+                sp.worktree_root.as_deref(),
+            )?)
+        }
+        None => None,
+    };
+    let cwd = match &wt {
+        Some(w) => Some(w.path.clone()),
+        None => local_cwd(ctx, sp.cwd.clone()),
+    };
+    insert_opt(&mut p, "cwd", cwd.map(Value::String));
+
+    let mut lin = json!({});
+    if !sp.no_lineage
         && let Ok(parent) = std::env::var("LADYBIRD_PANE")
         && !parent.is_empty()
     {
@@ -336,16 +501,63 @@ fn spawn(
             None
         };
         if ctx.remote().is_none() || origin.is_some() {
-            let mut lin = json!({ "parent": parent });
-            insert_opt(&mut lin, "label", label.map(Value::String));
+            lin["parent"] = json!(parent);
+            insert_opt(&mut lin, "label", sp.label.clone().map(Value::String));
             insert_opt(&mut lin, "origin", origin.map(Value::String));
-            insert_opt(&mut p, "lineage", Some(lin));
         }
     }
+    if let Some(w) = &wt {
+        lin["worktree"] = w.lineage_json();
+        if lin.get("label").is_none() {
+            lin["label"] = json!(w.name);
+        }
+    }
+    if lin.as_object().is_some_and(|o| !o.is_empty()) {
+        insert_opt(&mut p, "lineage", Some(lin));
+    }
 
-    let res = ctx.connect()?.call("run", p)?;
-    ctx.out(&res, || pane_line(&res))?;
-    Ok(0)
+    let res = ctx
+        .connect()
+        .and_then(|mut c| match c.call("run", p.clone()) {
+            // Our own pane may be gone: start without a parent rather than fail.
+            Err(e)
+                if p.pointer("/lineage/parent").is_some()
+                    && e.downcast_ref::<ServerError>().is_some_and(|se| {
+                        se.code == "not_found" && se.message.contains("pane")
+                    }) =>
+            {
+                if let Some(l) = p.get_mut("lineage").and_then(Value::as_object_mut) {
+                    l.remove("parent");
+                    l.remove("origin");
+                    if l.is_empty() {
+                        p.as_object_mut().map(|o| o.remove("lineage"));
+                    }
+                }
+                c.call("run", p)
+            }
+            r => r,
+        });
+    let mut res = match res {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(w) = &wt {
+                crate::worktree::rollback(w);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(mut w) = wt {
+        w.pane = res
+            .pointer("/pane/id")
+            .and_then(Value::as_str)
+            .map(String::from);
+        w.label = sp.label.clone();
+        if let Err(e) = crate::worktree::save_record(ctx, &w) {
+            eprintln!("lb: could not record worktree {}: {e:#}", w.name);
+        }
+        res["worktree"] = json!(w);
+    }
+    Ok(res)
 }
 
 fn now_unix_s() -> u64 {

@@ -2,6 +2,109 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.3.0 (2026-12-23)
+
+### Sharing and recording
+- `lb share create|ls|revoke`: scoped share tokens (`lbs_...`) for one session or pane, viewer
+  (read-only) or controller (can type), with an expiry. The server stores only their SHA-256, in
+  `shares.json` (0600). A scoped connection is limited to an allowlist of methods and events, and
+  revoking a token disconnects its guests at once. See `docs/sharing.md`.
+- Presence: clients report a display name and focus. The GUI shows the initials of everyone
+  else who has a pane open in that pane's corner.
+- `lb record` / `lb replay`: asciicast v2 recordings of a pane (input only with `--input`).
+  Replay runs through the session-import sanitizer, and `--check` only validates the file.
+
+### Parallel agents
+- `lb agent spawn --worktree [NAME]` gives each agent its own git worktree and branch, so
+  agents never share a checkout and resume rules resume each agent's own conversation.
+  `lb agent worktrees` lists them, and `lb agent finish` reports, merges, opens a PR (`gh`) or
+  discards, checking every precondition first.
+- `lb plan run|status|ls|cancel|resume`: a TOML DAG of shell and agent tasks with timeouts,
+  retries and success criteria. Tasks start in panes as their dependencies succeed, and a plan
+  survives a server restart. See `docs/plans.md`.
+- New MCP tools: `spawn_agent`, `finish_agent`, `plan_run`, `plan_status`, `plan_cancel`,
+  `search_history`, `search_scrollback`.
+- The sidebar shows an agents overview with counts and the next agent waiting on you.
+
+### History and search
+- A server-side command history built from OSC 133 blocks (SQLite with FTS5): command, cwd,
+  exit code, duration and output. `lb history` filters by text or regex, directory, exit code,
+  host, pane, session and time, and re-runs an entry. `lb search` runs a regex over the live
+  scrollback of every pane on every connected server.
+- A History finder in the GUI (cmd+y, ctrl+shift+y off macOS): Enter pastes the command and
+  Shift/Cmd+Enter runs it.
+- Measured on 100k records (release): 30.7 us per record on the writer thread, which never
+  blocks the parser (max 75 us per submit, 0 dropped). Queries take 0.16-2.7 ms for selective
+  searches, 11 ms for a term found in every row and 18-19 ms for a full scan of command or
+  output text.
+
+### Accessibility and languages
+- A screen reader tree through AccessKit (VoiceOver, Narrator, Orca): tabs, pane text, the
+  palette and pickers, settings, the paste confirmation and the activity list, with live
+  announcements. It stays dormant
+  until assistive technology asks for it. A full tree of 211 nodes builds in 1.0 ms, and a
+  one-row change sends one node. The tree is validated with accesskit_consumer in tests; it has
+  not yet been tried with a running screen reader.
+- A Korean UI next to English, including the macOS menu bar. Settings has a Language row
+  (Automatic, English, 한국어), reachable with Tab, and Automatic follows the system language. A missing or empty
+  string is a compile error, and a test fails on any chrome string cut off in either language.
+
+### Durability
+- Crash-only persistence: a write-ahead journal of model mutations (`state.journal`, CRC-framed
+  and fsynced) with periodic snapshots. A request that changes the model is answered only after
+  its change is on disk. In a kill -9 test, 540 rounds over two seeds acknowledged 219,049
+  mutations, and every one was still there after restart.
+- `lb doctor` checks the install and `$LADYBIRD_HOME`: server, versions, permissions, TLS,
+  shells, fonts, GPU (through the separate `lb-probe` binary), disk, locks, logs and crash
+  reports. It is headless and never starts the server. `--fix` applies the safe fixes.
+- The server log is JSON lines in `logs/ladybirdd.log`, size-capped and rotated.
+- Local crash reports: a panic in `ladybirdd` or the GUI writes a report to
+  `$LADYBIRD_HOME/crashes/` (0600) with the version, OS, thread, a scrubbed message and a
+  backtrace. Reports never contain environment variables or terminal text, and nothing is sent
+  anywhere.
+
+### Rendering
+- Text is blended in linear light with a per-luminance contrast boost. Measured against a 4x
+  linear-light reference (SSIM, Menlo 13 px): 0.966 to 0.997 for dark text on a light theme and
+  0.966 to 0.999 for light on dark at 1x, and 0.986 to 0.9996 at 2x. Dark text was over-inked by
+  32 % and light text starved by 18 %; both are now within 8 %.
+- UI text uses subpixel pen positions (4 bins): SSIM 0.914 to 0.991 at 1x.
+- `font.features` (ss/cv/calt/liga, including contextual alternates) and `font.weight` for
+  variable fonts. Display P3 output on P3 displays.
+- Images use the real cell size in pixels, and the PTY reports a pixel window size.
+- Selected text keeps WCAG contrast (4.5:1 for theme colours, 3:1 for ANSI). This fixes
+  Catppuccin Latte and both Solarized themes. Optional `cursor_smooth` (off by default).
+
+### Latency
+- Each pane parses on its own thread, and a frame never waits more than 2 ms for a busy pane.
+  A keystroke echo in one pane is no longer stuck behind a flood in another. Offscreen, with one
+  pane flooded at 90 MB/s and keys every 30 ms (release, 60 Hz frames), key-to-frame p99 went
+  from 17.4-176 ms to 1.28-5.16 ms in three of five runs. The other two runs (19.6 and 21.7 ms)
+  hit load spikes: the machine was at load 5-8 on 10 cores, so expect higher tails on a loaded
+  machine. Throughput did not regress (paced feed 248-273 MiB/s, 164 for 0.2.0).
+- Linux: the server waits for child exits with pidfd.
+
+### Terminal fidelity
+- Session snapshots now replay exactly for all 37 fuzz repros left open in 0.2.0 and 119 more
+  found this round (pending wrap on wrapped rows, wide chars at the last column, tab marks,
+  DECAWM-off clusters, regional indicators). The corpus of 194 cases replays in a test. Seven
+  cosmetic cases are still open (`fuzz/known/snapshot`).
+
+### Security
+- Fixed every open item from `docs/SECURITY.md`:
+  - `lb attach` filters what the pane prints through a streaming allowlist (also the initial
+    snapshot) and resets the terminal on detach. `--raw` turns it off.
+  - Clipboard sync is a per-server policy, `clipboard_sync = off|receive|both` (default
+    receive), set with `lb connect --clipboard-sync`.
+  - Reading a process's command line on macOS no longer reads its environment.
+  - `bash` scripts are no longer made interactive (`bash -i`).
+- RUSTSEC-2026-0459: the bundled SQLite (before 3.54.0) came in with the history store. `rusqlite`
+  is now 0.41 (SQLite 3.54.1). `cargo audit` reports 0 vulnerabilities.
+- `cargo deny`: CC0-1.0 is allowed for `notify`.
+
+### Packaging
+- `lb-probe` ships in the macOS app and the Linux tarball.
+
 ## 0.2.0 (2026-12-22)
 
 ### Agents

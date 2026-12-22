@@ -126,6 +126,26 @@ pub struct Lineage {
     /// Unix seconds.
     #[serde(default)]
     pub forked_at: u64,
+    /// Git worktree the pane was started in (`lb agent spawn --worktree`, plan tasks). A pane
+    /// with a worktree may have an empty `parent` (spawned from outside any pane).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeRef>,
+}
+
+/// A git worktree created for one pane (v0.3, orchestrate).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct WorktreeRef {
+    /// Worktree name (directory name under the worktrees root).
+    pub name: String,
+    /// Absolute worktree directory.
+    pub path: String,
+    /// Branch created for it.
+    pub branch: String,
+    /// Main repository (top level of the checkout it was created from).
+    pub repo: String,
+    /// Commit (or ref) the branch started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]

@@ -1,5 +1,6 @@
 //! The one list overlay behind several surfaces: the command palette, the session picker,
-//! Lua `ui.pick` / `ui.input` prompts, and the `context.copy` / `context.send` pickers.
+//! Lua `ui.pick` / `ui.input` prompts, the `context.copy` / `context.send` pickers and the
+//! command history (`history.open`).
 //! A fuzzy-filtered list under a text field, keyboard first.
 
 use super::Ctx;
@@ -8,7 +9,8 @@ use super::fuzzy::Matcher;
 use super::recents::{self, Recents};
 use super::style::*;
 use super::widgets::{self, Edit, ListState, TextInput, hit};
-use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId};
+use crate::i18n::{self, K};
+use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId, sanitize_command};
 use crate::ui::{Icon, Key, Rect, Weight};
 use lb_proto::model::StatusState;
 use serde_json::{Value, json};
@@ -40,6 +42,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("session.new", "New session"),
     ("session.picker", "Go to session"),
     ("search.open", "Find in scrollback"),
+    ("history.open", "Command history"),
     ("block.prev", "Previous command"),
     ("block.next", "Next command"),
     ("block.copy_output", "Copy command output"),
@@ -70,6 +73,8 @@ enum Act {
     Pick(String),
     What(ContextWhat),
     Target(ServerId, String),
+    /// A history command (raw, sanitized when chosen).
+    Command(String),
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +139,7 @@ enum Kind {
     Request(String),
     Context(ContextPick),
     Target(ContextWhat),
+    History,
 }
 
 enum Outcome {
@@ -162,6 +168,8 @@ pub struct Finder {
     /// Reusable sanitized lines for the selected picker pane preview.
     preview_lines: [String; 3],
     preview_count: usize,
+    /// Shown instead of "No matches" when the list is empty and nothing is typed.
+    empty: String,
     /// Rect of the panel on the last frame.
     pub panel: Rect,
 }
@@ -197,6 +205,69 @@ fn picker_sig(cx: &Ctx) -> u64 {
 }
 
 impl Finder {
+    /// The open list as the accessibility tree shows it (None when no list overlay is up).
+    pub fn a11y_view(&self, st: &crate::model::AppState) -> Option<crate::a11y::FinderSnap> {
+        use crate::a11y::FinderKind as F;
+        let (kind, title, placeholder) = match self.kind.as_ref()? {
+            Kind::Palette if st.overlays.palette && !st.overlays.settings => {
+                (F::Palette, None, i18n::t(K::PalettePlaceholder).to_owned())
+            }
+            Kind::Picker if st.overlays.picker && !st.overlays.settings => {
+                (F::Picker, None, i18n::t(K::PickerPlaceholder).to_owned())
+            }
+            Kind::History if st.overlays.history && !st.overlays.settings => {
+                (F::History, None, i18n::t(K::HistoryPlaceholder).to_owned())
+            }
+            Kind::Request(_) => {
+                let r = st.ui_request.as_ref()?;
+                let ph = r.placeholder.clone().unwrap_or_default();
+                (F::Other, Some(r.title.clone()), ph)
+            }
+            Kind::Context(pick) if st.context.is_some() => {
+                let t = match pick {
+                    ContextPick::Copy => K::ActCopyContext,
+                    ContextPick::Send => K::SendContext,
+                };
+                (
+                    F::Other,
+                    Some(i18n::t(t).to_owned()),
+                    i18n::t(K::Filter).to_owned(),
+                )
+            }
+            Kind::Target(_) if st.context.is_some() => (
+                F::Other,
+                Some(i18n::t(K::SendToPane).to_owned()),
+                i18n::t(K::PaneField).to_owned(),
+            ),
+            _ => return None,
+        };
+        let items = self
+            .ranked
+            .iter()
+            .filter_map(|&(i, _)| self.items.get(i as usize))
+            .map(|it| (it.title.clone(), it.detail.clone()))
+            .collect();
+        Some(crate::a11y::FinderSnap {
+            kind,
+            title,
+            placeholder,
+            query: self.field.text.clone(),
+            items,
+            selected: self.list.selected,
+            panel: self.panel,
+        })
+    }
+
+    /// Selects a row of the open list (accessibility Focus/Click on an option).
+    pub fn a11y_select(&mut self, row: usize) {
+        if row < self.ranked.len() {
+            self.list.selected = row;
+            if row < self.list.top {
+                self.list.top = row;
+            }
+        }
+    }
+
     /// Sets the file used to persist command-palette recents and loads existing entries.
     pub fn set_recents_path(&mut self, path: Option<PathBuf>) {
         if let Some(p) = &path {
@@ -216,6 +287,7 @@ impl Finder {
         self.submitted = false;
         self.recent_count = 0;
         self.preview_count = 0;
+        self.empty.clear();
     }
 
     fn rerank(&mut self, now_secs: u64) {
@@ -274,11 +346,24 @@ impl Finder {
                 Kind::Request(_) => self.build_request(cx),
                 Kind::Context(_) => self.build_context(cx),
                 Kind::Target(_) => self.build_targets(cx),
+                Kind::History => self.build_history(cx),
             }
             if kind == Kind::Picker {
                 self.sig = picker_sig(cx);
             }
+            if kind == Kind::History {
+                self.sig = cx.state.history.generation;
+            }
             self.rerank(cx.state.now);
+        } else if kind == Kind::History {
+            // The reply arrives after the overlay opened: rebuild, keep the typed query.
+            if cx.state.history.generation != self.sig {
+                self.sig = cx.state.history.generation;
+                self.items.clear();
+                self.build_history(cx);
+                self.rerank(cx.state.now);
+                self.list.reset();
+            }
         } else if kind == Kind::Picker {
             let s = picker_sig(cx);
             if s != self.sig {
@@ -296,7 +381,13 @@ impl Finder {
         let st = cx.state;
         let null = Value::Null;
         for (name, title) in BUILTINS {
-            let mut it = Item::new(*title, *name, Act::Action((*name).into(), json!({})));
+            let shown = i18n::action(name).unwrap_or(title);
+            let mut it = Item::new(shown, *name, Act::Action((*name).into(), json!({})));
+            if shown != *title {
+                // Translated: the English title still matches ("split" finds "오른쪽으로 분할").
+                it.hay.push(' ');
+                it.hay.push_str(title);
+            }
             it.key = entry_key(&it.act);
             if let Some(k) = data::binding_for(st, name, &null) {
                 data::format_keys(k, &mut it.hint);
@@ -307,7 +398,7 @@ impl Finder {
             for name in cfg.modes.keys() {
                 let args = json!({ "name": name });
                 let mut it = Item::new(
-                    format!("Enter mode: {name}"),
+                    i18n::f(K::EnterMode, &[name]),
                     "mode.enter",
                     Act::Action("mode.enter".into(), args.clone()),
                 );
@@ -346,7 +437,7 @@ impl Finder {
         };
         for t in themes {
             if t.name != st.theme.name {
-                let mut it = Item::new(format!("Theme: {}", t.name), "", Act::Theme(t.name));
+                let mut it = Item::new(i18n::f(K::ThemeItem, &[&t.name]), "", Act::Theme(t.name));
                 it.key = entry_key(&it.act);
                 self.items.push(it);
             }
@@ -358,11 +449,14 @@ impl Finder {
         for sv in data::servers(cx.state) {
             for s in &sv.sessions {
                 let n = s.tabs.len();
-                let tabs = if n == 1 { "tab" } else { "tabs" };
+                let count = i18n::f(
+                    if n == 1 { K::TabsOne } else { K::TabsMany },
+                    &[&n.to_string()],
+                );
                 let detail = if multi {
-                    format!("{n} {tabs} · {}", sv.name)
+                    format!("{count} · {}", sv.name)
                 } else {
-                    format!("{n} {tabs}")
+                    count
                 };
                 if let Some(f) = data::focus_session(sv, s) {
                     let mut it = Item::new(s.name.as_str(), detail, Act::Focus(f));
@@ -443,7 +537,7 @@ impl Finder {
             .map(|p| p.cwd.clone())
             .unwrap_or_default();
         let mut a = Item::new(
-            "Last command output",
+            i18n::t(K::CtxLastOutput),
             "",
             Act::What(ContextWhat::LastOutput),
         );
@@ -452,12 +546,12 @@ impl Finder {
         }
         self.items.push(a);
         self.items.push(Item::new(
-            "Working directory",
+            i18n::t(K::CtxCwd),
             cwd,
             Act::What(ContextWhat::Cwd),
         ));
         self.items.push(Item::new(
-            "Selection with file:line",
+            i18n::t(K::CtxSelection),
             "",
             Act::What(ContextWhat::Selection),
         ));
@@ -488,11 +582,70 @@ impl Finder {
         }
     }
 
+    fn build_history(&mut self, cx: &Ctx) {
+        let h = &cx.state.history;
+        self.empty = if h.loading {
+            i18n::t(K::HistoryLoading).into()
+        } else if let Some(e) = &h.error {
+            e.clone()
+        } else {
+            i18n::t(K::HistoryEmpty).into()
+        };
+        let mut ago = String::new();
+        for r in &h.rows {
+            let title = history_title(&r.command);
+            let mut detail = String::new();
+            if let Some(cwd) = r.cwd.as_deref().filter(|c| !c.is_empty()) {
+                detail.push_str(cwd);
+                detail.push_str(" · ");
+            }
+            data::ago(cx.state.now, (r.start.max(0) / 1000) as u64, &mut ago);
+            detail.push_str(&ago);
+            if ago != "now" {
+                detail.push_str(" ago");
+            }
+            if let Some(code) = r.exit.filter(|c| *c != 0) {
+                detail.push_str(&format!(" · ✕ exit {code}"));
+            }
+            if let Some(n) = r.count.filter(|n| *n > 1) {
+                detail.push_str(&format!(" · {n}×"));
+            }
+            let mut it = Item::new(title, detail, Act::Command(r.command.clone()));
+            it.hay.clear();
+            it.hay.push_str(&r.command);
+            if let Some(cwd) = &r.cwd {
+                it.hay.push(' ');
+                it.hay.push_str(cwd);
+            }
+            self.items.push(it);
+        }
+    }
+
     // --- surfaces ---------------------------------------------------------------------------
+
+    /// `history.open`: Enter types the command into the focused pane, Shift/Cmd+Enter runs it.
+    pub fn draw_history(&mut self, cx: &mut Ctx, opened: bool) {
+        self.ensure(cx, Kind::History, opened);
+        let mods = cx.input.mods;
+        match self.draw_list(cx, i18n::t(K::HistoryPlaceholder), None, true) {
+            Outcome::Chosen(i) => {
+                if let Act::Command(cmd) = &self.items[i].act {
+                    let mut text = sanitize_command(cmd);
+                    if mods.shift || mods.cmd {
+                        text.push('\r');
+                    }
+                    cx.close(Overlay::History);
+                    cx.out.push(Intent::PasteCommand { text });
+                }
+            }
+            Outcome::Cancel => cx.close(Overlay::History),
+            Outcome::None => {}
+        }
+    }
 
     pub fn draw_palette(&mut self, cx: &mut Ctx, opened: bool) {
         self.ensure(cx, Kind::Palette, opened);
-        match self.draw_list(cx, "Type a command", None, true) {
+        match self.draw_list(cx, i18n::t(K::PalettePlaceholder), None, true) {
             Outcome::Chosen(i) => {
                 let act = self.items[i].act.clone();
                 if let Some(key) = self.items[i].key.as_deref() {
@@ -512,7 +665,7 @@ impl Finder {
 
     pub fn draw_picker(&mut self, cx: &mut Ctx, opened: bool) {
         self.ensure(cx, Kind::Picker, opened);
-        match self.draw_list(cx, "Go to session, tab or pane", None, true) {
+        match self.draw_list(cx, i18n::t(K::PickerPlaceholder), None, true) {
             Outcome::Chosen(i) => {
                 let act = self.items[i].act.clone();
                 cx.close(Overlay::Picker);
@@ -532,7 +685,7 @@ impl Finder {
         let ph = req
             .placeholder
             .as_deref()
-            .unwrap_or(if pick { "Filter" } else { "" });
+            .unwrap_or(if pick { i18n::t(K::Filter) } else { "" });
         let title = req.title.as_str();
         match self.draw_list(cx, ph, Some(title), pick) {
             Outcome::Chosen(i) => {
@@ -563,14 +716,14 @@ impl Finder {
         };
         self.ensure(cx, kind.clone(), opened);
         let title = match (&kind, pick) {
-            (Kind::Target(_), _) => "Send to pane",
-            (_, ContextPick::Copy) => "Copy context",
-            (_, ContextPick::Send) => "Send context",
+            (Kind::Target(_), _) => i18n::t(K::SendToPane),
+            (_, ContextPick::Copy) => i18n::t(K::ActCopyContext),
+            (_, ContextPick::Send) => i18n::t(K::SendContext),
         };
         let ph = if matches!(kind, Kind::Target(_)) {
-            "Pane"
+            i18n::t(K::PaneField)
         } else {
-            "Filter"
+            i18n::t(K::Filter)
         };
         match self.draw_list(cx, ph, Some(title), true) {
             Outcome::Chosen(i) => match (self.items[i].act.clone(), pick) {
@@ -617,7 +770,28 @@ fn emit(cx: &mut Ctx, act: Act) {
             what: ContextWhat::LastOutput,
             to: Some((s, p)),
         }),
+        Act::Command(c) => cx.out.push(Intent::PasteCommand {
+            text: sanitize_command(&c),
+        }),
     }
+}
+
+/// One display line for a history command: controls dropped, newlines as " ⏎ ", tabs as
+/// spaces, capped at 400 chars (the row clips further with an ellipsis).
+fn history_title(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len().min(400));
+    for (n, c) in sanitize_command(cmd).chars().enumerate() {
+        if n >= 400 {
+            out.push('…');
+            break;
+        }
+        match c {
+            '\n' => out.push_str(" ⏎ "),
+            '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 const ROW: f32 = 36.0;
@@ -799,10 +973,15 @@ impl Finder {
         let body = Rect::new(panel.x, y, panel.w, (panel.bottom() - 4.0 - y).max(0.0));
         if n == 0 {
             let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
+            let msg = if self.empty.is_empty() || !self.field.text.is_empty() {
+                i18n::t(K::NoMatches)
+            } else {
+                self.empty.as_str()
+            };
             cx.p.text(
                 panel.x + 16.0,
                 body.center_v(lh),
-                "No matches",
+                msg,
                 FONT,
                 Weight::Regular,
                 t.text_faint,
@@ -821,7 +1000,7 @@ impl Finder {
             cx.p.text(
                 hr.x + 12.0,
                 hr.center_v(lh_xs) + 2.0,
-                "Recent",
+                i18n::t(K::Recent),
                 FONT_XS,
                 Weight::Medium,
                 t.text_faint,
@@ -978,6 +1157,7 @@ mod tests {
         Picker,
         Request,
         Context(ContextPick),
+        History,
     }
 
     struct H {
@@ -1025,6 +1205,7 @@ mod tests {
                 S::Picker => self.f.draw_picker(&mut cx, o),
                 S::Request => self.f.draw_request(&mut cx, o),
                 S::Context(c) => self.f.draw_context(&mut cx, c, o),
+                S::History => self.f.draw_history(&mut cx, o),
             }
             assert_eq!(p.clip_depth, 0);
             (p, out)
@@ -1042,6 +1223,231 @@ mod tests {
             keys: vec![k],
             ..Default::default()
         }
+    }
+
+    fn hist_state() -> AppState {
+        use crate::model::HistoryRow;
+        let mut st = fixture();
+        let row = |id: i64, cmd: &str, cwd: &str, exit: Option<i32>, start_s: i64| HistoryRow {
+            id,
+            command: cmd.into(),
+            cwd: Some(cwd.into()),
+            exit,
+            start: start_s * 1000,
+            ..Default::default()
+        };
+        // Newest first, as the server sends them; fixture now = 10_000 s.
+        st.history.rows = vec![
+            row(5, "git status", "/repo", Some(0), 9_990),
+            row(4, "cargo test --workspace", "/repo", Some(101), 9_820),
+            row(3, "ls -la", "/tmp", None, 6_000),
+            row(
+                2,
+                "echo hi\x1b[31m\x07\u{9b}\r\nworld\x7f",
+                "/repo",
+                Some(0),
+                5_000,
+            ),
+            row(1, "cargo build --release", "/repo", Some(0), 1_000),
+        ];
+        st.history.generation = 1;
+        st.overlays.history = true;
+        st
+    }
+
+    fn mods_key(k: Key, mods: crate::ui::Mods) -> Input {
+        Input {
+            keys: vec![k],
+            mods,
+            ..Default::default()
+        }
+    }
+
+    fn pasted(out: &[Intent]) -> Option<&str> {
+        out.iter().find_map(|i| match i {
+            Intent::PasteCommand { text } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn history_lists_rows_newest_first_with_detail() {
+        let st = hist_state();
+        let mut h = H::new();
+        let (p, _) = h.frame(&st, S::History, &Input::default());
+        let shown: Vec<_> = h.f.shown().collect();
+        assert_eq!(shown[0], "git status");
+        assert_eq!(shown[1], "cargo test --workspace");
+        assert_eq!(shown[4], "cargo build --release");
+        assert!(p.has_text("git status"), "{:?}", p.texts());
+        assert!(p.has_text("/repo · now"), "{:?}", p.texts());
+        assert!(p.has_text("/repo · 3m ago · ✕ exit 101"), "{:?}", p.texts());
+        assert!(p.has_text("/tmp · 1h ago"), "{:?}", p.texts());
+        assert!(
+            !p.texts().iter().any(|t| t.contains("exit 0")),
+            "success has no exit mark"
+        );
+        // Multi-line commands show on one line; controls never reach the painter.
+        assert!(p.has_text("echo hi[31m ⏎ world"), "{:?}", p.texts());
+        assert!(
+            !p.texts().iter().any(|t| t.chars().any(|c| c.is_control())),
+            "no control characters drawn"
+        );
+    }
+
+    #[test]
+    fn history_fuzzy_filters_then_enter_pastes_without_cr() {
+        let st = hist_state();
+        let mut h = H::new();
+        h.frame(&st, S::History, &Input::default());
+        let (p, _) = h.frame(&st, S::History, &typed("crgtst"));
+        assert_eq!(h.f.shown().next(), Some("cargo test --workspace"));
+        assert!(!h.f.shown().any(|s| s == "ls -la"));
+        assert!(p.has_text("cargo test --workspace") || h.f.shown().count() > 0);
+        let (_, out) = h.frame(&st, S::History, &key(Key::Enter));
+        assert_eq!(pasted(&out), Some("cargo test --workspace"));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            Intent::SetOverlay {
+                which: Overlay::History,
+                open: false
+            }
+        )));
+    }
+
+    #[test]
+    fn history_shift_or_cmd_enter_runs() {
+        let st = hist_state();
+        for mods in [
+            crate::ui::Mods {
+                shift: true,
+                ..Default::default()
+            },
+            crate::ui::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        ] {
+            let mut h = H::new();
+            h.frame(&st, S::History, &Input::default());
+            let (_, out) = h.frame(&st, S::History, &mods_key(Key::Enter, mods));
+            assert_eq!(pasted(&out), Some("git status\r"), "{mods:?}");
+        }
+    }
+
+    #[test]
+    fn history_strips_control_chars_from_pasted_command() {
+        let st = hist_state();
+        let mut h = H::new();
+        h.frame(&st, S::History, &Input::default());
+        h.frame(&st, S::History, &typed("echo world"));
+        assert_eq!(h.f.shown().next(), Some("echo hi[31m ⏎ world"));
+        let (_, out) = h.frame(&st, S::History, &key(Key::Enter));
+        let text = pasted(&out).unwrap();
+        assert_eq!(text, "echo hi[31m\nworld");
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{text:?}"
+        );
+        let mut h = H::new();
+        h.frame(&st, S::History, &Input::default());
+        h.frame(&st, S::History, &typed("echo world"));
+        let (_, out) = h.frame(
+            &st,
+            S::History,
+            &mods_key(
+                Key::Enter,
+                crate::ui::Mods {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        assert_eq!(
+            pasted(&out),
+            Some("echo hi[31m\nworld\r"),
+            "only the final CR is added"
+        );
+    }
+
+    #[test]
+    fn history_empty_loading_and_error_rows() {
+        let mut st = fixture();
+        st.overlays.history = true;
+        st.history.loading = true;
+        let mut h = H::new();
+        let (p, _) = h.frame(&st, S::History, &Input::default());
+        assert!(p.has_text("Loading history…"), "{:?}", p.texts());
+        assert_eq!(h.f.shown().count(), 0);
+        // The reply lands while the overlay is open: the finder rebuilds.
+        st.history.loading = false;
+        st.history.error = Some("History needs a newer server".into());
+        st.history.generation += 1;
+        let (p, _) = h.frame(&st, S::History, &Input::default());
+        assert!(
+            p.has_text("History needs a newer server"),
+            "{:?}",
+            p.texts()
+        );
+        let (_, out) = h.frame(&st, S::History, &key(Key::Enter));
+        assert!(pasted(&out).is_none(), "nothing to paste");
+        st.history.error = None;
+        st.history.generation += 1;
+        let (p, _) = h.frame(&st, S::History, &Input::default());
+        assert!(p.has_text("No commands recorded yet"), "{:?}", p.texts());
+        let (_, out) = h.frame(&st, S::History, &key(Key::Escape));
+        assert!(out.iter().any(|i| matches!(
+            i,
+            Intent::SetOverlay {
+                which: Overlay::History,
+                open: false
+            }
+        )));
+        // Rows arriving later replace the hint.
+        let full = hist_state();
+        st.history.rows = full.history.rows.clone();
+        st.history.generation += 1;
+        let (p, _) = h.frame(&st, S::History, &Input::default());
+        assert!(p.has_text("git status"));
+        assert!(!p.has_text("No commands recorded yet"));
+    }
+
+    #[test]
+    fn palette_has_command_history_row() {
+        let st = fixture();
+        let mut h = H::new();
+        h.frame(&st, S::Palette, &Input::default());
+        h.frame(&st, S::Palette, &typed("command history"));
+        assert_eq!(h.f.shown().next(), Some("Command history"));
+        let (_, out) = h.frame(&st, S::Palette, &key(Key::Enter));
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Action { name, .. } if name == "history.open"))
+        );
+    }
+
+    #[test]
+    fn chrome_draws_history_overlay() {
+        let st = hist_state();
+        let mut c = crate::chrome::Chrome::default();
+        let l = c.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
+        let mut p = Recorder::default();
+        let _ = c.draw(&mut p, &Input::default(), &st, &l);
+        assert!(p.has_text("git status"), "{:?}", p.texts());
+        assert!(c.wants_keyboard(&st));
+    }
+
+    #[test]
+    fn sanitize_command_rules() {
+        assert_eq!(sanitize_command("a\tb\r\nc\n\n"), "a\tb\nc");
+        assert_eq!(sanitize_command("\x1b]52;c;x\x07ok\u{85}"), "]52;c;xok");
+        assert_eq!(
+            history_title("for i in 1 2\ndo\techo"),
+            "for i in 1 2 ⏎ do echo"
+        );
+        assert!(history_title(&"x".repeat(1000)).chars().count() <= 401);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::Ctx;
 use super::style::*;
 use super::text::Measurer;
 use super::widgets::{Edit, TextInput, hit, icon_button, state_fill};
+use crate::i18n::{self, K};
 use crate::model::{Intent, SearchView};
 use crate::theme::Resolved;
 use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
@@ -86,7 +87,7 @@ impl SearchField {
 
         let mut count_buf = [0u8; 48];
         let (count_str, count_color) = if sv.error.is_some() {
-            ("Invalid regex", cx.t.failed)
+            (i18n::t(K::InvalidRegex), cx.t.failed)
         } else if sv.busy {
             ("…", cx.t.text_muted)
         } else if sv.total > 0 {
@@ -95,7 +96,7 @@ impl SearchField {
                 cx.t.text_muted,
             )
         } else if !self.input.text.is_empty() {
-            ("No results", cx.t.text_muted)
+            (i18n::t(K::NoResults), cx.t.text_muted)
         } else {
             ("", cx.t.text_muted)
         };
@@ -121,7 +122,7 @@ impl SearchField {
             cx.input,
             input_r,
             cx.t,
-            "Find",
+            i18n::t(K::Find),
             self.focused,
             FONT_SM,
         );

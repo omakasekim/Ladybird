@@ -478,6 +478,125 @@ const TOOLS: &[Tool] = &[
         props: || json!({}),
         required: &[],
     },
+    Tool {
+        name: "spawn_agent",
+        title: "Spawn a coding agent",
+        read_only: false,
+        description: "Start a coding agent (claude, codex, gemini, agy) in a new pane with its \
+            first prompt and resume rule. With worktree, it gets its own git worktree on a new \
+            branch lb/NAME, so parallel agents never share a checkout. Finish it with \
+            finish_agent.",
+        props: || {
+            json!({
+                "kind": enum_s("Agent", &["claude", "codex", "gemini", "agy"]),
+                "prompt": s("First prompt"),
+                "label": s("Unique pane label"),
+                "split": enum_s("Where (default tab)", &["right", "left", "below", "above", "tab"]),
+                "target": s("Pane to split"),
+                "cwd": s("Working directory / repository (default: the agent's own directory)"),
+                "session": s("Session id or name"),
+                "worktree": { "type": ["boolean", "string"], "description": "true, or a worktree name: run in a new git worktree" },
+                "base": s("Commit or branch the worktree starts from (default HEAD)"),
+                "bin": s("Executable to run instead of the agent's default name (wrappers)"),
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Extra agent arguments" },
+            })
+        },
+        required: &["kind"],
+    },
+    Tool {
+        name: "finish_agent",
+        title: "Finish an agent's worktree",
+        read_only: false,
+        description: "Finish the worktree of an agent started with worktree: merge its branch, \
+            push it and open a PR (needs gh), or discard it. mode report (default) only shows \
+            commits ahead and uncommitted files. Discard refuses unmerged work unless force.",
+        props: || {
+            json!({
+                "target": s("Agent pane id or label, or the worktree name"),
+                "mode": enum_s("What to do (default report)", &["report", "merge", "pr", "discard"]),
+                "into": s("Target branch (default: the main checkout's branch)"),
+                "commit": s("Commit uncommitted changes first with this message (\"\" for the default)"),
+                "keep": boolean("Keep the worktree after merge or pr"),
+                "force": boolean("Discard unmerged work; finish while the agent still works"),
+            })
+        },
+        required: &["target"],
+    },
+    Tool {
+        name: "plan_run",
+        title: "Run a plan",
+        read_only: false,
+        description: "Start a plan in the background: a DAG of tasks (shell commands or agents) \
+            that run in panes as their dependencies succeed, with timeouts, retries and success \
+            criteria. Pass the TOML text (plan) or a file (path). Returns the plan id; follow it \
+            with plan_status.",
+        props: || {
+            json!({
+                "plan": s("Plan TOML text ([[task]] id, command|agent+prompt, depends_on, ...)"),
+                "path": s("Plan file (instead of plan)"),
+                "cwd": s("Directory relative paths in an inline plan resolve against"),
+            })
+        },
+        required: &[],
+    },
+    Tool {
+        name: "plan_status",
+        title: "Plan status",
+        read_only: true,
+        description: "State of a plan and each of its tasks (pending, running, succeeded, failed, \
+            skipped, cancelled), with pane, attempt and reason. Default: the newest plan.",
+        props: || json!({ "id": s("Plan id (default: the newest)") }),
+        required: &[],
+    },
+    Tool {
+        name: "search_history",
+        title: "Search command history",
+        read_only: true,
+        description: "Search the shell command history recorded from every pane (shell \
+            integration): command, cwd, exit code, start time, duration, pane, session, host, \
+            git branch, and optionally the first and last lines of each command's output. \
+            Newest first. Use it to find how something was built, run or fixed before.",
+        props: || {
+            json!({
+                "query": s("Terms that must all appear in the command (case-insensitive substring)"),
+                "regex": boolean("Treat query as a regular expression"),
+                "output": boolean("Also match and return the stored output lines"),
+                "cwd": s("Only commands run in this directory"),
+                "under": boolean("With cwd: include subdirectories"),
+                "failed": boolean("Only failed commands (non-zero exit)"),
+                "exit": int("Only this exit code"),
+                "since": s("Only newer than this: 30m, 2h, 7d, 1w, or unix seconds"),
+                "unique": boolean("One entry per distinct command (latest run)"),
+                "limit": int("Most entries (default 20, max 200)"),
+            })
+        },
+        required: &[],
+    },
+    Tool {
+        name: "search_scrollback",
+        title: "Search live scrollback",
+        read_only: true,
+        description: "Regex search over the live scrollback of every pane on this server. \
+            Returns pane, absolute line, column and the matching line.",
+        props: || {
+            json!({
+                "pattern": s("Regular expression (case-insensitive unless case_sensitive)"),
+                "case_sensitive": boolean("Match case"),
+                "literal": boolean("The pattern is plain text"),
+                "limit": int("Most matches (default 50, max 500)"),
+            })
+        },
+        required: &["pattern"],
+    },
+    Tool {
+        name: "plan_cancel",
+        title: "Cancel a plan",
+        read_only: false,
+        description: "Cancel a running plan: its running task panes are closed and pending tasks \
+            never start.",
+        props: || json!({ "id": s("Plan id") }),
+        required: &["id"],
+    },
 ];
 
 fn tools(read_only: bool) -> Vec<Value> {
@@ -501,7 +620,10 @@ fn tools(read_only: bool) -> Vec<Value> {
                 "annotations": {
                     "title": t.title,
                     "readOnlyHint": t.read_only,
-                    "destructiveHint": matches!(t.name, "run" | "send"),
+                    "destructiveHint": matches!(
+                        t.name,
+                        "run" | "send" | "spawn_agent" | "finish_agent" | "plan_run" | "plan_cancel"
+                    ),
                     "idempotentHint": t.read_only,
                     "openWorldHint": false,
                 },
@@ -660,6 +782,91 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
                 wait_states(ctx, target, &states, timeout).and_then(ok)
             }
         }
+        "search_history" => {
+            let mut p = json!({
+                "limit": a.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 200),
+            });
+            for k in ["query", "cwd"] {
+                if let Some(v) = a.get(k).and_then(Value::as_str) {
+                    p[k] = json!(v);
+                }
+            }
+            for k in ["regex", "output", "under", "failed", "unique"] {
+                if let Some(v) = a.get(k).and_then(Value::as_bool) {
+                    p[k] = json!(v);
+                }
+            }
+            if let Some(e) = a.get("exit").and_then(Value::as_i64) {
+                p["exit"] = json!(e);
+            }
+            if let Some(w) = a.get("since").and_then(Value::as_str) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                p["since"] = json!(crate::history::parse_when(w, now)?);
+            }
+            let res = crate::text::clean_value(&ctx.connect()?.call("history.search", p)?);
+            let entries = res["entries"].as_array().cloned().unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let mut text = String::new();
+            for e in &entries {
+                text.push_str(&format!(
+                    "#{} [{}] {} (exit {}, {}, {})\n",
+                    e["id"],
+                    crate::history::ago(e["start"].as_i64().unwrap_or(0), now),
+                    e["command"].as_str().unwrap_or(""),
+                    e["exit"],
+                    e["cwd"].as_str().unwrap_or("?"),
+                    e["pane"].as_str().unwrap_or("?"),
+                ));
+                for k in ["output_head", "output_tail"] {
+                    if let Some(o) = e.get(k).and_then(Value::as_str).filter(|o| !o.is_empty()) {
+                        text.push_str(o);
+                        text.push('\n');
+                    }
+                }
+            }
+            if entries.is_empty() {
+                text.push_str("no matching commands");
+            }
+            let (text, cut) = tail_text(&text);
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": { "entries": entries, "truncated": cut },
+                "isError": false,
+            }))
+        }
+        "search_scrollback" => {
+            let p = json!({
+                "pattern": need_str(a, "pattern")?,
+                "case_sensitive": a.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false),
+                "literal": a.get("literal").and_then(Value::as_bool).unwrap_or(false),
+                "limit": a.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 500),
+            });
+            let res = crate::text::clean_value(&ctx.connect()?.call("search.scrollback", p)?);
+            let mut text = String::new();
+            for m in res["matches"].as_array().into_iter().flatten() {
+                text.push_str(&format!(
+                    "{}:{}: {}\n",
+                    m["pane"].as_str().unwrap_or("?"),
+                    m["line"],
+                    m["text"].as_str().unwrap_or("")
+                ));
+            }
+            if text.is_empty() {
+                text.push_str("no matches");
+            }
+            let (text, cut) = tail_text(&text);
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": { "matches": res["matches"], "truncated": cut || res["truncated"] == true },
+                "isError": false,
+            }))
+        }
         "capture" => {
             let mut p = json!({ "target": need_str(a, "target")? });
             let screen = a.get("screen").and_then(Value::as_bool).unwrap_or(false);
@@ -762,8 +969,111 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
             ok(ctx.connect()?.call("session.tree", p)?)
         }
         "pending_prompts" => ok(json!({ "pending": crate::agent::pending(ctx)? })),
+        "spawn_agent" => spawn_agent_tool(ctx, a),
+        "finish_agent" => {
+            use crate::worktree::{FinishOpts, Mode};
+            let mode = match arg_str(a, "mode").unwrap_or("report") {
+                "report" => Mode::Report,
+                "merge" => Mode::Merge,
+                "pr" => Mode::Pr,
+                "discard" => Mode::Discard,
+                m => bail!("mode must be report, merge, pr or discard, not {m:?}"),
+            };
+            let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let opts = FinishOpts {
+                mode,
+                into: arg_str(a, "into").map(String::from),
+                force: flag("force"),
+                keep: flag("keep"),
+                commit: a.get("commit").and_then(Value::as_str).map(String::from),
+                remote: "origin".into(),
+            };
+            let (v, _) = crate::worktree::finish(ctx, need_str(a, "target")?, &opts)?;
+            ok(v)
+        }
+        "plan_run" => {
+            let id = match (arg_str(a, "plan"), arg_str(a, "path")) {
+                (Some(_), Some(_)) => bail!("pass plan or path, not both"),
+                (Some(text), None) => {
+                    let base = match arg_str(a, "cwd") {
+                        Some(d) => std::path::PathBuf::from(d),
+                        None => std::env::current_dir()?,
+                    };
+                    crate::plan::start_detached(ctx, text, &base, "plan")?
+                }
+                (None, Some(path)) => {
+                    let path = std::path::Path::new(path);
+                    let text = std::fs::read_to_string(path)
+                        .map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
+                    let base = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or(std::env::current_dir()?);
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "plan".into());
+                    crate::plan::start_detached(ctx, &text, &base, &stem)?
+                }
+                (None, None) => bail!("pass plan (TOML text) or path"),
+            };
+            ok(json!({ "id": id, "state": "running" }))
+        }
+        "plan_status" => ok(crate::plan::status_json(ctx, arg_str(a, "id"))?),
+        "plan_cancel" => ok(crate::plan::cancel_json(ctx, need_str(a, "id")?)?),
         _ => bail!("unknown tool {name}"),
     }
+}
+
+fn spawn_agent_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
+    let kind_s = need_str(a, "kind")?;
+    let kind = crate::agent::parse_kind(kind_s)
+        .ok_or_else(|| anyhow!("kind must be claude, codex, gemini or agy"))?;
+    let split = match arg_str(a, "split") {
+        None => None,
+        Some(x) => Some(
+            <crate::SplitArg as clap::ValueEnum>::from_str(x, false)
+                .map_err(|_| anyhow!("split must be right, left, below, above or tab"))?,
+        ),
+    };
+    let worktree = match a.get("worktree") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(String::new()),
+        Some(Value::String(n)) => Some(n.clone()),
+        Some(_) => bail!("worktree must be true or a name"),
+    };
+    let args: Vec<String> = match a.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(v)) => v
+            .iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect::<Option<_>>()
+            .ok_or_else(|| anyhow!("args must be strings"))?,
+        Some(_) => bail!("args must be an array of strings"),
+    };
+    let sp = crate::agent::Spawn {
+        kind,
+        prompt: a.get("prompt").and_then(Value::as_str).map(String::from),
+        label: arg_str(a, "label").map(String::from),
+        split,
+        target: arg_str(a, "target").map(String::from),
+        cwd: arg_str(a, "cwd").map(String::from),
+        session: arg_str(a, "session").map(String::from),
+        bin: arg_str(a, "bin").map(String::from),
+        no_lineage: false,
+        worktree,
+        worktree_root: None,
+        base: arg_str(a, "base").map(String::from),
+        args,
+        env: Vec::new(),
+    };
+    let res = crate::agent::spawn_agent(ctx, &sp)?;
+    let mut v = json!({ "pane": brief_pane(res.get("pane").unwrap_or(&Value::Null)) });
+    if let Some(w) = res.get("worktree") {
+        v["worktree"] = w.clone();
+    }
+    ok(v)
 }
 
 /// The fields of a pane an agent needs (state.get panes are verbose).
@@ -1036,7 +1346,10 @@ mod tests {
                 "wait",
                 "capture",
                 "session_tree",
-                "pending_prompts"
+                "pending_prompts",
+                "plan_status",
+                "search_history",
+                "search_scrollback"
             ]
         );
     }

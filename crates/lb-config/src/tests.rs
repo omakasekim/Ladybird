@@ -409,7 +409,8 @@ fn settings_lua_overrides_init_lua_and_maps_font_keys() {
                 "settings.lua",
                 r#"ladybird.set {
                     theme = "Dracula",
-                    font = { size = 15, fallback = { "Symbols Nerd Font" }, ligatures = true },
+                    font = { size = 15, fallback = { "Symbols Nerd Font" }, ligatures = true,
+                             features = { "calt", "ss01", "-liga" }, weight = 450 },
                     theme_dark = "Tokyo Night",
                 }"#,
             ),
@@ -423,6 +424,11 @@ fn settings_lua_overrides_init_lua_and_maps_font_keys() {
     assert_eq!(c.font.size, 15.0);
     assert_eq!(c.settings["font_fallback"], json!(["Symbols Nerd Font"]));
     assert_eq!(c.settings["font_ligatures"], json!(true));
+    assert_eq!(
+        c.settings["font_features"],
+        json!(["calt", "ss01", "-liga"])
+    );
+    assert_eq!(c.settings["font_weight"], json!(450.0));
     assert_eq!(c.settings["theme_dark"], json!("Tokyo Night"));
 }
 

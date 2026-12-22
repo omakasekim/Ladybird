@@ -89,19 +89,61 @@ fn process_argv(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     buf.truncate(size);
-    // Layout: argc (i32), exec path\0, padding \0s, argv[0]\0 ... argv[argc-1]\0, env...
+    parse_procargs2(&buf, 4096)
+}
+
+/// Whether a `KERN_PROCARGS2` string looks like an environment (or Apple `key=value`) entry.
+fn env_like(s: &[u8]) -> bool {
+    let Some(eq) = s.iter().position(|&b| b == b'=') else {
+        return false;
+    };
+    eq > 0
+        && (s[0].is_ascii_alphabetic() || s[0] == b'_')
+        && s[..eq]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parse a macOS `KERN_PROCARGS2` buffer into argv without ever reading the environment.
+///
+/// Layout: argc (i32), exec path\0, padding \0s, argv[0]\0 … argv[argc-1]\0, then the
+/// environment and Apple strings (all `NAME=value`). The kernel does not say where argv ends: a
+/// process that rewrote its argv in place (setproctitle-style, without the NULs) leaves fewer
+/// strings there, and taking `argc` strings would run into its environment (secrets, and text
+/// it could use to pose as another program; docs/SECURITY.md). So argv is cut at `argc`
+/// strings *and* at the start of the trailing run of `NAME=value` strings that reaches the end
+/// of the buffer. A real argv whose last arguments are all `NAME=value` (`make CC=cc`) loses
+/// those arguments: callers only use argv to recognise programs, where shorter is safe.
+pub fn parse_procargs2(buf: &[u8], max: usize) -> Option<Vec<String>> {
+    if buf.len() < 4 {
+        return None;
+    }
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
     let rest = &buf[4..];
-    let exec_end = rest.iter().position(|&b| b == 0)?;
-    let mut p = exec_end;
+    let mut p = rest.iter().position(|&b| b == 0)?;
     while p < rest.len() && rest[p] == 0 {
         p += 1;
     }
-    let mut argv = Vec::with_capacity(argc.min(64));
-    for part in rest[p..].split(|&b| b == 0).take(argc.min(4096)) {
-        argv.push(String::from_utf8_lossy(part).into_owned());
+    let mut parts: Vec<&[u8]> = rest[p..].split(|&b| b == 0).collect();
+    // A buffer that does not end in NUL was truncated inside the environment: drop the tail.
+    if parts.len() > 1 && parts.last().is_some_and(|s| !s.is_empty()) {
+        parts.pop();
     }
-    Some(argv)
+    // Index of the first string of the trailing environment run (empty strings are padding).
+    let mut env_start = parts.len();
+    while env_start > 0 && {
+        let s = parts[env_start - 1];
+        s.is_empty() || env_like(s)
+    } {
+        env_start -= 1;
+    }
+    // argv[0] is never part of the environment.
+    let end = argc.min(env_start.max(1)).min(parts.len()).min(max);
+    let argv: Vec<String> = parts[..end]
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (!argv.is_empty()).then_some(argv)
 }
 
 /// Current working directory of `pid`.
@@ -201,6 +243,60 @@ mod tests {
         );
         assert_eq!(foreground_pgid(-1), None);
         assert_eq!(process_info(-5), None);
+    }
+
+    fn procargs(argc: i32, strings: &[&str]) -> Vec<u8> {
+        let mut b = argc.to_ne_bytes().to_vec();
+        b.extend_from_slice(b"/usr/bin/prog\0\0\0\0");
+        for s in strings {
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    /// Security regression (SECURITY.md, cmdline_of): argv never runs into the environment.
+    #[test]
+    fn procargs2_never_reads_the_environment() {
+        let env = [
+            "OPENAI_API_KEY=sk-secret",
+            "PATH=/bin",
+            "executable_path=/usr/bin/prog",
+        ];
+        let with_env = |args: &[&'static str]| {
+            let mut v = args.to_vec();
+            v.extend_from_slice(&env);
+            v
+        };
+        // Intact argv.
+        let b = procargs(3, &with_env(&["node", "/x/claude", "--resume"]));
+        assert_eq!(
+            parse_procargs2(&b, 64).unwrap(),
+            ["node", "/x/claude", "--resume"]
+        );
+        // argv rewritten in place without its NULs: only one string is left before the
+        // environment, but argc still says 3.
+        let b = procargs(3, &with_env(&["my title padded over all three args"]));
+        let argv = parse_procargs2(&b, 64).unwrap();
+        assert_eq!(argv, ["my title padded over all three args"]);
+        // NUL-padded rewrite (libuv): the padding is dropped with the environment.
+        let b = procargs(3, &with_env(&["claude", "", ""]));
+        assert_eq!(parse_procargs2(&b, 64).unwrap(), ["claude"]);
+        // No environment at all; NAME=value arguments in the middle are kept.
+        let b = procargs(3, &["env", "A=1", "cmd"]);
+        assert_eq!(parse_procargs2(&b, 64).unwrap(), ["env", "A=1", "cmd"]);
+        for b in [&b""[..], &[1, 0, 0, 0], &procargs(0, &env)] {
+            let r = parse_procargs2(b, 64).unwrap_or_default();
+            assert!(r.iter().all(|a| !a.contains("secret")), "{r:?}");
+        }
+        assert_eq!(
+            parse_procargs2(&procargs(9, &["a", "b"]), 1).unwrap(),
+            ["a"]
+        );
+        // Truncated inside the environment: the partial entry has no '=' yet.
+        let mut b = procargs(3, &["title over argv", "PATH=/bin"]);
+        b.extend_from_slice(b"OPENAI_AP");
+        assert_eq!(parse_procargs2(&b, 64).unwrap(), ["title over argv"]);
     }
 
     #[test]

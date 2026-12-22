@@ -4,6 +4,7 @@
 use super::style::*;
 use super::widgets::{self, ButtonKind, ListState};
 use super::{ChromeLayout, Ctx, data};
+use crate::i18n::{self, K};
 use crate::model::{Intent, Overlay};
 use crate::ui::{Rect, Weight};
 
@@ -14,8 +15,6 @@ const EMPTY_H: f32 = 120.0;
 const MAX_H: f32 = 520.0;
 const UNREAD_D: f32 = 6.0;
 const BTN_H: f32 = 28.0;
-const MARK_ALL: &str = "Mark all read";
-const EMPTY: &str = "No activity yet";
 
 #[derive(Default)]
 pub struct ActivityView {
@@ -72,11 +71,20 @@ impl ActivityView {
         let unread = cx.state.activity.iter().any(|a| !a.read);
         let mut title_max = header.w - 32.0;
         if unread {
-            let tw = cx.m.width(cx.p, MARK_ALL, FONT, Weight::Medium);
+            let tw =
+                cx.m.width(cx.p, i18n::t(K::MarkAllRead), FONT, Weight::Medium);
             let bw = ((tw + 24.0) / GRID).ceil() * GRID;
             let b = Rect::new(header.right() - 8.0 - bw, header.center_v(BTN_H), bw, BTN_H);
             title_max = b.x - header.x - 24.0;
-            if widgets::button(cx.p, cx.m, cx.input, b, MARK_ALL, ButtonKind::Ghost, cx.t) {
+            if widgets::button(
+                cx.p,
+                cx.m,
+                cx.input,
+                b,
+                i18n::t(K::MarkAllRead),
+                ButtonKind::Ghost,
+                cx.t,
+            ) {
                 cx.out.push(Intent::MarkActivityRead);
             }
         }
@@ -84,7 +92,7 @@ impl ActivityView {
             cx.p,
             header.x + 16.0,
             header.center_v(lh),
-            "Activity",
+            i18n::t(K::Activity),
             FONT,
             Weight::Medium,
             cx.t.text,
@@ -95,11 +103,12 @@ impl ActivityView {
 
         if len == 0 {
             let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
-            let w = cx.m.width(cx.p, EMPTY, FONT, Weight::Regular);
+            let w =
+                cx.m.width(cx.p, i18n::t(K::NoActivity), FONT, Weight::Regular);
             cx.p.text(
                 (body.x + (body.w - w) * 0.5).round(),
                 body.center_v(lh),
-                EMPTY,
+                i18n::t(K::NoActivity),
                 FONT,
                 Weight::Regular,
                 cx.t.text_faint,
@@ -361,7 +370,7 @@ mod tests {
         let (rec, out) = run(&mut v, &st, &Input::default(), true);
         assert!(out.is_empty(), "{out:?}");
         assert!(rec.has_text("Activity"));
-        assert!(rec.has_text(MARK_ALL));
+        assert!(rec.has_text(i18n::t(K::MarkAllRead)));
         assert!(rec.has_text("claude is waiting"));
         assert!(rec.has_text("cargo test failed"));
         assert!(rec.has_text("Do you want to apply this edit?"));
@@ -387,7 +396,7 @@ mod tests {
         }
         let mut v = ActivityView::default();
         let (rec, _) = run(&mut v, &st, &Input::default(), true);
-        assert!(!rec.has_text(MARK_ALL));
+        assert!(!rec.has_text(i18n::t(K::MarkAllRead)));
     }
 
     #[test]
@@ -463,7 +472,7 @@ mod tests {
         let st = fixture();
         let mut v = ActivityView::default();
         let (rec, _) = run(&mut v, &st, &Input::default(), true);
-        let (x, y) = rec.text_pos(MARK_ALL).unwrap_or_default();
+        let (x, y) = rec.text_pos(i18n::t(K::MarkAllRead)).unwrap_or_default();
         let (_, out) = run(&mut v, &st, &click((x + 4.0, y + 4.0)), false);
         assert!(
             out.iter().any(|i| matches!(i, Intent::MarkActivityRead)),
@@ -479,8 +488,8 @@ mod tests {
         let mut v = ActivityView::default();
         let (rec, out) = run(&mut v, &st, &Input::default(), true);
         assert!(out.is_empty());
-        assert!(rec.has_text(EMPTY));
-        assert!(!rec.has_text(MARK_ALL));
+        assert!(rec.has_text(i18n::t(K::NoActivity)));
+        assert!(!rec.has_text(i18n::t(K::MarkAllRead)));
         let shadow_h = rec.ops.iter().find_map(|o| match o {
             Op::Shadow(r, ..) => Some(r.h),
             _ => None,

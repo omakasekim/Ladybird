@@ -177,17 +177,36 @@ fn composite_pieces(pieces: &[ShapedGlyphPiece]) -> Option<Raster> {
     }
 }
 
-/// A shaped ligature run where one glyph covers two or more consecutive characters.
+/// A shaped substitution in a run: one glyph covering two or more consecutive characters (a
+/// `liga` ligature), or a contextual alternate for one character (`calt`-style ligatures such
+/// as Fira Code's or JetBrains Mono's, whose glyphs overhang into their neighbours).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Ligature {
     /// Starting char index within the shaped run slice.
     pub start: usize,
-    /// Number of consecutive chars/cells covered by this glyph (>= 2).
+    /// Number of consecutive chars/cells covered by this glyph (1 for a contextual alternate).
     pub cells: usize,
     /// Glyph ID in `face`.
     pub glyph: u16,
     /// Index into `Fonts::faces`.
     pub face: usize,
+}
+
+/// One `font.features` entry: `"calt"`, `"+ss01"`, `"-liga"`, `"cv05=2"`.
+pub fn parse_feature(spec: &str) -> Option<(swash::Tag, u16)> {
+    let spec = spec.trim();
+    let (name, value) = if let Some(n) = spec.strip_prefix('-') {
+        (n, 0)
+    } else if let Some((n, v)) = spec.split_once('=') {
+        (n.trim(), v.trim().parse::<u16>().ok()?)
+    } else {
+        (spec.strip_prefix('+').unwrap_or(spec), 1)
+    };
+    let b = name.as_bytes();
+    if b.len() != 4 || !b.iter().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((swash::tag_from_bytes(&[b[0], b[1], b[2], b[3]]), value))
 }
 
 fn hash_chars(text: &[char]) -> u64 {
@@ -341,6 +360,13 @@ pub struct Fonts {
     ctx: ScaleContext,
     shape_ctx: ShapeContext,
     lig_cache: HashMap<(u64, Style), Vec<Ligature>>,
+    /// User OpenType features (`font.features`), applied when shaping the mono face.
+    features: Vec<(swash::Tag, u16)>,
+    /// True when `features` holds something other than liga/calt/clig/dlig/kern: then single
+    /// characters of the mono face are shaped too (stylistic sets, character variants, zero).
+    single_subst: bool,
+    /// `font.weight` for variable mono fonts (wght axis); None = the font's default.
+    weight: Option<f32>,
     #[cfg(test)]
     shape_calls: usize,
     pub size: f32,
@@ -377,6 +403,9 @@ impl Fonts {
             ctx: ScaleContext::new(),
             shape_ctx: ShapeContext::new(),
             lig_cache: HashMap::new(),
+            features: Vec::new(),
+            single_subst: false,
+            weight: None,
             #[cfg(test)]
             shape_calls: 0,
             size,
@@ -612,9 +641,15 @@ impl Fonts {
     pub fn reload(&mut self, family: &str, size: f32) {
         let db = self.db.clone();
         let ff = self.fallback_families.clone();
+        let features = std::mem::take(&mut self.features);
+        let weight = self.weight;
         *self = Fonts::new(family, size, db);
         if !ff.is_empty() {
             self.set_fallback_families(&ff);
+        }
+        self.set_feature_tags(features);
+        if weight.is_some() {
+            self.set_weight(weight);
         }
     }
 
@@ -665,7 +700,10 @@ impl Fonts {
         }
         let (mi, _, _) = self.mono[style_index(style)];
         let mut r = None;
-        let g = self.face_has(mi, c);
+        let mut g = self.face_has(mi, c);
+        if g != 0 && self.single_subst {
+            g = self.shape_single(mi, c).unwrap_or(g);
+        }
         if g != 0 {
             r = Some((mi, g));
         }
@@ -918,6 +956,184 @@ impl Fonts {
         None
     }
 
+    /// Apply `settings.font_features` (list of strings) and `settings.font_weight` (number).
+    /// Invalid feature entries are reported on stderr and skipped.
+    pub fn apply_settings(&mut self, settings: &serde_json::Value) {
+        let feats: Vec<String> = settings
+            .get("font_features")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let bad = self.set_features(&feats);
+        if !bad.is_empty() {
+            eprintln!("ladybird: font.features: ignored {}", bad.join(", "));
+        }
+        let w = settings
+            .get("font_weight")
+            .and_then(|v| v.as_f64())
+            .map(|w| w as f32);
+        if w != self.weight {
+            if w.is_none() {
+                // Back to the default instances: reload the family.
+                let (fam, size) = (self.family.clone(), self.size);
+                self.weight = None;
+                self.reload(&fam, size);
+            } else {
+                self.set_weight(w);
+            }
+        }
+    }
+
+    /// Set the OpenType features from `font.features` entries: `"calt"`, `"+ss01"` (on),
+    /// `"-liga"` (off), `"cv05=2"` (a value). Returns the entries that are not valid. The caller
+    /// clears its glyph atlas.
+    pub fn set_features(&mut self, specs: &[String]) -> Vec<String> {
+        let mut bad = Vec::new();
+        let mut tags = Vec::new();
+        for spec in specs {
+            match parse_feature(spec) {
+                Some(f) => tags.push(f),
+                None => bad.push(spec.clone()),
+            }
+        }
+        self.set_feature_tags(tags);
+        bad
+    }
+
+    fn set_feature_tags(&mut self, tags: Vec<(swash::Tag, u16)>) {
+        const RUN_ONLY: [&[u8; 4]; 5] = [b"liga", b"calt", b"clig", b"dlig", b"kern"];
+        self.single_subst = tags
+            .iter()
+            .any(|(t, _)| !RUN_ONLY.iter().any(|r| swash::tag_from_bytes(r) == *t));
+        self.features = tags;
+        self.char_face.clear();
+        self.lig_cache.clear();
+    }
+
+    /// Whether the configured features turn on run shaping (`calt`, `liga`, `dlig`, `clig`):
+    /// the GUI then shapes runs even when `font.ligatures` is off.
+    pub fn features_shape_runs(&self) -> bool {
+        self.features.iter().any(|(t, v)| {
+            *v != 0
+                && [b"liga", b"calt", b"clig", b"dlig"]
+                    .iter()
+                    .any(|r| swash::tag_from_bytes(r) == *t)
+        })
+    }
+
+    /// Set `font.weight` (100..=1000) for variable mono fonts with a `wght` axis: regular and
+    /// italic use it, bold uses `weight + 300` (at least 700). Static fonts are unchanged.
+    /// The caller clears its glyph atlas.
+    pub fn set_weight(&mut self, weight: Option<f32>) {
+        self.weight = weight.map(|w| w.clamp(100.0, 1000.0));
+        let Some(w) = self.weight else {
+            return;
+        };
+        let bold_w = (w + 300.0).clamp(700.0, 1000.0);
+        let mut made: HashMap<(usize, u32), Option<usize>> = HashMap::new();
+        for si in 0..4 {
+            let (fi, synth_b, synth_i) = self.mono[si];
+            let bold = si & 1 == 1;
+            let want = if bold && (synth_b || self.face_weight(fi).is_some_and(|v| v >= 600.0)) {
+                bold_w
+            } else {
+                w
+            };
+            let key = (fi, want as u32);
+            let ix = *made.entry(key).or_insert_with(|| self.with_wght(fi, want));
+            if let Some(ix) = ix {
+                // A variable face drawn at the bold weight needs no synthetic emboldening.
+                self.mono[si] = (ix, synth_b && want < 600.0, synth_i);
+            }
+        }
+        self.char_face.clear();
+        self.lig_cache.clear();
+        self.compute_metrics();
+    }
+
+    /// The wght coordinate a face was loaded with (None = default instance or static).
+    fn face_weight(&self, fi: usize) -> Option<f32> {
+        let wght = swash::tag_from_bytes(b"wght");
+        self.faces
+            .get(fi)?
+            .vars
+            .iter()
+            .find(|(t, _)| *t == wght)
+            .map(|v| v.1)
+    }
+
+    /// A copy of face `fi` at weight `w`, if it has a wght axis.
+    fn with_wght(&mut self, fi: usize, w: f32) -> Option<usize> {
+        let wght = swash::tag_from_bytes(b"wght");
+        let f = self.faces.get(fi)?;
+        let font = f.font();
+        let axis = font.variations().find(|v| v.tag() == wght)?;
+        let w = w.clamp(axis.min_value(), axis.max_value());
+        let mut vars: Vec<(swash::Tag, f32)> =
+            f.vars.iter().copied().filter(|(t, _)| *t != wght).collect();
+        vars.push((wght, w));
+        let coords: Vec<i16> = font
+            .variations()
+            .normalized_coords(vars.iter().copied())
+            .collect();
+        let face = Face {
+            data: f.data.clone(),
+            offset: f.offset,
+            key: CacheKey::new(),
+            coords,
+            vars,
+            color: f.color,
+        };
+        self.faces.push(face);
+        Some(self.faces.len() - 1)
+    }
+
+    /// The glyph the user's features pick for `c` on its own (stylistic sets, character
+    /// variants); None when shaping gives anything but one glyph.
+    fn shape_single(&mut self, fi: usize, c: char) -> Option<u16> {
+        let f = self.faces.get(fi)?;
+        let font = f.font();
+        let charmap = font.charmap();
+        let mut shaper = self
+            .shape_ctx
+            .builder(font)
+            .script(Script::Latin)
+            .size(self.size)
+            .normalized_coords(&f.coords)
+            .features(self.features.iter().copied())
+            .build();
+        let mut cluster = CharCluster::new();
+        let mut parser = Parser::new(
+            Script::Latin,
+            std::iter::once(Token {
+                ch: c,
+                offset: 0,
+                len: 1,
+                info: c.properties().into(),
+                data: 0,
+            }),
+        );
+        while parser.next(&mut cluster) {
+            cluster.map(|ch| charmap.map(ch));
+            shaper.add_cluster(&cluster);
+        }
+        let mut out = None;
+        let mut n = 0;
+        shaper.shape_with(|gc| {
+            n += gc.glyphs.len();
+            out = gc.glyphs.first().map(|g| g.id);
+        });
+        if n == 1 {
+            out.filter(|&g| g != 0)
+        } else {
+            None
+        }
+    }
+
     /// Shape `text` with the primary face (`liga` and `calt` enabled) and return only clusters
     /// where a single glyph covers 2 or more consecutive characters (e.g. `->`, `=>`, `!=`, `===`
     /// in ligature fonts such as JetBrains Mono or Fira Code). Results are cached by
@@ -942,6 +1158,13 @@ impl Fonts {
         if text.len() < 2 {
             return Vec::new();
         }
+        self.feature_runs(text, style)
+    }
+
+    /// Shaping behind `ligature_runs`: liga/calt on unless `font.features` turns them off, plus
+    /// one-cell contextual alternates (calt-style ligature fonts) wherever the shaped glyph
+    /// differs from the one the cell would draw on its own.
+    fn feature_runs(&mut self, text: &[char], style: Style) -> Vec<Ligature> {
         let key = (hash_chars(text), style);
         if let Some(cached) = self.lig_cache.get(&key) {
             return cached.clone();
@@ -954,6 +1177,14 @@ impl Fonts {
         {
             self.shape_calls += 1;
         }
+        let mut feats: Vec<(swash::Tag, u16)> = vec![
+            (swash::tag_from_bytes(b"liga"), 1),
+            (swash::tag_from_bytes(b"calt"), 1),
+        ];
+        for &(t, v) in &self.features {
+            feats.retain(|(x, _)| *x != t);
+            feats.push((t, v));
+        }
         let font = f.font();
         let charmap = font.charmap();
         let mut shaper = self
@@ -962,7 +1193,7 @@ impl Fonts {
             .script(Script::Latin)
             .size(self.size)
             .normalized_coords(&f.coords)
-            .features([("liga", 1u16), ("calt", 1u16)])
+            .features(feats.iter().copied())
             .build();
         let mut cluster = CharCluster::new();
         let mut parser = Parser::new(
@@ -979,22 +1210,42 @@ impl Fonts {
             cluster.map(|ch| charmap.map(ch));
             shaper.add_cluster(&cluster);
         }
-        let mut out = Vec::new();
+        // (start, cells, glyph, is_ligature)
+        let mut shaped: Vec<(usize, usize, u16, bool)> = Vec::new();
         shaper.shape_with(|gc| {
             let start = gc.source.start as usize;
             let cells = (gc.source.end as usize).saturating_sub(start);
-            if gc.glyphs.len() == 1 && gc.is_ligature() && cells >= 2 {
-                let g = gc.glyphs[0].id;
-                if g != 0 {
-                    out.push(Ligature {
-                        start,
-                        cells,
-                        glyph: g,
-                        face: face_idx,
-                    });
-                }
+            if gc.glyphs.len() == 1 && gc.glyphs[0].id != 0 {
+                shaped.push((
+                    start,
+                    cells,
+                    gc.glyphs[0].id,
+                    gc.is_ligature() && cells >= 2,
+                ));
             }
         });
+        let mut out = Vec::new();
+        for (start, cells, glyph, lig) in shaped {
+            if lig {
+                out.push(Ligature {
+                    start,
+                    cells,
+                    glyph,
+                    face: face_idx,
+                });
+            } else if cells == 1
+                && let Some(&ch) = text.get(start)
+                && self.resolve(ch, style) != Some((face_idx, glyph))
+                && self.face_has(face_idx, ch) != 0
+            {
+                out.push(Ligature {
+                    start,
+                    cells: 1,
+                    glyph,
+                    face: face_idx,
+                });
+            }
+        }
         if self.lig_cache.len() >= LIG_CACHE_MAX {
             self.lig_cache.clear();
         }
@@ -1014,10 +1265,21 @@ impl Fonts {
         if cells == 0 || glyph == 0 {
             return None;
         }
-        let mut r = self.raster_cell(face, glyph, style, cells)?;
-        if r.w == 0 || r.h == 0 {
-            return None;
-        }
+        // An empty glyph (a calt-style ligature's spacer) still replaces its cell's glyph:
+        // a 1x1 transparent raster.
+        let blank = Raster {
+            left: 0,
+            top: 0,
+            w: 1,
+            h: 1,
+            color: false,
+            data: vec![0],
+        };
+        self.faces.get(face)?;
+        let mut r = self
+            .raster_cell(face, glyph, style, cells)
+            .filter(|r| r.w > 0 && r.h > 0)
+            .unwrap_or(blank);
         let target_w = (self.cell.w * cells as f32).round().max(1.0) as u32;
         let min_x = r.left.min(0);
         let max_x = (r.left + r.w as i32).max(target_w as i32);
@@ -1408,10 +1670,18 @@ mod tests {
     #[test]
     fn ligature_runs_for_installed_ligature_font() {
         let db = system_db();
-        let candidates = ["JetBrains Mono", "Fira Code", "Cascadia Code"];
+        let candidates = [
+            "JetBrains Mono",
+            "Fira Code",
+            "Cascadia Code",
+            "Iosevka",
+            "Monaspace Neon",
+            "Victor Mono",
+        ];
         let Some(fam) = candidates.into_iter().find(|f| has_family(&db, f)) else {
             eprintln!(
-                "skipping ligature_runs_for_installed_ligature_font: none of {candidates:?} installed"
+                "SKIP ligature_runs_for_installed_ligature_font: none of {candidates:?} is \
+                 installed, so ligatures are only checked for the no-ligature case (Menlo)"
             );
             return;
         };
@@ -1422,16 +1692,158 @@ mod tests {
             !ligs.is_empty(),
             "expected ligatures from {fam} for \"a -> b != c\""
         );
+        // Either one glyph over both chars (liga) or per-char contextual alternates (calt:
+        // Fira Code, JetBrains Mono): every substitution sits on `->` (2..4) or `!=` (7..9).
         for lig in &ligs {
-            assert!(lig.cells >= 2);
             assert!(
-                lig.start == 2 || lig.start == 7,
+                (2..4).contains(&lig.start) || (7..9).contains(&lig.start),
                 "unexpected ligature: {lig:?}"
             );
-            assert_eq!(lig.cells, 2);
+            assert!(lig.start + lig.cells <= 4 || (7..=9).contains(&(lig.start + lig.cells)));
             assert_ne!(lig.glyph, 0);
             assert_eq!(lig.face, fonts.mono[0].0);
         }
+        // End to end into the atlas: every substitution rasterizes (spacers as blanks).
+        let mut cache = crate::render::GlyphCache::new(fonts, 512, 2048, 256, 512);
+        for lig in &ligs {
+            assert!(
+                cache
+                    .ligature(lig.face, lig.glyph, REGULAR, lig.cells as u32)
+                    .is_some(),
+                "{lig:?}"
+            );
+        }
+        // `font.features = {"-calt", "-liga"}` turns them off.
+        let mut fonts = std::mem::replace(&mut cache.fonts, Fonts::new("Menlo", 14.0, None));
+        assert!(
+            fonts
+                .set_features(&["-calt".into(), "-liga".into()])
+                .is_empty()
+        );
+        assert!(fonts.ligature_runs(&sample, REGULAR).is_empty());
+    }
+
+    #[test]
+    fn feature_specs_parse() {
+        let t = |s: &[u8; 4]| swash::tag_from_bytes(s);
+        assert_eq!(parse_feature("calt"), Some((t(b"calt"), 1)));
+        assert_eq!(parse_feature("+ss01"), Some((t(b"ss01"), 1)));
+        assert_eq!(parse_feature("-liga"), Some((t(b"liga"), 0)));
+        assert_eq!(parse_feature(" cv05 = 2 "), Some((t(b"cv05"), 2)));
+        assert_eq!(parse_feature("toolong"), None);
+        assert_eq!(parse_feature("ss0"), None);
+        assert_eq!(parse_feature("cv05=x"), None);
+        let mut f = Fonts::new("Menlo", 14.0, None);
+        let bad = f.set_features(&["calt".into(), "nope!".into(), "zero".into()]);
+        assert_eq!(bad, vec!["nope!".to_string()]);
+        assert!(f.single_subst, "zero is a per-character feature");
+        assert!(f.features_shape_runs());
+        f.set_features(&["-calt".into()]);
+        assert!(!f.features_shape_runs() && !f.single_subst);
+    }
+
+    /// Stylistic features that change single characters (ssXX, cvXX, zero, ...) reach the
+    /// per-cell path: tried against every such feature of the installed SF Mono / Menlo faces.
+    #[test]
+    fn single_char_features_change_cell_glyphs() {
+        let mut f = Fonts::new("Menlo", 14.0, None);
+        let cands = [
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ];
+        let Some(fi) = cands.iter().find_map(|p| f.load_path(Path::new(p), 0, &[])) else {
+            eprintln!("SKIP single_char_features_change_cell_glyphs: no SF Mono or Menlo file");
+            return;
+        };
+        f.mono = [(fi, false, false); 4];
+        f.char_face.clear();
+        let mut tags: Vec<String> = Vec::new();
+        for feat in f.faces[fi].font().features() {
+            let tag = feat.tag().to_be_bytes();
+            let name = String::from_utf8_lossy(&tag).to_string();
+            if (name.starts_with("ss") || name.starts_with("cv") || name == "zero")
+                && !tags.contains(&name)
+            {
+                tags.push(name);
+            }
+        }
+        if tags.is_empty() {
+            eprintln!("SKIP single_char_features_change_cell_glyphs: no ss/cv/zero features");
+            return;
+        }
+        let ascii: Vec<char> = ('!'..='~').collect();
+        let plain: Vec<_> = ascii.iter().map(|&c| f.resolve(c, REGULAR)).collect();
+        let mut changed = Vec::new();
+        for tag in &tags {
+            f.set_features(std::slice::from_ref(tag));
+            let n = ascii
+                .iter()
+                .zip(&plain)
+                .filter(|(c, p)| f.resolve(**c, REGULAR) != **p)
+                .count();
+            if n > 0 {
+                changed.push((tag.clone(), n));
+            }
+        }
+        eprintln!("features {tags:?}; changed glyphs: {changed:?}");
+        assert!(
+            !changed.is_empty(),
+            "none of {tags:?} changed an ASCII glyph"
+        );
+        f.set_features(&[]);
+        let back: Vec<_> = ascii.iter().map(|&c| f.resolve(c, REGULAR)).collect();
+        assert_eq!(back, plain);
+    }
+
+    /// `font.weight` on a variable mono font (SF Mono's wght axis): heavier weights put down
+    /// more ink, and bold follows at +300 without synthetic emboldening.
+    #[test]
+    fn variable_weight_axis_changes_ink() {
+        let path = Path::new("/System/Library/Fonts/SFNSMono.ttf");
+        let mut f = Fonts::new("Menlo", 28.0, None);
+        let Some(fi) = f.load_path(path, 0, &[]) else {
+            eprintln!("SKIP variable_weight_axis_changes_ink: SFNSMono.ttf not found");
+            return;
+        };
+        let wght = swash::tag_from_bytes(b"wght");
+        if !f.faces[fi].font().variations().any(|v| v.tag() == wght) {
+            eprintln!("SKIP variable_weight_axis_changes_ink: no wght axis");
+            return;
+        }
+        f.mono = [
+            (fi, false, false),
+            (fi, true, false),
+            (fi, false, true),
+            (fi, true, true),
+        ];
+        let ink = |f: &mut Fonts, style: Style| -> u64 {
+            let (face, g) = f.resolve('H', style).unwrap();
+            let r = f.raster_cell(face, g, style, 1).unwrap();
+            r.data.iter().map(|&v| v as u64).sum()
+        };
+        f.set_weight(Some(300.0));
+        let light = ink(&mut f, REGULAR);
+        f.set_weight(Some(400.0));
+        let regular = ink(&mut f, REGULAR);
+        f.set_weight(Some(600.0));
+        let semi = ink(&mut f, REGULAR);
+        assert!(
+            light < regular && regular < semi,
+            "{light} {regular} {semi}"
+        );
+        // Bold: a real 900-weight instance, not the synthetic embolden.
+        let bold = Style {
+            bold: true,
+            italic: false,
+        };
+        let (bi, synth_b, _) = f.mono[1];
+        assert!(!synth_b);
+        assert_eq!(f.face_weight(bi), Some(900.0));
+        assert!(ink(&mut f, bold) > semi);
+        // reload keeps the weight.
+        let fam = f.family.clone();
+        f.reload(&fam, 28.0);
+        assert_eq!(f.weight, Some(600.0));
     }
 
     #[test]

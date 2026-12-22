@@ -123,9 +123,10 @@ impl Painter for UiPainter<'_> {
             if c == '\n' {
                 break;
             }
-            let (e, adv) = self.glyphs.ui(c, wt, px_size);
+            // Subpixel pen (4 bins): proportional text keeps its true spacing.
+            let (e, adv, gx) = self.glyphs.ui_at(c, wt, px_size, pen);
             if let Some(e) = e {
-                let mut i = Inst::glyph(pen.round(), base, &e, color.0);
+                let mut i = Inst::glyph(gx, base, &e, color.0);
                 i.clip = clip;
                 self.out.push(i);
             }

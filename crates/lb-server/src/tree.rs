@@ -92,23 +92,33 @@ pub fn fork_command(parent: &Pane) -> Vec<String> {
     cmd
 }
 
-/// `lineage` param of `run`: `{ parent, block?, label?, origin? }`. Without `origin` the parent
-/// must be a pane of this server (id or label; stored as its id).
+/// `lineage` param of `run`: `{ parent, block?, label?, origin?, worktree? }`. Without `origin`
+/// the parent must be a pane of this server (id or label; stored as its id). With `worktree`
+/// (`{ name, path, branch, repo, base? }`) the parent may be left out (stored as "").
 pub fn lineage_param(srv: &Server, p: &Value) -> ApiResult<Option<Lineage>> {
     let Some(l) = p.get("lineage").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
+    let worktree = match l.get("worktree") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(worktree_param(w)?),
+    };
     let parent = l
         .get("parent")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiErr::bad("lineage.parent must be a pane id or label"))?;
+        .filter(|s| !s.is_empty());
+    let parent = match (parent, &worktree) {
+        (Some(p), _) => p,
+        (None, Some(_)) => "",
+        (None, None) => return Err(ApiErr::bad("lineage.parent must be a pane id or label")),
+    };
     let origin = l
         .get("origin")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && *s != srv.hostname)
         .map(|s| clip(s, 128));
     let parent = match origin {
+        _ if parent.is_empty() => String::new(),
         Some(_) => clip(parent, 128),
         None => format!("p{}", srv.resolve(parent)?),
     };
@@ -129,7 +139,29 @@ pub fn lineage_param(srv: &Server, p: &Value) -> ApiResult<Option<Lineage>> {
             .map(|s| clip(s, 128)),
         origin,
         forked_at: now_s(),
+        worktree,
     }))
+}
+
+fn worktree_param(w: &Value) -> ApiResult<lb_proto::model::WorktreeRef> {
+    let field = |k: &str, n: usize| -> ApiResult<String> {
+        w.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip(s, n))
+            .ok_or_else(|| ApiErr::bad(format!("lineage.worktree.{k} must be a string")))
+    };
+    Ok(lb_proto::model::WorktreeRef {
+        name: field("name", 128)?,
+        path: field("path", 4096)?,
+        branch: field("branch", 256)?,
+        repo: field("repo", 4096)?,
+        base: w
+            .get("base")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip(s, 256)),
+    })
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -163,6 +195,9 @@ fn node_json(p: &Pane, tab: &str) -> Value {
         o["forked_at"] = json!(l.forked_at);
         if let Some(origin) = &l.origin {
             o["origin"] = json!(origin);
+        }
+        if let Some(w) = &l.worktree {
+            o["worktree"] = json!(w);
         }
     }
     o
@@ -246,7 +281,9 @@ fn build<'a>(
     let p = by_id[id];
     let mut o = node_json(p, tab_of.get(id).map(String::as_str).unwrap_or(""));
     let detached = p.lineage.as_ref().is_some_and(|l| {
-        l.origin.is_some() || !children.values().any(|c| c.contains(&id)) || l.parent == id
+        l.origin.is_some()
+            || (!l.parent.is_empty() && !children.values().any(|c| c.contains(&id)))
+            || l.parent == id
     });
     if detached {
         o["detached"] = json!(true);
@@ -862,6 +899,7 @@ mod tests {
                 label: Some(format!("from-{p}")),
                 origin: None,
                 forked_at: 1,
+                worktree: None,
             }),
         }
     }

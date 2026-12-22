@@ -1,7 +1,7 @@
-# Ladybird security notes (v0.2.0)
+# Ladybird security notes (v0.3.0)
 
 This file covers the threat model, what protects each surface, what the v0.2.0 hardening pass
-changed, and what is still open. Each fix has a regression test, named below.
+and the v0.3.0 fixes changed, and what is still open. Each fix has a regression test, named below.
 
 ## Threat model
 
@@ -156,12 +156,63 @@ fixes:
   before the local one supplied `open_handler`, keymap and settings.
 - Shell-integration scripts are written atomically (`write_atomic`, 0600).
 
-Still open from that review (owners: remote/CLI):
-- `lb attach` forwards pane output raw to the user's own terminal, which may answer queries the
-  server refuses (OSC 52 read, DECRQSS). It should filter output like `tree::sanitize_snapshot`.
-- The GUI mirrors clipboard events to every connected server. That should be opt-in per remote.
-- `procinfo::cmdline_of` can read into the environment block of a process that rewrote its argv.
-- bash shell integration adds `--rcfile … -i` to non-interactive `bash script.sh` too.
+Open items from that review, all **fixed in v0.3.0** (fidelity):
+- **`lb attach` forwarded pane output raw** to the user's own terminal, which could then write
+  the host clipboard, set its title, raise notifications, fetch files or answer queries (OSC 52
+  read, DECRQSS, `CSI 21 t`) into `lb attach`'s stdin, which goes to the pane as typed input.
+  Now output (and the attach snapshot) goes through a streaming filter,
+  `lb-cli/src/attach/filter.rs`. It gives the same result for any chunking. Allowlists decide:
+  - Text, C0 controls except ENQ, ESC sequences except DECID, and CSI pass. The CSI queries
+    are dropped: DA1/2/3, DSR/CPR, DECRQM, DECRQPSR, DECRQCRA, DECREQTPARM, XTVERSION,
+    `CSI ? u`, XTQMODKEYS, XTSMGRAPHICS, locator reports, and every `CSI … t` (reports and
+    window moves).
+  - OSC: colour sets and resets pass (no `?` queries), as do OSC 133 and OSC 8 links to http,
+    https or mailto. Any other OSC 8 target (`file:`, `javascript:`, …) becomes a link close.
+    Everything else is dropped: titles 0/1/2, cwd 7, notifications 9/99/777, clipboard 52,
+    fonts 50, iTerm2 1337, kitty file transfer 5113, Ladybird's 7711, and the rest.
+  - DCS: only sixel and the `=1s`/`=2s` sync markers pass. DECRQSS, XTGETTCAP, DECUDK and tmux
+    passthrough are dropped. PM and SOS are dropped.
+  - APC: only kitty graphics with direct data pass (`t=d`, no `a=q`), rewritten to `q=2` so
+    the outer terminal never replies. `t=f`/`t=t`/`t=s` would read the user's own files.
+  - 8-bit C1 bytes outside UTF-8 are dropped. Over-long sequences are dropped whole.
+  - On detach, the alternate screen, mouse and focus reporting, bracketed paste, kitty keyboard
+    flags, cursor visibility and (if a pane changed them) colours are reset.
+  - `lb attach --raw` keeps the old unfiltered passthrough.
+  - Tests: `attach::filter::tests::*` (lb-cli). `dangerous_sequences_are_dropped` runs 45
+    sequences, each split at every byte and fed byte by byte. `rendering_passes_through`,
+    `file_links_become_link_close`, `kitty_images_are_quiet_and_direct_only`,
+    `eight_bit_controls_are_dropped_but_utf8_kept` and
+    `overlong_and_broken_sequences_are_dropped_and_recover` cover the rest.
+- **Clipboard policy.** The GUI used to mirror every clipboard event, and every local copy, to
+  every connected server. Each registered server now has
+  `clipboard_sync = "off" | "receive" | "both"` in `servers.json`, set with
+  `lb connect … --clipboard-sync both` and kept on reconnect. The default, `receive`, lets that
+  server's copies (OSC 52 in its panes) reach this machine's clipboard but never sends it
+  anything copied here. Only `both` servers get local copies, or copies mirrored from other
+  servers. `off` ignores its clipboard events too. Servers added in Settings are
+  `receive`; the local server is `both`. Code: `lb_remote::registry::ClipboardSync`,
+  `lb-gui` `net::clip::send_targets`, `App::clipboard_targets`. Tests:
+  `net::clip::tests::only_both_servers_receive_copies` (lb-gui),
+  `connect::tests::clipboard_policy_defaults_to_receive_and_is_kept_on_reconnect` (lb-cli),
+  `registry::tests::roundtrip_and_format` (lb-remote).
+- **`procinfo::cmdline_of` could read the environment.** On macOS `KERN_PROCARGS2` doesn't say
+  where argv ends. A process that rewrote its argv without NULs (setproctitle-style) left fewer
+  strings than `argc`, so the parser ran on into its environment: API keys, and text a program
+  could use to pose as another one for agent detection and the resume check. Now
+  `lb_term::process::parse_procargs2` takes at most `argc` strings and stops at the start of the
+  trailing run of `NAME=value` strings (environment plus Apple strings) that reaches the end of
+  the buffer. A buffer truncated mid-environment drops its partial tail. `cmdline_of` uses it
+  through `process_info`, sized by the kernel (it was a fixed 16 KiB buffer). Linux keeps
+  `/proc/<pid>/cmdline`, which the kernel already bounds to the argv area (one string for a
+  setproctitle rewrite). Trade-off: trailing `NAME=value` arguments (`make CC=cc`) are dropped
+  too. That only shortens what agent detection sees, so it fails safe. Test:
+  `process::tests::procargs2_never_reads_the_environment` (lb-term).
+- **bash shell integration made scripts interactive.** `bash script.sh` and `bash -c cmd` got
+  `--rcfile … -i`, so a script ran with the user's bashrc, aliases and job control. Now
+  `shellint::bash_is_interactive` follows bash's rule: interactive with `-i`, or with neither
+  `-c` nor a script operand (`-s` reads the tty). It handles `-o`/`-O`/`--rcfile` values and
+  `--`. Non-interactive argv is passed through untouched. Test:
+  `shellint::tests::bash_scripts_are_not_made_interactive`.
 
 ## Paste injection
 - With bracketed paste on, `lb_term::input::encode_paste` removes every `ESC[201~` from the
@@ -255,24 +306,36 @@ No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Ins
   `--replay FILE…` to see the panic.
 - **Regression corpora** live in `fuzz/corpus/<target>/` (seeds plus fixed crashes).
   `fuzz/tests/corpus.rs` replays them on every `cargo test`.
-- **Known open findings** live in `fuzz/known/snapshot/` (not replayed; listed for the graphics
-  agent in CONTRACT-CHANGES).
+- **Known open findings** go in `fuzz/known/<target>/` (not replayed). The 37 snapshot gaps parked
+  there in v0.2.0 were fixed in v0.3.0 and moved into `fuzz/corpus/snapshot/`, where they replay,
+  along with 119 more found and fixed in the same round. 7 cosmetic snapshot repros (3 classes,
+  no security impact) are parked there now; see `docs/agents/fidelity-v3.md`.
 - Proptests: `fuzz/tests/prop_input.rs` (keyboard incl. kitty flags, modifyOtherKeys, mouse,
   focus, paste).
 
 Results, two rounds of 150–180 s per target at `nice -n 19`: see `docs/agents/hardening-v2.md`.
 In short, no crashes in the parser, protocol, HTTP, keyboard, links, Lua or upload targets
 (≈ 3×10⁸ executions). `term_feed` showed no divergence from stock alacritty. `snapshot` found the
-title bug (fixed) and two kinds of fidelity gap after ICH and reverse-index wraps (parked, no
-security impact).
+title bug (fixed) and fidelity gaps after ICH and reverse-index wraps (no security impact). All of
+them are fixed in v0.3.0 (`docs/agents/fidelity-v3.md`).
 
 ## Dependencies
-- `cargo audit` (advisory DB of 2026-12): **0 vulnerabilities**. One warning: RUSTSEC-2026-0192,
-  `ttf-parser` 0.25 is unmaintained and has no fixed release. It comes in through `fontdb` in the
-  GUI and only parses local system fonts, never pane or network data. It is ignored with that
-  reason in `deny.toml`. Revisit when `fontdb` moves on.
+- `cargo audit` (advisory DB of 2026-12, re-run for v0.3.0): **0 vulnerabilities** after one fix.
+  - **Fixed in v0.3.0:** RUSTSEC-2026-0459 (CVE-2026-119375). The bundled SQLite before 3.54.0
+    could return uninitialised page-cache memory for a crafted database plus `-wal` pair. It
+    came in with the history store (`rusqlite` 0.38 → `libsqlite3-sys` 0.36). Ladybird only
+    opens its own `history.db` in the 0700 home, so it was not reachable in this threat model,
+    but `rusqlite` is now 0.41 (`libsqlite3-sys` 0.39.1, SQLite 3.54.1).
+  - Warnings, all for unmaintained crates with no fixed release:
+    - RUSTSEC-2026-0192, `ttf-parser` 0.25. It comes in through `fontdb` in the GUI and only
+      parses local system fonts, never pane or network data. It is ignored with that reason
+      in `deny.toml`. Revisit when `fontdb` moves on.
+    - RUSTSEC-2026-0370/0371/0372, `zvariant`, `zvariant_derive` and `zbus_names` 5.x. They
+      are the Linux D-Bus side of the AccessKit accessibility tree and are not in the macOS
+      build.
 - `cargo deny check` (`deny.toml`): advisories, bans, licences and sources are all **ok**.
-  - Licences allowed: MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, Unicode-3.0 and BSL-1.0.
+  - Licences allowed: MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, BSL-1.0 and
+    (new in v0.3.0, for `notify`) CC0-1.0, a public-domain dedication with no conditions.
     `r-efi`'s LGPL is only an `OR` alternative to MIT/Apache.
   - There is no copyleft obligation, so everything is compatible with distributing the binary.
   - Workspace crates are private (`UNLICENSED`, `publish = false`).
@@ -283,12 +346,16 @@ security impact).
     third-party notices.
   - Everything else is MIT/Apache/BSD-style, so its notices are covered by a generated
     third-party list (`cargo deny list` / `cargo about`).
-- Updates: `cargo update --dry-run` finds no semver-compatible updates pending. Major bumps are
-  available, but none is a security fix: `tungstenite`/`tokio-tungstenite` 0.30, `base64` 0.23,
-  `fontdb` 0.24. Unifying the two `tungstenite` versions (0.28 in server/CLI, 0.29 in the GUI) is
-  the main dedup win; that is for the owners (remote).
+- Updates: **`tungstenite` is unified on 0.29 (v0.3.0).** Server, CLI and lb-remote moved from
+  0.28. The GUI was already on 0.29 and now uses `default-features = false, features =
+  ["handshake"]` like the others. `Cargo.lock` has one `tungstenite` and one
+  `tokio-tungstenite`. No code changes were needed. The other major bumps available are not
+  security fixes (`base64` 0.23, `fontdb` 0.24).
 
 ## Not verified
 - The cross-uid socket refusal: it needs a second local user.
+- Share tokens from a real non-loopback peer: `share_token_over_wss` (lb-cli tests) uses a
+  `--tls` server on loopback, with the fingerprint pinned, plus `ws://` on loopback. A peer on
+  the LAN is refused in plain text by the existing `may_auth` rule, which is not re-tested here.
 - GUI link and open behaviour runs no `open` in tests; the argv construction is unit-tested
   instead. Nothing was clicked: no screen was used.

@@ -6,14 +6,20 @@ mod attach;
 mod config;
 mod conn;
 mod connect;
+mod doctor;
 mod forward;
+mod history;
 mod home;
 mod mcp;
 mod open;
+mod plan;
+mod record;
+mod share;
 mod text;
 mod tree;
 #[cfg(windows)]
 mod windows;
+mod worktree;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -205,8 +211,24 @@ enum Cmd {
     },
     /// Stop the server (state is kept and restored on next start).
     KillServer,
+    /// Check the install and $LADYBIRD_HOME (server, versions, permissions, TLS, shells, fonts,
+    /// GPU, disk, locks, logs, crash reports). Headless; never starts the server.
+    Doctor {
+        /// Apply the safe fixes (permissions, stale runtime files, an oversized server.log).
+        #[arg(long)]
+        fix: bool,
+        /// Skip the GPU and font probe (lb-probe).
+        #[arg(long)]
+        no_probe: bool,
+    },
     /// Attach this terminal to a pane (ctrl+\ detaches).
-    Attach { target: Option<String> },
+    Attach {
+        target: Option<String>,
+        /// Pass pane output to this terminal unfiltered. By default clipboard writes, titles,
+        /// notifications, file links and queries the terminal would answer are dropped.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Create a new session.
     New {
         name: Option<String>,
@@ -294,6 +316,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: agent::AgentCmd,
     },
+    /// Run a plan: a DAG of commands and agents in panes (run, status, cancel, resume, ls).
+    Plan {
+        #[command(subcommand)]
+        cmd: plan::PlanCmd,
+    },
     /// Connect to a remote ladybirdd over SSH or ws:// / wss:// and save it in servers.json.
     Connect(connect::ConnectArgs),
     /// Disconnect a remote server (SSH tears down the control master; --forget removes it).
@@ -313,6 +340,19 @@ enum Cmd {
     },
     /// Forward a local TCP port to a loopback port on a local or remote server.
     Forward(forward::ForwardArgs),
+    /// Share sessions or panes with scoped tokens (viewer or controller).
+    Share {
+        #[command(subcommand)]
+        cmd: share::ShareCmd,
+    },
+    /// Record a pane to an asciicast v2 file (asciinema-compatible).
+    Record(record::RecordArgs),
+    /// Replay an asciicast v2 file into a new pane (sanitized like session import).
+    Replay(record::ReplayArgs),
+    /// Command history from shell integration: search, filter, show, re-run (--rerun ID).
+    History(history::HistoryArgs),
+    /// Regex search over the live scrollback of every pane on every connected server.
+    Search(history::SearchArgs),
 }
 
 #[derive(Subcommand)]
@@ -415,6 +455,10 @@ impl Ctx {
 
     pub(crate) fn home(&self) -> Result<PathBuf> {
         home::home_dir(self.g.home.as_deref())
+    }
+
+    pub(crate) fn json_mode(&self) -> bool {
+        self.g.json
     }
 
     pub(crate) fn home_flag(&self) -> Option<&std::path::Path> {
@@ -562,16 +606,22 @@ fn real_main(cli: Cli) -> Result<i32> {
     let ctx = Ctx { g: cli.g };
     match cli.cmd {
         Cmd::Mcp(a) => return mcp::run(&ctx, a),
+        Cmd::History(a) => return history::history(&ctx, a),
+        Cmd::Search(a) => return history::search(&ctx, a),
         Cmd::Config { cmd } => return config::run(&ctx, cmd),
         Cmd::Tree(a) => return tree::tree(&ctx, a),
         Cmd::Branch(a) => return tree::branch(&ctx, a),
         Cmd::Session { cmd } => return tree::session(&ctx, cmd),
         Cmd::Agent { cmd } => return agent::run(&ctx, cmd),
+        Cmd::Plan { cmd } => return plan::run(&ctx, cmd),
         Cmd::Connect(a) => return connect::connect(&ctx, a),
         Cmd::Disconnect { name, forget } => return connect::disconnect(&ctx, &name, forget),
         Cmd::Servers => return connect::servers(&ctx),
         Cmd::Known { cmd } => return connect::known(&ctx, cmd),
         Cmd::Forward(a) => return forward::run(&ctx, a),
+        Cmd::Share { cmd } => return share::run(&ctx, cmd),
+        Cmd::Record(a) => return record::record(&ctx, a),
+        Cmd::Replay(a) => return record::replay(&ctx, a),
         Cmd::Version => {
             let server = match ctx.connect_existing() {
                 Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),
@@ -879,10 +929,11 @@ fn real_main(cli: Cli) -> Result<i32> {
             }
         },
         Cmd::KillServer => return stop_server(&ctx),
-        Cmd::Attach { target } => {
+        Cmd::Doctor { fix, no_probe } => return doctor::run(&ctx, fix, no_probe),
+        Cmd::Attach { target, raw } => {
             let target = target_or_env(target)?;
             let c = ctx.connect()?;
-            return attach::run(c, &target, ctx.home_flag());
+            return attach::run(c, &target, ctx.home_flag(), raw);
         }
         Cmd::New { name, cwd, command } => {
             let mut p = json!({});

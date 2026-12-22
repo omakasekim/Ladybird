@@ -43,6 +43,9 @@ All functions live on the global `ladybird` table:
 | `font.size` | number | `13` | Font size in logical points (range 4..=96). |
 | `font.fallback` | list of strings | `{}` | Fallback font families tried before built-ins (stored in settings.font_fallback). |
 | `font.ligatures` | bool | `false` | Enable programming ligatures (stored in settings.font_ligatures). |
+| `font.features` | list of strings | `{}` | OpenType features for the terminal font: "calt", "ss01", "-liga" (off), "cv05=2" (stored in settings.font_features). |
+| `font.weight` | number\|null | `nil` | Weight (wght axis, 100..1000) of a variable terminal font; bold is 300 heavier (stored in settings.font_weight). |
+| `locale` | string | `"auto"` | GUI language: "auto" (system preferred languages, then LANG), "en" or "ko". |
 | `padding` | number | `8` | Inner terminal pane padding in logical px (range 0..=64). |
 | `line_height` | number | `1.2` | Line height multiplier relative to font size (range 0.8..=3.0). |
 | `scrollback_lines` | number | `10000` | Maximum lines retained in pane scrollback (>= 0). |
@@ -55,6 +58,7 @@ All functions live on the global `ladybird` table:
 | `copy_on_select` | bool | `false` | Copy text to the clipboard as soon as it is selected. |
 | `option_as_alt` | bool | `true` | Treat the macOS Option key as Alt/Meta in the terminal. |
 | `cursor_blink` | bool | `false` | Blink the terminal cursor. |
+| `cursor_smooth` | bool | `false` | Glide the cursor to its new cell over about 90 ms (big jumps snap). |
 | `notifications` | bool | `true` | Allow desktop notifications. |
 | `bold_is_bright` | bool | `false` | Render bold ANSI colours 0-7 using the bright 8-15 palette. |
 
@@ -98,6 +102,7 @@ All functions live on the global `ladybird` table:
 | `font.reset` | Reset font size |
 | `clear` | Clear screen and scrollback |
 | `search.open` | Search scrollback |
+| `history.open` | Command history |
 | `block.prev` | Jump to previous command |
 | `block.next` | Jump to next command |
 | `block.copy_output` | Copy command output |
@@ -140,6 +145,7 @@ All functions live on the global `ladybird` table:
 | `cmd+0` | `font.reset` | - |
 | `cmd+k` | `clear` | - |
 | `cmd+f` | `search.open` | - |
+| `cmd+y` | `history.open` | - |
 | `cmd+up` | `block.prev` | - |
 | `cmd+down` | `block.next` | - |
 | `cmd+shift+o` | `block.copy_output` | - |
@@ -199,6 +205,7 @@ All functions live on the global `ladybird` table:
 | `ctrl+shift+0` | `font.reset` | - |
 | `ctrl+shift+k` | `clear` | - |
 | `ctrl+shift+f` | `search.open` | - |
+| `ctrl+shift+y` | `history.open` | - |
 | `ctrl+shift+up` | `block.prev` | - |
 | `ctrl+shift+down` | `block.next` | - |
 | `ctrl+alt+shift+o` | `block.copy_output` | - |

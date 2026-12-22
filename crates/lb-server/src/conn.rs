@@ -52,6 +52,8 @@ pub struct ConnQueue {
     /// Pane numbers attached by this connection.
     pub attached: Mutex<HashSet<u32>>,
     resync_at: Mutex<std::collections::HashMap<u32, std::time::Instant>>,
+    /// Set when the connection authenticated with a share token (None = owner).
+    pub grant: std::sync::OnceLock<crate::share::Grant>,
 }
 
 pub const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
@@ -67,6 +69,7 @@ impl ConnQueue {
             filter: Mutex::new(None),
             attached: Mutex::new(HashSet::new()),
             resync_at: Mutex::new(std::collections::HashMap::new()),
+            grant: std::sync::OnceLock::new(),
         })
     }
 
