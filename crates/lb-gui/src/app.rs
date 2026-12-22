@@ -1,0 +1,1326 @@
+//! The GUI core: winit event loop, frame building, wiring between net, terminals, chrome and
+//! input. Redraws only on damage, input or a timed animation (`ControlFlow::Wait`).
+
+mod actions;
+mod events;
+#[cfg(target_os = "macos")]
+pub mod macos;
+mod mouse;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lb_proto::model::{Node, Tab};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+
+use crate::chrome::{Chrome, ChromeLayout};
+use crate::input::Engine;
+use crate::layout::{self, Layout};
+use crate::model::{AppState, Conn, Focus, Intent, Overlays, ServerView};
+use crate::net::{Endpoint, Net, NetEvent};
+use crate::render::painter::UiPainter;
+use crate::render::text::Fonts;
+use crate::render::{Batch, Renderer};
+use crate::term::{PaneView, ViewStyle};
+use crate::ui::{self, Painter, Rect};
+
+pub type PaneKey = (String, String);
+
+pub const LOCAL: &str = "local";
+/// Height of the custom title bar (the chrome's tab bar), logical points.
+#[cfg(target_os = "macos")]
+const TITLEBAR_H: f64 = 36.0;
+
+#[derive(Debug)]
+pub enum UserEvent {
+    Wake,
+    FontDb(Arc<fontdb::Database>),
+    Menu(String),
+    /// A link target was checked off-thread: (path, exists, open it now).
+    Checked(String, bool, bool),
+}
+
+/// What to do with a response.
+pub(crate) enum Pending {
+    State,
+    Config,
+    Themes,
+    Attach(PaneKey),
+    Upload { pane: PaneKey },
+    Ignore,
+}
+
+pub(crate) enum Drag {
+    None,
+    Divider { idx: usize, tab: String },
+    Select(PaneKey),
+    Report(PaneKey),
+}
+
+pub(crate) struct Hints {
+    pub targets: Vec<(PaneKey, usize, usize, events::Target)>,
+    pub labels: Vec<String>,
+    pub input: crate::input::hints::HintInput,
+}
+
+pub struct Trace {
+    pub on: bool,
+    /// LADYBIRD_TRACE=2: also every frame and every net event.
+    pub verbose: bool,
+    /// Key sent to a pane; measured to the first present after its echo arrives.
+    pub key_at: Option<Instant>,
+    pub echoed: bool,
+    pub out_bytes: u64,
+    pub out_events: u64,
+    pub snapshots: u64,
+    pub feed_us: u64,
+    pub frame_count: u64,
+    pub last_report: Option<Instant>,
+    pub frames: u64,
+    pub frame_us: u64,
+}
+
+pub struct App {
+    pub(crate) proxy: EventLoopProxy<UserEvent>,
+    pub(crate) t0: Instant,
+    pub(crate) window: Option<Arc<Window>>,
+    pub(crate) r: Option<Renderer>,
+    pub(crate) db: Option<Arc<fontdb::Database>>,
+    pub(crate) state: AppState,
+    pub(crate) chrome: Chrome,
+    pub(crate) net: Net,
+    pub(crate) backlog: VecDeque<NetEvent>,
+    pub(crate) panes: HashMap<PaneKey, PaneView>,
+    pub(crate) attaching: HashSet<PaneKey>,
+    pub(crate) calls: HashMap<u64, Pending>,
+    pub(crate) keys: Engine,
+    pub(crate) mods: ModifiersState,
+    /// Physical px.
+    pub(crate) mouse: (f32, f32),
+    pub(crate) ui_in: ui::Input,
+    pub(crate) core_batch: Batch,
+    pub(crate) chrome_batch: Batch,
+    pub(crate) over_batch: Batch,
+    pub(crate) layout: Layout,
+    pub(crate) layout_tab: Option<String>,
+    pub(crate) chrome_layout: ChromeLayout,
+    pub(crate) drag: Drag,
+    pub(crate) last_click: (Instant, (f32, f32), u8),
+    pub(crate) focused_window: bool,
+    pub(crate) blink_on: bool,
+    pub(crate) blink_at: Instant,
+    pub(crate) last_input: Instant,
+    pub(crate) resize_pending: HashMap<PaneKey, ((u16, u16), Instant)>,
+    pub(crate) redraw_at: Option<Instant>,
+    pub(crate) needs_redraw: bool,
+    pub(crate) hints: Option<Hints>,
+    pub(crate) paste_queue: VecDeque<(String, u32, Vec<u8>)>,
+    pub(crate) paste_held: Option<(PaneKey, String)>,
+    pub(crate) exists: HashMap<String, bool>,
+    pub(crate) hover_tip: Option<String>,
+    pub(crate) clipboard: Option<arboard::Clipboard>,
+    pub(crate) last_clip: String,
+    pub(crate) home: PathBuf,
+    pub(crate) base_font: f32,
+    pub(crate) first_frame: bool,
+    pub(crate) trace: Trace,
+    pub(crate) term_events: Vec<lb_term::TermEvent>,
+    pub(crate) badge: usize,
+    pub(crate) remotes: Vec<(String, String, String)>,
+    pub(crate) search_query: Option<(String, bool, bool)>,
+    pub(crate) pending_open: Option<(String, Option<u32>, Option<u32>)>,
+    pub(crate) auto_session: bool,
+    pub(crate) last_frame: Instant,
+    pub(crate) frame_interval: Duration,
+    pub(crate) paced: bool,
+    pub(crate) force_resize: HashSet<PaneKey>,
+    pub(crate) config_from_server: bool,
+    pub(crate) pumped: bool,
+    pub(crate) pump_again: bool,
+}
+
+pub fn ladybird_home() -> PathBuf {
+    if let Some(h) = std::env::var_os("LADYBIRD_HOME") {
+        return PathBuf::from(h);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".ladybird")
+}
+
+fn default_state() -> AppState {
+    let theme = crate::theme::builtin()
+        .into_iter()
+        .next()
+        .unwrap_or_else(fallback_theme);
+    AppState {
+        servers: Default::default(),
+        focus: None,
+        mode: None,
+        overlays: Overlays::default(),
+        sidebar_open: false,
+        config: None,
+        themes: Vec::new(),
+        theme,
+        activity: Vec::new(),
+        ui_request: None,
+        font_size: 13.0,
+        scale: 1.0,
+        status_bar: false,
+        now: 0,
+        search: None,
+        paste_confirm: None,
+        context: None,
+        focused_pane_rect: None,
+    }
+}
+
+fn fallback_theme() -> lb_proto::Theme {
+    lb_proto::Theme {
+        name: "Ladybird Night".into(),
+        appearance: lb_proto::Appearance::Dark,
+        background: "#141518".into(),
+        foreground: "#d8dade".into(),
+        cursor: "#e5484d".into(),
+        selection: "#2c3039".into(),
+        ansi: vec!["#1c1d21".into(); 16],
+        ui: lb_proto::ThemeUi {
+            accent: "#e5484d".into(),
+            sidebar: "#111215".into(),
+            border: "#26282d".into(),
+            muted: "#8b9099".into(),
+            working: "#9aa1ad".into(),
+            waiting: "#e0a43a".into(),
+            done: "#4fa864".into(),
+            failed: "#e5484d".into(),
+        },
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let tr = std::env::var_os("LADYBIRD_STARTUP").is_some();
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    if tr {
+        eprintln!(
+            "lb-trace eventloop {:.1} ms",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let proxy = event_loop.create_proxy();
+    // The full font database loads in the background; the first frame uses known files.
+    {
+        let p = proxy.clone();
+        std::thread::Builder::new()
+            .name("fontdb".into())
+            .spawn(move || {
+                let db = crate::render::text::system_db();
+                let _ = p.send_event(UserEvent::FontDb(db));
+            })?;
+    }
+    let wake_proxy = proxy.clone();
+    let net = Net::start(Arc::new(move || {
+        let _ = wake_proxy.send_event(UserEvent::Wake);
+    }));
+    let home = ladybird_home();
+    let mut app = App::new(proxy, t0, net, home);
+    app.connect_servers();
+    if tr {
+        eprintln!(
+            "lb-trace net+app {:.1} ms",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+impl App {
+    fn new(proxy: EventLoopProxy<UserEvent>, t0: Instant, net: Net, home: PathBuf) -> App {
+        let now = Instant::now();
+        let keys = Engine::default();
+        let mut state = default_state();
+        state.config = Some(lb_proto::ConfigResult {
+            keymap: keys.effective(),
+            theme: state.theme.name.clone(),
+            font: lb_proto::Font::default(),
+            ..Default::default()
+        });
+        App {
+            proxy,
+            t0,
+            window: None,
+            r: None,
+            db: None,
+            state,
+            chrome: Chrome::default(),
+            net,
+            backlog: VecDeque::new(),
+            panes: HashMap::new(),
+            attaching: HashSet::new(),
+            calls: HashMap::new(),
+            keys,
+            mods: ModifiersState::empty(),
+            mouse: (0.0, 0.0),
+            ui_in: ui::Input::default(),
+            core_batch: Batch::default(),
+            chrome_batch: Batch::default(),
+            over_batch: Batch::default(),
+            layout: Layout::default(),
+            layout_tab: None,
+            chrome_layout: ChromeLayout::default(),
+            drag: Drag::None,
+            last_click: (now, (0.0, 0.0), 0),
+            focused_window: true,
+            blink_on: true,
+            blink_at: now,
+            last_input: now,
+            resize_pending: HashMap::new(),
+            redraw_at: None,
+            needs_redraw: true,
+            hints: None,
+            paste_queue: VecDeque::new(),
+            paste_held: None,
+            exists: HashMap::new(),
+            hover_tip: None,
+            clipboard: None,
+            last_clip: String::new(),
+            home,
+            base_font: 13.0,
+            first_frame: true,
+            trace: Trace {
+                on: std::env::var_os("LADYBIRD_TRACE").is_some(),
+                verbose: std::env::var("LADYBIRD_TRACE").is_ok_and(|v| v == "2"),
+                key_at: None,
+                echoed: false,
+                out_bytes: 0,
+                out_events: 0,
+                snapshots: 0,
+                feed_us: 0,
+                frame_count: 0,
+                last_report: None,
+                frames: 0,
+                frame_us: 0,
+            },
+            term_events: Vec::new(),
+            badge: 0,
+            remotes: Vec::new(),
+            search_query: None,
+            pending_open: None,
+            auto_session: false,
+            last_frame: now,
+            frame_interval: Duration::from_micros(8_333),
+            paced: false,
+            force_resize: HashSet::new(),
+            config_from_server: false,
+            pumped: false,
+            pump_again: false,
+        }
+    }
+
+    fn connect_servers(&mut self) {
+        let spawn = std::env::var_os("LADYBIRD_NO_SPAWN").is_none();
+        let url = format!("unix://{}", self.home.join("ladybird.sock").display());
+        self.state.servers.insert(
+            LOCAL.into(),
+            ServerView {
+                id: LOCAL.into(),
+                name: "this Mac".into(),
+                url,
+                conn: Conn::Connecting,
+                sessions: Vec::new(),
+                panes: Default::default(),
+            },
+        );
+        self.net.connect(
+            LOCAL.into(),
+            Endpoint::Local {
+                home: self.home.clone(),
+                spawn,
+            },
+        );
+        // Saved remote servers.
+        let path = self.home.join("gui-servers.json");
+        if let Ok(s) = std::fs::read_to_string(&path)
+            && let Ok(list) = serde_json::from_str::<Vec<(String, String, String)>>(&s)
+        {
+            for (name, url, token) in list {
+                self.add_remote(name, url, token, false);
+            }
+        }
+    }
+
+    pub(crate) fn add_remote(&mut self, name: String, url: String, token: String, save: bool) {
+        let id = format!("r{}", self.remotes.len() + 1);
+        self.state.servers.insert(
+            id.clone(),
+            ServerView {
+                id: id.clone(),
+                name: name.clone(),
+                url: url.clone(),
+                conn: Conn::Connecting,
+                sessions: Vec::new(),
+                panes: Default::default(),
+            },
+        );
+        self.net.connect(
+            id,
+            Endpoint::Remote {
+                url: url.clone(),
+                token: token.clone(),
+            },
+        );
+        self.remotes.push((name, url, token));
+        if save {
+            self.save_remotes();
+        }
+    }
+
+    pub(crate) fn save_remotes(&self) {
+        let path = self.home.join("gui-servers.json");
+        if let Ok(s) = serde_json::to_string(&self.remotes) {
+            let _ = std::fs::create_dir_all(&self.home);
+            if std::fs::write(&path, s).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    /// Ask for a frame. It is drawn in `about_to_wait`, right after the current batch of
+    /// events, instead of via `request_redraw`: on macOS that waits for AppKit's next display
+    /// cycle and adds up to one refresh interval of latency.
+    #[track_caller]
+    pub(crate) fn redraw(&mut self) {
+        if self.trace.verbose && !self.needs_redraw {
+            eprintln!("lb-trace redraw from {}", std::panic::Location::caller());
+        }
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        self.state.scale
+    }
+
+    /// Terminal padding inside each pane, physical px.
+    pub(crate) fn pads(&self) -> (f32, f32) {
+        let s = self.scale();
+        ((10.0 * s).round(), (8.0 * s).round())
+    }
+
+    pub(crate) fn font_px(&self) -> f32 {
+        (self.state.font_size * self.state.scale).max(4.0)
+    }
+
+    /// Re-create fonts at the current size/scale/family and invalidate everything.
+    pub(crate) fn reload_fonts(&mut self) {
+        let px = self.font_px();
+        let family = self
+            .state
+            .config
+            .as_ref()
+            .map(|c| c.font.family.clone())
+            .unwrap_or_else(|| "Menlo".into());
+        if let Some(r) = &mut self.r {
+            r.glyphs.fonts = Fonts::new(&family, px, self.db.clone());
+            r.glyphs.clear();
+        }
+        for p in self.panes.values_mut() {
+            p.invalidate();
+        }
+        self.layout_tab = None;
+        self.redraw();
+    }
+
+    pub(crate) fn focused_key(&self) -> Option<PaneKey> {
+        self.state
+            .focus
+            .as_ref()
+            .map(|f| (f.server.clone(), f.pane.clone()))
+    }
+
+    pub(crate) fn focused_tab(&self) -> Option<&Tab> {
+        let f = self.state.focus.as_ref()?;
+        let sv = self.state.servers.get(&f.server)?;
+        sv.sessions
+            .iter()
+            .find(|s| s.id == f.session)?
+            .tabs
+            .iter()
+            .find(|t| t.id == f.tab)
+    }
+
+    pub(crate) fn view_style(&mut self) -> ViewStyle {
+        let t = self.chrome.theme(&self.state);
+        ViewStyle {
+            selection: t.selection.0,
+            search_match: t.search_match.0,
+            search_current: t.search_current.0,
+            cursor: t.cursor.0,
+            cursor_text: t.cursor_text.0,
+            link: t.link.0,
+            failed: t.gutter_failed.0,
+            pad_x: self.pads().0,
+            pad_y: self.pads().1,
+        }
+    }
+
+    /// Visible panes of the focused tab (respecting zoom).
+    fn visible_panes(&self) -> Vec<PaneKey> {
+        let Some(f) = &self.state.focus else {
+            return Vec::new();
+        };
+        self.layout
+            .panes
+            .iter()
+            .map(|p| (f.server.clone(), p.pane.clone()))
+            .collect()
+    }
+
+    /// Lay out the focused tab, size panes, attach visible / detach hidden ones.
+    fn sync_layout(&mut self) {
+        let Some(r) = &self.r else { return };
+        let (w, h) = r.size();
+        let s = self.scale();
+        let win = Rect::new(0.0, 0.0, w as f32 / s, h as f32 / s);
+        self.chrome_layout = self.chrome.layout(win, &self.state);
+        let ws = self.chrome_layout.workspace;
+        let area = Rect::new(
+            (ws.x * s).round(),
+            (ws.y * s).round(),
+            (ws.w * s).round(),
+            (ws.h * s).round(),
+        );
+        let div = s.round().max(1.0);
+        self.layout = match self.focused_tab() {
+            Some(tab) => layout::compute(tab, area, div, (4.0 * s).round()),
+            None => Layout::default(),
+        };
+        let cell = r.glyphs.fonts.cell;
+        let st = self.view_style();
+        let now = Instant::now();
+        let visible: HashSet<PaneKey> = self.visible_panes().into_iter().collect();
+        let server = self
+            .state
+            .focus
+            .as_ref()
+            .map(|f| f.server.clone())
+            .unwrap_or_default();
+        for pr in &self.layout.panes {
+            let key = (server.clone(), pr.pane.clone());
+            let (cols, rows) = layout::grid(pr.rect, cell.w, cell.h, st.pad_x, st.pad_y);
+            if let Some(v) = self.panes.get_mut(&key) {
+                v.rect = pr.rect;
+                let forced = self.force_resize.remove(&key);
+                if v.resize(cols, rows) || forced {
+                    self.resize_pending
+                        .insert(key.clone(), ((cols, rows), now + Duration::from_millis(40)));
+                }
+            } else if !self.attaching.contains(&key) && self.server_online(&key.0) {
+                self.attaching.insert(key.clone());
+                let id = self.net.call(
+                    &key.0,
+                    "pane.attach",
+                    serde_json::json!({ "target": key.1 }),
+                );
+                self.calls.insert(id, Pending::Attach(key.clone()));
+            }
+        }
+        // Detach panes that are no longer visible.
+        let hidden: Vec<PaneKey> = self
+            .panes
+            .keys()
+            .filter(|k| !visible.contains(*k))
+            .cloned()
+            .collect();
+        for k in hidden {
+            self.panes.remove(&k);
+            let id = self
+                .net
+                .call(&k.0, "pane.detach", serde_json::json!({ "target": k.1 }));
+            self.calls.insert(id, Pending::Ignore);
+        }
+        // Focused pane rect for the chrome (search field).
+        self.state.focused_pane_rect = self.focused_key().and_then(|(_, p)| {
+            self.layout
+                .panes
+                .iter()
+                .find(|r| r.pane == p)
+                .map(|r| Rect::new(r.rect.x / s, r.rect.y / s, r.rect.w / s, r.rect.h / s))
+        });
+    }
+
+    pub(crate) fn server_online(&self, s: &str) -> bool {
+        self.state
+            .servers
+            .get(s)
+            .is_some_and(|v| v.conn == Conn::Online)
+    }
+
+    fn flush_resizes(&mut self, now: Instant) {
+        let due: Vec<PaneKey> = self
+            .resize_pending
+            .iter()
+            .filter(|(_, (_, t))| *t <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in due {
+            if let Some(((cols, rows), _)) = self.resize_pending.remove(&k) {
+                let id = self.net.call(
+                    &k.0,
+                    "pane.resize",
+                    serde_json::json!({ "target": k.1, "cols": cols, "rows": rows }),
+                );
+                self.calls.insert(id, Pending::Ignore);
+            }
+        }
+    }
+
+    fn cursor_blink_enabled(&self) -> bool {
+        self.state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("cursor_blink"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    /// Build every batch and present.
+    fn frame(&mut self) {
+        let t_start = Instant::now();
+        self.needs_redraw = false;
+        self.state.now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.ui_in.time = self.t0.elapsed().as_secs_f64();
+        self.ui_in.mouse = (self.mouse.0 / self.scale(), self.mouse.1 / self.scale());
+        self.ui_in.mods = ui::Mods {
+            shift: self.mods.shift_key(),
+            ctrl: self.mods.control_key(),
+            alt: self.mods.alt_key(),
+            cmd: self.mods.super_key(),
+        };
+        self.sync_layout();
+        let st = self.view_style();
+        let resolved = self.chrome.theme(&self.state).clone();
+        let focus_key = self.focused_key();
+        let now = Instant::now();
+        let Some(mut r) = self.r.take() else { return };
+        // Panes.
+        let mut held = false;
+        let blink = self.cursor_blink_enabled() && self.focused_window;
+        let cursor_on = !blink || self.blink_on;
+        let order = self.visible_panes();
+        for key in &order {
+            if let Some(v) = self.panes.get_mut(key) {
+                if v.holding(now) {
+                    held = true;
+                    continue;
+                }
+                let focused = Some(key) == focus_key.as_ref() && self.focused_window;
+                let failed: Vec<i64> = if v.term.has_shell_integration() {
+                    v.term
+                        .blocks()
+                        .iter()
+                        .filter(|b| b.exit_code.is_some_and(|c| c != 0))
+                        .map(|b| b.prompt_line)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                v.build(&mut r.glyphs, &st, focused, cursor_on, &failed);
+            }
+        }
+        // Core layer: placeholder, dividers, dimming, hints, tooltip.
+        let s = self.scale();
+        self.core_batch.insts.clear();
+        {
+            let mut p = UiPainter::new(&mut r.glyphs, &mut self.core_batch.insts, s);
+            let ws = self.chrome_layout.workspace;
+            // Terminal background for the workspace (pane areas paint over it).
+            p.rect(ws, 0.0, resolved.bg);
+            for d in &self.layout.dividers {
+                let rr = d.rect;
+                p.rect(
+                    Rect::new(rr.x / s, rr.y / s, rr.w / s, rr.h / s),
+                    0.0,
+                    resolved.hairline,
+                );
+            }
+            if self.layout.panes.is_empty() {
+                let msg = match self.state.servers.get(LOCAL).map(|v| &v.conn) {
+                    Some(Conn::Online) => "No sessions",
+                    Some(Conn::Offline(_)) => "Server offline, reconnecting…",
+                    _ => "Connecting…",
+                };
+                let (tw, th) = p.measure(msg, 13.0, ui::Weight::Regular);
+                p.text(
+                    ws.x + (ws.w - tw) / 2.0,
+                    ws.y + (ws.h - th) / 2.0,
+                    msg,
+                    13.0,
+                    ui::Weight::Regular,
+                    resolved.text_faint,
+                );
+            }
+        }
+        // Dimming of inactive panes, hints and the tooltip go on top of the panes.
+        let mut over = std::mem::take(&mut self.over_batch.insts);
+        over.clear();
+        let cell = r.glyphs.fonts.cell;
+        {
+            let mut p = UiPainter::new(&mut r.glyphs, &mut over, s);
+            if self.layout.panes.len() > 1 {
+                for pr in &self.layout.panes {
+                    let key = (
+                        focus_key.as_ref().map(|k| k.0.clone()).unwrap_or_default(),
+                        pr.pane.clone(),
+                    );
+                    if Some(&key) != focus_key.as_ref() {
+                        let rr = pr.rect;
+                        p.rect(
+                            Rect::new(rr.x / s, rr.y / s, rr.w / s, rr.h / s),
+                            0.0,
+                            crate::theme::with_alpha(resolved.bg, 0.28),
+                        );
+                    }
+                }
+            }
+            self.draw_hints(&mut p, cell, &resolved);
+            if let Some(tip) = &self.hover_tip {
+                let (tw, th) = p.measure(tip, 11.0, ui::Weight::Regular);
+                let (mx, my) = (self.mouse.0 / s, self.mouse.1 / s);
+                let rect = Rect::new(mx + 12.0, my + 16.0, tw + 12.0, th + 6.0);
+                p.shadow(rect, 5.0, 8.0, resolved.shadow);
+                p.rect(rect, 5.0, resolved.surface);
+                p.border(rect, 5.0, 1.0, resolved.hairline);
+                p.text(
+                    rect.x + 6.0,
+                    rect.y + 3.0,
+                    tip,
+                    11.0,
+                    ui::Weight::Regular,
+                    resolved.text_muted,
+                );
+            }
+        }
+        self.over_batch.insts = over;
+        // Chrome.
+        self.chrome_batch.insts.clear();
+        let intents = {
+            let mut p = UiPainter::new(&mut r.glyphs, &mut self.chrome_batch.insts, s);
+            let l = self.chrome_layout;
+            self.chrome.draw(&mut p, &self.ui_in, &self.state, &l)
+        };
+        self.core_batch.mark_all();
+        self.over_batch.mark_all();
+        self.chrome_batch.mark_all();
+        let clear = resolved.chrome_bg.0;
+        {
+            let visible: HashSet<&PaneKey> = order.iter().collect();
+            let mut list: Vec<&mut Batch> = Vec::with_capacity(order.len() + 3);
+            list.push(&mut self.core_batch);
+            for (k, v) in self.panes.iter_mut() {
+                if visible.contains(k) {
+                    list.push(&mut v.batch);
+                }
+            }
+            list.push(&mut self.over_batch);
+            list.push(&mut self.chrome_batch);
+            let stats = r.render(clear, &mut list);
+            if self.trace.on {
+                self.trace.frames += 1;
+                self.trace.frame_count += 1;
+                let us = t_start.elapsed().as_micros() as u64;
+                self.trace.frame_us = us;
+                if self.trace.echoed
+                    && let Some(k) = self.trace.key_at.take()
+                {
+                    self.trace.echoed = false;
+                    eprintln!("lb-trace key->echo->present {} us", k.elapsed().as_micros());
+                }
+                if self.trace.verbose {
+                    eprintln!(
+                        "lb-trace frame {} us (gpu-submit {} us) up {} B inst {}",
+                        us, stats.cpu_us, stats.uploaded_bytes, stats.instances
+                    );
+                }
+            }
+        }
+        self.r = Some(r);
+        if self.first_frame {
+            self.first_frame = false;
+            if self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some() {
+                eprintln!(
+                    "lb-trace first-frame {} ms",
+                    self.t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        // Per-frame input edges are consumed.
+        self.ui_in.clicked = false;
+        self.ui_in.double = false;
+        self.ui_in.released = false;
+        self.ui_in.right_clicked = false;
+        self.ui_in.scroll = 0.0;
+        self.ui_in.keys.clear();
+        self.ui_in.text.clear();
+        // A RedrawIn alone schedules a later frame; only real intents redraw at once (otherwise
+        // a 10 fps status animation turned into continuous 60 fps frames).
+        let had = intents.iter().any(|i| !matches!(i, Intent::RedrawIn(_)));
+        for i in intents {
+            self.intent(i);
+        }
+        if had {
+            self.redraw();
+        }
+        if held {
+            self.redraw_at = Some(self.redraw_at.map_or(now + Duration::from_millis(16), |t| {
+                t.min(now + Duration::from_millis(16))
+            }));
+        }
+        self.ime_area();
+    }
+
+    fn ime_area(&self) {
+        let (Some(w), Some(r), Some(key)) = (&self.window, &self.r, self.focused_key()) else {
+            return;
+        };
+        let Some(v) = self.panes.get(&key) else {
+            return;
+        };
+        let cur = v.term.cursor();
+        let Some(row) = cur.row else { return };
+        let (st_pad, pad_y) = self.pads();
+        let cell = r.glyphs.fonts.cell;
+        let x = v.rect.x + st_pad + cur.col as f32 * cell.w;
+        let y = v.rect.y + pad_y + row as f32 * cell.h;
+        w.set_ime_cursor_area(
+            PhysicalPosition::new(x as f64, y as f64),
+            PhysicalSize::new(cell.w as f64, cell.h as f64),
+        );
+    }
+
+    /// Process queued net events within a time budget so input stays responsive under floods.
+    /// Drain net events and feed terminals for up to 8 ms, at most once per event-loop turn, so
+    /// `about_to_wait` always gets to draw a frame (at the display rate) between slices even
+    /// during an output flood. Leftovers are picked up next turn (ControlFlow::Poll).
+    fn pump(&mut self) {
+        if self.pumped {
+            // Already pumped this turn: come back next turn (the net layer will not wake again
+            // for data it already signalled).
+            self.pump_again = true;
+            return;
+        }
+        self.pumped = true;
+        self.pump_again = false;
+        let mut buf = Vec::new();
+        self.net.drain(&mut buf);
+        self.backlog.extend(buf);
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_millis(8);
+        const SLICE: usize = 128 * 1024;
+        'events: while let Some(ev) = self.backlog.pop_front() {
+            match ev {
+                // Feed big output in slices so one huge chunk can't hold the next frame back.
+                NetEvent::Output {
+                    server,
+                    pane,
+                    mut data,
+                } if data.len() > SLICE => {
+                    let mut off = 0;
+                    while off < data.len() {
+                        let end = (off + SLICE).min(data.len());
+                        self.trace.out_bytes += (end - off) as u64;
+                        self.output(&server, pane, &data[off..end], false);
+                        off = end;
+                        if off < data.len() && Instant::now() > deadline {
+                            data.drain(..off);
+                            self.backlog
+                                .push_front(NetEvent::Output { server, pane, data });
+                            break 'events;
+                        }
+                    }
+                    self.trace.out_events += 1;
+                }
+                ev => self.net_event(ev),
+            }
+            if Instant::now() > deadline {
+                break;
+            }
+        }
+        if self.trace.on {
+            self.trace.feed_us += t0.elapsed().as_micros() as u64;
+            let now = Instant::now();
+            let last = *self.trace.last_report.get_or_insert(now);
+            if now.duration_since(last) >= Duration::from_secs(1) {
+                let t = &mut self.trace;
+                eprintln!(
+                    "lb-trace 1s: {} KB in {} chunks, {} snapshots, pump {} ms, {} frames, backlog {}",
+                    t.out_bytes / 1024,
+                    t.out_events,
+                    t.snapshots,
+                    t.feed_us / 1000,
+                    t.frame_count,
+                    self.backlog.len()
+                );
+                t.out_bytes = 0;
+                t.out_events = 0;
+                t.snapshots = 0;
+                t.feed_us = 0;
+                t.frame_count = 0;
+                t.last_report = Some(now);
+            }
+        }
+    }
+
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut d: Option<Instant> = self.redraw_at;
+        let mut min = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
+        for (_, t) in self.resize_pending.values() {
+            min(*t);
+        }
+        if self.cursor_blink_enabled() && self.focused_window && self.cursor_blinks() {
+            // Stop blinking after 30 s without input (idle CPU stays at zero).
+            if now.duration_since(self.last_input) < Duration::from_secs(30) || !self.blink_on {
+                min(self.blink_at + Duration::from_millis(530));
+            }
+        }
+        if !self.paste_queue.is_empty() {
+            min(now + Duration::from_millis(1));
+        }
+        if !self.backlog.is_empty() || self.pump_again {
+            min(now);
+        }
+        if self
+            .panes
+            .values()
+            .any(|p| p.search.as_ref().is_some_and(|s| !s.search.is_done()))
+        {
+            min(now);
+        }
+        d
+    }
+
+    fn cursor_blinks(&self) -> bool {
+        self.focused_key()
+            .and_then(|k| self.panes.get(&k))
+            .is_some_and(|v| {
+                let c = v.term.cursor();
+                c.visible && c.row.is_some()
+            })
+    }
+
+    fn create_window(&mut self, el: &ActiveEventLoop) -> anyhow::Result<()> {
+        let mut attrs = Window::default_attributes()
+            .with_title("Ladybird")
+            .with_inner_size(LogicalSize::new(960.0, 620.0))
+            .with_min_inner_size(LogicalSize::new(360.0, 200.0));
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs = attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true);
+        }
+        let tr = self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some();
+        let tw = Instant::now();
+        let window = Arc::new(el.create_window(attrs)?);
+        if tr {
+            eprintln!(
+                "lb-trace window {:.1} ms (since start {:.1} ms)",
+                tw.elapsed().as_secs_f64() * 1e3,
+                self.t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        window.set_ime_allowed(true);
+        self.state.scale = window.scale_factor() as f32;
+        let px = self.font_px();
+        let tf = Instant::now();
+        let fonts = Fonts::new("Menlo", px, self.db.clone());
+        if tr {
+            eprintln!("lb-trace fonts {:.1} ms", tf.elapsed().as_secs_f64() * 1e3);
+        }
+        let tg = Instant::now();
+        let r = Renderer::new(window.clone(), fonts)?;
+        if tr {
+            eprintln!("lb-trace gpu {:.1} ms", tg.elapsed().as_secs_f64() * 1e3);
+        }
+        if self.trace.on {
+            eprintln!("lb-trace present-mode {:?}", r.present_mode);
+        }
+        // Always pace: at most one frame per display refresh, so output floods spend the main
+        // thread on parsing instead of on frames (and never block on drawable acquisition).
+        self.paced = true;
+        let hz = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .unwrap_or(60_000)
+            .max(30_000);
+        self.frame_interval = Duration::from_micros(1_000_000_000 / hz as u64);
+        self.r = Some(r);
+        self.window = Some(window);
+        #[cfg(target_os = "macos")]
+        {
+            self.install_menu();
+            if let Some(w) = &self.window {
+                macos::place_traffic_lights(w, TITLEBAR_H, 14.0);
+            }
+        }
+        self.redraw();
+        Ok(())
+    }
+
+    fn tab_of<'a>(&'a self, server: &str, tab: &str) -> Option<&'a Tab> {
+        self.state
+            .servers
+            .get(server)?
+            .sessions
+            .iter()
+            .flat_map(|s| s.tabs.iter())
+            .find(|t| t.id == tab)
+    }
+
+    pub(crate) fn first_pane(node: &Node) -> Option<&str> {
+        match node {
+            Node::Pane { pane } => Some(pane),
+            Node::Split { children, .. } => children.iter().find_map(Self::first_pane),
+        }
+    }
+
+    /// Keep focus valid after a state change: follow the server's active tab / pane.
+    pub(crate) fn fix_focus(&mut self) {
+        let mut want: Option<Focus> = None;
+        if let Some(f) = &self.state.focus
+            && let Some(sv) = self.state.servers.get(&f.server)
+            && let Some(sess) = sv.sessions.iter().find(|s| s.id == f.session)
+        {
+            let tab_id = sess.active_tab.clone().unwrap_or_else(|| f.tab.clone());
+            let tab = sess
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .or_else(|| sess.tabs.first());
+            if let Some(t) = tab {
+                let pane = t
+                    .active_pane
+                    .clone()
+                    .or_else(|| Self::first_pane(&t.layout).map(str::to_string))
+                    .unwrap_or_default();
+                want = Some(Focus {
+                    server: f.server.clone(),
+                    session: sess.id.clone(),
+                    tab: t.id.clone(),
+                    pane,
+                });
+            }
+        }
+        if want.is_none() {
+            // First online server with a session.
+            for (sid, sv) in &self.state.servers {
+                if let Some(sess) = sv.sessions.first() {
+                    let tab = sess
+                        .active_tab
+                        .as_ref()
+                        .and_then(|a| sess.tabs.iter().find(|t| &t.id == a))
+                        .or_else(|| sess.tabs.first());
+                    if let Some(t) = tab {
+                        let pane = t
+                            .active_pane
+                            .clone()
+                            .or_else(|| Self::first_pane(&t.layout).map(str::to_string))
+                            .unwrap_or_default();
+                        want = Some(Focus {
+                            server: sid.clone(),
+                            session: sess.id.clone(),
+                            tab: t.id.clone(),
+                            pane,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        if want != self.state.focus {
+            self.state.focus = want;
+            self.layout_tab = None;
+            self.blink_on = true;
+            self.blink_at = Instant::now();
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        // Timers are checked on every wake, not only ResumeTimeReached: when a deadline is
+        // already due we run with ControlFlow::Poll, whose wakes report StartCause::Poll.
+        if !self.backlog.is_empty() || self.pump_again {
+            self.pump();
+        }
+        if !matches!(cause, StartCause::Init) {
+            let now = Instant::now();
+            if self.redraw_at.is_some_and(|t| t <= now) {
+                self.redraw_at = None;
+                self.redraw();
+            }
+            if now.duration_since(self.blink_at) >= Duration::from_millis(530)
+                && self.cursor_blink_enabled()
+                && self.focused_window
+                && now.duration_since(self.last_input) < Duration::from_secs(30)
+            {
+                self.blink_on = !self.blink_on;
+                self.blink_at = now;
+                if let Some(k) = self.focused_key()
+                    && self.panes.contains_key(&k)
+                {
+                    self.redraw();
+                }
+            } else if !self.blink_on
+                && now.duration_since(self.blink_at) >= Duration::from_millis(530)
+            {
+                // Blinking stopped (idle or unfocused): leave the cursor visible.
+                self.blink_on = true;
+                self.redraw();
+            }
+        }
+    }
+
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_none()
+            && let Err(e) = self.create_window(el)
+        {
+            eprintln!("ladybird: cannot open a window: {e:#}");
+            el.exit();
+        }
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        match ev {
+            UserEvent::Wake => self.pump(),
+            UserEvent::FontDb(db) => {
+                self.db = Some(db.clone());
+                let family = self.state.config.as_ref().map(|c| c.font.family.clone());
+                if let Some(r) = &mut self.r {
+                    r.glyphs.fonts.set_db(db);
+                    if let Some(f) = family {
+                        let px = r.glyphs.fonts.size;
+                        r.glyphs.fonts.reload(&f, px);
+                    }
+                    r.glyphs.clear();
+                }
+                for p in self.panes.values_mut() {
+                    p.invalidate();
+                }
+                self.layout_tab = None;
+                self.redraw();
+            }
+            UserEvent::Menu(action) => {
+                if action == "app.quit" {
+                    el.exit();
+                    return;
+                }
+                self.run_action(&action, serde_json::Value::Null);
+            }
+            UserEvent::Checked(path, exists, open) => {
+                self.exists.insert(path.clone(), exists);
+                if open && exists {
+                    self.open_file(&path, None, None);
+                }
+                self.redraw();
+            }
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::RedrawRequested => {
+                // AppKit asked (expose, resize, occlusion): draw now.
+                self.last_frame = Instant::now();
+                self.frame();
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(r) = &mut self.r {
+                    r.resize(size.width, size.height);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(w) = &self.window {
+                    macos::place_traffic_lights(w, TITLEBAR_H, 14.0);
+                }
+                self.layout_tab = None;
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.state.scale = scale_factor as f32;
+                self.reload_fonts();
+            }
+            WindowEvent::Focused(f) => {
+                self.focused_window = f;
+                self.blink_on = true;
+                self.blink_at = Instant::now();
+                if let Some(k) = self.focused_key()
+                    && let Some(v) = self.panes.get(&k)
+                {
+                    let mut out = Vec::new();
+                    if lb_term::input::encode_focus(f, &v.term.modes(), &mut out) {
+                        self.net.input(&k.0, v.num, &out);
+                    }
+                }
+                self.redraw();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.update_hover();
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
+                if !is_synthetic {
+                    self.key_input(&event);
+                }
+            }
+            WindowEvent::Ime(ime) => self.ime(ime),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = (position.x as f32, position.y as f32);
+                self.mouse_moved();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hover_tip = None;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.mouse_button(state == ElementState::Pressed, button)
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            WindowEvent::DroppedFile(path) => self.dropped(path),
+            WindowEvent::Occluded(false) => self.redraw(),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.pumped = false;
+        let now = Instant::now();
+        self.flush_resizes(now);
+        self.pump_paste();
+        self.step_searches();
+        if self.needs_redraw && self.window.is_some() {
+            let due = self.last_frame + self.frame_interval;
+            if self.paced && now < due {
+                // At most one frame per display refresh; the rest coalesce into it.
+                self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
+            } else {
+                self.last_frame = now;
+                self.frame();
+            }
+        }
+        let now = Instant::now();
+        match self.next_deadline(now) {
+            Some(t) if t <= now => el.set_control_flow(ControlFlow::Poll),
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+    }
+}
+
+impl App {
+    fn ime(&mut self, ime: Ime) {
+        let wants = self.chrome.wants_keyboard(&self.state);
+        match ime {
+            Ime::Preedit(text, _) => {
+                if wants {
+                    self.ui_in.preedit = text;
+                } else if let Some(k) = self.focused_key()
+                    && let Some(v) = self.panes.get_mut(&k)
+                {
+                    v.preedit = text;
+                }
+                self.redraw();
+            }
+            Ime::Commit(text) => {
+                self.ui_in.preedit.clear();
+                if let Some(k) = self.focused_key()
+                    && let Some(v) = self.panes.get_mut(&k)
+                {
+                    v.preedit.clear();
+                }
+                if wants {
+                    self.ui_in.text.push_str(&text);
+                } else {
+                    self.send_text(&text);
+                }
+                self.redraw();
+            }
+            Ime::Disabled => {
+                self.ui_in.preedit.clear();
+                for v in self.panes.values_mut() {
+                    v.preedit.clear();
+                }
+                self.redraw();
+            }
+            Ime::Enabled => {}
+        }
+    }
+
+    /// Typed text (IME commit) to the focused pane.
+    pub(crate) fn send_text(&mut self, text: &str) {
+        let Some(k) = self.focused_key() else { return };
+        if let Some(v) = self.panes.get_mut(&k) {
+            v.term.scroll_to_bottom();
+            let num = v.num;
+            self.net.input(&k.0, num, text.as_bytes());
+            self.trace.key_at.get_or_insert(Instant::now());
+        }
+    }
+
+    pub(crate) fn step_searches(&mut self) {
+        let mut changed = false;
+        let focus = self.focused_key();
+        for (k, v) in self.panes.iter_mut() {
+            let Some(s) = &mut v.search else { continue };
+            if s.search.is_done() {
+                continue;
+            }
+            let done = s.search.step(&v.term, 4000);
+            changed = true;
+            if Some(k) == focus.as_ref() {
+                if let Some(sv) = &mut self.state.search {
+                    sv.total = s.search.count();
+                    sv.busy = !done;
+                }
+                if done && s.current.is_none() {
+                    let at = (v.term.cursor_abs_line(), 0);
+                    s.current = s.search.nearest_from(at, false);
+                    if let (Some(i), Some(sv)) = (s.current, &mut self.state.search) {
+                        sv.current = i + 1;
+                    }
+                    if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
+                        let rows = v.term.rows() as i64;
+                        let top = v.term.viewport_to_abs(0);
+                        if m.start.0 < top || m.start.0 >= top + rows {
+                            v.term.scroll_to_abs_line(m.start.0 - rows / 2);
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.redraw();
+        }
+    }
+}

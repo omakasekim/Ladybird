@@ -1,0 +1,296 @@
+# Ladybird architecture (v0.1 contract)
+
+Ladybird is a fast, native (all-Rust) GUI terminal multiplexer for people who run many coding agents and shells at once.
+A long-lived server owns every terminal; GUI windows, browsers and the `lb` CLI are thin clients
+that attach, detach and reattach without killing anything.
+
+This file is the contract between the parts. If you need to change it, change it here first and
+note the change in `docs/CONTRACT-CHANGES.md` (one line: who, what, why) so the other parts can follow.
+
+## Parts and owners
+
+| Path | What | Owner |
+|---|---|---|
+| `crates/lb-proto` | Shared protocol types (serde). Pure data, no I/O. | server agent (A) |
+| `crates/lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events (no web UI) | server agent (A) |
+| `crates/lb-term` | Terminal state per pane: emulator, scrollback, OSC/status parsing, agent detection | term agent (B) |
+| `crates/lb-config` | Lua config (`init.lua`), keybindings, key modes, actions, themes list | term agent (B) |
+| `crates/lb-gui` core: `app.rs main.rs model.rs ui.rs render/ term/ layout/ net/ input/` | GUI core: wgpu renderer, terminal view, input, layout tree, connections, keybinding engine | GUI-core agent (C) |
+| `crates/lb-gui/src/chrome/`, `crates/lb-gui/src/theme/` | GUI chrome: tab bar, sidebar, picker, palette, activity, settings, themes | GUI-chrome agent (D) |
+| `crates/lb-cli`, `assets/` (icon), `packaging/`, `skills/`, `docs/` (except ARCHITECTURE), `README.md`, `scripts/`, `tests/e2e/`, `bench/` | CLI, app bundle, icon, docs, e2e tests, benchmarks | CLI agent (E) |
+
+Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.md` or report it.
+
+## Runtime layout
+
+- Data dir: `$LADYBIRD_HOME`, default `~/.ladybird/`.
+  - `server.json`: `{ "pid", "port", "token", "socket", "version" }`, written by the server at start (mode 0600).
+  - `ladybird.sock`: Unix socket (newline-delimited JSON, same messages as WebSocket text frames).
+  - `state.json`: persisted model (sessions, tabs, layouts, pane metadata).
+  - `scrollback/<pane-id>.bin`: last 4 MiB of raw PTY output per pane.
+  - `uploads/`: files dropped into the GUI.
+  - `init.lua`: user config (optional). `themes/*.json`: user themes (optional).
+- Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
+  - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401.
+  - `GET /health` → `{"ok":true,"version":"0.1.0"}` (no token).
+  - `--listen 0.0.0.0` is opt-in (for phones on the LAN / Tailscale); token always required.
+- The Unix socket needs no token (file mode 0600 protects it).
+
+## Wire protocol
+
+Two kinds of frames share one connection:
+- **Control** messages are JSON objects. WebSocket: a text frame. Unix socket: frame type `J`.
+- **Terminal data** is binary, never JSON/base64, for speed. WebSocket: a binary frame. Unix socket: frame type `B`.
+  Binary payload: `u8 kind` (1 = pane output server→client, 2 = pane input client→server),
+  `u32 LE pane number` (the numeric part of `p17`), then raw bytes.
+- Unix socket framing: `u8 type ('J'|'B')`, `u32 LE length`, payload. Local GUI and `lb` use the socket.
+- `pane.output` events and `pane.input` with `data_b64` exist for JSON-only clients and tests, but the GUI
+  uses binary frames: once a connection sends a binary frame or calls `conn.binary {}`, output for its
+  attached panes arrives as binary frames instead of `pane.output` events.
+
+Request: `{"id": 7, "method": "pane.split", "params": {...}}`
+Response: `{"id": 7, "result": {...}}` or `{"id": 7, "error": {"code": "not_found", "message": "..."}}`
+Event (server push, only after `events.subscribe`): `{"event": "pane.status", "data": {...}}`
+
+Error codes: `bad_request`, `not_found`, `unauthorized`, `conflict`, `internal`.
+
+IDs are strings: sessions `s1`, tabs `t1`, panes `p1` (monotonic, never reused, persisted).
+`target` params accept a pane id or a pane **label** (labels are unique per server when set).
+
+### Model (as returned by `state.get` and inside events)
+
+```jsonc
+Session { "id": "s1", "name": "main", "tabs": [Tab], "active_tab": "t1", "created_at": 1734850000 }
+Tab     { "id": "t1", "title": "agents", "layout": Node, "active_pane": "p1", "zoomed": null | "p2" }
+Node    = { "pane": "p1" }
+        | { "split": "row" | "column", "ratios": [0.5, 0.5], "children": [Node, Node, ...] }
+        // "row" = children side by side (left→right); "column" = stacked (top→bottom). ratios sum to 1.
+Pane    { "id": "p1", "label": null | "tests", "title": "zsh", "cwd": "/Users/x/proj",
+          "command": ["zsh","-l"], "pid": 1234 | null, "cols": 120, "rows": 32,
+          "status": Status, "agent": null | "claude" | "codex" | "gemini" | "aider" | "other",
+          "exit_code": null | 0, "resume": null | ["claude","--continue"], "created_at": 1734850000 }
+Status  { "state": "idle" | "working" | "waiting" | "done" | "failed",
+          "reason": null | "string", "since": 1734850000, "source": "protocol" | "heuristic" | "exit" }
+```
+
+### Methods
+
+Introspection
+- `api.list` → `{ "methods": [{ "name", "summary", "params": {...json-schema-ish...} }] }` (self-documenting; CLI `lb api`).
+- `server.info` → `{ "version", "pid", "hostname", "home", "started_at", "uptime_s" }`.
+- `state.get` → `{ "sessions": [Session], "panes": { "p1": Pane, ... } }`.
+
+Sessions / tabs
+- `session.create { name?, cwd?, command? }` → `{ session: Session, pane: Pane }` (one tab, one pane).
+- `session.rename { session, name }`, `session.kill { session }`.
+- `tab.create { session, title?, cwd?, command? }` → `{ tab: Tab, pane: Pane }`.
+- `tab.rename { tab, title }`, `tab.close { tab }`, `tab.focus { tab }`, `tab.move { tab, index }`.
+
+Panes
+- `pane.split { target, direction: "right"|"left"|"below"|"above", cwd?, command?, label?, ratio? }` → `{ pane }`.
+  cwd defaults to the target pane's current cwd (tracked via OSC 7 or the process cwd).
+- `pane.close { target }`, `pane.focus { target }`, `pane.zoom { target, on? }` (toggle when `on` absent).
+- `pane.resize_split { target, direction, amount }` (amount = fraction, e.g. 0.05).
+- `pane.set_ratios { tab, path: [int], ratios: [..] }` (drag handles; path indexes into the layout tree).
+- `pane.label { target, label|null }`.
+- `pane.resize { target, cols, rows }` (client viewport; server resizes PTY; last writer wins).
+- `pane.input { target, data }` (UTF-8 string) or `{ target, data_b64 }`.
+- `pane.attach { target }` → `{ pane: Pane, snapshot_b64 }`. snapshot = bytes that, written into a fresh
+  terminal of the same size, reproduce scrollback + current screen + cursor (lb-term `snapshot()`).
+  After attach the client receives `pane.output` events for that pane. Attach is per-connection.
+- `pane.detach { target }`.
+- `pane.capture { target, scrollback?: bool, lines?: int }` → `{ text }` (plain text, no escapes).
+- `pane.restart { target }` (respawn command in same pane, keeps scrollback, writes a dim separator line).
+- `pane.fork { target, direction? }` → `{ pane }`: new split with same cwd running the pane's `resume`
+  command if set, else its command (agent "branch" like Pi's session fork).
+
+Run / automation (what agents and scripts use)
+- `run { command: [..] | "shell string", label?, cwd?, session?, split?: direction|"tab", env?: {} }` → `{ pane }`.
+  Without session/split: new tab in the active session. `split` splits the active pane of that session.
+- `wait { target, timeout_s? }` → `{ exit_code, status }`, resolves when the pane's process exits
+  (or status becomes done/failed). Timeout → error `conflict` "timeout".
+- `status.set { target, state, reason? }` (manual override, source "protocol").
+- `notify { target?, title, body }` → broadcast `notify` event (GUI shows a native notification).
+
+Events
+- `events.subscribe { kinds?: [..], session? }` → `{}`; subsequent events are pushed on this connection.
+- Kinds: `state.changed` (data: full `state.get` result; sent after any model change, coalesced ≤ 20/s),
+  `pane.output` `{pane, data_b64}` (only for attached panes, regardless of subscribe),
+  `pane.status` `{pane, status, previous}`, `pane.title` `{pane, title}`, `pane.cwd` `{pane, cwd}`,
+  `pane.exited` `{pane, exit_code}`, `pane.bell` `{pane}`, `notify` `{pane?, title, body}`,
+  `clipboard` `{text, origin_host}`, `config.changed` `{}`.
+
+Config / UI
+- `config.get` → `{ keymap: [Binding], modes: { name: [Binding] }, actions: [{name, description}],
+  theme: string, font: {family, size}, settings: {...} }`.
+  `Binding { keys: "cmd+d" | "ctrl+a d" (sequence, space-separated), action: string, args?: {} }`.
+- `config.reload` → `{ ok, error? }` (re-reads init.lua; emits `config.changed`).
+- `action.run { name, args?, context: { session?, tab?, pane? } }` → `{ result? }`.
+  Built-in action names (GUI implements these locally; server returns `{ "builtin": true }` for them):
+  `split.right split.below split.left split.above pane.close pane.zoom pane.focus.left/right/up/down
+  pane.resize.left/right/up/down tab.new tab.close tab.next tab.prev tab.goto(index)
+  session.new session.picker palette.open activity.toggle sidebar.toggle settings.open
+  mode.enter(name) mode.exit copy paste font.bigger font.smaller font.reset pane.fork pane.restart
+  clear search.open`.
+  Custom actions are Lua functions defined with `ladybird.action(name, desc, fn)` and run in the server.
+- Lua → GUI prompts: a running Lua action may call `ladybird.ui.pick{title, items}` / `ladybird.ui.input{title, placeholder}`.
+  Server sends event `ui.request {request_id, kind:"pick"|"input", title, items?, placeholder?}` to the
+  connection that ran the action; client answers with method `ui.respond {request_id, value|null}`.
+- `clipboard.set { text }` → broadcasts `clipboard` event to all connections (GUI syncs across servers).
+- `fs.upload { name, data_b64 }` → `{ path }` (saved under uploads/, unique name). GUI then pastes the
+  shell-quoted path into the pane.
+- `themes.list` → `{ themes: [{name, ...Theme}] }` (built-ins + user `themes/*.json`; see Theme below).
+
+### Theme JSON
+`{ "name", "appearance": "dark"|"light", "background", "foreground", "cursor", "selection",
+   "ansi": [16 hex colors], "ui": { "accent", "sidebar", "border", "muted", "working", "waiting", "done", "failed" } }`
+
+## Program Status Protocol (OSC 7711)
+
+Programs can report status to Ladybird by printing:
+- `ESC ] 7711 ; status=working ST` (also `waiting`, `done`, `failed`, `idle`), optional `;reason=<text>`.
+- `ESC ] 7711 ; resume=<shell-quoted command> ST` — how to restart this program after a restore.
+- `ESC ] 7711 ; label=<name> ST`.
+ST = `ESC \` or BEL. Unknown keys are ignored.
+
+Heuristics (lb-term, source "heuristic") when a program does not speak the protocol:
+- Agent detection from the foreground process name / command line: `claude`, `codex`, `gemini`/`agy`, `aider`.
+- Output in the last 1.5 s → `working`; BEL or OSC 9/777 notification → `waiting`; agent prompt patterns
+  (e.g. permission questions, "Do you want", "❯ 1. Yes") → `waiting`; quiet for 4 s after work → `done`
+  for agents, `idle` for shells. Process exit → `done` (code 0) or `failed` (non-zero, reason "exit N").
+- OSC 0/2 → title, OSC 7 → cwd.
+
+## Persistence and restore
+
+- State saved on every model change (debounced 500 ms) and on shutdown; scrollback flushed every 2 s.
+- On start the server restores sessions, tabs, layouts and scrollback. Each pane is respawned in its last
+  cwd: shells always; other programs only if they have a `resume` command (from the protocol, a known
+  agent rule — `claude` → `claude --continue`, `codex` → `codex resume --last`, `gemini` → `gemini --resume`?
+  only where the CLI supports it — or a Lua `ladybird.resume_rule`). Otherwise a shell is started and the old
+  command is shown, dimmed, as a hint line.
+- `ladybirdd --no-restore` starts empty. `lb kill-server` stops the server gracefully (state kept).
+
+## Lua config (`init.lua`)
+
+```lua
+local lb = ladybird
+lb.set { theme = "Ladybird Night", font = { family = "JetBrains Mono", size = 13 } }
+lb.bind("cmd+d", "split.right")
+lb.bind("cmd+shift+d", "split.below")
+lb.bind("ctrl+a r", "mode.enter", { name = "resize" })   -- key sequence
+lb.mode("resize", { { "left", "pane.resize.left" }, { "right", "pane.resize.right" }, { "escape", "mode.exit" } })
+lb.action("deploy", "Run deploy in a split", function(ctx)
+  local env = lb.ui.pick { title = "Environment", items = { "staging", "production" } }
+  if env then lb.run { command = "make deploy ENV=" .. env, split = "below", label = "deploy" } end
+end)
+lb.on("pane.status", function(ev) if ev.status.state == "failed" then lb.notify { title = "Failed", body = ev.pane } end end)
+lb.resume_rule("claude", { "claude", "--continue" })
+```
+Lua API: `set bind unbind mode action on run send capture notify ui.pick ui.input resume_rule state`.
+
+## GUI (`crates/lb-gui`, binary `ladybird`)
+
+Pure Rust, no web view, no immediate-mode toolkit. Goals: faster than Ghostty, Rex and Pi on
+throughput, input latency, startup, idle CPU and memory; and a clean, quiet look.
+
+- Window/event loop: `winit`. Rendering: `wgpu` (Metal on macOS) with our own pipelines:
+  - cell backgrounds + glyphs as **instanced quads** from a glyph atlas (one draw call per pane);
+  - glyphs rasterized once (cosmic-text / swash, system font fallback incl. Hangul/CJK and emoji);
+  - per-row damage tracking; redraw only on change (`ControlFlow::Wait`), never a busy loop;
+  - output is coalesced: PTY bytes are parsed as they arrive but a frame is produced at most once per
+    display refresh;
+  - chrome primitives (rounded rects, 1px borders, soft shadow, text runs, a small icon set) in the same pass.
+- Emulation in the client uses the same `lb_term` (alacritty_terminal based) as the server. Only **visible**
+  panes are attached (and hold a client-side terminal); hidden tabs detach and reattach from a snapshot.
+- Module ownership: core agent (C) owns `app.rs main.rs model.rs render/ term/ layout/ net/ input/`
+  and the `ui.rs` primitive API; chrome agent (D) owns `chrome/ theme/` and builds on `ui.rs` only.
+- `ui.rs` (C defines, D consumes) — immediate drawing + hit testing for the chrome:
+  ```rust
+  pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+  pub struct Rgba(pub [f32; 4]);
+  pub enum Weight { Regular, Medium, Bold }
+  pub enum Icon { Plus, Close, Split, Search, Bell, Gear, Dot, Chevron, Server, Terminal, Agent, Check, Warn }
+  pub struct Input { pub mouse: (f32,f32), pub clicked: bool, pub double: bool, pub scroll: f32,
+                     pub keys: Vec<Key>, pub text: String, pub mods: Mods }
+  pub trait Painter {
+      fn rect(&mut self, r: Rect, radius: f32, fill: Rgba);
+      fn border(&mut self, r: Rect, radius: f32, width: f32, color: Rgba);
+      fn shadow(&mut self, r: Rect, radius: f32, blur: f32, color: Rgba);
+      fn text(&mut self, x: f32, y: f32, text: &str, size: f32, weight: Weight, color: Rgba) -> f32; // returns width
+      fn measure(&mut self, text: &str, size: f32, weight: Weight) -> (f32, f32);
+      fn icon(&mut self, r: Rect, icon: Icon, color: Rgba);
+      fn push_clip(&mut self, r: Rect); fn pop_clip(&mut self);
+  }
+  ```
+  Chrome entry points (D implements, C calls each frame that needs a redraw):
+  `chrome::layout(window: Rect, state: &AppState) -> ChromeLayout { sidebar: Option<Rect>, tabbar: Rect, workspace: Rect, statusbar: Option<Rect> }`
+  `chrome::draw(p: &mut dyn Painter, input: &Input, state: &AppState, l: &ChromeLayout) -> Vec<Intent>`
+  `chrome::wants_keyboard(state: &AppState) -> bool` (an overlay has focus; keys go to chrome, not the pane).
+- Look: one accent colour (ladybird red), neutral greys, 1px hairlines, no gradients, no clutter.
+  Visible by default: a slim tab bar (status dots on tabs) and the panes. Sidebar (sessions across
+  servers, grouped *needs you / working / done*), session picker, command palette, activity list and
+  settings are toggled overlays. Everything else lives in the palette.
+- Desktop integration: native notifications when a pane in a background tab starts waiting or fails;
+  dock badge with the count of panes waiting on you; drag-and-drop files (uploads via `fs.upload` to remote
+  servers, local servers just paste the quoted path); clipboard sync between servers.
+- Shared state: `model.rs` (`AppState`, `Intent`) — see the file.
+
+## CLI (`lb`)
+
+Finds the server via `$LADYBIRD_HOME/server.json` / socket. Starts `ladybirdd` in the background if absent
+(`lb` commands other than `version`/`help`). Commands:
+`lb ls` (sessions/tabs/panes with status), `lb run [--label L] [--split right|below|tab] [--cwd D] -- cmd...`,
+`lb wait L`, `lb capture [-b] L`, `lb send L 'text\n'`, `lb events [--kind k]` (JSON lines),
+`lb status L working [--reason r]`, `lb notify "title" "body"`, `lb open` (launch GUI / print browser URL with token),
+`lb do script.lua`, `lb api [method]`, `lb call method '{json}'`, `lb server [start|stop|status]`,
+`lb attach L` (raw TTY attach in the current terminal, detach with ctrl+\), `lb version`.
+Output human-readable by default, `--json` everywhere.
+
+## Quality bar
+
+- Rust: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, tests per crate. No `unwrap()` on I/O paths.
+- E2E (`tests/e2e/`): start a server in a temp `LADYBIRD_HOME`, drive it with `lb` and the WebSocket,
+  restart it and check restore; launch the GUI and drive it (screenshots via `screencapture`).
+- Performance targets (benchmarked against Ghostty and others in `bench/`): throughput (`cat` of a 100 MB file,
+  `yes | head -c 500M`) at or above Ghostty; keystroke-to-photon latency below Ghostty; cold start < 150 ms;
+  idle CPU 0 %; RSS < 60 MB with 10 panes; 50 panes without slowdown. Measure, do not assume.
+- No telemetry, no network calls except to configured servers.
+
+## Addendum 1 (lead, 2026-12-22): parity primitives, kept minimal
+
+No new components, no webview, no plugin host (customization = Lua `init.lua` + `lb` CLI/shell hooks only).
+
+**Terminal (B parses, A stores/exposes, C renders/acts)**
+- OSC 7 cwd (already in contract): new splits/tabs inherit it.
+- OSC 8 hyperlinks: kept per cell (alacritty hyperlink ids); cmd+click opens. Hover shows the target URL in a small tooltip.
+- OSC 52 clipboard write only (read requests ignored, never answered). C writes it to the system clipboard; it works through SSH/tmux.
+- OSC 133 shell integration (A/B/C/D markers, plus `D;<exit>`), tracked as **command blocks**:
+  `Block { id: u64, prompt_line: i64, cmd_line: i64, output_start: i64, output_end: Option<i64>, exit_code: Option<i32>, command: Option<String> }`
+  (absolute line numbers in scrollback-space). lb-term exposes `blocks()`. When markers exist, exit status comes from them, not heuristics.
+  - The server ships zsh/bash/fish integration snippets. It injects them automatically for shells it spawns via ZDOTDIR / `--rcfile` / XDG wrappers, with no user file edits and opt-out with setting `shell_integration = false`.
+  - New methods: `pane.blocks { target, last?: n }` → `{ blocks }`; `pane.capture` gains `block: "last" | <id>` (that block's output only) and `lines` already exists.
+  - GUI actions: `block.prev`, `block.next` (scroll to prompts), `block.copy_output` (last or the block under the cursor). Failed blocks get a thin red mark in the gutter (no other decoration).
+- File links: detect `path:line[:col]` (also `path(line,col)`, `--> path:line:col`, `at path:line`) in visible text, relative to the pane cwd, existing files only (checked off the render thread, cached).
+  - Cmd+click, or hint mode (action `hints.open`: label every link/path on screen with 1–2 letters, type to open), opens it.
+  - The handler is setting `open_handler`, a template with `{file} {line} {col}`. Default: `$VISUAL`/`$EDITOR` if it is a GUI-capable command such as `code -g {file}:{line}:{col}`, `zed {file}:{line}:{col}` or `subl`, else `open {file}`. Run it via the server for remote panes? No: the GUI opens local files only. Remote file links copy the path instead.
+- Search: `search.open` → regex (Rust `regex` via alacritty RegexSearch) over the whole scrollback, run incrementally/off the frame path. It shows the match count (`3/41`) and prev/next (enter / shift+enter), plus a case toggle. There must be no jank on 100k-line scrollbacks.
+- Keyboard: the full kitty keyboard protocol (CSI > flags u push, CSI < u pop, CSI ? u query, CSI = flags u set; disambiguate, report events, alternates, all keys as escapes, associated text) plus xterm modifyOtherKeys fallback. Cmd/Ctrl/Shift+Enter, Ctrl+Tab and similar must reach TUIs distinctly when the app has asked for them.
+- Synchronized output (DEC mode 2026): the GUI does not present a pane's frame while it is inside a sync update (150 ms safety timeout). The snapshot preserves the mode.
+
+**Workspace**
+- Git info (A computes, read-only, off-thread, throttled to at most 1 per 2 s per repo, triggered by cwd change or a quiet period after a command finishes): `Pane.git: Option<GitInfo { repo: String, branch: Option<String>, dirty: bool, ahead: u32, behind: u32 }>` (additive `#[serde(default)]`).
+  - Use a fast read: parse `.git/HEAD`, plus `git status --porcelain=v2 --branch -uno` with a timeout, run with low priority. No libgit2 unless measured faster.
+  - D shows `repo · branch` plus a dot when dirty, in the sidebar and as a tab tooltip; the tab title stays clean.
+- CLI (E):
+  - `lb open [file[:line[:col]]]`: no argument opens the GUI; with a file it uses `open_handler` (the same logic, implemented in lb).
+  - `lb capture L --last-block | --block ID | -n N`; `lb blocks L`; `lb send`; `lb wait`; `lb notify`.
+  - `lb diff L`: capture the last block and, if it looks like a unified diff, print it clean (for agent hand-off).
+- `notify` falls back to a native macOS notification from the server when no GUI is attached (`osascript -e 'display notification ...'` with no sound, rate-limited).
+- Context copy: action `context.copy` (palette + keybind cmd+shift+c by default) opens a 3-item picker: *last command output*, *pane cwd*, *selection with file:line context* (`path:line-line` header + the lines when the selection maps to a file shown in the pane, otherwise the plain selection).
+  - The target is the clipboard, or `context.send` to another pane (pick a pane; pasted with bracketed paste).
+
+**Reliability tests (must pass before release)**
+- `kill -9 ladybirdd` with active agents (fake agent scripts) → restart restores layout, scrollback and resume; the GUI reconnects by itself.
+- Hangul IME: composition in a shell prompt and in a full-screen TUI (vim and a readline prompt) with no dropped or duplicated jamo. Preedit is drawn at the cursor and committed once.
+- Huge paste (50 MB, including binary/NUL bytes): chunked writes, no UI stall over 1 frame, no OOM; a confirm prompt above 5 MB (setting).
+- Huge output: `cat /dev/urandom | head -c 200M` and `yes` for 60 s. Server and GUI memory stay bounded (scrollback cap) and the UI stays responsive.

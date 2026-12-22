@@ -1,0 +1,4 @@
+date=2026-12-22T12:05:08Z host_model=Mac16,12 cpu="Apple M4" macos=27.2 load="7.57 7.33 6.85" adapter=rex version="Rex 1.0.1 (2429)"
+panes	product_pids	rss_mib	footprint_mib	shells_rss_mib	idle_cpu_pct	idle_secs	load1
+1	58728,62990,63048,63049	235.7	142.2	17.4	1.00	30.0	7.70
+10	58728,62990,63048,63049	273.4	174.2	45.8	1.00	30.1	5.31

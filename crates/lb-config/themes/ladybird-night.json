@@ -1,0 +1,36 @@
+{
+  "name": "Ladybird Night",
+  "appearance": "dark",
+  "background": "#141518",
+  "foreground": "#d8dade",
+  "cursor": "#e5484d",
+  "selection": "#2c3039",
+  "ansi": [
+    "#1c1d21",
+    "#e5484d",
+    "#5fb36f",
+    "#e0a43a",
+    "#5b8def",
+    "#b07cd8",
+    "#4fb3b8",
+    "#c9ccd2",
+    "#5c616b",
+    "#f2686c",
+    "#7ccb8a",
+    "#f0bd5e",
+    "#7fa6f5",
+    "#c79ae4",
+    "#6fcbd0",
+    "#f1f2f4"
+  ],
+  "ui": {
+    "accent": "#e5484d",
+    "sidebar": "#111215",
+    "border": "#26282d",
+    "muted": "#8b9099",
+    "working": "#9aa1ad",
+    "waiting": "#e0a43a",
+    "done": "#4fa864",
+    "failed": "#e5484d"
+  }
+}

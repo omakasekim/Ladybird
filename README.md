@@ -1,0 +1,284 @@
+<p align="center">
+  <img src="assets/png/icon-256.png" width="128" height="128" alt="Ladybird icon">
+</p>
+
+<h1 align="center">Ladybird</h1>
+
+<p align="center">
+  <b>A fast, native terminal multiplexer for people who run many coding agents at once.</b><br>
+  All Rust. GPU rendered. Sessions that outlive the window. A CLI that agents can drive.
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="#the-lb-cli">CLI</a> &middot;
+  <a href="#program-status-protocol">Status protocol</a> &middot;
+  <a href="#configuration">Config</a> &middot;
+  <a href="#performance">Performance</a> &middot;
+  <a href="#architecture">Architecture</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/night-sidebar.png" width="860" alt="Ladybird with the sidebar open: panes grouped by needs you, working and done">
+</p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/night-search.png" alt="Scrollback search"></td>
+<td width="50%"><img src="docs/screenshots/day-sidebar.png" alt="Ladybird Day theme"></td>
+</tr>
+<tr>
+<td align="center"><sub>Scrollback search</sub></td>
+<td align="center"><sub>Ladybird Day</sub></td>
+</tr>
+</table>
+
+---
+
+## Why
+
+You have Claude Code in one pane, Codex in another, a test watcher, a dev server and two shells.
+Ladybird keeps all of them alive in a background server, tells you at a glance which one is
+**working**, which one is **waiting on you** and which one is **done**, and lets agents start,
+watch and talk to each other through a small CLI.
+
+The window stays quiet: a slim tab bar and your panes. Everything else is one keystroke away.
+
+## Features
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+**Persistent sessions**<br>
+`ladybirdd` owns every terminal. Close the window, reopen it, attach from another machine
+or from a plain terminal with `lb attach`. Layouts, scrollback and agents come back after a
+restart or a crash.
+
+</td>
+<td width="33%" valign="top">
+
+**Agent aware**<br>
+Detects Claude Code, Codex, Gemini and aider. Status dots on tabs, a sidebar grouped by
+*needs you / working / done*, native notifications and a dock badge when something waits
+on you.
+
+</td>
+<td width="33%" valign="top">
+
+**Scriptable**<br>
+`lb run`, `lb wait`, `lb capture`, `lb send`: everything the GUI does is one JSON-RPC call
+away. Agents orchestrate other agents without screen scraping.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Fast**<br>
+wgpu (Metal) renderer with instanced glyph quads, per-row damage and no busy loops.
+Binary frames for terminal data. Zero idle CPU.
+
+</td>
+<td valign="top">
+
+**Shell integration**<br>
+OSC 133 command blocks (jump between prompts, copy the last output, exact exit codes), OSC 7
+cwd, OSC 8 links, OSC 52 clipboard, `file:line:col` links that open in your editor.
+
+</td>
+<td valign="top">
+
+**Modern terminal**<br>
+Full kitty keyboard protocol, synchronized output (mode 2026), regex scrollback search,
+Hangul/CJK and emoji fallback, IME preedit at the cursor.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Remote**<br>
+Opt-in `--listen 0.0.0.0` with a token for phones on your LAN or Tailscale; the GUI shows
+sessions from several servers side by side, with clipboard sync and file drops.
+
+</td>
+<td valign="top">
+
+**Lua config**<br>
+One `init.lua`: keybindings, key sequences, modes, themes, custom actions with pickers,
+event hooks and resume rules.
+
+</td>
+<td valign="top">
+
+**Private**<br>
+No telemetry, no accounts, no network calls except to servers you configure.
+
+</td>
+</tr>
+</table>
+
+## Quickstart
+
+Requirements: macOS 13+, a Rust toolchain (stable).
+
+```sh
+git clone git@github.com:omakasekim/Ladybird.git ladybird && cd ladybird
+scripts/bundle-macos.sh          # builds dist/Ladybird.app (release, ad-hoc signed)
+open dist/Ladybird.app
+scripts/install.sh               # optional: symlinks `lb` into ~/.local/bin (asks first)
+```
+
+From source without bundling:
+
+```sh
+cargo build --release
+target/release/ladybird          # the GUI; starts ladybirdd on demand
+target/release/lb ls             # the CLI; also starts ladybirdd on demand
+```
+
+## The `lb` CLI
+
+`lb` talks to the local server over a Unix socket (or `--server ws://host:7711 --token ...`).
+Inside a Ladybird pane `$LADYBIRD_PANE` is set, so commands without a target act on the
+current pane. Every command takes `--json`. `lb` starts `ladybirdd` when it is not running
+(set `LADYBIRD_NO_AUTOSTART=1` to fail instead). Full reference: [`docs/cli.md`](docs/cli.md).
+
+```sh
+lb ls                                        # sessions, tabs, panes and their status
+lb run --label tests --split below -- cargo test
+lb wait tests                                # exits with the command's exit code
+lb capture tests --last-block                # just the last command's output
+lb send repl 'print(42)\n'                   # type into a pane (\n \e \x03 ... understood)
+lb diff worker                               # the unified diff from a pane's last command
+lb status waiting --reason "need a decision" # report your own status
+lb notify "Build failed" "see pane tests"    # native notification
+lb attach tests                              # raw TTY attach in any terminal; ctrl+\ detaches
+lb open src/main.rs:42:9                     # open in your editor ($VISUAL / open_handler)
+lb events --kind pane.status                 # JSON lines, for scripts
+lb do deploy.lua                             # run a Lua script in the server
+lb api                                       # every API method, self-documented
+lb call pane.split '{"target":"tests","direction":"right"}'
+```
+
+Agents that coordinate through Ladybird: see [`skills/ladybird/SKILL.md`](skills/ladybird/SKILL.md),
+a ready-made skill for Claude Code, Codex and Antigravity.
+
+```sh
+lb run --label worker --split right -- claude
+lb send worker 'Fix the flaky test in tests/net.rs. When done run: lb status done' --enter
+lb wait worker --timeout 1800 && lb capture worker -n 40
+```
+
+## Program Status Protocol
+
+Any program can tell Ladybird what it is doing by printing an OSC sequence. No library needed.
+
+```sh
+printf '\033]7711;status=working;reason=indexing\007'
+printf '\033]7711;status=waiting;reason=approve the migration?\007'
+printf '\033]7711;status=done\007'                      # also: failed, idle
+printf '\033]7711;resume=claude --continue\007'         # how to restart me after a restore
+printf '\033]7711;label=indexer\007'
+```
+
+Programs that do not speak it still get sensible status: output means *working*, a bell or a
+permission prompt means *waiting*, quiet after work means *done*, a non-zero exit means *failed*.
+
+## Configuration
+
+`~/.ladybird/init.lua` (reloaded with `lb reload` or from the palette):
+
+```lua
+local lb = ladybird
+lb.set { theme = "Ladybird Night", font = { family = "JetBrains Mono", size = 13 } }
+
+lb.bind("cmd+d", "split.right")
+lb.bind("cmd+shift+d", "split.below")
+lb.bind("ctrl+a r", "mode.enter", { name = "resize" })
+lb.mode("resize", {
+  { "left", "pane.resize.left" }, { "right", "pane.resize.right" }, { "escape", "mode.exit" },
+})
+
+lb.action("deploy", "Run deploy in a split", function(ctx)
+  local env = lb.ui.pick { title = "Environment", items = { "staging", "production" } }
+  if env then lb.run { command = "make deploy ENV=" .. env, split = "below", label = "deploy" } end
+end)
+
+lb.on("pane.status", function(ev)
+  if ev.status.state == "failed" then lb.notify { title = "Failed", body = ev.pane } end
+end)
+
+lb.resume_rule("claude", { "claude", "--continue" })
+```
+
+There is no plugin runtime. Customization is Lua config plus the `lb` CLI and shell hooks,
+nothing else: no embedded Node, Python or WASM host, no extension marketplace.
+
+## Performance
+
+Measured on an M4 MacBook Air (macOS 27.2) with the same scripts for every product.
+Median of n runs; lower is better. **Bold** marks the best in each row.
+
+| | Ladybird 0.1.0 | Ghostty 1.4.0 | Rex 1.0.1 |
+|---|---|---|---|
+| Launch to window | **0.216 s** | 0.323 s | 0.314 s |
+| Launch to live shell | **0.248 s** | 0.275 s | 0.662 s |
+| Memory, 1 pane (`phys_footprint`) | **56 MiB** | 156 MiB | 135-142 MiB |
+| Memory, 10 panes | **153 MiB** | 246-258 MiB | 169-174 MiB |
+| Idle CPU, 1 pane | **0.03 %** | 0.37-0.47 % | 0.87-1.00 % |
+| Idle CPU, 10 panes | 1.00 % | **0.20-0.27 %** | 0.97-1.00 % |
+| `cat` 100 MiB in a visible pane | 0.986 s | 0.718 s | **0.658 s** |
+| `yes \| head -c 500M \| cat` | 11.3 s | **10.2 s** | 13.3 s |
+| Key to frame (60 Hz display) | 13.6 ms | **12.9 ms** | 13.4 ms |
+
+The server on its own, with no window attached, drains the same 100 MiB in 0.635 s and 500 MB of
+`yes` in 5.6 s. Throughput in a visible pane and idle CPU with many panes are still behind
+Ghostty.
+
+These numbers were taken before two later changes: the emulator's plain-text fast path
+(2.2x faster parsing on the mixed corpus, 2.4-3.3x on ASCII; see `docs/agents/G-fastpath.md`)
+and the GUI's idle-timer fix. The end-to-end table above was not re-measured after them, so treat
+the throughput and idle rows as the last measured values; they have not been re-checked. Method, machine load, raw data and what was not measured:
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
+## Architecture
+
+```
+            +-------------------+      +------------------+      +-----------------+
+            |  ladybird (GUI)   |      |   lb (CLI)       |      |  remote client  |
+            |  winit + wgpu     |      |   sync, no async |      | ladybird or lb  |
+            +---------+---------+      +--------+---------+      +--------+--------+
+                      |  Unix socket: J (JSON) / B (binary) frames         | WebSocket + token
+                      +----------------------+------------------------------+
+                                             |
+                                   +---------v----------+
+                                   |     ladybirdd      |  sessions, tabs, layouts
+                                   |  PTYs, lb-term,    |  status + agent detection
+                                   |  Lua (init.lua)    |  persistence, scrollback
+                                   +---------+----------+
+                                             |
+                               ~/.ladybird/  state.json  scrollback/  uploads/
+```
+
+| Crate | Role |
+|---|---|
+| `lb-proto` | Wire types and framing shared by everything |
+| `lb-term` | Terminal emulation, scrollback, OSC 7/8/52/133/7711, status heuristics |
+| `lb-config` | Lua config, keybindings, modes, actions, themes |
+| `lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events |
+| `lb-gui` | `ladybird`: the native window, renderer and chrome |
+| `lb-cli` | `lb` |
+
+The full protocol is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Privacy
+
+Ladybird sends nothing anywhere. There is no telemetry, no crash reporting, no update check
+and no account. The server listens on a Unix socket (mode 0600) and on `127.0.0.1`; listening
+on other interfaces is opt-in and always requires the token in `~/.ladybird/server.json`.
+
+## License
+
+Not yet licensed for redistribution (all rights reserved) while in early development.

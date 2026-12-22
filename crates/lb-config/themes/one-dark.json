@@ -1,0 +1,36 @@
+{
+  "name": "One Dark",
+  "appearance": "dark",
+  "background": "#282c34",
+  "foreground": "#abb2bf",
+  "cursor": "#528bff",
+  "selection": "#3e4451",
+  "ansi": [
+    "#1e2127",
+    "#e06c75",
+    "#98c379",
+    "#d19a66",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#abb2bf",
+    "#5c6370",
+    "#e06c75",
+    "#98c379",
+    "#d19a66",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#ffffff"
+  ],
+  "ui": {
+    "accent": "#61afef",
+    "sidebar": "#21252b",
+    "border": "#3e4451",
+    "muted": "#5c6370",
+    "working": "#61afef",
+    "waiting": "#e5c07b",
+    "done": "#98c379",
+    "failed": "#e06c75"
+  }
+}

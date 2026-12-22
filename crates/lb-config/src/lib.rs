@@ -1,0 +1,177 @@
+//! lb-config: Ladybird's Lua configuration (`$LADYBIRD_HOME/init.lua`), keymaps, key modes,
+//! custom actions, event handlers and themes. See docs/ARCHITECTURE.md "Lua config" and
+//! `docs/CONFIG.md` for the user-facing API.
+//!
+//! **Lua 5.4** (vendored via `mlua`, compiled into the binary; no system Lua needed). Chosen over
+//! LuaJIT for portability (Apple Silicon, no JIT entitlements) and memory safety of the
+//! interpreter; config code is tiny, so JIT speed would not matter.
+//!
+//! **Sandbox:** like other terminal configs, `init.lua` is trusted user code. The standard
+//! libraries `io`, `os`, `string`, `table`, `math`, `utf8`, `coroutine` and `package`/`require`
+//! are available (`debug` and C module loading are not). A watchdog aborts any Lua call that
+//! runs longer than its budget (5 s for loading, 30 s per action/handler, time spent waiting in
+//! `ui.pick`/`ui.input` or host calls not counted), so a buggy loop cannot wedge the server.
+//!
+//! Two entry points:
+//! - [`Config::load`]: evaluate `init.lua` once, without a host (for tools and tests).
+//! - [`Lua::spawn`]: run Lua on its own thread with a [`Host`] (the server) so actions and `on`
+//!   handlers can call back into the server. The server's async runtime never blocks on Lua.
+
+pub mod defaults;
+pub mod keys;
+mod runtime;
+pub mod themes;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use lb_proto::{ActionInfo, Binding, ConfigResult, Font};
+use serde_json::{Map, Value, json};
+
+pub use defaults::{BUILTIN_ACTIONS, Platform, default_keymap, default_modes, is_builtin};
+pub use runtime::{Host, Lua, LuaHandle, NullHost};
+pub use themes::themes;
+
+/// Default settings (merged under `settings` in `config.get`). Unknown keys from `set{}` are
+/// passed through untouched so the GUI can add its own.
+pub fn default_settings() -> Map<String, Value> {
+    let v = json!({
+        "scrollback_lines": 10000,
+        // Default pane command (argv array); null = $SHELL as a login shell.
+        "shell": Value::Null,
+        "shell_integration": true,
+        "paste_confirm_bytes": 5 * 1024 * 1024,
+        "open_handler": Value::Null,
+        "status_bar": false,
+        "confirm_close_running": true,
+        "copy_on_select": false,
+        "option_as_alt": true,
+        "cursor_blink": false,
+        "notifications": true,
+        "bold_is_bright": false,
+        "theme_light": themes::DEFAULT_LIGHT,
+        "follow_system_appearance": false,
+        "padding": 8,
+        "line_height": 1.2,
+    });
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+/// The evaluated configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub keymap: Vec<Binding>,
+    pub modes: BTreeMap<String, Vec<Binding>>,
+    /// Built-in actions first, then Lua actions.
+    pub actions: Vec<ActionInfo>,
+    pub theme: String,
+    pub font: Font,
+    pub settings: Map<String, Value>,
+    /// `ladybird.resume_rule(program, command)`.
+    pub resume_rules: Vec<(String, Vec<String>)>,
+    /// Event kinds that have `on` handlers (the server only emits these).
+    pub handlers: Vec<String>,
+    /// Non-fatal problems (e.g. a binding to an unknown action).
+    pub warnings: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config::defaults(Platform::current())
+    }
+}
+
+impl Config {
+    /// Built-in defaults for a platform (no init.lua).
+    pub fn defaults(platform: Platform) -> Config {
+        Config {
+            keymap: default_keymap(platform),
+            modes: default_modes().into_iter().collect(),
+            actions: BUILTIN_ACTIONS
+                .iter()
+                .map(|(n, d)| ActionInfo {
+                    name: (*n).to_owned(),
+                    description: (*d).to_owned(),
+                })
+                .collect(),
+            theme: themes::DEFAULT_DARK.to_owned(),
+            font: Font {
+                family: default_font_family().to_owned(),
+                size: 13.0,
+            },
+            settings: default_settings(),
+            resume_rules: Vec::new(),
+            handlers: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Evaluate `home/init.lua` (if present) without a host: `run`, `send` and the like fail
+    /// with an error at load time, and actions cannot run. Returns the config (defaults on
+    /// error) and the error message, with file and line.
+    pub fn load(home: &Path) -> (Config, Option<String>) {
+        runtime::load_once(home)
+    }
+
+    /// The `config.get` result.
+    pub fn to_result(&self) -> ConfigResult {
+        let mut settings = self.settings.clone();
+        if !self.warnings.is_empty() {
+            settings.insert("warnings".into(), json!(self.warnings));
+        }
+        ConfigResult {
+            keymap: self.keymap.clone(),
+            modes: self.modes.clone(),
+            actions: self.actions.clone(),
+            theme: self.theme.clone(),
+            font: self.font.clone(),
+            settings: Value::Object(settings),
+        }
+    }
+
+    /// Resume command for a program (`argv`), from `resume_rule`s: matched against the basename
+    /// of argv[0] (or of the first non-interpreter argument, e.g. `node …/claude`).
+    pub fn resume_for(&self, argv: &[String]) -> Option<Vec<String>> {
+        for a in argv.iter().take(4) {
+            let base = a.rsplit('/').next().unwrap_or(a);
+            if let Some((_, cmd)) = self.resume_rules.iter().rev().find(|(p, _)| p == base) {
+                return Some(cmd.clone());
+            }
+            if !matches!(
+                base,
+                "node" | "bun" | "deno" | "python" | "python3" | "npx" | "env"
+            ) {
+                break;
+            }
+        }
+        None
+    }
+
+    pub fn has_handler(&self, kind: &str) -> bool {
+        self.handlers.iter().any(|h| h == kind || h == "*")
+    }
+
+    pub fn setting(&self, key: &str) -> Option<&Value> {
+        self.settings.get(key)
+    }
+
+    /// The binding for normalised `keys` in the main keymap.
+    pub fn binding(&self, keys: &str) -> Option<&Binding> {
+        let k = keys::normalize(keys).ok()?;
+        self.keymap.iter().find(|b| b.keys == k)
+    }
+}
+
+fn default_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "monospace"
+    }
+}
+
+#[cfg(test)]
+mod tests;

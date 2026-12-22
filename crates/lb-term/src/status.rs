@@ -1,0 +1,562 @@
+//! Pane status heuristics (ARCHITECTURE "Program Status Protocol") and agent detection.
+//!
+//! Precedence, strongest first:
+//! 1. process exit (done / failed),
+//! 2. OSC 7711 `status=` from the program (heuristics then stay off for that program),
+//! 3. OSC 133 command blocks for plain shells (C → working, D → done / failed by exit code),
+//! 4. screen patterns (permission prompts → waiting, "esc to interrupt" → working),
+//! 5. output timing (output → working, quiet 4 s → done for agents / idle for shells),
+//!    BEL / OSC 9 / OSC 777 → waiting.
+//!
+//! All methods take `now`, so tests inject time. Call [`StatusTracker::next_deadline`] to sleep
+//! exactly until the next possible change: no polling, idle CPU stays at zero.
+
+use std::time::{Duration, Instant};
+
+use lb_proto::model::{Agent, StatusState};
+
+use crate::Terminal;
+
+/// Tunable timings.
+#[derive(Clone, Copy, Debug)]
+pub struct Timings {
+    /// Quiet time after work before an agent is `done` (a shell `idle`).
+    pub done_after: Duration,
+    /// Output within this long after a keypress counts as echo, not work.
+    pub echo_window: Duration,
+    /// Quiet time before the screen is checked for prompts.
+    pub settle: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Timings {
+            done_after: Duration::from_millis(4000),
+            echo_window: Duration::from_millis(300),
+            settle: Duration::from_millis(350),
+        }
+    }
+}
+
+/// Lines that mean "the agent is asking you something" (lowercase).
+const WAITING_PATTERNS: &[&str] = &[
+    // Claude Code
+    "do you want to proceed",
+    "do you want to make this edit",
+    "do you want to create",
+    "do you want to allow",
+    "❯ 1. yes",
+    "yes, and don't ask again",
+    "no, and tell claude",
+    // Codex
+    "allow command?",
+    "would you like to run the following command",
+    "would you like to make the following edits",
+    "yes, proceed",
+    "press enter to confirm",
+    // Gemini
+    "allow execution",
+    "apply this change?",
+    "waiting for user confirmation",
+    // Aider and generic CLIs
+    "(y)es/(n)o",
+    "[y/n]",
+    "(y/n)",
+    "[yes/no]",
+];
+
+/// Lines that mean "the agent is busy" (lowercase).
+const WORKING_PATTERNS: &[&str] = &["esc to interrupt", "esc to cancel", "ctrl+c to interrupt"];
+
+/// Detect a coding agent from a command line (`argv`), looking through interpreters
+/// (`node …/claude`, `python -m aider`) and wrappers (`npx`, `env`).
+pub fn detect_agent(cmdline: &[String]) -> Option<Agent> {
+    for (i, a) in cmdline.iter().enumerate() {
+        if i >= 6 {
+            break;
+        }
+        let a = a.as_str();
+        let base = a.rsplit('/').next().unwrap_or(a);
+        let base = base
+            .strip_suffix(".js")
+            .or_else(|| base.strip_suffix(".mjs"))
+            .unwrap_or(base);
+        match base {
+            "claude" | "claude-code" => return Some(Agent::Claude),
+            "codex" => return Some(Agent::Codex),
+            "gemini" | "agy" | "antigravity" => return Some(Agent::Gemini),
+            "aider" => return Some(Agent::Aider),
+            "opencode" | "cursor-agent" | "amp" | "goose" | "crush" | "qwen" | "pi" | "copilot" => {
+                return Some(Agent::Other);
+            }
+            "node" | "bun" | "deno" | "python" | "python3" | "npx" | "bunx" | "pnpx" | "env"
+            | "uv" | "uvx" | "run" | "exec" => {}
+            _ if base.starts_with("python3.") || a.starts_with('-') => {}
+            // `@anthropic-ai/claude-code` and similar package specs or install paths.
+            _ if a.contains("claude-code") => return Some(Agent::Claude),
+            _ if a.contains("@openai/codex") => return Some(Agent::Codex),
+            _ if a.contains("gemini-cli") => return Some(Agent::Gemini),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Default resume command for a known agent (ARCHITECTURE "Persistence and restore").
+pub fn default_resume(agent: Agent) -> Option<Vec<String>> {
+    let v = |s: &[&str]| Some(s.iter().map(|x| (*x).to_owned()).collect());
+    match agent {
+        Agent::Claude => v(&["claude", "--continue"]),
+        Agent::Codex => v(&["codex", "resume", "--last"]),
+        Agent::Gemini | Agent::Aider | Agent::Other => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StatusTracker {
+    is_agent: bool,
+    state: StatusState,
+    reason: Option<String>,
+    timings: Timings,
+    last_output: Option<Instant>,
+    last_input: Option<Instant>,
+    /// Waiting because of a prompt/bell: needs input before output means work again.
+    waiting_for_input: bool,
+    /// The program speaks OSC 7711.
+    protocol: bool,
+    /// The shell speaks OSC 133 and a command is running.
+    command_running: bool,
+    shell_integration: bool,
+    /// The screen has not been checked since the last output.
+    screen_dirty: bool,
+    exited: bool,
+}
+
+impl StatusTracker {
+    pub fn new(is_agent: bool) -> StatusTracker {
+        StatusTracker::with_timings(is_agent, Timings::default())
+    }
+
+    pub fn with_timings(is_agent: bool, timings: Timings) -> StatusTracker {
+        StatusTracker {
+            is_agent,
+            state: StatusState::Idle,
+            reason: None,
+            timings,
+            last_output: None,
+            last_input: None,
+            waiting_for_input: false,
+            protocol: false,
+            command_running: false,
+            shell_integration: false,
+            screen_dirty: false,
+            exited: false,
+        }
+    }
+
+    pub fn state(&self) -> StatusState {
+        self.state
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub fn is_agent(&self) -> bool {
+        self.is_agent
+    }
+
+    /// The foreground program changed (agent detection re-run by the host).
+    pub fn set_agent(&mut self, is_agent: bool) {
+        if self.is_agent != is_agent {
+            self.is_agent = is_agent;
+            self.protocol = false;
+        }
+    }
+
+    /// Whether the current state came from the program itself (OSC 7711 / manual).
+    pub fn from_protocol(&self) -> bool {
+        self.protocol
+    }
+
+    fn set(&mut self, s: StatusState, reason: Option<String>) -> bool {
+        if self.state == s && self.reason == reason {
+            return false;
+        }
+        self.state = s;
+        self.reason = reason;
+        true
+    }
+
+    fn heuristics_on(&self) -> bool {
+        !self.exited && !self.protocol
+    }
+
+    /// The user typed into the pane.
+    pub fn on_input(&mut self, now: Instant) {
+        self.last_input = Some(now);
+        self.waiting_for_input = false;
+    }
+
+    /// PTY output arrived. Returns true if the state changed.
+    pub fn on_output(&mut self, now: Instant, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        self.screen_dirty = true;
+        if !self.heuristics_on() {
+            self.last_output = Some(now);
+            return false;
+        }
+        let echo = self
+            .last_input
+            .is_some_and(|t| now.saturating_duration_since(t) <= self.timings.echo_window);
+        if echo || self.waiting_for_input {
+            // Echo, or redraws while a prompt is showing: not work.
+            if self.state == StatusState::Working {
+                self.last_output = Some(now);
+            }
+            return false;
+        }
+        self.last_output = Some(now);
+        if self.shell_integration && !self.is_agent {
+            // Shell with OSC 133: command blocks decide.
+            return false;
+        }
+        self.set(StatusState::Working, None)
+    }
+
+    /// BEL outside an escape sequence.
+    pub fn on_bell(&mut self, _now: Instant) -> bool {
+        if !self.heuristics_on() {
+            return false;
+        }
+        self.waiting_for_input = true;
+        self.set(StatusState::Waiting, Some("bell".into()))
+    }
+
+    /// OSC 9 / OSC 777 notification.
+    pub fn on_notify(&mut self, _now: Instant, body: &str) -> bool {
+        if !self.heuristics_on() {
+            return false;
+        }
+        self.waiting_for_input = true;
+        let reason = if body.is_empty() {
+            None
+        } else {
+            Some(body.chars().take(120).collect())
+        };
+        self.set(StatusState::Waiting, reason)
+    }
+
+    /// OSC 7711 `status=`: the program reports its own state.
+    pub fn on_protocol(&mut self, state: StatusState, reason: Option<String>) -> bool {
+        if self.exited {
+            return false;
+        }
+        self.protocol = true;
+        self.waiting_for_input = state == StatusState::Waiting;
+        self.set(state, reason)
+    }
+
+    /// Manual override (`status.set`), same effect as the protocol.
+    pub fn set_manual(&mut self, state: StatusState, reason: Option<String>) -> bool {
+        self.on_protocol(state, reason)
+    }
+
+    /// OSC 133;C: a shell command started.
+    pub fn on_command_start(&mut self, now: Instant) -> bool {
+        self.shell_integration = true;
+        self.command_running = true;
+        self.waiting_for_input = false;
+        if !self.heuristics_on() {
+            return false;
+        }
+        self.last_output = Some(now);
+        self.set(StatusState::Working, None)
+    }
+
+    /// OSC 133;D: a shell command finished. Exit status from the marker beats heuristics.
+    pub fn on_command_end(&mut self, _now: Instant, exit_code: Option<i32>) -> bool {
+        self.shell_integration = true;
+        let was_running = std::mem::replace(&mut self.command_running, false);
+        if !was_running || self.exited {
+            return false;
+        }
+        // Whatever ran in the shell (maybe an agent speaking 7711) has ended.
+        self.protocol = false;
+        self.waiting_for_input = false;
+        match exit_code {
+            Some(c) if c != 0 => self.set(StatusState::Failed, Some(format!("exit {c}"))),
+            _ => self.set(StatusState::Done, None),
+        }
+    }
+
+    /// The pane's process exited.
+    pub fn on_exit(&mut self, code: i32) -> StatusState {
+        self.exited = true;
+        if code == 0 {
+            self.set(StatusState::Done, None);
+        } else {
+            self.set(StatusState::Failed, Some(format!("exit {code}")));
+        }
+        self.state
+    }
+
+    /// Process restarted in the same pane.
+    pub fn on_restart(&mut self) {
+        *self = StatusTracker::with_timings(self.is_agent, self.timings);
+    }
+
+    /// Time-based transitions. Returns the new state if it changed.
+    pub fn tick(&mut self, now: Instant) -> Option<StatusState> {
+        self.tick_inner(now, None)
+    }
+
+    /// Like [`tick`](Self::tick), and once output has settled, look at the last screen lines
+    /// for permission prompts and busy indicators. Prefer this one.
+    pub fn tick_with_screen(&mut self, now: Instant, term: &Terminal) -> Option<StatusState> {
+        self.tick_inner(now, Some(term))
+    }
+
+    fn tick_inner(&mut self, now: Instant, term: Option<&Terminal>) -> Option<StatusState> {
+        if !self.heuristics_on() {
+            return None;
+        }
+        let before = (self.state, self.reason.clone());
+        let quiet = self.last_output.map(|t| now.saturating_duration_since(t));
+        if let (Some(term), Some(q)) = (term, quiet)
+            && self.screen_dirty
+            && q >= self.timings.settle
+        {
+            self.screen_dirty = false;
+            let mut lines = Vec::new();
+            term.screen_tail(12, &mut lines);
+            self.on_screen(&lines);
+        }
+        if term.is_none() && quiet.is_some_and(|q| q >= self.timings.settle) {
+            self.screen_dirty = false;
+        }
+        if self.state == StatusState::Working
+            && !self.command_running
+            && quiet.is_some_and(|q| q >= self.timings.done_after)
+        {
+            let next = if self.is_agent {
+                StatusState::Done
+            } else {
+                StatusState::Idle
+            };
+            self.set(next, None);
+        }
+        let after = (self.state, self.reason.clone());
+        (before != after).then_some(self.state)
+    }
+
+    /// Apply screen patterns to the last lines of the screen. Returns true on change.
+    pub fn on_screen(&mut self, lines: &[String]) -> bool {
+        if !self.heuristics_on() {
+            return false;
+        }
+        let mut lower = String::new();
+        let mut waiting = false;
+        let mut busy = false;
+        for line in lines.iter().rev() {
+            lower.clear();
+            lower.extend(line.chars().flat_map(char::to_lowercase));
+            if !waiting && WAITING_PATTERNS.iter().any(|p| lower.contains(p)) {
+                waiting = true;
+            }
+            if !busy && WORKING_PATTERNS.iter().any(|p| lower.contains(p)) {
+                busy = true;
+            }
+        }
+        if waiting {
+            let question = lines.iter().rev().find(|l| l.contains('?')).map(|l| {
+                l.trim_matches(|c: char| c.is_whitespace() || "│|╭╰─".contains(c))
+                    .chars()
+                    .take(120)
+                    .collect()
+            });
+            self.waiting_for_input = true;
+            return self.set(
+                StatusState::Waiting,
+                question.or_else(|| Some("permission".into())),
+            );
+        }
+        if busy && self.is_agent && !self.waiting_for_input {
+            return self.set(StatusState::Working, None);
+        }
+        false
+    }
+
+    /// When to call `tick` next (None: nothing pending, sleep until the next event).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if !self.heuristics_on() {
+            return None;
+        }
+        let last = self.last_output?;
+        let mut d: Option<Instant> = None;
+        if self.screen_dirty {
+            d = Some(last + self.timings.settle);
+        }
+        if self.state == StatusState::Working && !self.command_running {
+            let done = last + self.timings.done_after;
+            d = Some(d.map_or(done, |x| x.min(done)));
+        }
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn detects_agents() {
+        assert_eq!(detect_agent(&s(&["claude"])), Some(Agent::Claude));
+        assert_eq!(
+            detect_agent(&s(&["/opt/homebrew/bin/codex", "--full-auto"])),
+            Some(Agent::Codex)
+        );
+        assert_eq!(
+            detect_agent(&s(&[
+                "node",
+                "/usr/local/lib/node_modules/@google/gemini-cli/dist/index.js"
+            ])),
+            Some(Agent::Gemini)
+        );
+        assert_eq!(
+            detect_agent(&s(&["node", "/Users/x/.npm/bin/claude", "--resume"])),
+            Some(Agent::Claude)
+        );
+        assert_eq!(
+            detect_agent(&s(&["python3", "-m", "aider"])),
+            Some(Agent::Aider)
+        );
+        assert_eq!(
+            detect_agent(&s(&["npx", "-y", "@anthropic-ai/claude-code"])),
+            Some(Agent::Claude)
+        );
+        assert_eq!(
+            detect_agent(&s(&["agy", "--model", "x"])),
+            Some(Agent::Gemini)
+        );
+        assert_eq!(detect_agent(&s(&["opencode"])), Some(Agent::Other));
+        assert_eq!(detect_agent(&s(&["zsh", "-l"])), None);
+        assert_eq!(detect_agent(&s(&["vim", "claude.md"])), None);
+        assert_eq!(detect_agent(&[]), None);
+        assert_eq!(
+            default_resume(Agent::Claude),
+            Some(s(&["claude", "--continue"]))
+        );
+    }
+
+    #[test]
+    fn working_then_done_for_agents_idle_for_shells() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut a = StatusTracker::new(true);
+        assert!(a.on_output(ms(0), b"thinking"));
+        assert_eq!(a.state(), StatusState::Working);
+        assert_eq!(a.next_deadline(), Some(ms(350)));
+        assert_eq!(a.tick(ms(1000)), None);
+        a.on_output(ms(2000), b"more");
+        assert_eq!(a.tick(ms(5000)), None);
+        assert_eq!(a.next_deadline(), Some(ms(6000)));
+        assert_eq!(a.tick(ms(6000)), Some(StatusState::Done));
+        assert_eq!(a.next_deadline(), None);
+
+        let mut sh = StatusTracker::new(false);
+        sh.on_output(ms(0), b"ls output");
+        assert_eq!(sh.tick(ms(4000)), Some(StatusState::Idle));
+    }
+
+    #[test]
+    fn echo_is_not_work() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut sh = StatusTracker::new(false);
+        sh.on_input(ms(0));
+        assert!(!sh.on_output(ms(20), b"l"));
+        assert_eq!(sh.state(), StatusState::Idle);
+        assert!(sh.on_output(ms(900), b"output of a slow command"));
+    }
+
+    #[test]
+    fn bell_and_prompt_wait_until_input() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut a = StatusTracker::new(true);
+        a.on_output(ms(0), b"x");
+        assert!(a.on_bell(ms(10)));
+        assert_eq!(a.state(), StatusState::Waiting);
+        assert!(!a.on_output(ms(500), b"redraw"));
+        assert_eq!(a.state(), StatusState::Waiting);
+        a.on_input(ms(1000));
+        assert!(a.on_output(ms(1500), b"working again"));
+        assert_eq!(a.state(), StatusState::Working);
+
+        let mut term = Terminal::new(60, 10, 100);
+        term.feed(
+            "╭──────╮\r\n│ Do you want to proceed?\r\n│ ❯ 1. Yes\r\n│   2. No\r\n".as_bytes(),
+        );
+        let mut b = StatusTracker::new(true);
+        b.on_output(ms(0), b"x");
+        assert_eq!(
+            b.tick_with_screen(ms(400), &term),
+            Some(StatusState::Waiting)
+        );
+        assert_eq!(b.reason(), Some("Do you want to proceed?"));
+        assert_eq!(b.tick_with_screen(ms(900), &term), None);
+    }
+
+    #[test]
+    fn busy_indicator_keeps_working() {
+        let mut term = Terminal::new(60, 5, 100);
+        term.feed("✻ Pondering… (12s · esc to interrupt)".as_bytes());
+        let t0 = Instant::now();
+        let mut a = StatusTracker::new(true);
+        a.on_output(t0, b"x");
+        a.tick_with_screen(t0 + Duration::from_millis(400), &term);
+        assert_eq!(a.state(), StatusState::Working);
+    }
+
+    #[test]
+    fn protocol_beats_heuristics_and_exit_beats_all() {
+        let t0 = Instant::now();
+        let mut a = StatusTracker::new(true);
+        a.on_protocol(StatusState::Waiting, Some("review".into()));
+        assert!(!a.on_output(t0, b"x"));
+        assert_eq!(a.tick(t0 + Duration::from_secs(10)), None);
+        assert_eq!(a.state(), StatusState::Waiting);
+        assert_eq!(a.on_exit(3), StatusState::Failed);
+        assert_eq!(a.reason(), Some("exit 3"));
+        assert!(!a.on_protocol(StatusState::Working, None));
+    }
+
+    #[test]
+    fn shell_blocks_decide_for_shells() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut sh = StatusTracker::new(false);
+        assert!(sh.on_command_start(ms(0)));
+        sh.on_output(ms(10), b"compiling");
+        assert_eq!(sh.tick(ms(60_000)), None);
+        assert_eq!(sh.state(), StatusState::Working);
+        assert!(sh.on_command_end(ms(61_000), Some(2)));
+        assert_eq!(
+            (sh.state(), sh.reason()),
+            (StatusState::Failed, Some("exit 2"))
+        );
+        sh.on_input(ms(70_000));
+        sh.on_output(ms(71_000), b"prompt redraw");
+        assert_eq!(sh.state(), StatusState::Failed);
+        sh.on_command_start(ms(72_000));
+        assert!(sh.on_command_end(ms(73_000), Some(0)));
+        assert_eq!(sh.state(), StatusState::Done);
+    }
+}

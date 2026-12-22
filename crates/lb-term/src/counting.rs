@@ -1,0 +1,419 @@
+//! A zero-cost `Handler` wrapper around alacritty's `Term` that counts lines evicted from a full
+//! scrollback (for absolute line numbers, used by OSC 133 blocks and search) and records the
+//! xterm modifyOtherKeys level, which alacritty ignores. Every other call is forwarded as is.
+
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::Column;
+use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::vte::ansi::{
+    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
+    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+};
+
+use crate::Listener;
+
+/// Per-terminal state the wrapper maintains.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Extra {
+    /// Lines dropped from the top of a full scrollback (primary screen).
+    pub evicted: u64,
+    /// History length of the primary screen, kept while the alternate screen is active.
+    pub main_history: usize,
+    /// modifyOtherKeys level (0..=2).
+    pub modify_other_keys: u8,
+    /// Scrollback limit.
+    pub limit: usize,
+    /// `CSI ? 4 m` query seen: reply with the level.
+    pub mok_report: bool,
+    /// Rightmost column the fast path wrote on the current line (a hint for how much of the
+    /// next recycled scrollback row to pre-load; never affects results).
+    pub line_max: usize,
+    /// The primary scrollback was cleared (ED 3) during this parse.
+    pub history_cleared: bool,
+}
+
+pub(crate) struct Counting<'a> {
+    pub term: &'a mut Term<Listener>,
+    pub extra: &'a mut Extra,
+}
+
+impl Counting<'_> {
+    /// Before a call that may scroll the whole screen: is the cursor on the last line with a
+    /// full scrollback on the primary screen?
+    #[inline(always)]
+    fn at_full_bottom(&self) -> bool {
+        let g = self.term.grid();
+        g.cursor.point.line.0 == g.screen_lines() as i32 - 1
+            && self.extra.limit > 0
+            && g.history_size() >= self.extra.limit
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    #[inline(always)]
+    fn after_lf(&mut self, was_bottom: bool) {
+        // Cursor stayed on the last line: the screen scrolled (unless a scroll region with
+        // top > 0 is set; those do not feed history either way, an accepted approximation).
+        if was_bottom && self.term.grid().cursor.point.line.0 == self.term.screen_lines() as i32 - 1
+        {
+            self.extra.evicted += 1;
+            self.warm_next_recycled_row();
+        }
+        self.extra.line_max = 0;
+    }
+
+    /// With a full scrollback, the next scroll recycles the oldest history row and clears it.
+    /// That row was last touched a whole scrollback ago, so it is cold in cache and the clear
+    /// stalls on memory. Read one cell per cache line of it now, so those loads overlap with
+    /// writing the next line. Only up to twice as far as the line just finished reached (rows
+    /// in a flood have similar lengths; 2x measured best), so short lines do not pay for a
+    /// full-width row, plus the last cell. Plain loads beat PRFM hints here (measured).
+    /// Read-only.
+    #[inline]
+    fn warm_next_recycled_row(&self) {
+        let g = self.term.grid();
+        if g.history_size() < self.extra.limit {
+            return;
+        }
+        let top = alacritty_terminal::index::Line(-(g.history_size() as i32));
+        let row = &g[top];
+        let len = row.len();
+        let end = (self.extra.line_max * 2 + 8).min(len);
+        // `Row::reset` also reads the last cell (to compare its background with the template).
+        let mut acc = row[Column(len - 1)].c as u32;
+        let mut c = 0;
+        while c < end {
+            acc ^= row[Column(c)].c as u32;
+            c += 5;
+        }
+        std::hint::black_box(acc);
+    }
+
+    #[inline]
+    pub(crate) fn sync_history(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.extra.main_history = self.term.grid().history_size();
+        }
+    }
+}
+
+impl Handler for Counting<'_> {
+    #[inline(always)]
+    fn input(&mut self, c: char) {
+        if self.term.grid().cursor.input_needs_wrap && self.at_full_bottom() {
+            self.term.input(c);
+            let g = self.term.grid();
+            if g.cursor.point.column.0 <= 2 {
+                self.extra.evicted += 1;
+                // Autowrap scrolled the screen: pre-load the next recycled row, as after LF.
+                self.warm_next_recycled_row();
+            }
+        } else {
+            self.term.input(c);
+        }
+    }
+
+    #[inline(always)]
+    fn linefeed(&mut self) {
+        let b = self.at_full_bottom();
+        self.term.linefeed();
+        self.after_lf(b);
+    }
+
+    #[inline(always)]
+    fn newline(&mut self) {
+        let b = self.at_full_bottom();
+        self.term.newline();
+        self.after_lf(b);
+    }
+
+    #[inline(always)]
+    fn scroll_up(&mut self, n: usize) {
+        let g = self.term.grid();
+        let full = self.extra.limit > 0
+            && g.history_size() >= self.extra.limit
+            && !self.term.mode().contains(TermMode::ALT_SCREEN);
+        self.term.scroll_up(n);
+        if full {
+            self.extra.evicted += n as u64;
+        }
+    }
+
+    #[inline(always)]
+    fn set_modify_other_keys(&mut self, mode: ModifyOtherKeys) {
+        self.extra.modify_other_keys = match mode {
+            ModifyOtherKeys::Reset => 0,
+            ModifyOtherKeys::EnableExceptWellDefined => 1,
+            ModifyOtherKeys::EnableAll => 2,
+        };
+        self.term.set_modify_other_keys(mode);
+    }
+
+    #[inline(always)]
+    fn report_modify_other_keys(&mut self) {
+        self.extra.mok_report = true;
+    }
+
+    #[inline(always)]
+    fn set_title(&mut self, a0: Option<String>) {
+        self.term.set_title(a0)
+    }
+    #[inline(always)]
+    fn set_cursor_style(&mut self, a0: Option<CursorStyle>) {
+        self.term.set_cursor_style(a0)
+    }
+    #[inline(always)]
+    fn set_cursor_shape(&mut self, a0: CursorShape) {
+        self.term.set_cursor_shape(a0)
+    }
+    #[inline(always)]
+    fn goto(&mut self, a0: i32, a1: usize) {
+        self.term.goto(a0, a1)
+    }
+    #[inline(always)]
+    fn goto_line(&mut self, a0: i32) {
+        self.term.goto_line(a0)
+    }
+    #[inline(always)]
+    fn goto_col(&mut self, a0: usize) {
+        self.term.goto_col(a0)
+    }
+    #[inline(always)]
+    fn insert_blank(&mut self, a0: usize) {
+        self.term.insert_blank(a0)
+    }
+    #[inline(always)]
+    fn move_up(&mut self, a0: usize) {
+        self.term.move_up(a0)
+    }
+    #[inline(always)]
+    fn move_down(&mut self, a0: usize) {
+        self.term.move_down(a0)
+    }
+    #[inline(always)]
+    fn identify_terminal(&mut self, a0: Option<char>) {
+        self.term.identify_terminal(a0)
+    }
+    #[inline(always)]
+    fn device_status(&mut self, a0: usize) {
+        self.term.device_status(a0)
+    }
+    #[inline(always)]
+    fn move_forward(&mut self, a0: usize) {
+        self.term.move_forward(a0)
+    }
+    #[inline(always)]
+    fn move_backward(&mut self, a0: usize) {
+        self.term.move_backward(a0)
+    }
+    #[inline(always)]
+    fn move_down_and_cr(&mut self, a0: usize) {
+        self.term.move_down_and_cr(a0)
+    }
+    #[inline(always)]
+    fn move_up_and_cr(&mut self, a0: usize) {
+        self.term.move_up_and_cr(a0)
+    }
+    #[inline(always)]
+    fn put_tab(&mut self, a0: u16) {
+        self.term.put_tab(a0)
+    }
+    #[inline(always)]
+    fn backspace(&mut self) {
+        self.term.backspace()
+    }
+    #[inline(always)]
+    fn carriage_return(&mut self) {
+        self.term.carriage_return()
+    }
+    #[inline(always)]
+    fn bell(&mut self) {
+        self.term.bell()
+    }
+    #[inline(always)]
+    fn substitute(&mut self) {
+        self.term.substitute()
+    }
+    #[inline(always)]
+    fn set_horizontal_tabstop(&mut self) {
+        self.term.set_horizontal_tabstop()
+    }
+    #[inline(always)]
+    fn scroll_down(&mut self, a0: usize) {
+        self.term.scroll_down(a0)
+    }
+    #[inline(always)]
+    fn insert_blank_lines(&mut self, a0: usize) {
+        self.term.insert_blank_lines(a0)
+    }
+    #[inline(always)]
+    fn delete_lines(&mut self, a0: usize) {
+        self.term.delete_lines(a0)
+    }
+    #[inline(always)]
+    fn erase_chars(&mut self, a0: usize) {
+        self.term.erase_chars(a0)
+    }
+    #[inline(always)]
+    fn delete_chars(&mut self, a0: usize) {
+        self.term.delete_chars(a0)
+    }
+    #[inline(always)]
+    fn move_backward_tabs(&mut self, a0: u16) {
+        self.term.move_backward_tabs(a0)
+    }
+    #[inline(always)]
+    fn move_forward_tabs(&mut self, a0: u16) {
+        self.term.move_forward_tabs(a0)
+    }
+    #[inline(always)]
+    fn save_cursor_position(&mut self) {
+        self.term.save_cursor_position()
+    }
+    #[inline(always)]
+    fn restore_cursor_position(&mut self) {
+        self.term.restore_cursor_position()
+    }
+    #[inline(always)]
+    fn clear_line(&mut self, a0: LineClearMode) {
+        self.term.clear_line(a0)
+    }
+    #[inline(always)]
+    fn clear_screen(&mut self, a0: ClearMode) {
+        // ED 3 drops the scrollback. Count those lines as evicted so absolute line numbers
+        // (blocks, search) keep their meaning; blocks in them are dropped by the caller.
+        if matches!(a0, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.extra.evicted += self.term.grid().history_size() as u64;
+            self.extra.history_cleared = true;
+        }
+        self.term.clear_screen(a0)
+    }
+    #[inline(always)]
+    fn clear_tabs(&mut self, a0: TabulationClearMode) {
+        self.term.clear_tabs(a0)
+    }
+    #[inline(always)]
+    fn set_tabs(&mut self, a0: u16) {
+        self.term.set_tabs(a0)
+    }
+    #[inline(always)]
+    fn reset_state(&mut self) {
+        self.term.reset_state()
+    }
+    #[inline(always)]
+    fn reverse_index(&mut self) {
+        self.term.reverse_index()
+    }
+    #[inline(always)]
+    fn terminal_attribute(&mut self, a0: Attr) {
+        self.term.terminal_attribute(a0)
+    }
+    #[inline(always)]
+    fn set_mode(&mut self, a0: Mode) {
+        self.term.set_mode(a0)
+    }
+    #[inline(always)]
+    fn unset_mode(&mut self, a0: Mode) {
+        self.term.unset_mode(a0)
+    }
+    #[inline(always)]
+    fn report_mode(&mut self, a0: Mode) {
+        self.term.report_mode(a0)
+    }
+    #[inline(always)]
+    fn set_private_mode(&mut self, a0: PrivateMode) {
+        self.term.set_private_mode(a0)
+    }
+    #[inline(always)]
+    fn unset_private_mode(&mut self, a0: PrivateMode) {
+        self.term.unset_private_mode(a0)
+    }
+    #[inline(always)]
+    fn report_private_mode(&mut self, a0: PrivateMode) {
+        self.term.report_private_mode(a0)
+    }
+    #[inline(always)]
+    fn set_scrolling_region(&mut self, a0: usize, a1: Option<usize>) {
+        self.term.set_scrolling_region(a0, a1)
+    }
+    #[inline(always)]
+    fn set_keypad_application_mode(&mut self) {
+        self.term.set_keypad_application_mode()
+    }
+    #[inline(always)]
+    fn unset_keypad_application_mode(&mut self) {
+        self.term.unset_keypad_application_mode()
+    }
+    #[inline(always)]
+    fn set_active_charset(&mut self, a0: CharsetIndex) {
+        self.term.set_active_charset(a0)
+    }
+    #[inline(always)]
+    fn configure_charset(&mut self, a0: CharsetIndex, a1: StandardCharset) {
+        self.term.configure_charset(a0, a1)
+    }
+    #[inline(always)]
+    fn set_color(&mut self, a0: usize, a1: Rgb) {
+        self.term.set_color(a0, a1)
+    }
+    #[inline(always)]
+    fn dynamic_color_sequence(&mut self, a0: String, a1: usize, a2: &str) {
+        self.term.dynamic_color_sequence(a0, a1, a2)
+    }
+    #[inline(always)]
+    fn reset_color(&mut self, a0: usize) {
+        self.term.reset_color(a0)
+    }
+    #[inline(always)]
+    fn clipboard_store(&mut self, a0: u8, a1: &[u8]) {
+        self.term.clipboard_store(a0, a1)
+    }
+    #[inline(always)]
+    fn clipboard_load(&mut self, a0: u8, a1: &str) {
+        self.term.clipboard_load(a0, a1)
+    }
+    #[inline(always)]
+    fn decaln(&mut self) {
+        self.term.decaln()
+    }
+    #[inline(always)]
+    fn push_title(&mut self) {
+        self.term.push_title()
+    }
+    #[inline(always)]
+    fn pop_title(&mut self) {
+        self.term.pop_title()
+    }
+    #[inline(always)]
+    fn text_area_size_pixels(&mut self) {
+        self.term.text_area_size_pixels()
+    }
+    #[inline(always)]
+    fn text_area_size_chars(&mut self) {
+        self.term.text_area_size_chars()
+    }
+    #[inline(always)]
+    fn set_hyperlink(&mut self, a0: Option<Hyperlink>) {
+        self.term.set_hyperlink(a0)
+    }
+    #[inline(always)]
+    fn report_keyboard_mode(&mut self) {
+        self.term.report_keyboard_mode()
+    }
+    #[inline(always)]
+    fn push_keyboard_mode(&mut self, a0: KeyboardModes) {
+        self.term.push_keyboard_mode(a0)
+    }
+    #[inline(always)]
+    fn pop_keyboard_modes(&mut self, a0: u16) {
+        self.term.pop_keyboard_modes(a0)
+    }
+    #[inline(always)]
+    fn set_keyboard_mode(&mut self, a0: KeyboardModes, a1: KeyboardModesApplyBehavior) {
+        self.term.set_keyboard_mode(a0, a1)
+    }
+    #[inline(always)]
+    fn set_scp(&mut self, a0: ScpCharPath, a1: ScpUpdateMode) {
+        self.term.set_scp(a0, a1)
+    }
+}

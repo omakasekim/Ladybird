@@ -1,0 +1,189 @@
+//! Client-side state shared by the GUI core and the chrome. Owned by the GUI-core agent (C);
+//! the chrome agent (D) reads it and changes the GUI only through `Intent`s.
+
+use lb_proto::model::{Pane, Session, Status};
+use std::collections::BTreeMap;
+
+pub type ServerId = String;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Conn {
+    Connecting,
+    Online,
+    Offline(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerView {
+    pub id: ServerId,
+    /// "this Mac", "build-box"
+    pub name: String,
+    /// "unix:///Users/x/.ladybird/ladybird.sock" or "ws://host:7711/ws"
+    pub url: String,
+    pub conn: Conn,
+    pub sessions: Vec<Session>,
+    pub panes: BTreeMap<String, Pane>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Focus {
+    pub server: ServerId,
+    pub session: String,
+    pub tab: String,
+    pub pane: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityItem {
+    pub at: u64,
+    pub server: ServerId,
+    pub pane: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub status: Option<Status>,
+    pub read: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Overlays {
+    pub palette: bool,
+    pub picker: bool,
+    pub activity: bool,
+    pub settings: bool,
+}
+
+/// A pending Lua `ladybird.ui.pick` / `ui.input` request.
+#[derive(Clone, Debug)]
+pub struct UiRequest {
+    pub server: ServerId,
+    pub request_id: String,
+    pub title: String,
+    pub items: Option<Vec<String>>,
+    pub placeholder: Option<String>,
+}
+
+pub struct AppState {
+    pub servers: BTreeMap<ServerId, ServerView>,
+    pub focus: Option<Focus>,
+    /// Active key mode, if any.
+    pub mode: Option<String>,
+    pub overlays: Overlays,
+    pub sidebar_open: bool,
+    pub config: Option<lb_proto::ConfigResult>,
+    pub themes: Vec<lb_proto::Theme>,
+    pub theme: lb_proto::Theme,
+    /// Newest first, capped at 200.
+    pub activity: Vec<ActivityItem>,
+    pub ui_request: Option<UiRequest>,
+    pub font_size: f32,
+    /// Window scale factor (HiDPI).
+    pub scale: f32,
+    /// Show the status bar (config `settings.status_bar`, default false).
+    pub status_bar: bool,
+    /// Unix seconds, refreshed each frame.
+    pub now: u64,
+    /// Scrollback search of the focused pane (Some while the search field is open).
+    pub search: Option<SearchView>,
+    /// A big paste waiting for confirmation.
+    pub paste_confirm: Option<PasteConfirm>,
+    /// Context copy/send picker open.
+    pub context: Option<ContextPick>,
+    /// Focused pane rect, logical px (search field placement).
+    pub focused_pane_rect: Option<crate::ui::Rect>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchView {
+    pub total: usize,
+    /// 1-based, 0 = none.
+    pub current: usize,
+    pub regex: bool,
+    pub case: bool,
+    pub busy: bool,
+    /// Bad regex.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PasteConfirm {
+    pub bytes: usize,
+    /// First ~200 chars, control chars escaped.
+    pub preview: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextPick {
+    Copy,
+    Send,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextWhat {
+    LastOutput,
+    Cwd,
+    Selection,
+}
+
+/// Everything the chrome (or keybindings) can ask the core to do.
+#[derive(Clone, Debug)]
+pub enum Intent {
+    /// Built-in or Lua action by name (ARCHITECTURE "Built-in action names").
+    Action {
+        name: String,
+        args: serde_json::Value,
+    },
+    /// Raw protocol call on a server.
+    Call {
+        server: ServerId,
+        method: String,
+        params: serde_json::Value,
+    },
+    Focus(Focus),
+    SetOverlay {
+        which: Overlay,
+        open: bool,
+    },
+    #[allow(dead_code)] // part of the chrome contract; the core handles it
+    ToggleSidebar,
+    SetTheme(String),
+    SetFontSize(f32),
+    AddServer {
+        name: String,
+        url: String,
+        token: String,
+    },
+    RemoveServer(ServerId),
+    UiRespond {
+        value: Option<String>,
+    },
+    MarkActivityRead,
+    /// Ask for another frame (animations, caret blink).
+    #[allow(dead_code)] // part of the chrome contract; the core handles it
+    Redraw,
+    /// Ask for a frame after this many seconds (slow animations).
+    RedrawIn(f32),
+    /// Search query changed (every edit or toggle).
+    Search {
+        query: String,
+        regex: bool,
+        case: bool,
+    },
+    /// +1 next (enter), -1 previous (shift+enter).
+    SearchStep(i32),
+    SearchClose,
+    PasteConfirm(bool),
+    /// Copy (to = None: clipboard) or send (to = server, pane id) the chosen context.
+    Context {
+        what: ContextWhat,
+        to: Option<(ServerId, String)>,
+    },
+    ContextClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    Palette,
+    Picker,
+    Activity,
+    Settings,
+}

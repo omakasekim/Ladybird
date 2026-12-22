@@ -1,0 +1,14 @@
+date=2026-12-22T12:22:04Z host_model=Mac16,12 cpu="Apple M4" macos=27.2 load="3.37 4.74 5.45" adapter=ladybird version="Ladybird 0.1.0"
+test	run	seconds	MB_per_s	load1
+cat100m	1	0.9857	106.4	3.74
+cat100m	2	1.0500	99.9	3.74
+cat100m	3	0.9496	110.4	3.84
+cat100m	4	1.0843	96.7	3.84
+cat100m	5	0.9360	112.0	3.84
+cat100m seconds: 0.9857 0.9360 1.0843 5  (median min max n)
+yes500m	1	7.6013	65.8	4.17
+yes500m	2	8.1886	61.1	4.62
+yes500m	3	11.3003	44.2	5.71
+yes500m	4	11.4495	43.7	6.07
+yes500m	5	11.5239	43.4	6.21
+yes500m seconds: 11.3003 7.6013 11.5239 5  (median min max n)

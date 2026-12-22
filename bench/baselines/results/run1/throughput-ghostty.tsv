@@ -1,0 +1,14 @@
+date=2026-12-22T11:37:55Z host_model=Mac16,12 cpu="Apple M4" macos=27.2 load="3.74 5.52 6.74" adapter=ghostty version="Ghostty 1.4.0"
+test	run	seconds	MB_per_s	load1
+cat100m	1	0.8288	126.5	4.24
+cat100m	2	0.8152	128.6	4.24
+cat100m	3	0.7180	146.0	4.06
+cat100m	4	0.6877	152.5	4.06
+cat100m	5	0.6830	153.5	4.06
+cat100m seconds: 0.7180 0.6830 0.8288 5  (median min max n)
+yes500m	1	9.9794	50.1	3.97
+yes500m	2	12.0919	41.3	4.37
+yes500m	3	10.4803	47.7	4.59
+yes500m	4	10.2118	49.0	4.66
+yes500m	5	10.1383	49.3	5.26
+yes500m seconds: 10.2118 9.9794 12.0919 5  (median min max n)

@@ -1,0 +1,1028 @@
+//! `lb`: the Ladybird command line. Talks to `ladybirdd` over its Unix socket (or `--server ws://...`).
+//! Fully synchronous: one connect, one request, one response for most commands.
+
+mod attach;
+mod conn;
+mod home;
+mod open;
+mod text;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use clap::{Args, Parser, Subcommand};
+use conn::{Conn, Incoming, ServerError};
+use serde_json::{Value, json};
+use std::io::{IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Raw bytes per `pane.input` request when sending large or binary data (keeps frames far below 16 MiB).
+const SEND_CHUNK: usize = 4 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(
+    name = "lb",
+    version = lb_proto::VERSION,
+    about = "Ladybird terminal multiplexer: control panes, agents and the server",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(flatten)]
+    g: Global,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Global {
+    /// Print machine-readable JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Remote server, e.g. ws://host:7711 (default: local Unix socket). Env: LADYBIRD_SERVER.
+    #[arg(long, global = true, value_name = "URL")]
+    server: Option<String>,
+    /// Token for --server. Env: LADYBIRD_TOKEN.
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Data directory (default $LADYBIRD_HOME or ~/.ladybird).
+    #[arg(long, global = true, value_name = "DIR")]
+    home: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SplitArg {
+    Right,
+    Left,
+    Below,
+    Above,
+    Tab,
+}
+
+impl SplitArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            SplitArg::Right => "right",
+            SplitArg::Left => "left",
+            SplitArg::Below => "below",
+            SplitArg::Above => "above",
+            SplitArg::Tab => "tab",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List sessions, tabs and panes with their status.
+    #[command(alias = "list")]
+    Ls,
+    /// Run a command in a new tab or split; prints the pane id.
+    Run {
+        /// Unique name for the new pane; any command accepts it as a target.
+        #[arg(long, short)]
+        label: Option<String>,
+        /// Where: right, left, below, above (split the active pane) or tab.
+        #[arg(long, short)]
+        split: Option<SplitArg>,
+        /// Working directory (default: the current directory, for local servers).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Session id or name.
+        #[arg(long)]
+        session: Option<String>,
+        /// Extra environment, KEY=VALUE (repeatable).
+        #[arg(long, short, value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Wait for it to finish and exit with its exit code.
+        #[arg(long, short)]
+        wait: bool,
+        /// The command. One argument is run by the shell; several are exec'd directly.
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Wait until a pane's process exits (or its status becomes done/failed). Exits with its code.
+    Wait {
+        target: Option<String>,
+        /// Give up after this many seconds (exit 124).
+        #[arg(long, short)]
+        timeout: Option<f64>,
+    },
+    /// Print a pane's text: the screen, scrollback (-b), the last N lines (-n) or a command block.
+    Capture {
+        target: Option<String>,
+        /// Include scrollback.
+        #[arg(short = 'b', long)]
+        scrollback: bool,
+        /// Only the last N lines.
+        #[arg(short = 'n', long)]
+        lines: Option<u64>,
+        /// Only the output of the last command (needs shell integration, OSC 133).
+        #[arg(long, conflicts_with = "block")]
+        last_block: bool,
+        /// Only the output of this command block (see `lb blocks`).
+        #[arg(long)]
+        block: Option<u64>,
+    },
+    /// List a pane's command blocks (OSC 133 shell integration).
+    Blocks {
+        target: Option<String>,
+        /// Only the last N blocks.
+        #[arg(short = 'n', long)]
+        last: Option<u64>,
+    },
+    /// Print the unified diff in a pane's last command output (for agent hand-off).
+    Diff { target: Option<String> },
+    /// Type text into a pane. Escapes like \n \r \t \e \x03 are interpreted unless --raw.
+    Send {
+        target: String,
+        /// The text, or - to read stdin (sent as raw bytes).
+        text: String,
+        /// Send the text as is.
+        #[arg(long)]
+        raw: bool,
+        /// Press enter afterwards.
+        #[arg(long)]
+        enter: bool,
+    },
+    /// Stream server events as JSON lines.
+    Events {
+        /// Only these kinds (repeatable), e.g. pane.status.
+        #[arg(long, short)]
+        kind: Vec<String>,
+        /// Only events of this session.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Set a pane's status: `lb status [TARGET] working|waiting|done|failed|idle`.
+    Status {
+        /// [TARGET] STATE; TARGET defaults to $LADYBIRD_PANE.
+        #[arg(num_args = 1..=2, required = true)]
+        args: Vec<String>,
+        /// Short explanation shown next to the status.
+        #[arg(long, short)]
+        reason: Option<String>,
+    },
+    /// Show a desktop notification (through the GUI, or natively when no GUI is attached).
+    Notify {
+        title: String,
+        #[arg(default_value = "")]
+        body: String,
+        /// Pane the notification is about (default $LADYBIRD_PANE).
+        #[arg(long, short)]
+        pane: Option<String>,
+    },
+    /// Open the GUI; with FILE[:LINE[:COL]] open that file in your editor (open_handler).
+    Open {
+        file: Option<String>,
+        /// Print the browser URL (with token) instead of launching the GUI.
+        #[arg(long)]
+        browser: bool,
+    },
+    /// Run a Lua script in the server (same API as init.lua).
+    Do { script: PathBuf },
+    /// List API methods, or describe one.
+    Api { method: Option<String> },
+    /// Call any API method: `lb call pane.split '{"target":"p1","direction":"right"}'`.
+    Call {
+        method: String,
+        #[arg(default_value = "{}")]
+        params: String,
+    },
+    /// Manage the server process (default: status).
+    Server {
+        #[command(subcommand)]
+        action: Option<ServerCmd>,
+    },
+    /// Stop the server (state is kept and restored on next start).
+    KillServer,
+    /// Attach this terminal to a pane (ctrl+\ detaches).
+    Attach { target: Option<String> },
+    /// Create a new session.
+    New {
+        name: Option<String>,
+        /// Working directory (default: the current directory).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Command for the first pane (default: your shell).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Split a pane.
+    Split {
+        target: Option<String>,
+        /// right, left, below or above.
+        #[arg(long, short, default_value = "right")]
+        direction: String,
+        /// Unique name for the new pane; any command accepts it as a target.
+        #[arg(long, short)]
+        label: Option<String>,
+        /// Working directory (default: the target pane's cwd).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Command for the new pane (default: your shell).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Open a new tab in a session (default: the first session).
+    Tab {
+        session: Option<String>,
+        /// Tab title.
+        #[arg(long, short)]
+        title: Option<String>,
+        /// Command for the first pane (default: your shell).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Set (or with no name, clear) a pane's label.
+    Label {
+        target: String,
+        label: Option<String>,
+    },
+    /// Close a pane.
+    Close { target: Option<String> },
+    /// Focus a pane.
+    Focus { target: String },
+    /// Toggle zoom on a pane.
+    Zoom { target: Option<String> },
+    /// Restart a pane's command in place.
+    Restart { target: Option<String> },
+    /// Fork a pane: same cwd, resume command, new split.
+    Fork {
+        target: Option<String>,
+        /// right, left, below or above.
+        #[arg(long, short)]
+        direction: Option<String>,
+    },
+    /// Rename a session (s1) or tab (t1).
+    Rename { id: String, name: String },
+    /// Kill a session and all its panes.
+    KillSession { session: String },
+    /// Upload a file to the server's uploads/ dir; prints the stored path.
+    Upload { file: PathBuf },
+    /// Re-read init.lua.
+    Reload,
+    /// Print versions of lb and the server.
+    Version,
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Start the server in the background (no-op when running).
+    Start {
+        /// Port for HTTP/WebSocket clients (default 7711, 0 = pick a free one).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Address to listen on, e.g. 0.0.0.0 for LAN/Tailscale (token always required).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Start with no sessions instead of restoring the saved ones.
+        #[arg(long)]
+        no_restore: bool,
+    },
+    /// Stop the server gracefully.
+    Stop,
+    /// Show server info (exit 3 when not running).
+    Status,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match real_main(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            if let Some(se) = e.downcast_ref::<ServerError>() {
+                eprintln!("lb: {se}");
+                if se.code == "conflict" && se.message.contains("timeout") {
+                    let _ = std::io::stdout().flush();
+                    std::process::exit(124);
+                }
+            } else {
+                eprintln!("lb: {e:#}");
+            }
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}
+
+pub(crate) struct Ctx {
+    g: Global,
+}
+
+impl Ctx {
+    pub(crate) fn remote(&self) -> Option<String> {
+        self.g.server.clone().or_else(|| {
+            std::env::var("LADYBIRD_SERVER")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    pub(crate) fn token(&self) -> Option<String> {
+        self.g.token.clone().or_else(|| {
+            std::env::var("LADYBIRD_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    pub(crate) fn home(&self) -> Result<PathBuf> {
+        home::home_dir(self.g.home.as_deref())
+    }
+
+    pub(crate) fn home_flag(&self) -> Option<&std::path::Path> {
+        self.g.home.as_deref()
+    }
+
+    /// Connect, starting a local server when needed.
+    pub(crate) fn connect(&self) -> Result<Conn> {
+        match self.remote() {
+            Some(url) => Conn::websocket(&url, self.token().as_deref()),
+            None => home::connect_or_start(&self.home()?),
+        }
+    }
+
+    /// Connect without starting anything.
+    pub(crate) fn connect_existing(&self) -> Result<Option<Conn>> {
+        match self.remote() {
+            Some(url) => Conn::websocket(&url, self.token().as_deref()).map(Some),
+            None => Ok(home::try_connect_local(&self.home()?)),
+        }
+    }
+
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.connect()?.call(method, params)
+    }
+
+    /// Print `v` as JSON with --json, else the human string.
+    pub(crate) fn out(&self, v: &Value, human: impl FnOnce() -> String) -> Result<()> {
+        let mut o = std::io::stdout().lock();
+        if self.g.json {
+            serde_json::to_writer(&mut o, v)?;
+            o.write_all(b"\n")?;
+        } else {
+            let s = human();
+            if !s.is_empty() {
+                o.write_all(s.as_bytes())?;
+                if !s.ends_with('\n') {
+                    o.write_all(b"\n")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Explicit target, else the pane this command runs in.
+fn target_or_env(t: Option<String>) -> Result<String> {
+    t.or_else(|| {
+        std::env::var("LADYBIRD_PANE")
+            .ok()
+            .filter(|s| !s.is_empty())
+    })
+    .ok_or_else(|| {
+        anyhow!(
+            "no target: pass a pane id or label, or run inside a Ladybird pane ($LADYBIRD_PANE)"
+        )
+    })
+}
+
+fn command_value(cmd: &[String]) -> Option<Value> {
+    match cmd.len() {
+        0 => None,
+        1 => Some(Value::String(cmd[0].clone())),
+        _ => Some(json!(cmd)),
+    }
+}
+
+fn insert_opt(obj: &mut Value, key: &str, v: Option<Value>) {
+    if let (Some(v), Some(map)) = (v, obj.as_object_mut()) {
+        map.insert(key.to_string(), v);
+    }
+}
+
+fn local_cwd(ctx: &Ctx, cwd: Option<String>) -> Option<String> {
+    cwd.or_else(|| {
+        if ctx.remote().is_some() {
+            return None;
+        }
+        std::env::current_dir()
+            .ok()
+            .map(|d| d.to_string_lossy().into_owned())
+    })
+}
+
+fn pane_line(res: &Value) -> String {
+    let pane = res.get("pane").unwrap_or(res);
+    let id = pane.get("id").and_then(Value::as_str).unwrap_or("?");
+    match pane.get("label").and_then(Value::as_str) {
+        Some(l) => format!("{id} {l}"),
+        None => id.to_string(),
+    }
+}
+
+fn wait_exit_code(res: &Value) -> i32 {
+    if let Some(c) = res.get("exit_code").and_then(Value::as_i64) {
+        return c as i32;
+    }
+    match res.pointer("/status/state").and_then(Value::as_str) {
+        Some("failed") => 1,
+        _ => 0,
+    }
+}
+
+fn do_wait(ctx: &Ctx, target: &str, timeout: Option<f64>) -> Result<i32> {
+    let mut p = json!({ "target": target });
+    insert_opt(&mut p, "timeout_s", timeout.map(|t| json!(t)));
+    let res = ctx.call("wait", p)?;
+    let code = wait_exit_code(&res);
+    ctx.out(&res, || {
+        let state = res
+            .pointer("/status/state")
+            .and_then(Value::as_str)
+            .unwrap_or("done");
+        match res.get("exit_code").and_then(Value::as_i64) {
+            Some(c) => format!("{state} (exit {c})"),
+            None => state.to_string(),
+        }
+    })?;
+    Ok(code)
+}
+
+pub(crate) fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn send_bytes(ctx: &Ctx, target: &str, bytes: Vec<u8>) -> Result<()> {
+    let mut conn = ctx.connect()?;
+    if bytes.len() <= SEND_CHUNK
+        && let Ok(s) = std::str::from_utf8(&bytes)
+    {
+        conn.call("pane.input", json!({ "target": target, "data": s }))?;
+        return Ok(());
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for chunk in bytes.chunks(SEND_CHUNK) {
+        conn.call(
+            "pane.input",
+            json!({ "target": target, "data_b64": b64.encode(chunk) }),
+        )?;
+    }
+    Ok(())
+}
+
+fn real_main(cli: Cli) -> Result<i32> {
+    let ctx = Ctx { g: cli.g };
+    match cli.cmd {
+        Cmd::Version => {
+            let server = match ctx.connect_existing() {
+                Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),
+                _ => None,
+            };
+            let sv = server.as_ref().and_then(|s| s.get("version")).cloned();
+            let v = json!({ "lb": lb_proto::VERSION, "server": sv });
+            ctx.out(&v, || {
+                let mut s = format!("lb {}", lb_proto::VERSION);
+                if let Some(sv) = sv.as_ref().and_then(Value::as_str) {
+                    s.push_str(&format!("\nladybirdd {sv}"));
+                }
+                s
+            })?;
+        }
+        Cmd::Ls => {
+            let st = ctx.call("state.get", json!({}))?;
+            let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            ctx.out(&st, || text::render_ls(&st, &text::Style { color }))?;
+        }
+        Cmd::Run {
+            label,
+            split,
+            cwd,
+            session,
+            env,
+            wait,
+            command,
+        } => {
+            let mut p = json!({ "command": command_value(&command) });
+            insert_opt(&mut p, "label", label.map(Value::String));
+            insert_opt(&mut p, "split", split.map(|s| json!(s.as_str())));
+            insert_opt(&mut p, "session", session.map(Value::String));
+            insert_opt(&mut p, "cwd", local_cwd(&ctx, cwd).map(Value::String));
+            if !env.is_empty() {
+                let mut m = serde_json::Map::new();
+                for kv in env {
+                    let (k, v) = kv
+                        .split_once('=')
+                        .ok_or_else(|| anyhow!("--env needs KEY=VALUE, got {kv:?}"))?;
+                    m.insert(k.to_string(), Value::String(v.to_string()));
+                }
+                insert_opt(&mut p, "env", Some(Value::Object(m)));
+            }
+            let res = ctx.call("run", p)?;
+            if wait {
+                let id = res
+                    .pointer("/pane/id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("run returned no pane id"))?;
+                if !ctx.g.json {
+                    eprintln!("{}", pane_line(&res));
+                }
+                return do_wait(&ctx, id, None);
+            }
+            ctx.out(&res, || pane_line(&res))?;
+        }
+        Cmd::Wait { target, timeout } => return do_wait(&ctx, &target_or_env(target)?, timeout),
+        Cmd::Capture {
+            target,
+            scrollback,
+            lines,
+            last_block,
+            block,
+        } => {
+            let mut p = json!({ "target": target_or_env(target)?, "scrollback": scrollback });
+            insert_opt(&mut p, "lines", lines.map(|l| json!(l)));
+            if last_block {
+                insert_opt(&mut p, "block", Some(json!("last")));
+            }
+            insert_opt(&mut p, "block", block.map(|b| json!(b)));
+            let res = ctx.call("pane.capture", p)?;
+            ctx.out(&res, || str_of(&res, "text").to_string())?;
+        }
+        Cmd::Blocks { target, last } => {
+            let mut p = json!({ "target": target_or_env(target)? });
+            insert_opt(&mut p, "last", last.map(|l| json!(l)));
+            let res = ctx.call("pane.blocks", p)?;
+            ctx.out(&res, || text::render_blocks(&res))?;
+        }
+        Cmd::Diff { target } => {
+            let p =
+                json!({ "target": target_or_env(target)?, "block": "last", "scrollback": true });
+            let res = ctx.call("pane.capture", p)?;
+            let Some(diff) = text::extract_diff(str_of(&res, "text")) else {
+                bail!("the last command output does not look like a unified diff");
+            };
+            ctx.out(&json!({ "diff": diff }), || diff.clone())?;
+        }
+        Cmd::Send {
+            target,
+            text,
+            raw,
+            enter,
+        } => {
+            let mut bytes = if text == "-" {
+                let mut b = Vec::new();
+                std::io::stdin().read_to_end(&mut b)?;
+                b
+            } else if raw {
+                text.into_bytes()
+            } else {
+                text::unescape(&text)
+            };
+            if enter {
+                bytes.push(b'\r');
+            }
+            let n = bytes.len();
+            send_bytes(&ctx, &target, bytes)?;
+            ctx.out(&json!({ "sent": n }), String::new)?;
+        }
+        Cmd::Events { kind, session } => {
+            let mut c = ctx.connect()?;
+            let mut p = json!({});
+            if !kind.is_empty() {
+                insert_opt(&mut p, "kinds", Some(json!(kind)));
+            }
+            insert_opt(&mut p, "session", session.map(Value::String));
+            c.call("events.subscribe", p)?;
+            let mut o = std::io::stdout().lock();
+            while let Some(msg) = c.recv()? {
+                if let Incoming::Json(v) = msg
+                    && v.get("event").is_some()
+                {
+                    serde_json::to_writer(&mut o, &v)?;
+                    o.write_all(b"\n")?;
+                    o.flush()?;
+                }
+            }
+        }
+        Cmd::Status { args, reason } => {
+            let (target, state) = match args.as_slice() {
+                [s] => (target_or_env(None)?, s.clone()),
+                [t, s] => (t.clone(), s.clone()),
+                _ => bail!("usage: lb status [TARGET] STATE"),
+            };
+            if !matches!(
+                state.as_str(),
+                "idle" | "working" | "waiting" | "done" | "failed"
+            ) {
+                bail!("state must be one of idle, working, waiting, done, failed");
+            }
+            let mut p = json!({ "target": target, "state": state });
+            insert_opt(&mut p, "reason", reason.map(Value::String));
+            let res = ctx.call("status.set", p)?;
+            ctx.out(&res, String::new)?;
+        }
+        Cmd::Notify { title, body, pane } => {
+            let mut p = json!({ "title": title, "body": body });
+            let pane = pane.or_else(|| {
+                std::env::var("LADYBIRD_PANE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+            insert_opt(&mut p, "target", pane.map(Value::String));
+            let res = ctx.call("notify", p)?;
+            ctx.out(&res, String::new)?;
+        }
+        Cmd::Open { file, browser } => {
+            return match file {
+                Some(f) => open::open_file(&ctx, &f),
+                None => open::open_gui(&ctx, browser),
+            };
+        }
+        Cmd::Do { script } => {
+            let source = std::fs::read_to_string(&script)
+                .with_context(|| format!("reading {}", script.display()))?;
+            // `lua.exec { code }` runs the chunk with the init.lua API; its return value is `result`.
+            let res = ctx
+                .call("lua.exec", json!({ "code": source }))
+                .map_err(|e| match e.downcast_ref::<ServerError>() {
+                    Some(se) if se.code == "not_found" && se.message.contains("lua.exec") => {
+                        anyhow!("this server cannot run Lua scripts (upgrade ladybirdd)")
+                    }
+                    _ => e,
+                })?;
+            ctx.out(&res, || match res.get("result") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+            })?;
+        }
+        Cmd::Api { method } => {
+            let res = ctx.call("api.list", json!({}))?;
+            let empty = Vec::new();
+            let methods = res
+                .get("methods")
+                .and_then(Value::as_array)
+                .unwrap_or(&empty);
+            match method {
+                Some(m) => {
+                    let found = methods
+                        .iter()
+                        .find(|x| x.get("name").and_then(Value::as_str) == Some(m.as_str()))
+                        .ok_or_else(|| anyhow!("no such method: {m}"))?;
+                    ctx.out(found, || {
+                        serde_json::to_string_pretty(found).unwrap_or_default()
+                    })?;
+                }
+                None => ctx.out(&res, || {
+                    let w = methods
+                        .iter()
+                        .map(|x| str_of(x, "name").len())
+                        .max()
+                        .unwrap_or(0);
+                    methods
+                        .iter()
+                        .map(|x| format!("{:<w$}  {}\n", str_of(x, "name"), str_of(x, "summary")))
+                        .collect()
+                })?,
+            }
+        }
+        Cmd::Call { method, params } => {
+            let p: Value = serde_json::from_str(&params).context("params must be JSON")?;
+            let res = ctx.call(&method, p)?;
+            // `call` always prints JSON: it is the raw API.
+            if ctx.g.json {
+                println!("{res}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        }
+        Cmd::Server { action } => match action.unwrap_or(ServerCmd::Status) {
+            ServerCmd::Start {
+                port,
+                listen,
+                no_restore,
+            } => {
+                if ctx.remote().is_some() {
+                    bail!("lb server start only manages a local server");
+                }
+                let home = ctx.home()?;
+                if home::try_connect_local(&home).is_some() {
+                    ctx.out(&json!({ "started": false, "running": true }), || {
+                        "already running".into()
+                    })?;
+                    return Ok(0);
+                }
+                let mut args = Vec::new();
+                if let Some(p) = port {
+                    args.extend(["--port".to_string(), p.to_string()]);
+                }
+                if let Some(l) = listen {
+                    args.extend(["--listen".to_string(), l]);
+                }
+                if no_restore {
+                    args.push("--no-restore".into());
+                }
+                home::spawn_server(&home, &args)?;
+                let mut c = home::wait_for_server(&home, Duration::from_secs(5))?;
+                let info = c.call("server.info", json!({}))?;
+                ctx.out(&info, || {
+                    format!(
+                        "started ladybirdd (pid {})",
+                        info.get("pid").unwrap_or(&Value::Null)
+                    )
+                })?;
+            }
+            ServerCmd::Stop => return stop_server(&ctx),
+            ServerCmd::Status => {
+                let Some(mut c) = ctx.connect_existing()? else {
+                    ctx.out(&json!({ "running": false }), || "not running".into())?;
+                    return Ok(3);
+                };
+                let info = c.call("server.info", json!({}))?;
+                ctx.out(&info, || {
+                    let g = |k: &str| match info.get(k) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => v.to_string(),
+                        None => String::new(),
+                    };
+                    format!(
+                        "running  ladybirdd {}  pid {}  up {}s\nhome     {}\nhost     {}",
+                        g("version"),
+                        g("pid"),
+                        g("uptime_s"),
+                        g("home"),
+                        g("hostname")
+                    )
+                })?;
+            }
+        },
+        Cmd::KillServer => return stop_server(&ctx),
+        Cmd::Attach { target } => {
+            let target = target_or_env(target)?;
+            let c = ctx.connect()?;
+            return attach::run(c, &target);
+        }
+        Cmd::New { name, cwd, command } => {
+            let mut p = json!({});
+            insert_opt(&mut p, "name", name.map(Value::String));
+            insert_opt(&mut p, "cwd", local_cwd(&ctx, cwd).map(Value::String));
+            insert_opt(&mut p, "command", command_value(&command));
+            let res = ctx.call("session.create", p)?;
+            ctx.out(&res, || {
+                format!(
+                    "{} {}",
+                    res.pointer("/session/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    res.pointer("/pane/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                )
+            })?;
+        }
+        Cmd::Split {
+            target,
+            direction,
+            label,
+            cwd,
+            command,
+        } => {
+            if !matches!(direction.as_str(), "right" | "left" | "below" | "above") {
+                bail!("direction must be right, left, below or above");
+            }
+            let mut p = json!({ "target": target_or_env(target)?, "direction": direction });
+            insert_opt(&mut p, "label", label.map(Value::String));
+            insert_opt(&mut p, "cwd", cwd.map(Value::String));
+            insert_opt(&mut p, "command", command_value(&command));
+            let res = ctx.call("pane.split", p)?;
+            ctx.out(&res, || pane_line(&res))?;
+        }
+        Cmd::Tab {
+            session,
+            title,
+            command,
+        } => {
+            let mut conn = ctx.connect()?;
+            let session = match session {
+                Some(s) => s,
+                None => {
+                    let st = conn.call("state.get", json!({}))?;
+                    st.pointer("/sessions/0/id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("no session; create one with lb new"))?
+                        .to_string()
+                }
+            };
+            let mut p = json!({ "session": session });
+            insert_opt(&mut p, "title", title.map(Value::String));
+            insert_opt(&mut p, "command", command_value(&command));
+            let res = conn.call("tab.create", p)?;
+            ctx.out(&res, || {
+                format!(
+                    "{} {}",
+                    res.pointer("/tab/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    res.pointer("/pane/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                )
+            })?;
+        }
+        Cmd::Label { target, label } => simple(
+            &ctx,
+            "pane.label",
+            json!({ "target": target, "label": label }),
+        )?,
+        Cmd::Close { target } => simple(
+            &ctx,
+            "pane.close",
+            json!({ "target": target_or_env(target)? }),
+        )?,
+        Cmd::Focus { target } => simple(&ctx, "pane.focus", json!({ "target": target }))?,
+        Cmd::Zoom { target } => simple(
+            &ctx,
+            "pane.zoom",
+            json!({ "target": target_or_env(target)? }),
+        )?,
+        Cmd::Restart { target } => simple(
+            &ctx,
+            "pane.restart",
+            json!({ "target": target_or_env(target)? }),
+        )?,
+        Cmd::Fork { target, direction } => {
+            let mut p = json!({ "target": target_or_env(target)? });
+            insert_opt(&mut p, "direction", direction.map(Value::String));
+            let res = ctx.call("pane.fork", p)?;
+            ctx.out(&res, || pane_line(&res))?;
+        }
+        Cmd::Rename { id, name } => {
+            let is_tab = id
+                .strip_prefix('t')
+                .is_some_and(|n| n.parse::<u64>().is_ok());
+            if is_tab {
+                simple(&ctx, "tab.rename", json!({ "tab": id, "title": name }))?;
+            } else {
+                simple(
+                    &ctx,
+                    "session.rename",
+                    json!({ "session": id, "name": name }),
+                )?;
+            }
+        }
+        Cmd::KillSession { session } => {
+            simple(&ctx, "session.kill", json!({ "session": session }))?
+        }
+        Cmd::Upload { file } => return upload(&ctx, &file),
+        Cmd::Reload => {
+            let res = ctx.call("config.reload", json!({}))?;
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            ctx.out(&res, || {
+                if ok {
+                    "config reloaded".into()
+                } else {
+                    format!("config error: {}", str_of(&res, "error"))
+                }
+            })?;
+            return Ok(if ok { 0 } else { 1 });
+        }
+    }
+    Ok(0)
+}
+
+fn simple(ctx: &Ctx, method: &str, p: Value) -> Result<()> {
+    let res = ctx.call(method, p)?;
+    ctx.out(&res, String::new)
+}
+
+/// Uploads in chunks (`fs.upload` chunked mode) so any size stays under the frame cap.
+fn upload(ctx: &Ctx, file: &std::path::Path) -> Result<i32> {
+    let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "upload".into());
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut conn = ctx.connect()?;
+    let chunks: Vec<&[u8]> = if data.is_empty() {
+        vec![&data[..]]
+    } else {
+        data.chunks(SEND_CHUNK).collect()
+    };
+    let last = chunks.len() - 1;
+    let mut upload_id: Option<Value> = None;
+    let mut res = Value::Null;
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let more = i < last;
+        let mut p = json!({ "data_b64": b64.encode(chunk) });
+        match &upload_id {
+            None => insert_opt(&mut p, "name", Some(json!(name))),
+            Some(id) => insert_opt(&mut p, "upload_id", Some(id.clone())),
+        }
+        if more || upload_id.is_some() {
+            insert_opt(&mut p, "more", Some(json!(more)));
+        }
+        res = conn.call("fs.upload", p)?;
+        if upload_id.is_none() {
+            upload_id = res.get("upload_id").cloned();
+            if more && upload_id.is_none() {
+                bail!("server does not support chunked uploads; file too large");
+            }
+        }
+    }
+    ctx.out(&res, || str_of(&res, "path").to_string())?;
+    Ok(0)
+}
+
+fn stop_server(ctx: &Ctx) -> Result<i32> {
+    let Some(mut c) = ctx.connect_existing()? else {
+        ctx.out(&json!({ "stopped": false, "running": false }), || {
+            "not running".into()
+        })?;
+        return Ok(0);
+    };
+    let info = c.call("server.info", json!({})).ok();
+    if let Err(e) = c.call("server.stop", json!({})) {
+        // The server may close the socket before answering; that is success too.
+        if e.is::<ServerError>() {
+            // Fall back to SIGTERM for servers without server.stop (local only).
+            let pid = info
+                .as_ref()
+                .and_then(|i| i.get("pid"))
+                .and_then(Value::as_i64)
+                .and_then(|p| rustix::process::Pid::from_raw(p as i32));
+            match (ctx.remote(), pid) {
+                (None, Some(pid)) => {
+                    rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+                        .context("sending SIGTERM to ladybirdd")?
+                }
+                _ => return Err(e),
+            }
+        }
+    }
+    drop(c);
+    if ctx.remote().is_none() {
+        let home = ctx.home()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while home::try_connect_local(&home).is_some() {
+            if std::time::Instant::now() > deadline {
+                bail!("server still running after 5 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    ctx.out(&json!({ "stopped": true }), || "stopped".into())?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_shapes() {
+        assert_eq!(command_value(&[]), None);
+        assert_eq!(
+            command_value(&["make test".into()]),
+            Some(json!("make test"))
+        );
+        assert_eq!(
+            command_value(&["ls".into(), "-la".into()]),
+            Some(json!(["ls", "-la"]))
+        );
+    }
+
+    #[test]
+    fn exit_codes() {
+        assert_eq!(wait_exit_code(&json!({"exit_code": 3})), 3);
+        assert_eq!(
+            wait_exit_code(&json!({"exit_code": null, "status": {"state": "failed"}})),
+            1
+        );
+        assert_eq!(wait_exit_code(&json!({"status": {"state": "done"}})), 0);
+    }
+
+    #[test]
+    fn cli_parses() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let c = Cli::try_parse_from([
+            "lb", "run", "--label", "t", "--split", "below", "--", "cargo", "test",
+        ])
+        .unwrap();
+        assert!(matches!(c.cmd, Cmd::Run { ref command, .. } if command.len() == 2));
+        let c = Cli::try_parse_from(["lb", "--json", "status", "working", "-r", "x"]).unwrap();
+        assert!(c.g.json);
+        let c = Cli::try_parse_from(["lb", "capture", "p1", "--last-block"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Capture {
+                last_block: true,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["lb", "capture", "p1", "--last-block", "--block", "3"]).is_err()
+        );
+    }
+}

@@ -1,0 +1,8 @@
+# 2026-12-22T12:27:59Z Apple M4 27.2 lb=lb 0.1.0
+test	median	min	max	n	unit
+lb_version	2.100	1.900	6.100	200	ms
+lb_roundtrip	2.300	2.000	7.400	200	ms
+srv_cat100m	0.635	0.619	0.641	5	s (157 MiB/s median)
+srv_yes500m	5.621	5.593	5.811	5	s (85 MiB/s median)
+idle10_cpu	0.03			1	% CPU over 30 s, 10 idle panes
+idle10_rss	56.6			1	MiB RSS (phys_footprint 21 MB)

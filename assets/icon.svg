@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Ladybird</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26262b"/>
+      <stop offset="1" stop-color="#18181b"/>
+    </linearGradient>
+    <radialGradient id="shell" cx="0.38" cy="0.30" r="0.85">
+      <stop offset="0" stop-color="#ee4447"/>
+      <stop offset="1" stop-color="#d8302f"/>
+    </radialGradient>
+    <clipPath id="body">
+      <circle cx="512" cy="560" r="236"/>
+    </clipPath>
+  </defs>
+
+  <!-- Tile: Apple icon grid, 824 px on a 1024 canvas; 4 cubics approximating a superellipse (n=5). -->
+  <path fill="url(#bg)" d="M100 512C100 104.82 104.82 100 512 100S924 104.82 924 512S919.18 924 512 924S100 919.18 100 512Z"/>
+  <path fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="3" d="M101.5 512C101.5 106.303 106.303 101.5 512 101.5S922.5 106.303 922.5 512S917.697 922.5 512 922.5S101.5 917.697 101.5 512Z"/>
+
+  <!-- Head: a dark cap with a hairline rim so it reads on the charcoal tile. -->
+  <path fill="#0c0c0e" stroke="#3a3a41" stroke-width="4" d="M386 360a126 112 0 0 1 252 0z"/>
+  <circle cx="462" cy="318" r="15" fill="#f2f2f4"/>
+  <circle cx="562" cy="318" r="15" fill="#f2f2f4"/>
+
+  <!-- Shell -->
+  <g clip-path="url(#body)">
+    <circle cx="512" cy="560" r="236" fill="url(#shell)"/>
+    <!-- Pronotum: the dark band where the shell meets the head. -->
+    <ellipse cx="512" cy="330" rx="200" ry="62" fill="#0c0c0e"/>
+    <!-- Seam between the wings, opening slightly towards the tail. -->
+    <path fill="#0c0c0e" d="M506 380h12l6 420h-24z"/>
+    <g fill="#0c0c0e">
+      <circle cx="402" cy="488" r="44"/>
+      <circle cx="622" cy="488" r="44"/>
+      <circle cx="430" cy="652" r="40"/>
+      <circle cx="594" cy="652" r="40"/>
+    </g>
+  </g>
+</svg>

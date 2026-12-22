@@ -1,0 +1,1080 @@
+//! Keyboard input, built-in actions, chrome intents, paste, links, hints, context copy.
+
+use std::time::Instant;
+
+use lb_proto::model::Direction;
+use lb_term::input::{KeyAction, KeyEvent as TKeyEvent};
+use serde_json::{Value, json};
+use winit::event::KeyEvent;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+use super::events::Target;
+use super::{App, Hints, PaneKey, Pending};
+use crate::input::Outcome;
+use crate::input::hints::{HintInput, HintResult, labels};
+use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, PasteConfirm, SearchView};
+use crate::render::painter::UiPainter;
+use crate::term::SearchState;
+use crate::term::open;
+use crate::ui::{Painter, Weight};
+
+const PASTE_CHUNK: usize = 256 * 1024;
+
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl App {
+    pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
+        let base = ev.key_without_modifiers();
+        let press = crate::term::keys::translate(ev, &base, None, self.mods);
+        let now = Instant::now();
+        self.last_input = now;
+        self.blink_on = true;
+        self.blink_at = now;
+        let pressed = press.action != KeyAction::Release;
+        // Hint mode eats letters.
+        if pressed && self.hints.is_some() {
+            self.hint_key(&press);
+            return;
+        }
+        let chrome_kb = self.chrome.wants_keyboard(&self.state);
+        if pressed && let Some(chord) = &press.chord {
+            let mode = self.state.mode.clone();
+            let has_mod = chord.cmd || chord.ctrl || chord.alt;
+            // While typing into the chrome, only modified chords are shortcuts.
+            if !chrome_kb || has_mod || chord.key == "escape" && mode.is_some() {
+                match self.keys.key(chord, &press.alts, mode.as_deref(), now) {
+                    Outcome::Action(name, args) => {
+                        if chrome_kb && (name == "paste" || name == "copy") {
+                            if name == "paste"
+                                && let Some(t) = self.get_clipboard()
+                            {
+                                self.ui_in.text.push_str(&t);
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        self.run_action(&name, args);
+                        self.redraw();
+                        return;
+                    }
+                    Outcome::Pending | Outcome::Swallow => return,
+                    Outcome::None => {}
+                }
+            }
+        }
+        if chrome_kb {
+            if pressed {
+                if let Some(k) = press.ui.clone() {
+                    self.ui_in.keys.push(k);
+                }
+                if !self.mods.super_key()
+                    && !self.mods.control_key()
+                    && let Some(t) = &ev.text
+                    && !t.chars().any(|c| c.is_control())
+                {
+                    self.ui_in.text.push_str(t);
+                }
+                self.redraw();
+            }
+            return;
+        }
+        // To the focused pane.
+        let Some(k) = self.focused_key() else { return };
+        let Some(v) = self.panes.get_mut(&k) else {
+            return;
+        };
+        if !v.preedit.is_empty() {
+            return;
+        }
+        let modes = v.term.modes();
+        // Unbound cmd chords stay out of the terminal unless the app asked for all keys.
+        if self.mods.super_key() && modes.kitty_flags == 0 {
+            return;
+        }
+        let Some(key) = press.key else { return };
+        let text = ev.text.as_deref();
+        let tev = TKeyEvent {
+            key,
+            mods: press.mods,
+            action: press.action,
+            text,
+            shifted: press.shifted,
+            base_layout: press.base,
+        };
+        let mut out = Vec::with_capacity(16);
+        if lb_term::input::encode_key(&tev, &modes, &mut out) && !out.is_empty() {
+            // Only redraw now if the view itself changed; otherwise the echo draws the frame.
+            // Drawing here would spend this refresh slot and delay the echo by one interval.
+            let mut changed = false;
+            if pressed {
+                changed = v.term.display_offset() != 0;
+                v.term.scroll_to_bottom();
+                v.term.selection_clear();
+            }
+            let num = v.num;
+            self.net.input(&k.0, num, &out);
+            if self.trace.on {
+                self.trace.key_at.get_or_insert(now);
+            }
+            if changed {
+                self.redraw();
+            }
+        }
+    }
+
+    fn target(&self) -> Value {
+        match &self.state.focus {
+            Some(f) => json!(f.pane),
+            None => Value::Null,
+        }
+    }
+
+    pub(crate) fn call(&mut self, server: &str, method: &str, params: Value) {
+        let id = self.net.call(server, method, params);
+        self.calls.insert(id, Pending::Ignore);
+    }
+
+    fn call_focus(&mut self, method: &str, mut params: Value) {
+        let Some(f) = self.state.focus.clone() else {
+            return;
+        };
+        if let Some(o) = params.as_object_mut() {
+            o.entry("target").or_insert(json!(f.pane));
+        }
+        self.call(&f.server, method, params);
+    }
+
+    pub(crate) fn run_action(&mut self, name: &str, args: Value) {
+        if self.trace.on {
+            eprintln!("lb-trace action {name} {args}");
+        }
+        let focus = self.state.focus.clone();
+        match name {
+            "split.right" | "split.below" | "split.left" | "split.above" => {
+                let dir = &name[6..];
+                self.call_focus("pane.split", json!({ "direction": dir }));
+            }
+            "pane.close" => self.call_focus("pane.close", json!({})),
+            "pane.zoom" => self.call_focus("pane.zoom", json!({})),
+            "pane.fork" => self.call_focus("pane.fork", json!({})),
+            "pane.restart" => self.call_focus("pane.restart", json!({})),
+            n if n.starts_with("pane.focus.") => {
+                let dir = match &n[11..] {
+                    "left" => Direction::Left,
+                    "right" => Direction::Right,
+                    "up" => Direction::Above,
+                    _ => Direction::Below,
+                };
+                if let Some(f) = focus
+                    && let Some(p) = crate::layout::neighbor(&self.layout, &f.pane, dir)
+                {
+                    self.intent(Intent::Focus(Focus { pane: p, ..f }));
+                }
+            }
+            n if n.starts_with("pane.resize.") => {
+                let dir = match &n[12..] {
+                    "left" => "left",
+                    "right" => "right",
+                    "up" => "above",
+                    _ => "below",
+                };
+                self.call_focus(
+                    "pane.resize_split",
+                    json!({ "direction": dir, "amount": 0.05 }),
+                );
+            }
+            "tab.new" => {
+                if let Some(f) = focus {
+                    self.call(&f.server, "tab.create", json!({ "session": f.session }));
+                } else {
+                    self.call(super::LOCAL, "session.create", json!({}));
+                }
+            }
+            "tab.close" => {
+                if let Some(f) = focus {
+                    self.call(&f.server, "tab.close", json!({ "tab": f.tab }));
+                }
+            }
+            "tab.next" | "tab.prev" | "tab.goto" => {
+                let Some(f) = focus else { return };
+                let Some(sess) = self
+                    .state
+                    .servers
+                    .get(&f.server)
+                    .and_then(|s| s.sessions.iter().find(|x| x.id == f.session))
+                else {
+                    return;
+                };
+                let n = sess.tabs.len();
+                if n == 0 {
+                    return;
+                }
+                let cur = sess.tabs.iter().position(|t| t.id == f.tab).unwrap_or(0);
+                let idx = match name {
+                    "tab.next" => (cur + 1) % n,
+                    "tab.prev" => (cur + n - 1) % n,
+                    _ => {
+                        let i = args.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        if i >= n {
+                            return;
+                        }
+                        i
+                    }
+                };
+                let tab = sess.tabs[idx].clone();
+                let pane = tab
+                    .active_pane
+                    .clone()
+                    .or_else(|| App::first_pane(&tab.layout).map(str::to_string))
+                    .unwrap_or_default();
+                self.intent(Intent::Focus(Focus {
+                    tab: tab.id,
+                    pane,
+                    ..f
+                }));
+            }
+            "session.new" => {
+                let server = focus
+                    .map(|f| f.server)
+                    .unwrap_or_else(|| super::LOCAL.to_string());
+                self.call(&server, "session.create", json!({}));
+            }
+            "session.picker" => self.toggle_overlay(Overlay::Picker),
+            "palette.open" => self.toggle_overlay(Overlay::Palette),
+            "activity.toggle" => self.toggle_overlay(Overlay::Activity),
+            "settings.open" => self.toggle_overlay(Overlay::Settings),
+            "sidebar.toggle" => self.state.sidebar_open = !self.state.sidebar_open,
+            "mode.enter" => {
+                self.state.mode = args
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .map(str::to_string)
+            }
+            "mode.exit" => self.state.mode = None,
+            "copy" => {
+                if let Some(k) = self.focused_key()
+                    && let Some(t) = self.panes.get(&k).and_then(|v| v.term.selection_text())
+                {
+                    self.set_clipboard(&t, true);
+                }
+            }
+            "paste" => {
+                if let Some(t) = self.get_clipboard() {
+                    self.paste(t);
+                }
+            }
+            "font.bigger" | "font.smaller" | "font.reset" => {
+                let s = match name {
+                    "font.bigger" => (self.state.font_size + 1.0).min(72.0),
+                    "font.smaller" => (self.state.font_size - 1.0).max(6.0),
+                    _ => self.base_font,
+                };
+                self.intent(Intent::SetFontSize(s));
+            }
+            "clear" => {
+                if let Some(k) = self.focused_key()
+                    && let Some(v) = self.panes.get_mut(&k)
+                {
+                    v.term.clear_history();
+                    v.invalidate();
+                    let num = v.num;
+                    // Ask the shell to redraw its prompt; the server keeps its own copy.
+                    self.net.input(&k.0, num, b"\x0c");
+                    self.call(&k.0, "pane.clear", json!({ "target": k.1 }));
+                }
+            }
+            "search.open" => {
+                self.state.search = Some(SearchView {
+                    case: false,
+                    ..Default::default()
+                });
+            }
+            "hints.open" => self.open_hints(),
+            "block.prev" | "block.next" => self.jump_block(name == "block.next"),
+            "block.copy_output" => {
+                if let Some(t) = self.last_block_output() {
+                    self.set_clipboard(&t, true);
+                }
+            }
+            "context.copy" => self.state.context = Some(ContextPick::Copy),
+            "context.send" => self.state.context = Some(ContextPick::Send),
+            "app.quit" => {}
+            _ => {
+                // Custom (Lua) action: runs in the server.
+                let server = focus
+                    .as_ref()
+                    .map(|f| f.server.clone())
+                    .unwrap_or_else(|| super::LOCAL.to_string());
+                let ctx = match &focus {
+                    Some(f) => json!({ "session": f.session, "tab": f.tab, "pane": f.pane }),
+                    None => json!({}),
+                };
+                self.call(
+                    &server,
+                    "action.run",
+                    json!({ "name": name, "args": args, "context": ctx }),
+                );
+            }
+        }
+        let _ = self.target();
+        self.redraw();
+    }
+
+    fn toggle_overlay(&mut self, which: Overlay) {
+        let o = &mut self.state.overlays;
+        let slot = match which {
+            Overlay::Palette => &mut o.palette,
+            Overlay::Picker => &mut o.picker,
+            Overlay::Activity => &mut o.activity,
+            Overlay::Settings => &mut o.settings,
+        };
+        *slot = !*slot;
+    }
+
+    pub(crate) fn intent(&mut self, i: Intent) {
+        if self.trace.on && (self.trace.verbose || !matches!(i, Intent::RedrawIn(_))) {
+            eprintln!("lb-trace intent {i:?}");
+        }
+        match i {
+            Intent::Action { name, args } => self.run_action(&name, args),
+            Intent::Call {
+                server,
+                method,
+                params,
+            } => self.call(&server, &method, params),
+            Intent::Focus(f) => {
+                let changed_tab = self
+                    .state
+                    .focus
+                    .as_ref()
+                    .is_none_or(|o| o.tab != f.tab || o.server != f.server);
+                if changed_tab {
+                    self.call(&f.server, "tab.focus", json!({ "tab": f.tab }));
+                }
+                if !f.pane.is_empty() {
+                    self.call(&f.server, "pane.focus", json!({ "target": f.pane }));
+                }
+                // Optimistic local update so the switch is instant.
+                if let Some(sv) = self.state.servers.get_mut(&f.server)
+                    && let Some(sess) = sv.sessions.iter_mut().find(|s| s.id == f.session)
+                {
+                    sess.active_tab = Some(f.tab.clone());
+                    if let Some(t) = sess.tabs.iter_mut().find(|t| t.id == f.tab)
+                        && !f.pane.is_empty()
+                    {
+                        t.active_pane = Some(f.pane.clone());
+                    }
+                }
+                self.state.focus = Some(f);
+                self.fix_focus();
+                self.layout_tab = None;
+            }
+            Intent::SetOverlay { which, open } => {
+                let o = &mut self.state.overlays;
+                match which {
+                    Overlay::Palette => o.palette = open,
+                    Overlay::Picker => o.picker = open,
+                    Overlay::Activity => o.activity = open,
+                    Overlay::Settings => o.settings = open,
+                }
+            }
+            Intent::ToggleSidebar => self.state.sidebar_open = !self.state.sidebar_open,
+            Intent::SetTheme(name) => {
+                if let Some(t) = self
+                    .state
+                    .themes
+                    .iter()
+                    .find(|t| t.name == name)
+                    .cloned()
+                    .or_else(|| crate::theme::builtin().into_iter().find(|t| t.name == name))
+                {
+                    self.set_theme(t);
+                    if let Some(c) = &mut self.state.config {
+                        c.theme = name;
+                    }
+                }
+            }
+            Intent::SetFontSize(s) => {
+                if (s - self.state.font_size).abs() > 0.01 {
+                    self.state.font_size = s;
+                    self.reload_fonts();
+                }
+            }
+            Intent::AddServer { name, url, token } => self.add_remote(name, url, token, true),
+            Intent::RemoveServer(id) => {
+                self.net.disconnect(&id);
+                if let Some(sv) = self.state.servers.remove(&id) {
+                    self.remotes.retain(|r| r.1 != sv.url);
+                    self.save_remotes();
+                }
+                self.panes.retain(|k, _| k.0 != id);
+                self.fix_focus();
+            }
+            Intent::UiRespond { value } => {
+                if let Some(req) = self.state.ui_request.take() {
+                    self.call(
+                        &req.server,
+                        "ui.respond",
+                        json!({ "request_id": req.request_id, "value": value }),
+                    );
+                }
+            }
+            Intent::MarkActivityRead => {
+                for a in &mut self.state.activity {
+                    a.read = true;
+                }
+            }
+            Intent::Redraw => self.redraw(),
+            Intent::RedrawIn(secs) => {
+                let t =
+                    Instant::now() + std::time::Duration::from_secs_f32(secs.clamp(0.0, 3600.0));
+                self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
+                // Only a later frame: no redraw now.
+                return;
+            }
+            Intent::Search { query, regex, case } => self.search(query, regex, case),
+            Intent::SearchStep(d) => self.search_step(d),
+            Intent::SearchClose => {
+                self.state.search = None;
+                self.search_query = None;
+                for v in self.panes.values_mut() {
+                    v.search = None;
+                }
+            }
+            Intent::PasteConfirm(ok) => {
+                self.state.paste_confirm = None;
+                if let Some((k, text)) = self.paste_held.take()
+                    && ok
+                {
+                    self.paste_to(&k, text.as_bytes(), false);
+                }
+            }
+            Intent::Context { what, to } => {
+                self.state.context = None;
+                self.context(what, to);
+            }
+            Intent::ContextClose => self.state.context = None,
+        }
+        self.redraw();
+    }
+
+    // ----- paste -----
+
+    pub(crate) fn paste(&mut self, text: String) {
+        let Some(k) = self.focused_key() else { return };
+        let limit = self
+            .state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("paste_confirm_bytes"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5 * 1024 * 1024) as usize;
+        if text.len() > limit {
+            let preview: String = text
+                .chars()
+                .take(200)
+                .map(|c| {
+                    if c.is_control() && c != '\n' && c != '\t' {
+                        '·'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            self.state.paste_confirm = Some(PasteConfirm {
+                bytes: text.len(),
+                preview,
+            });
+            self.paste_held = Some((k, text));
+            return;
+        }
+        self.paste_to(&k, text.as_bytes(), false);
+    }
+
+    /// Encode (bracketed when asked) and queue in chunks so the UI never stalls.
+    pub(crate) fn paste_to(&mut self, k: &PaneKey, bytes: &[u8], raw: bool) {
+        let (num, modes) = match self.panes.get_mut(k) {
+            Some(v) => {
+                v.term.scroll_to_bottom();
+                (v.num, Some(v.term.modes()))
+            }
+            None => (lb_proto::model::pane_number(&k.1).unwrap_or(0), None),
+        };
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        match (raw, modes) {
+            (false, Some(m)) => lb_term::input::encode_paste(bytes, &m, &mut out),
+            (false, None) => {
+                out.extend_from_slice(b"\x1b[200~");
+                out.extend_from_slice(bytes);
+                out.extend_from_slice(b"\x1b[201~");
+            }
+            (true, _) => out.extend_from_slice(bytes),
+        }
+        if out.is_empty() {
+            out.extend_from_slice(bytes);
+        }
+        for c in out.chunks(PASTE_CHUNK) {
+            self.paste_queue.push_back((k.0.clone(), num, c.to_vec()));
+        }
+        self.pump_paste();
+    }
+
+    /// Send at most ~1 MiB per loop turn.
+    pub(crate) fn pump_paste(&mut self) {
+        let mut budget = 4;
+        while budget > 0 {
+            let Some((s, n, c)) = self.paste_queue.pop_front() else {
+                break;
+            };
+            self.net.input(&s, n, &c);
+            budget -= 1;
+        }
+    }
+
+    // ----- search -----
+
+    fn search(&mut self, query: String, regex: bool, case: bool) {
+        let Some(k) = self.focused_key() else { return };
+        self.search_query = Some((query.clone(), regex, case));
+        let pattern = if regex {
+            query.clone()
+        } else {
+            regex_escape(&query)
+        };
+        let Some(v) = self.panes.get_mut(&k) else {
+            return;
+        };
+        let sv = self.state.search.get_or_insert_with(SearchView::default);
+        sv.regex = regex;
+        sv.case = case;
+        sv.current = 0;
+        sv.total = 0;
+        if query.is_empty() {
+            v.search = None;
+            sv.error = None;
+            sv.busy = false;
+            return;
+        }
+        match lb_term::search::Search::new(&pattern, Some(case)) {
+            Ok(mut s) => {
+                // First chunk now (the visible part), the rest incrementally.
+                let done = s.step(&v.term, 2000);
+                sv.total = s.count();
+                sv.busy = !done;
+                sv.error = None;
+                // Nearest match above the cursor becomes current (the incremental path does
+                // the same when it finishes).
+                let current = if done {
+                    s.nearest_from((v.term.cursor_abs_line(), 0), false)
+                } else {
+                    None
+                };
+                sv.current = current.map_or(0, |i| i + 1);
+                v.search = Some(SearchState { search: s, current });
+            }
+            Err(e) => {
+                sv.error = Some(e);
+                v.search = None;
+            }
+        }
+    }
+
+    fn search_step(&mut self, d: i32) {
+        let Some(k) = self.focused_key() else { return };
+        let Some(v) = self.panes.get_mut(&k) else {
+            return;
+        };
+        let Some(s) = &mut v.search else { return };
+        let at = match s.current.and_then(|i| s.search.matches().get(i).copied()) {
+            Some(m) => m.start,
+            None => (v.term.cursor_abs_line(), 0),
+        };
+        s.current = s.search.nearest_from(at, d > 0);
+        if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
+            let rows = v.term.rows() as i64;
+            let top = v.term.viewport_to_abs(0);
+            if m.start.0 < top || m.start.0 >= top + rows {
+                v.term
+                    .scroll_to_abs_line((m.start.0 - rows / 2).max(v.term.first_abs_line()));
+            }
+        }
+        if let Some(sv) = &mut self.state.search {
+            sv.current = s.current.map_or(0, |i| i + 1);
+            sv.total = s.search.count();
+        }
+    }
+
+    // ----- blocks / context -----
+
+    fn jump_block(&mut self, next: bool) {
+        let Some(k) = self.focused_key() else { return };
+        let Some(v) = self.panes.get_mut(&k) else {
+            return;
+        };
+        let top = v.term.viewport_to_abs(0);
+        let blocks = v.term.blocks();
+        let target = if next {
+            blocks.iter().map(|b| b.prompt_line).find(|&l| l > top)
+        } else {
+            blocks
+                .iter()
+                .rev()
+                .map(|b| b.prompt_line)
+                .find(|&l| l < top)
+        };
+        match target {
+            Some(l) => v.term.scroll_to_abs_line(l),
+            None if next => v.term.scroll_to_bottom(),
+            None => {}
+        }
+        v.invalidate();
+    }
+
+    fn last_block_output(&self) -> Option<String> {
+        let k = self.focused_key()?;
+        let v = self.panes.get(&k)?;
+        let b = v
+            .term
+            .blocks()
+            .into_iter()
+            .rev()
+            .find(|b| b.output_end.is_some())?;
+        v.term.block_output(b.id)
+    }
+
+    fn context(&mut self, what: ContextWhat, to: Option<(String, String)>) {
+        let Some(k) = self.focused_key() else { return };
+        let cwd = self
+            .state
+            .servers
+            .get(&k.0)
+            .and_then(|s| s.panes.get(&k.1))
+            .map(|p| p.cwd.clone())
+            .unwrap_or_default();
+        let text = match what {
+            ContextWhat::LastOutput => self
+                .last_block_output()
+                .or_else(|| self.panes.get(&k).map(|v| v.term.text(false, Some(50)))),
+            ContextWhat::Cwd => Some(cwd.clone()),
+            ContextWhat::Selection => self.panes.get(&k).and_then(|v| {
+                let sel = v.term.selection_text()?;
+                let header = self.selection_file_header(v, &cwd);
+                Some(match header {
+                    Some(h) => format!("{h}\n{sel}"),
+                    None => sel,
+                })
+            }),
+        };
+        let Some(text) = text else { return };
+        match to {
+            None => self.set_clipboard(&text, true),
+            Some((server, pane)) => {
+                let key = (server, pane);
+                self.paste_to(&key, text.as_bytes(), false);
+            }
+        }
+    }
+
+    /// `path:line-line` when the selection lies in the output of a `cat`/`bat`/`head`/`nl`
+    /// of one file (line numbers counted from the block's first output line).
+    fn selection_file_header(&self, v: &crate::term::PaneView, cwd: &str) -> Option<String> {
+        let (a, b) = v.term.selection_abs_lines()?;
+        let block = v
+            .term
+            .blocks()
+            .into_iter()
+            .find(|bl| bl.output_start <= a && bl.output_end.is_none_or(|e| b <= e))?;
+        let cmd = block.command?;
+        let words = lb_term::shell_split(&cmd);
+        let prog = words.first()?.rsplit('/').next()?.to_string();
+        if !["cat", "bat", "batcat", "head", "nl", "less", "more"].contains(&prog.as_str()) {
+            return None;
+        }
+        let files: Vec<&String> = words[1..].iter().filter(|w| !w.starts_with('-')).collect();
+        if files.len() != 1 {
+            return None;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = open::resolve(files[0], cwd, &home);
+        let l0 = a - block.output_start + 1;
+        let l1 = b - block.output_start + 1;
+        Some(format!("{path}:{l0}-{l1}"))
+    }
+
+    // ----- links and hints -----
+
+    /// Text of a viewport row plus byte offset → column map.
+    pub(crate) fn row_text_map(v: &crate::term::PaneView, row: usize) -> (String, Vec<usize>) {
+        let mut s = String::new();
+        let mut cols = Vec::new();
+        for (c, cv) in v.term.row(row).enumerate() {
+            if cv.is_spacer() {
+                continue;
+            }
+            let ch = if cv.c == '\0' { ' ' } else { cv.c };
+            for _ in 0..ch.len_utf8() {
+                cols.push(c);
+            }
+            s.push(ch);
+        }
+        (s, cols)
+    }
+
+    /// Links on one viewport row: (start_col, end_col, target).
+    pub(crate) fn row_links(v: &crate::term::PaneView, row: usize) -> Vec<(usize, usize, Target)> {
+        let (text, cols) = Self::row_text_map(v, row);
+        let mut out = Vec::new();
+        for l in lb_term::links::find_links(&text) {
+            let (Some(&a), Some(&b)) = (
+                cols.get(l.range.start),
+                cols.get(l.range.end.saturating_sub(1)),
+            ) else {
+                continue;
+            };
+            let t = match l.kind {
+                lb_term::links::LinkKind::Url => Target::Url(text[l.range.clone()].to_string()),
+                lb_term::links::LinkKind::FilePos { path, line, col } => {
+                    Target::File { path, line, col }
+                }
+            };
+            out.push((a, b, t));
+        }
+        out
+    }
+
+    /// The link under a viewport cell (OSC 8 first, then detected text).
+    pub(crate) fn link_at(
+        &self,
+        k: &PaneKey,
+        row: usize,
+        col: usize,
+    ) -> Option<(usize, usize, Target)> {
+        let v = self.panes.get(k)?;
+        if let Some(uri) = v.term.hyperlink_at(row, col) {
+            // Extent of the same hyperlink on this row.
+            let mut a = col;
+            while a > 0 && v.term.hyperlink_at(row, a - 1).as_deref() == Some(uri.as_str()) {
+                a -= 1;
+            }
+            let mut b = col;
+            while (b + 1) < v.term.cols() as usize
+                && v.term.hyperlink_at(row, b + 1).as_deref() == Some(uri.as_str())
+            {
+                b += 1;
+            }
+            let t = match uri.strip_prefix("file://") {
+                Some(p) => {
+                    let p = p.find('/').map(|i| &p[i..]).unwrap_or(p);
+                    Target::File {
+                        path: p.to_string(),
+                        line: None,
+                        col: None,
+                    }
+                }
+                None => Target::Url(uri),
+            };
+            return Some((a, b, t));
+        }
+        Self::row_links(v, row)
+            .into_iter()
+            .find(|(a, b, _)| col >= *a && col <= *b)
+    }
+
+    pub(crate) fn resolve_target(&self, k: &PaneKey, t: &Target) -> Target {
+        match t {
+            Target::File { path, line, col } => {
+                let cwd = self
+                    .state
+                    .servers
+                    .get(&k.0)
+                    .and_then(|s| s.panes.get(&k.1))
+                    .map(|p| p.cwd.clone())
+                    .unwrap_or_default();
+                let home = std::env::var("HOME").unwrap_or_default();
+                Target::File {
+                    path: open::resolve(path, &cwd, &home),
+                    line: *line,
+                    col: *col,
+                }
+            }
+            u => u.clone(),
+        }
+    }
+
+    pub(crate) fn open_target(&mut self, k: &PaneKey, t: Target) {
+        let t = self.resolve_target(k, &t);
+        let local = k.0 == super::LOCAL;
+        match t {
+            Target::Url(u) => spawn_detached(&["open".to_string(), u]),
+            Target::File { path, line, col } => {
+                if !local {
+                    self.set_clipboard(&path, false);
+                    return;
+                }
+                match self.exists.get(&path) {
+                    Some(true) => self.open_file(&path, line, col),
+                    Some(false) => {}
+                    None => {
+                        let p = self.proxy.clone();
+                        let path2 = path.clone();
+                        // Exists-check off the UI thread (network mounts can hang).
+                        std::thread::spawn(move || {
+                            let ok = std::path::Path::new(&path2).exists();
+                            let _ = p.send_event(super::UserEvent::Checked(path2, ok, true));
+                        });
+                        self.pending_open = Some((path, line, col));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn open_file(&mut self, path: &str, line: Option<u32>, col: Option<u32>) {
+        let (line, col) = match self.pending_open.take() {
+            Some((p, l, c)) if p == path => (l.or(line), c.or(col)),
+            _ => (line, col),
+        };
+        let tpl = self
+            .state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("open_handler"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                open::default_handler(
+                    std::env::var("VISUAL").ok().as_deref(),
+                    std::env::var("EDITOR").ok().as_deref(),
+                )
+            });
+        if let Some(argv) = open::expand(&tpl, path, line, col) {
+            spawn_detached(&argv);
+        }
+    }
+
+    fn open_hints(&mut self) {
+        let mut targets = Vec::new();
+        let keys: Vec<PaneKey> = self
+            .layout
+            .panes
+            .iter()
+            .filter_map(|p| {
+                self.state
+                    .focus
+                    .as_ref()
+                    .map(|f| (f.server.clone(), p.pane.clone()))
+            })
+            .collect();
+        for k in keys {
+            let Some(v) = self.panes.get(&k) else {
+                continue;
+            };
+            for row in 0..v.term.rows() as usize {
+                for (a, _b, t) in Self::row_links(v, row) {
+                    targets.push((k.clone(), row, a, t));
+                }
+            }
+        }
+        if self.trace.on {
+            eprintln!("lb-trace hints {} targets", targets.len());
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let labels = labels(targets.len());
+        targets.truncate(labels.len());
+        self.hints = Some(Hints {
+            targets,
+            labels,
+            input: HintInput::default(),
+        });
+    }
+
+    fn hint_key(&mut self, press: &crate::term::keys::Press) {
+        let Some(h) = &mut self.hints else { return };
+        if press.chord.as_ref().is_some_and(|c| c.key == "escape") {
+            self.hints = None;
+            self.redraw();
+            return;
+        }
+        if press.chord.as_ref().is_some_and(|c| c.key == "backspace") {
+            h.input.backspace();
+            self.redraw();
+            return;
+        }
+        let Some(c) = press.base else { return };
+        match h.input.push(c, &h.labels) {
+            HintResult::Pending => {}
+            HintResult::Chosen(i) => {
+                let (k, _, _, t) = h.targets[i].clone();
+                self.hints = None;
+                self.open_target(&k, t);
+            }
+            HintResult::NoMatch => self.hints = None,
+        }
+        self.redraw();
+    }
+
+    /// Called from `frame()`, where the renderer is taken out of `self`; hence `cell`.
+    pub(crate) fn draw_hints(
+        &self,
+        p: &mut UiPainter,
+        cell: crate::render::text::CellMetrics,
+        t: &crate::theme::Resolved,
+    ) {
+        let Some(h) = &self.hints else { return };
+        let s = self.scale();
+        let (pad_x, pad_y) = self.pads();
+        for (i, (k, row, col, _)) in h.targets.iter().enumerate() {
+            let label = &h.labels[i];
+            if !label.starts_with(&h.input.typed) {
+                continue;
+            }
+            let Some(v) = self.panes.get(k) else { continue };
+            let x = (v.rect.x + pad_x + *col as f32 * cell.w) / s;
+            let y = (v.rect.y + pad_y + *row as f32 * cell.h) / s;
+            let (_, th) = p.measure(label, crate::chrome::hints::HINT_SIZE, Weight::Bold);
+            let y = y + ((cell.h / s) - th - 2.0) / 2.0;
+            crate::chrome::hints::draw_hint_typed(
+                p,
+                x - 2.0,
+                y,
+                label,
+                h.input.typed.chars().count(),
+                t,
+            );
+        }
+    }
+
+    // ----- menu -----
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_menu(&self) {
+        use super::macos::{KeyEquiv, MenuItem, MenuSection, install_menu};
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let item = |title: &str, action: &str| {
+            let key = self
+                .keys
+                .keys_for(action)
+                .filter(|s| s.len() == 1)
+                .map(|s| {
+                    let c = &s[0];
+                    let key = match c.key.as_str() {
+                        "enter" => "\r".to_string(),
+                        "left" => "\u{f702}".to_string(),
+                        "right" => "\u{f703}".to_string(),
+                        "up" => "\u{f700}".to_string(),
+                        "down" => "\u{f701}".to_string(),
+                        "tab" => "\t".to_string(),
+                        k => k.to_string(),
+                    };
+                    KeyEquiv {
+                        key,
+                        cmd: c.cmd,
+                        shift: c.shift,
+                        alt: c.alt,
+                        ctrl: c.ctrl,
+                    }
+                });
+            Some(MenuItem {
+                title: title.into(),
+                action: action.into(),
+                key,
+            })
+        };
+        let sections = vec![
+            MenuSection {
+                title: "Shell".into(),
+                items: vec![
+                    item("New Tab", "tab.new"),
+                    item("New Session", "session.new"),
+                    None,
+                    item("Split Right", "split.right"),
+                    item("Split Down", "split.below"),
+                    item("Fork Pane", "pane.fork"),
+                    item("Restart Pane", "pane.restart"),
+                    None,
+                    item("Close Pane", "pane.close"),
+                    item("Close Tab", "tab.close"),
+                ],
+            },
+            MenuSection {
+                title: "Edit".into(),
+                items: vec![
+                    item("Copy", "copy"),
+                    item("Paste", "paste"),
+                    item("Copy Context…", "context.copy"),
+                    None,
+                    item("Find…", "search.open"),
+                    item("Open Link…", "hints.open"),
+                    item("Clear", "clear"),
+                ],
+            },
+            MenuSection {
+                title: "View".into(),
+                items: vec![
+                    item("Command Palette", "palette.open"),
+                    item("Sessions", "session.picker"),
+                    item("Sidebar", "sidebar.toggle"),
+                    item("Activity", "activity.toggle"),
+                    None,
+                    item("Zoom Pane", "pane.zoom"),
+                    item("Bigger", "font.bigger"),
+                    item("Smaller", "font.smaller"),
+                    item("Actual Size", "font.reset"),
+                    None,
+                    item("Previous Command", "block.prev"),
+                    item("Next Command", "block.next"),
+                    item("Next Tab", "tab.next"),
+                    item("Previous Tab", "tab.prev"),
+                ],
+            },
+        ];
+        let proxy = self.proxy.clone();
+        install_menu(
+            mtm,
+            &sections,
+            Box::new(move |a: &str| {
+                let _ = proxy.send_event(super::UserEvent::Menu(a.to_string()));
+            }),
+        );
+    }
+}
+
+fn spawn_detached(argv: &[String]) {
+    let Some((prog, args)) = argv.split_first() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::regex_escape;
+
+    #[test]
+    fn escapes() {
+        assert_eq!(regex_escape("a.b*c"), "a\\.b\\*c");
+        assert_eq!(regex_escape("[x]"), "\\[x\\]");
+    }
+}

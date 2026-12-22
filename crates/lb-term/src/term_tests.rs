@@ -1,0 +1,314 @@
+//! Tests of the Terminal wrapper (events, blocks, absolute lines, reading API).
+use super::*;
+
+#[test]
+fn events_from_feed() {
+    let mut t = Terminal::new(80, 24, 1000);
+    let ev = t.feed(b"\x1b]2;my title\x07\x1b]7;file://h/tmp/a%20b\x07\x07\x1b]52;c;aGVsbG8=\x07\x1b]9;hi\x07\x1b[c");
+    assert!(ev.contains(&TermEvent::Title("my title".into())), "{ev:?}");
+    assert!(ev.contains(&TermEvent::Cwd("/tmp/a b".into())));
+    assert!(ev.contains(&TermEvent::Bell));
+    assert!(ev.contains(&TermEvent::ClipboardSet("hello".into())));
+    assert!(ev.contains(&TermEvent::Notify {
+        title: String::new(),
+        body: "hi".into()
+    }));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, TermEvent::Reply(r) if r.starts_with(b"\x1b[?"))),
+        "{ev:?}"
+    );
+    assert_eq!(t.title(), "my title");
+    // OSC 52 read is never answered.
+    let ev = t.feed(b"\x1b]52;c;?\x07");
+    assert!(ev.is_empty(), "{ev:?}");
+    // GUI mirror: no replies.
+    t.set_replies(false);
+    assert!(t.feed(b"\x1b[c\x1b[6n").is_empty());
+    // Plain output: no events, no allocation.
+    t.set_replies(true);
+    let ev = t.feed(b"hello world\r\n");
+    assert!(ev.is_empty() && ev.capacity() == 0);
+}
+
+#[test]
+fn colour_query_uses_query_colors() {
+    let mut t = Terminal::new(10, 2, 0);
+    let q = QueryColors {
+        bg: [0x12, 0x34, 0x56],
+        ..QueryColors::default()
+    };
+    t.set_query_colors(q);
+    let ev = t.feed(b"\x1b]11;?\x07");
+    assert_eq!(
+        ev,
+        vec![TermEvent::Reply(b"\x1b]11;rgb:1212/3434/5656\x07".to_vec())]
+    );
+}
+
+#[test]
+fn modify_other_keys_and_kitty_modes() {
+    let mut t = Terminal::new(10, 2, 0);
+    t.feed(b"\x1b[>4;2m\x1b[>5u");
+    let m = t.modes();
+    assert_eq!(m.modify_other_keys, 2);
+    assert_eq!(m.kitty_flags, 5);
+    let ev = t.feed(b"\x1b[?u");
+    assert!(
+        ev.contains(&TermEvent::Reply(b"\x1b[?5u".to_vec())),
+        "{ev:?}"
+    );
+    t.feed(b"\x1b[<u");
+    assert_eq!(t.modes().kitty_flags, 0);
+}
+
+#[test]
+fn blocks_from_osc133() {
+    let mut t = Terminal::new(40, 5, 1000);
+    let mut ev = Vec::new();
+    t.feed_into(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\r\n\x1b]133;C\x07hi\r\nthere\r\n\x1b]133;D;0\x07",
+        &mut ev,
+    );
+    assert_eq!(
+        ev,
+        vec![
+            TermEvent::CommandStart { block: 0 },
+            TermEvent::CommandEnd {
+                block: 0,
+                exit_code: Some(0)
+            }
+        ]
+    );
+    t.feed(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07\x1b]133;A\x07$ ",
+    );
+    let b = t.blocks();
+    assert_eq!(b.len(), 3, "{b:?}");
+    assert_eq!(b[0].command.as_deref(), Some("echo hi"));
+    assert_eq!(
+        (b[0].prompt_line, b[0].output_start, b[0].output_end),
+        (0, 1, Some(2))
+    );
+    assert_eq!(t.block_output(0).as_deref(), Some("hi\nthere"));
+    assert_eq!(b[1].exit_code, Some(1));
+    assert_eq!(b[1].command.as_deref(), Some("false"));
+    assert_eq!(t.block_output(1).as_deref(), Some(""));
+    assert_eq!(b[2].output_end, None);
+    assert!(t.has_shell_integration());
+    // Lots of output: absolute lines survive scrolling, even with a full scrollback.
+    let mut small = Terminal::new(20, 3, 10);
+    small.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07seq\r\n\x1b]133;C\x07");
+    for i in 0..100 {
+        small.feed(format!("{i}\r\n").as_bytes());
+    }
+    small.feed(b"\x1b]133;D;0\x07");
+    let blk = &small.blocks()[0];
+    assert_eq!(blk.output_start, 1);
+    assert_eq!(blk.output_end, Some(100));
+    assert_eq!(small.cursor_abs_line(), 101);
+    assert_eq!(small.first_abs_line(), 101 - 2 - 10);
+    assert_eq!(small.text_abs(100, 100), "99");
+    // Long wrapped lines when full also count.
+    small.feed(&[b'x'; 200]);
+    assert_eq!(small.cursor_abs_line(), 110);
+    assert_eq!(small.text_abs(101, 110), "x".repeat(200));
+    small.feed(b"y");
+    assert_eq!(small.cursor_abs_line(), 111);
+    assert_eq!(small.text_abs(101, 111), format!("{}y", "x".repeat(200)));
+}
+
+#[test]
+fn reading_api() {
+    let mut t = Terminal::new(10, 3, 100);
+    t.feed("a\x1b[1;31mb\x1b[0m한\x1b]8;;https://x.y\x1b\\L\x1b]8;;\x1b\\".as_bytes());
+    let cells: Vec<CellView> = t.row(0).collect();
+    assert_eq!(cells.len(), 10);
+    assert_eq!(cells[1].fg, Color::Indexed(1));
+    assert!(cells[1].flags.contains(CellFlags::BOLD));
+    assert!(cells[2].flags.contains(CellFlags::WIDE_CHAR));
+    assert!(cells[3].is_spacer());
+    assert_eq!(t.hyperlink_at(0, 4).as_deref(), Some("https://x.y"));
+    assert_eq!(t.row_text(0), "ab한L");
+    let c = t.cursor();
+    assert_eq!((c.col, c.row, c.visible), (5, Some(0), true));
+    t.feed(b"\x1b[?25l\x1b[6 q");
+    let c = t.cursor();
+    assert!(!c.visible);
+    assert_eq!(c.shape, CursorShape::Beam);
+    // Selection.
+    t.selection_start(SelectionKind::Simple, 0, 0, false);
+    t.selection_update(0, 1, true);
+    assert_eq!(t.selection_text().as_deref(), Some("ab"));
+    assert!(
+        t.selection_rect()
+            .is_some_and(|r| r.contains(0, 1) && !r.contains(0, 2))
+    );
+    // Damage then reset.
+    assert!(matches!(t.damage(), Damage::Full));
+    t.reset_damage();
+    t.feed(b"\r\n\r\nz");
+    match t.damage() {
+        Damage::Partial(it) => assert!(it.map(|(r, _, _)| r).any(|r| r == 2)),
+        Damage::Full => {}
+    }
+    t.reset_damage();
+    // Scrolling.
+    for i in 0..20 {
+        t.feed(format!("\r\n{i}").as_bytes());
+    }
+    t.scroll(5);
+    assert_eq!(t.display_offset(), 5);
+    assert_eq!(t.cursor().row, None);
+    assert_eq!(t.viewport_to_abs(0), t.cursor_abs_line() - 2 - 5);
+    t.scroll_to_bottom();
+    assert_eq!(t.display_offset(), 0);
+    t.scroll_to_abs_line(3);
+    assert_eq!(t.viewport_to_abs(0), 3);
+    assert_eq!(t.abs_line_to_viewport(4), Some(1));
+}
+
+#[test]
+fn sync_update_is_visible_and_snapshotted() {
+    let mut t = Terminal::new(10, 3, 0);
+    t.feed(b"\x1b[?2026hab");
+    assert!(t.in_sync_update());
+    assert!(t.sync_deadline().is_some());
+    let snap = t.snapshot();
+    assert!(snap.ends_with(b"\x1b[?2026h"));
+    t.feed(b"\x1b[?2026l");
+    assert!(!t.in_sync_update());
+    assert_eq!(t.row_text(0), "ab");
+}
+
+#[test]
+fn snapshot_basic_round_trip() {
+    let mut a = Terminal::new(20, 4, 100);
+    a.feed("hello \x1b[38;2;1;2;3;48;5;200mcolour\x1b[0m\r\n한국어 wide\r\n".as_bytes());
+    for i in 0..10 {
+        a.feed(format!("line {i}\r\n").as_bytes());
+    }
+    a.feed(b"\x1b[?2004h\x1b[?1049h\x1b[2;3Hin alt\x1b[?1006h\x1b[?1002h");
+    let snap = a.snapshot();
+    let mut b = Terminal::new(20, 4, 100);
+    b.feed(&snap);
+    assert_eq!(b.text(true, None), a.text(true, None));
+    assert_eq!(b.mode(), a.mode());
+    assert_eq!(b.cursor(), a.cursor());
+    assert_eq!(b.snapshot(), a.snapshot());
+    // Back on the primary screen, history matches too.
+    a.feed(b"\x1b[?1049l");
+    b.feed(b"\x1b[?1049l");
+    assert_eq!(b.text(true, None), a.text(true, None));
+    assert_eq!(a.history_size(), b.history_size());
+    // Snapshot is reasonably small: about the size of the text.
+    assert!(snap.len() < 600, "{}", snap.len());
+}
+
+#[test]
+fn text_capture() {
+    let mut t = Terminal::new(10, 3, 100);
+    t.feed(b"one\r\ntwo\r\nthree\r\nfour\r\n0123456789abc");
+    assert_eq!(t.text(true, None), "one\ntwo\nthree\nfour\n0123456789abc");
+    assert_eq!(t.text(false, None), "four\n0123456789abc");
+    assert_eq!(t.text(true, Some(2)), "four\n0123456789abc");
+    let mut tail = Vec::new();
+    t.screen_tail(5, &mut tail);
+    assert_eq!(tail, vec!["four", "0123456789", "abc"]);
+}
+
+#[test]
+fn reset_and_resize() {
+    let mut t = Terminal::new(10, 3, 100);
+    t.feed(b"abc");
+    t.resize(5, 2);
+    assert_eq!((t.cols(), t.rows()), (5, 2));
+    t.reset();
+    assert_eq!(t.text(true, None), "");
+    assert_eq!((t.cols(), t.rows()), (5, 2));
+}
+
+#[test]
+fn terminal_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Terminal>();
+    assert_send::<status::StatusTracker>();
+    assert_send::<search::Search>();
+}
+
+#[test]
+fn block_lines_stay_exact_when_history_full() {
+    let mut t = Terminal::new(200, 50, 300);
+    let mut s = String::new();
+    for line in 0..2000usize {
+        if line % 20 == 0 {
+            s.push_str(
+                [
+                    "\x1b]133;A\x07",
+                    "\x1b]133;B\x07",
+                    "\x1b]133;C\x07",
+                    "\x1b]133;D;0\x07",
+                ][(line / 20) % 4],
+            );
+        }
+        s.push_str(&format!(
+            "item {line:06}: \x1b]8;;https://e.com/{line}\x1b\\x\x1b]8;;\x1b\\ ok\r\n"
+        ));
+    }
+    t.feed(s.as_bytes());
+    let blocks = t.blocks();
+    let last = blocks
+        .iter()
+        .rev()
+        .find(|b| b.output_end.is_some())
+        .cloned()
+        .unwrap_or_else(|| panic!("no blocks"));
+    let cmd = last.command.unwrap_or_default();
+    assert!(
+        cmd.len() < 600,
+        "command text spans too much: {} bytes",
+        cmd.len()
+    );
+    assert!(cmd.starts_with("item"), "{cmd}");
+    let first = t.text_abs(last.output_start, last.output_start);
+    assert!(first.starts_with("item"), "{first}");
+}
+
+#[test]
+fn clear_history_single_call_leaves_no_history() {
+    let mut t = Terminal::new(20, 4, 1000);
+    for i in 0..50 {
+        t.feed(format!("line {i}\r\n").as_bytes());
+    }
+    assert!(t.history_size() > 0);
+    t.clear_history();
+    assert_eq!(t.history_size(), 0);
+    assert_eq!(t.text(true, None).trim(), "");
+    // Numbering stays monotonic: new output gets lines after the old ones.
+    let before = t.cursor_abs_line();
+    t.feed(b"x\r\n");
+    assert!(t.cursor_abs_line() > before);
+}
+
+#[test]
+fn ed3_drops_blocks_whose_lines_were_cleared() {
+    let mut t = Terminal::new(30, 4, 1000);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07oops\r\n\x1b]133;D;1\x07");
+    for _ in 0..10 {
+        t.feed(b"more\r\n");
+    }
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07clear\r\n\x1b]133;C\x07");
+    assert_eq!(t.blocks().len(), 2);
+    // What `clear` prints: home, ED 2, ED 3.
+    t.feed(b"\x1b[H\x1b[2J\x1b[3J\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+    let b = t.blocks();
+    assert!(b.iter().all(|b| b.exit_code != Some(1)), "{b:?}");
+    let first = t.first_abs_line();
+    assert!(
+        b.iter().all(|b| b.output_end.is_none_or(|e| e >= first)),
+        "{b:?}"
+    );
+    // The new prompt is on screen.
+    let last = b.last().map(|b| b.prompt_line);
+    assert_eq!(last.and_then(|l| t.abs_line_to_viewport(l)), Some(0));
+}

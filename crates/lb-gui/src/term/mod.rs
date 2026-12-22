@@ -1,0 +1,600 @@
+//! One attached pane: its client-side terminal (lb_term), cached per-row instances, cursor,
+//! selection, search highlights and preedit.
+
+pub mod keys;
+pub mod open;
+
+use std::time::Instant;
+
+use lb_term::palette::Palette;
+use lb_term::search::Search;
+use lb_term::{CellFlags, CursorShape, Damage, SelectionRect, Terminal};
+
+use crate::render::glyphs::GlyphCache;
+use crate::render::text::{CellMetrics, Style};
+use crate::render::{Batch, Inst, K_BORDER, K_CURL, NO_CLIP};
+use crate::ui::Rect;
+
+pub const SCROLLBACK: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewStyle {
+    pub selection: [f32; 4],
+    pub search_match: [f32; 4],
+    pub search_current: [f32; 4],
+    pub cursor: [f32; 4],
+    pub cursor_text: [f32; 4],
+    pub link: [f32; 4],
+    pub failed: [f32; 4],
+    pub pad_x: f32,
+    pub pad_y: f32,
+}
+
+pub fn rgb(c: [u8; 3]) -> [f32; 4] {
+    [
+        c[0] as f32 / 255.0,
+        c[1] as f32 / 255.0,
+        c[2] as f32 / 255.0,
+        1.0,
+    ]
+}
+
+pub struct SearchState {
+    pub search: Search,
+    pub current: Option<usize>,
+}
+
+pub struct PaneView {
+    #[allow(dead_code)] // identity, handy in traces and debugging
+    pub server: String,
+    #[allow(dead_code)]
+    pub id: String,
+    pub num: u32,
+    pub term: Terminal,
+    pub batch: Batch,
+    rows: Vec<Vec<Inst>>,
+    row_dirty: Vec<bool>,
+    all_dirty: bool,
+    overlay_start: usize,
+    /// Physical px.
+    pub rect: Rect,
+    pub palette: Palette,
+    base_palette: Palette,
+    last_sel: Option<SelectionRect>,
+    last_gen: u64,
+    last_cell: Option<CellMetrics>,
+    last_style: Option<ViewStyle>,
+    last_rect: Rect,
+    pub scroll_acc: f32,
+    pub search: Option<SearchState>,
+    search_rows: Vec<(usize, usize, usize)>,
+    current_row: Option<(usize, usize, usize)>,
+    pub preedit: String,
+    /// Hovered link cells (row, start_col, end_col) for the hover underline.
+    pub hover: Option<(usize, usize, usize)>,
+    last_hover: Option<(usize, usize, usize)>,
+    pub sync_started: Option<Instant>,
+    scratch: Vec<Inst>,
+    pub has_snapshot: bool,
+    /// Palette overrides may have changed (OSC 4/10/11).
+    pub palette_dirty: bool,
+}
+
+impl PaneView {
+    pub fn new(server: &str, id: &str, cols: u16, rows: u16, palette: Palette) -> PaneView {
+        let mut term = Terminal::new(cols.max(1), rows.max(1), SCROLLBACK);
+        term.set_replies(false);
+        PaneView {
+            server: server.to_string(),
+            id: id.to_string(),
+            num: lb_proto::model::pane_number(id).unwrap_or(0),
+            term,
+            batch: Batch::default(),
+            rows: Vec::new(),
+            row_dirty: Vec::new(),
+            all_dirty: true,
+            overlay_start: 0,
+            rect: Rect::default(),
+            base_palette: palette.clone(),
+            palette,
+            last_sel: None,
+            last_gen: u64::MAX,
+            last_cell: None,
+            last_style: None,
+            last_rect: Rect::default(),
+            scroll_acc: 0.0,
+            search: None,
+            search_rows: Vec::new(),
+            current_row: None,
+            preedit: String::new(),
+            hover: None,
+            last_hover: None,
+            sync_started: None,
+            scratch: Vec::new(),
+            has_snapshot: false,
+            palette_dirty: false,
+        }
+    }
+
+    pub fn set_palette(&mut self, p: Palette) {
+        self.base_palette = p;
+        self.palette = self.base_palette.with_overrides(&self.term);
+        self.all_dirty = true;
+    }
+
+    pub fn refresh_palette(&mut self) {
+        let p = self.base_palette.with_overrides(&self.term);
+        if p != self.palette {
+            self.palette = p;
+            self.all_dirty = true;
+        }
+        self.palette_dirty = false;
+    }
+
+    pub fn invalidate(&mut self) {
+        self.all_dirty = true;
+    }
+
+    pub fn grid_size(&self) -> (u16, u16) {
+        (self.term.cols(), self.term.rows())
+    }
+
+    /// Resize the local terminal. Returns true when the grid changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        if (cols, rows) == self.grid_size() || cols == 0 || rows == 0 {
+            return false;
+        }
+        self.term.resize(cols, rows);
+        self.all_dirty = true;
+        true
+    }
+
+    /// Viewport cell under a physical-px point, clamped to the grid; plus whether the point is in
+    /// the right half of the cell.
+    pub fn cell_at(
+        &self,
+        p: (f32, f32),
+        cell: &CellMetrics,
+        st: &ViewStyle,
+    ) -> (usize, usize, bool) {
+        let x = (p.0 - self.rect.x - st.pad_x).max(0.0);
+        let y = (p.1 - self.rect.y - st.pad_y).max(0.0);
+        let col = ((x / cell.w) as usize).min(self.term.cols().saturating_sub(1) as usize);
+        let row = ((y / cell.h) as usize).min(self.term.rows().saturating_sub(1) as usize);
+        let right = (x / cell.w).fract() >= 0.5;
+        (row, col, right)
+    }
+
+    /// Should this pane's frame be held back (DEC 2026 synchronized update in progress)?
+    pub fn holding(&mut self, now: Instant) -> bool {
+        if self.term.in_sync_update() {
+            let s = *self.sync_started.get_or_insert(now);
+            return now.duration_since(s).as_millis() < 150;
+        }
+        self.sync_started = None;
+        false
+    }
+
+    fn mark_row(&mut self, r: usize) {
+        if let Some(d) = self.row_dirty.get_mut(r) {
+            *d = true;
+        }
+    }
+
+    fn update_search_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.search_rows);
+        let before = rows.clone();
+        let mut cur = None;
+        if let Some(s) = &mut self.search {
+            s.search.visible(&self.term, &mut rows);
+            if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
+                let top = self.term.viewport_to_abs(0);
+                if m.start.0 >= top && m.start.0 < top + self.term.rows() as i64 {
+                    let r = (m.start.0 - top) as usize;
+                    let e = if m.end.0 == m.start.0 {
+                        m.end.1
+                    } else {
+                        self.term.cols() as usize - 1
+                    };
+                    cur = Some((r, m.start.1, e));
+                }
+            }
+        } else {
+            rows.clear();
+        }
+        if rows != before || cur != self.current_row {
+            let mut touched: Vec<usize> = before.iter().chain(rows.iter()).map(|t| t.0).collect();
+            touched.extend([self.current_row, cur].into_iter().flatten().map(|t| t.0));
+            for r in touched {
+                self.mark_row(r);
+            }
+        }
+        self.search_rows = rows;
+        self.current_row = cur;
+    }
+
+    /// Rebuild the rows that changed plus the overlay (cursor, preedit, block marks).
+    pub fn build(
+        &mut self,
+        glyphs: &mut GlyphCache,
+        st: &ViewStyle,
+        focused: bool,
+        cursor_on: bool,
+        failed_lines: &[i64],
+    ) {
+        let cell = glyphs.fonts.cell;
+        let nrows = self.term.rows() as usize;
+        if self.palette_dirty {
+            self.refresh_palette();
+        }
+        if self.last_gen != glyphs.generation
+            || self.last_cell != Some(cell)
+            || self.last_style != Some(*st)
+            || self.last_rect != self.rect
+        {
+            self.all_dirty = true;
+            self.last_gen = glyphs.generation;
+            self.last_cell = Some(cell);
+            self.last_style = Some(*st);
+            self.last_rect = self.rect;
+        }
+        if self.rows.len() != nrows {
+            self.rows.resize_with(nrows, Vec::new);
+            self.all_dirty = true;
+        }
+        self.row_dirty.resize(nrows, false);
+        let mut damaged = Vec::new();
+        match self.term.damage() {
+            Damage::Full => self.all_dirty = true,
+            Damage::Partial(it) => damaged.extend(it.map(|d| d.0)),
+        }
+        for r in damaged {
+            self.mark_row(r);
+        }
+        self.term.reset_damage();
+        let sel = self.term.selection_rect();
+        if sel != self.last_sel {
+            for s in [self.last_sel, sel].into_iter().flatten() {
+                let a = s.start.0.max(0) as usize;
+                let b = (s.end.0 + 1).max(0) as usize;
+                for d in self.row_dirty.iter_mut().take(b.min(nrows)).skip(a) {
+                    *d = true;
+                }
+            }
+            self.last_sel = sel;
+        }
+        if self.hover != self.last_hover {
+            for h in [self.hover, self.last_hover].into_iter().flatten() {
+                self.mark_row(h.0);
+            }
+            self.last_hover = self.hover;
+        }
+        self.update_search_rows();
+        if self.all_dirty {
+            self.row_dirty.iter_mut().for_each(|d| *d = true);
+        }
+        let gen_before = glyphs.generation;
+        let bg = rgb(self.palette.bg);
+        if let Some(first) = self.row_dirty.iter().position(|d| *d) {
+            for r in first..nrows {
+                if self.row_dirty[r] {
+                    let mut v = std::mem::take(&mut self.rows[r]);
+                    self.build_row(r, &mut v, glyphs, &cell, st, sel.as_ref());
+                    self.rows[r] = v;
+                    self.row_dirty[r] = false;
+                }
+            }
+            let offset = if self.all_dirty || self.batch.insts.is_empty() {
+                self.batch.insts.clear();
+                // Instance 0 is the pane background.
+                self.batch.insts.push(Inst::fill(
+                    self.rect.x,
+                    self.rect.y,
+                    self.rect.w,
+                    self.rect.h,
+                    bg,
+                ));
+                for r in 0..first {
+                    self.batch.insts.extend_from_slice(&self.rows[r]);
+                }
+                0
+            } else {
+                let off = 1 + self.rows[..first].iter().map(Vec::len).sum::<usize>();
+                self.batch.insts.truncate(off);
+                off
+            };
+            for r in first..nrows {
+                self.batch.insts.extend_from_slice(&self.rows[r]);
+            }
+            self.batch.mark(offset);
+            self.overlay_start = self.batch.insts.len();
+            self.all_dirty = false;
+        } else {
+            self.batch.insts.truncate(self.overlay_start);
+            self.batch.mark(self.overlay_start);
+        }
+        // The atlas was reset while building (rare): rebuild everything with fresh entries.
+        if glyphs.generation != gen_before {
+            self.all_dirty = true;
+            self.last_gen = glyphs.generation;
+            return self.build(glyphs, st, focused, cursor_on, failed_lines);
+        }
+        self.build_overlay(glyphs, &cell, st, focused, cursor_on, failed_lines);
+        self.batch.scissor = Some([
+            self.rect.x.max(0.0) as u32,
+            self.rect.y.max(0.0) as u32,
+            self.rect.w.max(0.0) as u32,
+            self.rect.h.max(0.0) as u32,
+        ]);
+    }
+
+    fn build_row(
+        &mut self,
+        r: usize,
+        out: &mut Vec<Inst>,
+        glyphs: &mut GlyphCache,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+        sel: Option<&SelectionRect>,
+    ) {
+        out.clear();
+        let mut fg_insts = std::mem::take(&mut self.scratch);
+        fg_insts.clear();
+        let x0 = self.rect.x + st.pad_x;
+        let y = self.rect.y + st.pad_y + r as f32 * cell.h;
+        let default_bg = self.palette.bg;
+        let mut run: Option<(usize, [f32; 4])> = None;
+        let flush = |run: &mut Option<(usize, [f32; 4])>, end: usize, out: &mut Vec<Inst>| {
+            if let Some((s, c)) = run.take()
+                && end > s
+            {
+                out.push(Inst::fill(
+                    x0 + s as f32 * cell.w,
+                    y,
+                    (end - s) as f32 * cell.w,
+                    cell.h,
+                    c,
+                ));
+            }
+        };
+        let hover = self.hover.filter(|h| h.0 == r);
+        let ncols = self.term.cols() as usize;
+        let mut last_bg: Option<[f32; 4]> = None;
+        for (c_col, cv) in self.term.row(r).enumerate().take(ncols) {
+            let mut bg;
+            let fgf;
+            if cv.is_spacer() {
+                // The spacer half of a wide char shares its background.
+                bg = last_bg;
+                fgf = [0.0; 4];
+            } else {
+                let (fg, bgc) = self.palette.cell_colors(&cv);
+                bg = if bgc == default_bg {
+                    None
+                } else {
+                    Some(rgb(bgc))
+                };
+                fgf = rgb(fg);
+            }
+            if sel.is_some_and(|s| s.contains(r, c_col)) {
+                bg = Some(st.selection);
+            }
+            if self
+                .search_rows
+                .iter()
+                .any(|&(sr, a, b)| sr == r && c_col >= a && c_col <= b)
+            {
+                let cur = self
+                    .current_row
+                    .is_some_and(|(cr, a, b)| cr == r && c_col >= a && c_col <= b);
+                bg = Some(if cur {
+                    st.search_current
+                } else {
+                    st.search_match
+                });
+            }
+            last_bg = bg;
+            match (run, bg) {
+                (Some((_, rc)), Some(b)) if rc == b => {}
+                (_, b) => {
+                    flush(&mut run, c_col, out);
+                    if let Some(b) = b {
+                        run = Some((c_col, b));
+                    }
+                }
+            }
+            if cv.is_spacer() {
+                continue;
+            }
+            let wide = cv.flags.contains(CellFlags::WIDE_CHAR);
+            let x = x0 + c_col as f32 * cell.w;
+            let style = Style {
+                bold: cv.flags.contains(CellFlags::BOLD),
+                italic: cv.flags.contains(CellFlags::ITALIC),
+            };
+            if cv.c != ' ' && cv.c != '\0' && !cv.flags.contains(CellFlags::HIDDEN) {
+                if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                    fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
+                }
+                if cv.has_extra
+                    && let Some(extra) = self.term.cell_extra(r, c_col)
+                {
+                    for z in extra.zerowidth {
+                        if let Some(e) = glyphs.cell(z, style, wide) {
+                            fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
+                        }
+                    }
+                }
+            }
+            // Decorations.
+            let w = if wide { cell.w * 2.0 } else { cell.w };
+            let ul = cv
+                .underline
+                .map(|c| rgb(self.palette.resolve(c, true)))
+                .unwrap_or(fgf);
+            let t = cell.underline_thick;
+            let f = cv.flags;
+            let hovered = hover.is_some_and(|(_, a, b)| c_col >= a && c_col <= b);
+            let uy = y + cell.underline_pos;
+            if f.contains(CellFlags::UNDERCURL) {
+                let h = (t * 3.0).max(3.0);
+                fg_insts.push(Inst {
+                    rect: [x, uy - h / 2.0 + t / 2.0, w, h],
+                    uv: [0.0; 4],
+                    color: ul,
+                    p: [0.0, t, K_CURL, 0.0],
+                    clip: NO_CLIP,
+                });
+            } else if f.contains(CellFlags::DOUBLE_UNDERLINE) {
+                fg_insts.push(Inst::fill(x, uy - t, w, t, ul));
+                fg_insts.push(Inst::fill(x, (uy + t).min(y + cell.h - t), w, t, ul));
+            } else if f.intersects(CellFlags::DOTTED_UNDERLINE | CellFlags::DASHED_UNDERLINE) {
+                let dash = if f.contains(CellFlags::DOTTED_UNDERLINE) {
+                    t.max(1.0)
+                } else {
+                    (cell.w / 3.0).max(2.0)
+                };
+                let mut dx = 0.0;
+                while dx < w {
+                    fg_insts.push(Inst::fill(x + dx, uy, dash.min(w - dx), t, ul));
+                    dx += dash * 2.0;
+                }
+            } else if f.contains(CellFlags::UNDERLINE) {
+                fg_insts.push(Inst::fill(x, uy, w, t, ul));
+            } else if hovered {
+                fg_insts.push(Inst::fill(x, uy, w, t, st.link));
+            }
+            if f.contains(CellFlags::STRIKEOUT) {
+                fg_insts.push(Inst::fill(x, y + cell.strike_pos, w, t, fgf));
+            }
+        }
+        flush(&mut run, ncols, out);
+        out.extend_from_slice(&fg_insts);
+        self.scratch = fg_insts;
+    }
+
+    fn build_overlay(
+        &mut self,
+        glyphs: &mut GlyphCache,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+        focused: bool,
+        cursor_on: bool,
+        failed_lines: &[i64],
+    ) {
+        let out = &mut self.batch.insts;
+        // Failed command blocks: a thin mark in the left padding.
+        if !failed_lines.is_empty() {
+            let top = self.term.viewport_to_abs(0);
+            let rows = self.term.rows() as i64;
+            let w = (st.pad_x * 0.3).clamp(1.0, 4.0);
+            for &l in failed_lines {
+                if l >= top && l < top + rows {
+                    let y = self.rect.y + st.pad_y + (l - top) as f32 * cell.h;
+                    out.push(Inst::fill(
+                        self.rect.x + (st.pad_x - w) / 2.0,
+                        y,
+                        w,
+                        cell.h,
+                        st.failed,
+                    ));
+                }
+            }
+        }
+        let cur = self.term.cursor();
+        let Some(row) = cur.row else { return };
+        let cx = self.rect.x + st.pad_x + cur.col as f32 * cell.w;
+        let cy = self.rect.y + st.pad_y + row as f32 * cell.h;
+        // IME preedit: drawn at the cursor, underlined, caret after it.
+        if !self.preedit.is_empty() {
+            let bg = rgb(self.palette.bg);
+            let fg = rgb(self.palette.fg);
+            let mut x = cx;
+            let mut items = Vec::new();
+            for ch in self.preedit.chars() {
+                let wd = unicode_width::UnicodeWidthChar::width(ch)
+                    .unwrap_or(1)
+                    .max(1);
+                items.push((ch, x, wd));
+                x += wd as f32 * cell.w;
+            }
+            out.push(Inst::fill(cx, cy, x - cx, cell.h, bg));
+            for (ch, gx, wd) in items {
+                if let Some(e) = glyphs.cell(
+                    ch,
+                    Style {
+                        bold: false,
+                        italic: false,
+                    },
+                    wd == 2,
+                ) {
+                    out.push(Inst::glyph(gx, cy + cell.baseline, &e, fg));
+                }
+            }
+            out.push(Inst::fill(
+                cx,
+                cy + cell.h - cell.underline_thick,
+                x - cx,
+                cell.underline_thick,
+                fg,
+            ));
+            out.push(Inst::fill(
+                x,
+                cy,
+                (cell.underline_thick * 2.0).max(2.0),
+                cell.h,
+                st.cursor,
+            ));
+            return;
+        }
+        if !cur.visible || (focused && !cursor_on) {
+            return;
+        }
+        let thick = (cell.underline_thick * 2.0).max(2.0);
+        let cv = self.term.row(row).nth(cur.col);
+        let wide = cv.is_some_and(|c| c.flags.contains(CellFlags::WIDE_CHAR));
+        let w = if wide { cell.w * 2.0 } else { cell.w };
+        let shape = if focused {
+            cur.shape
+        } else {
+            CursorShape::HollowBlock
+        };
+        // A program-set cursor colour (OSC 12) wins over the theme.
+        let color = if self.palette.cursor != self.base_palette.cursor {
+            rgb(self.palette.cursor)
+        } else {
+            st.cursor
+        };
+        match shape {
+            CursorShape::Block => {
+                out.push(Inst::fill(cx, cy, w, cell.h, color));
+                if let Some(cv) = cv
+                    && cv.c != ' '
+                    && cv.c != '\0'
+                {
+                    let style = Style {
+                        bold: cv.flags.contains(CellFlags::BOLD),
+                        italic: cv.flags.contains(CellFlags::ITALIC),
+                    };
+                    if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                        out.push(Inst::glyph(cx, cy + cell.baseline, &e, st.cursor_text));
+                    }
+                }
+            }
+            CursorShape::Beam => out.push(Inst::fill(cx, cy, thick, cell.h, color)),
+            CursorShape::Underline => {
+                out.push(Inst::fill(cx, cy + cell.h - thick, w, thick, color))
+            }
+            CursorShape::HollowBlock => {
+                let b = cell.underline_thick.max(1.0);
+                out.push(Inst {
+                    rect: [cx, cy, w, cell.h],
+                    uv: [0.0; 4],
+                    color,
+                    p: [0.0, b, K_BORDER, 0.0],
+                    clip: NO_CLIP,
+                });
+            }
+        }
+    }
+}

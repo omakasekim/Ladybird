@@ -1,0 +1,36 @@
+{
+  "name": "Ladybird Day",
+  "appearance": "light",
+  "background": "#fbfbfa",
+  "foreground": "#1f2227",
+  "cursor": "#d6343a",
+  "selection": "#dde2ea",
+  "ansi": [
+    "#1f2227",
+    "#c9302f",
+    "#2f8a45",
+    "#a86b08",
+    "#2f63c9",
+    "#8a4fb8",
+    "#1f8a90",
+    "#e4e5e7",
+    "#6b7079",
+    "#e0484b",
+    "#3fa258",
+    "#c4840e",
+    "#4a7de0",
+    "#a167cc",
+    "#2aa1a8",
+    "#f6f6f5"
+  ],
+  "ui": {
+    "accent": "#d6343a",
+    "sidebar": "#f3f3f1",
+    "border": "#e2e2df",
+    "muted": "#6b7079",
+    "working": "#7b828c",
+    "waiting": "#b87809",
+    "done": "#2f8a45",
+    "failed": "#d6343a"
+  }
+}

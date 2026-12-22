@@ -1,0 +1,4 @@
+date=2026-12-22T12:15:35Z host_model=Mac16,12 cpu="Apple M4" macos=27.2 load="5.82 5.57 5.86" adapter=ghostty version="Ghostty 1.4.0"
+panes	product_pids	rss_mib	footprint_mib	shells_rss_mib	idle_cpu_pct	idle_secs	load1
+1	78450	117.9	156.0	13.0	0.37	30.0	5.36
+10	78712	111.8	246.0	99.8	0.27	30.0	8.00

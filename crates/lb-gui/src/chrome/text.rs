@@ -1,0 +1,209 @@
+//! Cached text measurement and single-line fitting (ellipsis). Shaping is the expensive part of
+//! chrome drawing, so every width is measured once and reused across frames.
+
+use crate::ui::{Painter, Rgba, Weight};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
+/// FNV-1a: tiny, fast, good enough for short UI strings.
+#[derive(Default)]
+pub struct Fnv(u64);
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+type FnvBuild = BuildHasherDefault<Fnv>;
+
+const CAP: usize = 8192;
+const ELLIPSIS: &str = "…";
+
+#[derive(Default)]
+pub struct Measurer {
+    cache: HashMap<u64, (f32, f32), FnvBuild>,
+    scratch: String,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+fn key(text: &str, size: f32, weight: Weight) -> u64 {
+    let mut h = Fnv::default();
+    text.hash(&mut h);
+    size.to_bits().hash(&mut h);
+    (weight as u8).hash(&mut h);
+    h.finish()
+}
+
+impl Measurer {
+    pub fn measure(
+        &mut self,
+        p: &mut dyn Painter,
+        text: &str,
+        size: f32,
+        weight: Weight,
+    ) -> (f32, f32) {
+        let k = key(text, size, weight);
+        if let Some(v) = self.cache.get(&k) {
+            self.hits += 1;
+            return *v;
+        }
+        self.misses += 1;
+        if self.cache.len() >= CAP {
+            self.cache.clear();
+        }
+        let v = p.measure(text, size, weight);
+        self.cache.insert(k, v);
+        v
+    }
+
+    pub fn width(&mut self, p: &mut dyn Painter, text: &str, size: f32, weight: Weight) -> f32 {
+        self.measure(p, text, size, weight).0
+    }
+
+    /// Line height for a size (measured once).
+    pub fn line_h(&mut self, p: &mut dyn Painter, size: f32, weight: Weight) -> f32 {
+        let h = self.measure(p, "Ag", size, weight).1;
+        if h > 0.0 { h } else { size * 1.3 }
+    }
+
+    /// Clears the cache (font or scale change).
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Byte length of the longest prefix of `text` that fits in `max_w` with an ellipsis,
+    /// or `None` if the whole text fits.
+    pub fn fit_len(
+        &mut self,
+        p: &mut dyn Painter,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        max_w: f32,
+    ) -> Option<usize> {
+        if self.width(p, text, size, weight) <= max_w {
+            return None;
+        }
+        // Binary search over char boundaries.
+        let bounds_len = text.char_indices().count();
+        let (mut lo, mut hi) = (0usize, bounds_len);
+        let byte_at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(b, _)| b);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let b = byte_at(mid);
+            self.scratch.clear();
+            self.scratch.push_str(text[..b].trim_end());
+            self.scratch.push_str(ELLIPSIS);
+            let s = std::mem::take(&mut self.scratch);
+            let w = self.width(p, &s, size, weight);
+            self.scratch = s;
+            if w <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Some(byte_at(lo))
+    }
+
+    /// Draws `text` at (x, y) clipped to `max_w` with a trailing ellipsis. Returns drawn width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fit(
+        &mut self,
+        p: &mut dyn Painter,
+        x: f32,
+        y: f32,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        color: Rgba,
+        max_w: f32,
+    ) -> f32 {
+        if max_w <= 0.0 {
+            return 0.0;
+        }
+        match self.fit_len(p, text, size, weight, max_w) {
+            None => {
+                p.text(x, y, text, size, weight, color);
+                self.width(p, text, size, weight)
+            }
+            Some(0) => 0.0,
+            Some(b) => {
+                self.scratch.clear();
+                self.scratch.push_str(text[..b].trim_end());
+                self.scratch.push_str(ELLIPSIS);
+                let s = std::mem::take(&mut self.scratch);
+                p.text(x, y, &s, size, weight, color);
+                let w = self.width(p, &s, size, weight);
+                self.scratch = s;
+                w
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chrome::testing::Recorder;
+
+    #[test]
+    fn caches_measurements() {
+        let mut p = Recorder::default();
+        let mut m = Measurer::default();
+        let a = m.width(&mut p, "hello", 13.0, Weight::Regular);
+        let b = m.width(&mut p, "hello", 13.0, Weight::Regular);
+        assert_eq!(a, b);
+        assert_eq!(p.measures, 1);
+        m.width(&mut p, "hello", 13.0, Weight::Bold);
+        assert_eq!(p.measures, 2);
+    }
+
+    #[test]
+    fn ellipsis_fits() {
+        let mut p = Recorder::default(); // 7 px per char
+        let mut m = Measurer::default();
+        assert_eq!(
+            m.fit_len(&mut p, "short", 13.0, Weight::Regular, 100.0),
+            None
+        );
+        let b = m
+            .fit_len(&mut p, "a much longer title", 13.0, Weight::Regular, 50.0)
+            .unwrap();
+        // 50 px / 7 px = 7 chars including the ellipsis: "a much…" (trailing space trimmed).
+        assert_eq!(b, 7);
+        let w = m.draw_fit(
+            &mut p,
+            0.0,
+            0.0,
+            "a much longer title",
+            13.0,
+            Weight::Regular,
+            Rgba([1.0; 4]),
+            50.0,
+        );
+        assert!(w <= 50.0);
+        assert_eq!(*p.texts().last().unwrap(), "a much…");
+    }
+
+    #[test]
+    fn ellipsis_multibyte_safe() {
+        let mut p = Recorder::default();
+        let mut m = Measurer::default();
+        let t = "서버 빌드 로그 아주 긴 제목";
+        let b = m.fit_len(&mut p, t, 13.0, Weight::Regular, 40.0).unwrap();
+        assert!(t.is_char_boundary(b));
+    }
+}

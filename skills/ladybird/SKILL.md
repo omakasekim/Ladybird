@@ -1,0 +1,174 @@
+---
+name: ladybird
+description: Control Ladybird terminal multiplexer panes, run commands, capture output, report status, and orchestrate other coding agents via the lb CLI. Use when running inside Ladybird (LADYBIRD_PANE is set) or when the user asks to use Ladybird panes or orchestrate agents in Ladybird.
+---
+
+# Ladybird (`lb`)
+
+Ladybird is a terminal multiplexer where `ladybirdd` owns every terminal and `lb` controls it over a Unix socket (or `--server URL` with `--token TOKEN`, env `LADYBIRD_SERVER` / `LADYBIRD_TOKEN`). Data lives in `--home DIR` (default `$LADYBIRD_HOME` or `~/.ladybird`). `lb` auto-starts a local server when needed.
+
+Global flags (valid on every subcommand): `--json`, `--server <URL>`, `--token <TOKEN>`, `--home <DIR>`.
+
+## Detect
+
+- Inside a Ladybird pane: `LADYBIRD_PANE` is set to your pane id (for example `p3`). Commands that accept an optional target (`wait`, `capture`, `blocks`, `diff`, `status`, `notify`, `close`, `zoom`, `restart`, `fork`, `attach`, `split`) default to `$LADYBIRD_PANE`.
+- Inspect all sessions, tabs, panes, labels, and statuses:
+
+```bash
+lb ls
+lb ls --json
+```
+
+In `lb ls --json`, `.panes` is a map keyed by pane id (`{ "p1": { ... }, ... }`), so jq filters iterate with `.panes[]`.
+
+## Core Loop
+
+Run a command in a new tab or split (prints `<pane-id>` or `<pane-id> <label>`):
+
+```bash
+lb run --label NAME --split right -- cargo test
+lb run --label NAME --split below --cwd /path/to/repo --env KEY=VALUE -- make check
+lb run --label NAME --split tab -- 'pytest -q'
+```
+
+- `-l, --label <LABEL>`: unique name per server (targets accept pane id or label).
+- `-s, --split <right|left|below|above|tab>`: split active pane, or open a tab.
+- `--cwd <DIR>`, `--session <SESSION>`, `-e, --env <KEY=VALUE>` (repeatable).
+- `-w, --wait`: wait immediately and exit with the command's exit code.
+- After `--`: one argument runs through the shell; multiple arguments are exec'd directly.
+
+Wait for completion (resolves when the process exits or status becomes `done`/`failed`):
+
+```bash
+lb wait NAME
+lb wait NAME --timeout 120   # exits 124 on timeout; otherwise command's exit code
+```
+
+Capture output:
+
+```bash
+lb capture NAME              # visible screen (plain text)
+lb capture NAME -b           # include scrollback (--scrollback)
+lb capture NAME -n 80        # last N lines (--lines)
+lb capture NAME --last-block # last command's output (OSC 133 shell integration)
+lb capture NAME --block ID   # specific block (conflicts with --last-block)
+```
+
+List command blocks and extract unified diffs:
+
+```bash
+lb blocks NAME               # all recorded blocks (-n N / --last N for last N)
+lb diff NAME                 # last command output if it looks like a unified diff
+```
+
+Send input (`TEXT` of `-` reads raw bytes from stdin):
+
+```bash
+lb send NAME 'make test\n'   # interprets \n \r \t \e \a \b \0 \\ \xNN \uXXXX
+lb send NAME 'prompt text' --enter  # appends carriage return (\r)
+lb send NAME --raw '\n'      # sends bytes literally without unescaping
+lb send NAME '\x03'          # Ctrl+C
+```
+
+## Report Your Own Status
+
+Update your pane status with `lb status` (target defaults to `$LADYBIRD_PANE`):
+
+```bash
+lb status working --reason "running unit tests"
+lb status waiting --reason "need schema decision"
+lb status done --reason "all checks passed"
+lb status failed --reason "2 tests failed"
+```
+
+Valid states: `idle`, `working`, `waiting`, `done`, `failed`. Short flag: `-r`. To target another pane: `lb status NAME STATE -r "..."`.
+
+Alternatively, print OSC 7711 directly (terminated by BEL `\007` or ST `\033\\`):
+
+```bash
+printf '\033]7711;status=working;reason=running tests\007'
+printf '\033]7711;resume=claude --continue\007'
+printf '\033]7711;label=my-worker\007'
+```
+
+Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored.
+
+## Orchestrating Another Agent
+
+1. Launch the agent in a labelled split (for example `claude`, `codex`, `gemini`, `agy`, or `aider`):
+
+```bash
+lb run --label worker-1 --split right --cwd "${PWD}" -- claude
+```
+
+2. Send it a prompt with `--enter`:
+
+```bash
+lb send worker-1 'Fix the bug in parser.rs and print git diff when finished.' --enter
+```
+
+3. Monitor status by polling `lb ls --json` or streaming events:
+
+```bash
+lb ls --json | jq -r '.panes[] | select(.label=="worker-1") | .status.state'
+lb events --kind pane.status
+```
+
+`lb events` prints JSON lines; pass `-k, --kind <KIND>` (repeatable) and optionally `--session <SESSION>`.
+
+4. Read results when finished. Command blocks (`--last-block`, `lb diff`) come from shell integration, so they exist for shell panes, not inside a full-screen agent TUI. For agents, read the screen or ask the agent to leave its result somewhere:
+
+```bash
+lb capture worker-1 -n 60                       # what the agent shows now
+lb run --wait --label diff-1 -- 'git diff'      # a shell pane: block output is clean
+lb diff diff-1                                  # just the unified diff from that block
+```
+
+5. Hand-off workflow:
+   - Tell the worker how to report back: "when finished run `lb status done --reason '<summary>'`; if you need a human, run `lb status waiting --reason '...'` and `lb notify '<title>' '<body>'`". Panes inherit `LADYBIRD_PANE`, so the worker's `lb` calls target its own pane.
+   - Agents that do not speak the protocol still get heuristic status (working while output flows, waiting on permission prompts, done when quiet).
+   - Coordinator: `lb wait NAME --timeout N` (returns when the pane is done or failed, or its process exits), then `lb capture NAME -n N`, `git diff` in a shell pane plus `lb diff`, review, and `lb close NAME` for panes it spawned.
+   - `lb wait` returns immediately if the pane is already done. Send the prompt first, then wait; if in doubt, check `lb ls --json` for `.status.state == "working"` before waiting.
+
+Other useful pane commands: `lb label TARGET [LABEL]`, `lb fork [TARGET] [-d DIRECTION]`, `lb restart [TARGET]`, `lb close [TARGET]`, `lb focus TARGET`, `lb zoom [TARGET]`, `lb open [FILE] [--browser]`.
+
+## Safety
+
+- Do not send input to panes you did not create unless the user explicitly asks.
+- Never run `lb kill-server` or `lb server stop` unless asked.
+- Labels are unique per server; pick distinct labels and check `lb ls --json` before reusing a name.
+- Always prefer `--json` when scripting or parsing output.
+- Do not target the real `~/.ladybird` during tests; set `--home` or `LADYBIRD_HOME` to a temp directory.
+
+## Worked Example
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+repo="${PWD}"
+brief='When finished, run: lb status done --reason "<one-line summary>". If blocked, run: lb status waiting --reason "<why>" and lb notify "Blocked" "<why>".'
+
+# Two agents in labelled splits, each in its own git worktree.
+git worktree add -q ../wt-a && git worktree add -q ../wt-b
+lb run --label worker-a --split right --cwd "${repo}/../wt-a" -- claude
+lb run --label worker-b --split below --cwd "${repo}/../wt-b" -- codex
+sleep 3   # let the TUIs start
+
+lb send worker-a "Fix the parser edge case in src/parse.rs. ${brief}" --enter
+lb send worker-b "Add regression tests for the parser. ${brief}" --enter
+
+rc=0
+for w in worker-a worker-b; do
+  lb wait "${w}" --timeout 1800 || rc=$?
+done
+
+# Collect clean diffs through a shell pane (command blocks need a shell).
+for wt in wt-a wt-b; do
+  lb run --wait --label "diff-${wt}" --cwd "${repo}/../${wt}" -- 'git diff' >/dev/null || true
+  printf '=== %s ===\n' "${wt}"
+  lb diff "diff-${wt}" || echo "(no changes)"
+  lb close "diff-${wt}"
+done
+
+[ "${rc}" -eq 0 ] || lb notify "Workers finished with errors" "exit ${rc}"
+```

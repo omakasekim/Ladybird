@@ -1,0 +1,66 @@
+//! Adapter over `lb_config` (agent B): config loading, themes and the Lua action host.
+
+pub use lb_config::Host;
+use lb_proto::{ConfigResult, Theme};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+/// What the server keeps from the loaded config.
+#[derive(Clone, Debug, Default)]
+pub struct ConfigState {
+    pub result: ConfigResult,
+    pub resume_rules: Vec<(String, Vec<String>)>,
+    pub error: Option<String>,
+}
+
+impl ConfigState {
+    fn from(cfg: lb_config::Config, error: Option<String>) -> ConfigState {
+        ConfigState {
+            result: cfg.to_result(),
+            resume_rules: cfg.resume_rules.clone(),
+            error,
+        }
+    }
+}
+
+/// Handle to the Lua thread (non-blocking except `reload`).
+#[derive(Clone)]
+pub struct LuaHandle(lb_config::LuaHandle);
+
+impl LuaHandle {
+    pub fn run_action(
+        &self,
+        name: &str,
+        args: Value,
+        context: Value,
+        conn: Option<u64>,
+        reply: Sender<Result<Value, String>>,
+    ) {
+        self.0.run_action(name, args, context, conn, reply);
+    }
+    pub fn exec(&self, code: String, conn: Option<u64>, reply: Sender<Result<Value, String>>) {
+        self.0.exec(code, conn, reply);
+    }
+    pub fn emit(&self, event: &str, data: &Value) {
+        self.0.emit(event, data.clone());
+    }
+    pub fn wants(&self, event: &str) -> bool {
+        self.0.wants(event)
+    }
+    /// Blocking: call from a blocking context.
+    pub fn reload(&self, _home: &Path) -> ConfigState {
+        let (cfg, err) = self.0.reload();
+        ConfigState::from(cfg, err)
+    }
+}
+
+pub fn spawn(home: &Path, host: Arc<dyn Host>) -> (LuaHandle, ConfigState) {
+    let (h, cfg, err) = lb_config::Lua::spawn(home, host);
+    (LuaHandle(h), ConfigState::from(cfg, err))
+}
+
+pub fn themes(home: &Path) -> Vec<Theme> {
+    lb_config::themes(home)
+}

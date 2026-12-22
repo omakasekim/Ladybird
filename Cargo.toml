@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+
+# Release builds: whole-program optimisation, one codegen unit, stripped binaries.
+# panic stays "unwind": ladybirdd owns every terminal, and a panic in one task must not take them all down.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false

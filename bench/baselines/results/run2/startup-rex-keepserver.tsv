@@ -1,0 +1,14 @@
+date=2026-12-22T12:13:16Z host_model=Mac16,12 cpu="Apple M4" macos=27.2 load="4.34 4.92 5.70" adapter=rex version="Rex 1.0.1 (2429)"
+run	window_s	cmd_s	load1
+1	0.3725	NA	6.52
+2	0.2749	NA	5.99
+3	0.3335	NA	5.67
+4	0.3367	NA	5.54
+5	0.2935	NA	5.26
+6	0.3102	NA	5.08
+7	0.3204	NA	4.83
+8	0.3663	NA	4.60
+9	0.4121	NA	7.26
+10	0.4043	NA	7.16
+window_s: 0.3351 0.2749 0.4121 10  (median min max n)
+cmd_s:    NA NA NA 0

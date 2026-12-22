@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Ladybird (small sizes)</title>
+  <!-- Simplified for 16 px: bigger shell, thicker seam, no eyes, no gradients. -->
+  <defs>
+    <clipPath id="body"><circle cx="512" cy="566" r="300"/></clipPath>
+  </defs>
+  <path fill="#202024" d="M100 512C100 104.82 104.82 100 512 100S924 104.82 924 512S919.18 924 512 924S100 919.18 100 512Z"/>
+  <path fill="#0c0c0e" stroke="#4a4a52" stroke-width="10" d="M352 300a160 140 0 0 1 320 0z"/>
+  <g clip-path="url(#body)">
+    <circle cx="512" cy="566" r="300" fill="#e5383b"/>
+    <ellipse cx="512" cy="276" rx="260" ry="80" fill="#0c0c0e"/>
+    <rect x="490" y="300" width="44" height="600" fill="#0c0c0e"/>
+    <g fill="#0c0c0e">
+      <circle cx="372" cy="500" r="68"/>
+      <circle cx="652" cy="500" r="68"/>
+      <circle cx="400" cy="704" r="62"/>
+      <circle cx="624" cy="704" r="62"/>
+    </g>
+  </g>
+</svg>

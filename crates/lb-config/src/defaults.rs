@@ -1,0 +1,239 @@
+//! Default keymaps (macOS: cmd-based; Linux and others: ctrl+shift-based) and modes.
+//!
+//! Every built-in action has at least one default binding (tested), except `mode.exit`, which
+//! only makes sense inside a mode.
+
+use lb_proto::Binding;
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Mac,
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Platform {
+        if cfg!(target_os = "macos") {
+            Platform::Mac
+        } else {
+            Platform::Other
+        }
+    }
+}
+
+/// Built-in actions (implemented by the GUI), with descriptions for the palette.
+pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
+    ("split.right", "Split pane to the right"),
+    ("split.below", "Split pane below"),
+    ("split.left", "Split pane to the left"),
+    ("split.above", "Split pane above"),
+    ("pane.close", "Close pane"),
+    ("pane.zoom", "Zoom pane (toggle)"),
+    ("pane.focus.left", "Focus pane to the left"),
+    ("pane.focus.right", "Focus pane to the right"),
+    ("pane.focus.up", "Focus pane above"),
+    ("pane.focus.down", "Focus pane below"),
+    ("pane.resize.left", "Grow pane to the left"),
+    ("pane.resize.right", "Grow pane to the right"),
+    ("pane.resize.up", "Grow pane upwards"),
+    ("pane.resize.down", "Grow pane downwards"),
+    ("pane.fork", "Fork pane (same cwd, resume the agent)"),
+    ("pane.restart", "Restart the pane's command"),
+    ("tab.new", "New tab"),
+    ("tab.close", "Close tab"),
+    ("tab.next", "Next tab"),
+    ("tab.prev", "Previous tab"),
+    ("tab.goto", "Go to tab N"),
+    ("session.new", "New session"),
+    ("session.picker", "Switch session"),
+    ("palette.open", "Command palette"),
+    ("activity.toggle", "Activity list"),
+    ("sidebar.toggle", "Sidebar"),
+    ("settings.open", "Settings"),
+    ("mode.enter", "Enter a key mode"),
+    ("mode.exit", "Leave the key mode"),
+    ("copy", "Copy selection"),
+    ("paste", "Paste"),
+    ("font.bigger", "Bigger font"),
+    ("font.smaller", "Smaller font"),
+    ("font.reset", "Reset font size"),
+    ("clear", "Clear screen and scrollback"),
+    ("search.open", "Search scrollback"),
+    ("block.prev", "Jump to previous command"),
+    ("block.next", "Jump to next command"),
+    ("block.copy_output", "Copy command output"),
+    ("hints.open", "Open a link or file on screen"),
+    ("context.copy", "Copy context (output, cwd, selection)"),
+    ("context.send", "Send context to another pane"),
+    ("config.reload", "Reload config"),
+];
+
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_ACTIONS.iter().any(|(n, _)| *n == name)
+}
+
+fn b(keys: &str, action: &str) -> Binding {
+    Binding {
+        keys: keys.into(),
+        action: action.into(),
+        args: Value::Null,
+    }
+}
+
+fn ba(keys: &str, action: &str, args: Value) -> Binding {
+    Binding {
+        keys: keys.into(),
+        action: action.into(),
+        args,
+    }
+}
+
+/// The default keymap for a platform. `p` is the primary modifier chord prefix
+/// (`cmd+` on macOS, `ctrl+shift+` elsewhere).
+pub fn default_keymap(platform: Platform) -> Vec<Binding> {
+    let mac = platform == Platform::Mac;
+    // Primary prefix and its shifted variant.
+    let (p, ps) = if mac {
+        ("cmd+", "cmd+shift+")
+    } else {
+        ("ctrl+shift+", "ctrl+alt+shift+")
+    };
+    let k = |s: &str| format!("{p}{s}");
+    let ks = |s: &str| format!("{ps}{s}");
+    let mut v = vec![
+        b(&k("d"), "split.right"),
+        b(&ks("d"), "split.below"),
+        b(&k("w"), "pane.close"),
+        b(&ks("enter"), "pane.zoom"),
+        b(&ks("f"), "pane.fork"),
+        b(&ks("r"), "pane.restart"),
+        b(&k("t"), "tab.new"),
+        b(&ks("w"), "tab.close"),
+        b(&ks("]"), "tab.next"),
+        b(&ks("["), "tab.prev"),
+        b("ctrl+tab", "tab.next"),
+        b("ctrl+shift+tab", "tab.prev"),
+        b(&k("n"), "session.new"),
+        b(&k("o"), "session.picker"),
+        b(&k("p"), "palette.open"),
+        b(&ks("p"), "palette.open"),
+        b(&k("j"), "activity.toggle"),
+        b(&k("b"), "sidebar.toggle"),
+        b(&k(","), "settings.open"),
+        ba(&k("r"), "mode.enter", json!({ "name": "resize" })),
+        b(&k("c"), "copy"),
+        b(&k("v"), "paste"),
+        b(&k("="), "font.bigger"),
+        b(&k("plus"), "font.bigger"),
+        b(&k("-"), "font.smaller"),
+        b(&k("0"), "font.reset"),
+        b(&k("k"), "clear"),
+        b(&k("f"), "search.open"),
+        b(&k("up"), "block.prev"),
+        b(&k("down"), "block.next"),
+        b(&ks("o"), "block.copy_output"),
+        b(&ks("h"), "hints.open"),
+        b(&ks("c"), "context.copy"),
+        b(&ks("s"), "context.send"),
+        b(&ks(","), "config.reload"),
+    ];
+    // Pane focus and resize.
+    let (focus, resize) = if mac {
+        ("cmd+alt+", "cmd+ctrl+")
+    } else {
+        ("ctrl+alt+", "ctrl+alt+shift+")
+    };
+    for d in ["left", "right", "up", "down"] {
+        v.push(b(&format!("{focus}{d}"), &format!("pane.focus.{d}")));
+        v.push(b(&format!("{resize}{d}"), &format!("pane.resize.{d}")));
+    }
+    // Splits in the other two directions (less common): shifted focus prefix.
+    let other = if mac { "cmd+alt+shift+" } else { "ctrl+alt+" };
+    v.push(b(&format!("{other}d"), "split.left"));
+    v.push(b(&format!("{other}u"), "split.above"));
+    // Tabs 1..9 (9 = last).
+    let goto = if mac { "cmd+" } else { "alt+" };
+    for i in 1..=9 {
+        v.push(ba(
+            &format!("{goto}{i}"),
+            "tab.goto",
+            json!({ "index": if i == 9 { -1 } else { i - 1 } }),
+        ));
+    }
+    v
+}
+
+/// Default modes: `resize` (arrows / hjkl resize, shift = focus, escape / enter leaves).
+pub fn default_modes() -> Vec<(String, Vec<Binding>)> {
+    let mut resize = Vec::new();
+    for (d, vi) in [("left", "h"), ("right", "l"), ("up", "k"), ("down", "j")] {
+        resize.push(b(d, &format!("pane.resize.{d}")));
+        resize.push(b(vi, &format!("pane.resize.{d}")));
+        resize.push(b(&format!("shift+{d}"), &format!("pane.focus.{d}")));
+    }
+    resize.push(b("escape", "mode.exit"));
+    resize.push(b("enter", "mode.exit"));
+    resize.push(b("q", "mode.exit"));
+    vec![("resize".to_owned(), resize)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_builtin_bound_no_dupes_valid_keys() {
+        for platform in [Platform::Mac, Platform::Other] {
+            let km = default_keymap(platform);
+            let mut seen = HashSet::new();
+            for bnd in &km {
+                let norm = crate::keys::normalize(&bnd.keys)
+                    .unwrap_or_else(|e| panic!("{platform:?}: {e}"));
+                assert_eq!(norm, bnd.keys, "default keys must be normalised");
+                assert!(
+                    seen.insert(norm.clone()),
+                    "{platform:?}: duplicate binding {norm}"
+                );
+                assert!(is_builtin(&bnd.action), "{} not builtin", bnd.action);
+            }
+            let modes = default_modes();
+            for (name, _) in BUILTIN_ACTIONS {
+                if *name == "mode.exit" {
+                    assert!(modes[0].1.iter().any(|b| b.action == "mode.exit"));
+                    continue;
+                }
+                assert!(
+                    km.iter().any(|b| b.action == *name),
+                    "{platform:?}: {name} has no default binding"
+                );
+            }
+            if platform == Platform::Other {
+                // Plain ctrl+letter must stay with the shell.
+                for bnd in &km {
+                    let first = bnd.keys.split(' ').next().unwrap_or("");
+                    let is_plain_ctrl = first.starts_with("ctrl+")
+                        && first.matches('+').count() == 1
+                        && first != "ctrl+tab";
+                    assert!(!is_plain_ctrl, "{first} would shadow a shell key");
+                    assert!(!first.starts_with("cmd+"), "{first} on linux");
+                }
+            }
+        }
+        assert_eq!(
+            default_keymap(Platform::Mac)
+                .iter()
+                .find(|b| b.keys == "cmd+shift+c")
+                .map(|b| b.action.as_str()),
+            Some("context.copy")
+        );
+        assert_eq!(
+            default_keymap(Platform::Mac)
+                .iter()
+                .find(|b| b.keys == "cmd+f")
+                .map(|b| b.action.as_str()),
+            Some("search.open")
+        );
+    }
+}

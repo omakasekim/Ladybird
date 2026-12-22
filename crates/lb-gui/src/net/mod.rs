@@ -1,0 +1,487 @@
+//! GUI network layer: one background thread running a tokio current_thread runtime, one task per server
+//! connection (local Unix socket or remote WebSocket). The GUI thread talks to it through `Net`.
+//!
+//! Hot paths: calls and input go straight from the GUI thread into the connection's writer channel (no hop
+//! through a manager task); output is read into a large reusable buffer, decoded a whole frame at a time
+//! and handed to the GUI in batches under one lock. Output that has not been drained yet is capped at
+//! `BACKPRESSURE_LIMIT` bytes: above it the readers stop reading and the OS socket buffer pushes back.
+
+mod conn;
+#[cfg(test)]
+mod mock;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use lb_proto::{ErrorCode, RpcError};
+use tokio::sync::{Notify, mpsc};
+
+pub type ServerId = String;
+
+#[derive(Clone, Debug)]
+pub enum Endpoint {
+    /// Local server in LADYBIRD_HOME `home`: read home/server.json (lb_proto::ServerFile) → connect to its `socket`
+    /// (Unix socket, frames: u8 'J'|'B', u32 LE len, payload — lb_proto::frame). If server.json is missing or the
+    /// connect fails, spawn `ladybirdd` (look next to std::env::current_exe() first, then PATH; env LADYBIRD_HOME=home;
+    /// stdin/stdout/stderr null; own process group so it outlives the GUI; reap it on a thread) at most once per 5 s,
+    /// and poll for the socket for up to 3 s. `spawn: false` disables spawning (tests).
+    Local {
+        home: std::path::PathBuf,
+        spawn: bool,
+    },
+    /// Remote WebSocket server: url like "ws://host:7711/ws"; connect to "<url>?token=<token>" (url-encode the token).
+    /// Text frames = JSON control messages, binary frames = lb_proto::frame data payloads.
+    Remote { url: String, token: String },
+}
+
+#[derive(Debug)]
+pub enum NetEvent {
+    Connected {
+        server: ServerId,
+    },
+    Disconnected {
+        server: ServerId,
+        reason: String,
+        retry_in_ms: u64,
+    },
+    Response {
+        server: ServerId,
+        id: u64,
+        result: Result<serde_json::Value, RpcError>,
+    },
+    Event {
+        server: ServerId,
+        event: String,
+        data: serde_json::Value,
+    },
+    /// Binary pane output (kind 1). `pane` is the numeric part of "p17".
+    Output {
+        server: ServerId,
+        pane: u32,
+        data: Vec<u8>,
+    },
+    /// Binary pane snapshot (kind 3): reset this pane's terminal, then feed `data`. Never merged with Output;
+    /// order relative to Output of the same pane is preserved.
+    Snapshot {
+        server: ServerId,
+        pane: u32,
+        data: Vec<u8>,
+    },
+}
+
+/// Readers pause while more than this many output bytes wait to be drained.
+pub const BACKPRESSURE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// A frame for a connection's writer, not yet transport-encoded.
+pub(crate) enum Outgoing {
+    Json(String),
+    /// A binary data payload (lb_proto::frame::encode_data output).
+    Binary(Vec<u8>),
+}
+
+/// A connection that is currently up.
+struct Live {
+    gen_id: u64,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    pending: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// Current generation per configured server; a task whose generation is not here is stale.
+    gens: HashMap<ServerId, u64>,
+    live: HashMap<ServerId, Live>,
+}
+
+pub(crate) struct Shared {
+    queue: Mutex<VecDeque<NetEvent>>,
+    /// True while a wake has been sent and `drain` has not run since.
+    woken: AtomicBool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Output/Snapshot bytes queued but not drained.
+    queued_bytes: AtomicUsize,
+    drained: Notify,
+    registry: Mutex<Registry>,
+    closing: AtomicBool,
+    /// Last daemon spawn per home (rate limit, shared by all connections).
+    spawns: Mutex<HashMap<std::path::PathBuf, std::time::Instant>>,
+    #[cfg(test)]
+    peak_bytes: AtomicUsize,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding one of these locks leaves plain data behind; keep going.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn offline() -> RpcError {
+    RpcError {
+        code: ErrorCode::Internal,
+        message: "offline".into(),
+    }
+}
+
+impl Shared {
+    /// Queue a batch of events under one lock; merges consecutive Output of the same server+pane.
+    pub(crate) fn push_batch(&self, events: &mut Vec<NetEvent>) {
+        if events.is_empty() || self.closing.load(Ordering::Relaxed) {
+            events.clear();
+            return;
+        }
+        let mut added = 0usize;
+        let need_wake = {
+            let mut q = lock(&self.queue);
+            for ev in events.drain(..) {
+                match ev {
+                    NetEvent::Output { server, pane, data } => {
+                        added += data.len();
+                        if let Some(NetEvent::Output {
+                            server: s,
+                            pane: p,
+                            data: d,
+                        }) = q.back_mut()
+                            && *p == pane
+                            && *s == server
+                        {
+                            d.extend_from_slice(&data);
+                            continue;
+                        }
+                        q.push_back(NetEvent::Output { server, pane, data });
+                    }
+                    NetEvent::Snapshot { ref data, .. } => {
+                        added += data.len();
+                        q.push_back(ev);
+                    }
+                    other => q.push_back(other),
+                }
+            }
+            if added > 0 {
+                let _now = self.queued_bytes.fetch_add(added, Ordering::AcqRel) + added;
+                #[cfg(test)]
+                self.peak_bytes.fetch_max(_now, Ordering::Relaxed);
+            }
+            !self.woken.swap(true, Ordering::AcqRel)
+        };
+        if need_wake {
+            (self.wake)();
+        }
+    }
+
+    pub(crate) fn push(&self, ev: NetEvent) {
+        let mut v = vec![ev];
+        self.push_batch(&mut v);
+    }
+
+    /// Wait until queued output is at or below the limit (or return at once if it already is).
+    pub(crate) async fn wait_for_room(&self) {
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.queued_bytes.load(Ordering::Acquire) <= BACKPRESSURE_LIMIT {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Register a live connection. Fails (returns false) if this task generation is stale.
+    pub(crate) fn register(
+        &self,
+        server: &str,
+        gen_id: u64,
+        tx: mpsc::UnboundedSender<Outgoing>,
+    ) -> bool {
+        let mut r = lock(&self.registry);
+        if r.gens.get(server) != Some(&gen_id) {
+            return false;
+        }
+        r.live.insert(
+            server.to_string(),
+            Live {
+                gen_id,
+                tx,
+                pending: HashSet::new(),
+            },
+        );
+        true
+    }
+
+    /// Remove a live connection (if it is still this generation) and fail its pending calls.
+    pub(crate) fn unregister(&self, server: &str, gen_id: u64) {
+        let live = {
+            let mut r = lock(&self.registry);
+            match r.live.get(server) {
+                Some(l) if l.gen_id == gen_id => r.live.remove(server),
+                _ => None,
+            }
+        };
+        if let Some(l) = live {
+            self.fail_pending(server, l);
+        }
+    }
+
+    fn fail_pending(&self, server: &str, live: Live) {
+        let mut ids: Vec<u64> = live.pending.into_iter().collect();
+        ids.sort_unstable();
+        let mut evs: Vec<NetEvent> = ids
+            .into_iter()
+            .map(|id| NetEvent::Response {
+                server: server.to_string(),
+                id,
+                result: Err(offline()),
+            })
+            .collect();
+        self.push_batch(&mut evs);
+    }
+
+    /// A response arrived: true if `id` was pending on this connection (then deliver it).
+    pub(crate) fn take_pending(&self, server: &str, gen_id: u64, id: u64) -> bool {
+        let mut r = lock(&self.registry);
+        match r.live.get_mut(server) {
+            Some(l) if l.gen_id == gen_id => l.pending.remove(&id),
+            _ => false,
+        }
+    }
+
+    /// Whether `gen_id` is still the configured connection for `server` (not replaced/disconnected).
+    pub(crate) fn is_current(&self, server: &str, gen_id: u64) -> bool {
+        lock(&self.registry).gens.get(server) == Some(&gen_id)
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn may_spawn(&self, home: &std::path::Path) -> bool {
+        let mut s = lock(&self.spawns);
+        let now = std::time::Instant::now();
+        match s.get(home) {
+            Some(t) if now.duration_since(*t) < std::time::Duration::from_secs(5) => false,
+            _ => {
+                s.insert(home.to_path_buf(), now);
+                true
+            }
+        }
+    }
+}
+
+enum Cmd {
+    Connect {
+        id: ServerId,
+        gen_id: u64,
+        ep: Endpoint,
+    },
+    Disconnect {
+        id: ServerId,
+    },
+}
+
+pub struct Net {
+    shared: Arc<Shared>,
+    cmd: Option<mpsc::UnboundedSender<Cmd>>,
+    thread: Option<JoinHandle<()>>,
+    next_id: AtomicU64,
+    next_gen: AtomicU64,
+}
+
+impl Net {
+    /// Spawns ONE background thread running a tokio current_thread runtime; each connection is a task.
+    /// `wake` is called (from the net thread) when new events become available. Coalesced: called only when
+    /// the queue goes from "drained" to "has events".
+    pub fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Net {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(VecDeque::new()),
+            woken: AtomicBool::new(false),
+            wake,
+            queued_bytes: AtomicUsize::new(0),
+            drained: Notify::new(),
+            registry: Mutex::new(Registry::default()),
+            closing: AtomicBool::new(false),
+            spawns: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            peak_bytes: AtomicUsize::new(0),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sh = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("ladybird-net".into())
+            .spawn(move || run_thread(sh, rx));
+        let thread = match thread {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("ladybird: cannot start network thread: {e}");
+                None
+            }
+        };
+        Net {
+            shared,
+            cmd: Some(tx),
+            thread,
+            next_id: AtomicU64::new(1),
+            next_gen: AtomicU64::new(1),
+        }
+    }
+
+    /// Start (or replace) a connection. Reconnects forever with backoff 100 ms doubling to 5 s (reset after a
+    /// successful connect); emits Disconnected{retry_in_ms} on each failure/drop and Connected on success.
+    pub fn connect(&self, id: ServerId, ep: Endpoint) {
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let old = {
+            let mut r = lock(&self.shared.registry);
+            r.gens.insert(id.clone(), gen_id);
+            r.live.remove(&id)
+        };
+        if let Some(l) = old {
+            self.shared.fail_pending(&id, l);
+        }
+        if let Some(c) = &self.cmd {
+            let _ = c.send(Cmd::Connect { id, gen_id, ep });
+        }
+    }
+
+    pub fn disconnect(&self, id: &str) {
+        let old = {
+            let mut r = lock(&self.shared.registry);
+            r.gens.remove(id);
+            r.live.remove(id)
+        };
+        if let Some(l) = old {
+            self.shared.fail_pending(id, l);
+        }
+        if let Some(c) = &self.cmd {
+            let _ = c.send(Cmd::Disconnect { id: id.to_string() });
+        }
+    }
+
+    /// Send a JSON request {"id","method","params"}; returns the id (unique per Net, from 1). If the server is
+    /// not connected, a Response with Err(RpcError{code: Internal, message: "offline"}) is queued instead.
+    pub fn call(&self, server: &str, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = lb_proto::Request {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        let sent = match serde_json::to_string(&req) {
+            Ok(text) => {
+                let mut r = lock(&self.shared.registry);
+                match r.live.get_mut(server) {
+                    Some(l) if l.tx.send(Outgoing::Json(text)).is_ok() => {
+                        l.pending.insert(id);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Err(_) => false,
+        };
+        if !sent {
+            self.shared.push(NetEvent::Response {
+                server: server.to_string(),
+                id,
+                result: Err(offline()),
+            });
+        }
+        id
+    }
+
+    /// Send pane input as a binary frame (kind 2, pane number, bytes). Dropped silently when offline.
+    pub fn input(&self, server: &str, pane: u32, bytes: &[u8]) {
+        let r = lock(&self.shared.registry);
+        if let Some(l) = r.live.get(server) {
+            let mut payload = Vec::new();
+            lb_proto::frame::encode_data(lb_proto::frame::KIND_INPUT, pane, bytes, &mut payload);
+            let _ = l.tx.send(Outgoing::Binary(payload));
+        }
+    }
+
+    /// Non-blocking: move all queued events into `out` (append). Consecutive Output events for the same
+    /// server+pane are already merged into one Vec.
+    pub fn drain(&self, out: &mut Vec<NetEvent>) {
+        let mut freed = 0usize;
+        {
+            let mut q = lock(&self.shared.queue);
+            self.shared.woken.store(false, Ordering::Release);
+            out.reserve(q.len());
+            for ev in q.drain(..) {
+                if let NetEvent::Output { data, .. } | NetEvent::Snapshot { data, .. } = &ev {
+                    freed += data.len();
+                }
+                out.push(ev);
+            }
+        }
+        if freed > 0 {
+            let before = self.shared.queued_bytes.fetch_sub(freed, Ordering::AcqRel);
+            if before > BACKPRESSURE_LIMIT && before - freed <= BACKPRESSURE_LIMIT {
+                self.shared.drained.notify_waiters();
+            }
+        }
+    }
+
+    /// Output bytes queued but not yet drained.
+    #[allow(dead_code)] // optional API (tests, status UI)
+    pub fn queued_output_bytes(&self) -> usize {
+        self.shared.queued_bytes.load(Ordering::Acquire)
+    }
+
+    /// Whether `server` currently has a live connection.
+    #[allow(dead_code)] // optional API (tests, status UI)
+    pub fn is_connected(&self, server: &str) -> bool {
+        lock(&self.shared.registry).live.contains_key(server)
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        self.cmd = None; // closes the command channel: the manager loop ends
+        self.shared.drained.notify_waiters();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn run_thread(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("ladybird: cannot start network runtime: {e}");
+            return;
+        }
+    };
+    rt.block_on(async move {
+        let mut tasks: HashMap<ServerId, tokio::task::JoinHandle<()>> = HashMap::new();
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Cmd::Connect { id, gen_id, ep } => {
+                    if let Some(old) = tasks.remove(&id) {
+                        old.abort();
+                    }
+                    let task = tokio::spawn(conn::run(shared.clone(), id.clone(), gen_id, ep));
+                    tasks.insert(id, task);
+                }
+                Cmd::Disconnect { id } => {
+                    if let Some(old) = tasks.remove(&id) {
+                        old.abort();
+                    }
+                }
+            }
+            tasks.retain(|_, t| !t.is_finished());
+        }
+        for (_, t) in tasks.drain() {
+            t.abort();
+        }
+    });
+    // Dropping the runtime drops every remaining task (and closes their sockets).
+    drop(rt);
+}
