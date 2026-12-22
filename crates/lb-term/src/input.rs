@@ -812,6 +812,32 @@ pub fn encode_mouse(
     true
 }
 
+/// Like [`encode_mouse`], plus SGR-pixel reports (DECSET 1016): with `modes.sgr_pixels` the
+/// event is sent in SGR form with `px` (0-based pixel position inside the pane's text area)
+/// instead of the cell. Without it this is exactly `encode_mouse` at (col, row).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mouse_px(
+    button: MouseButton,
+    action: MouseAction,
+    col: usize,
+    row: usize,
+    px: (u32, u32),
+    mods: Mods,
+    modes: &Modes,
+    out: &mut Vec<u8>,
+) -> bool {
+    if !modes.sgr_pixels {
+        return encode_mouse(button, action, col, row, mods, modes, out);
+    }
+    let m = Modes {
+        sgr_mouse: true,
+        sgr_pixels: false,
+        ..*modes
+    };
+    let (x, y) = (px.0 as usize, px.1 as usize);
+    encode_mouse(button, action, x, y, mods, &m, out)
+}
+
 /// Focus in/out report (`CSI I` / `CSI O`), only when the program enabled focus events.
 pub fn encode_focus(focused: bool, modes: &Modes, out: &mut Vec<u8>) -> bool {
     if !modes.focus_events {

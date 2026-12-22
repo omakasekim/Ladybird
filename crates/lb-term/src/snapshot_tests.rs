@@ -161,9 +161,9 @@ fn scroll_region_invalid_and_reset_semantics() {
     assert_eq!(t.mode_state.scroll_region, 1..5);
     t.feed(b"\x1b[4;4r");
     assert_eq!(t.mode_state.scroll_region, 1..5);
-    // DECCOLM resets scrolling region.
+    // DECCOLM is ignored, as in xterm without `c132` (docs/conformance.md).
     t.feed(b"\x1b[?3h");
-    assert_eq!(t.mode_state.scroll_region, 0..6);
+    assert_eq!(t.mode_state.scroll_region, 1..5);
     // Resize resets scrolling region.
     t.feed(b"\x1b[2;4r");
     assert_eq!(t.mode_state.scroll_region, 1..4);
@@ -542,7 +542,9 @@ fn pending_wrap_on_a_wrapped_row_keeps_the_wrap() {
 
 #[test]
 fn wide_char_pushed_into_the_last_column_survives() {
-    // ICH pushes 한 into the last column and its spacer off the row.
+    // ICH pushes 한 into the last column and its spacer off the row. Since the xterm fixes
+    // (docs/conformance.md) the split glyph is blanked, as in xterm, so the round trip only
+    // has to agree on that.
     for (cols, input) in [
         (8u16, "-016 한\x1b[H\x1b[2@"),
         (6, "글 스\x1b[;H\x1b[2@"),
@@ -552,7 +554,10 @@ fn wide_char_pushed_into_the_last_column_survives() {
         let (a, b) = round_trip(cols, 3, 0, input.as_bytes());
         assert_same_screen(&a, &b, input);
         let last = a.row_cells(0)[usize::from(cols) - 1].clone();
-        assert!(last.flags.contains(Flags::WIDE_CHAR), "{input}: setup");
+        assert!(
+            !last.flags.contains(Flags::WIDE_CHAR),
+            "{input}: half a glyph left"
+        );
     }
 }
 

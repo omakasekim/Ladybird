@@ -26,6 +26,10 @@ pub enum ShareCmd {
         /// Name shown in `lb share ls` and as the guest's default display name.
         #[arg(long)]
         label: Option<String>,
+        /// Also print a browser link, `https://host:port/app#token=…` (docs/web.md). The token
+        /// sits in the fragment, which browsers never send to the server.
+        #[arg(long)]
+        web: bool,
     },
     /// List share tokens.
     #[command(alias = "list")]
@@ -33,6 +37,35 @@ pub enum ShareCmd {
     /// Delete a share token (by id or label) and disconnect whoever uses it.
     #[command(alias = "rm")]
     Revoke { id: String },
+}
+
+/// Browser link for a share token: the server's own `/app`, token in the URL fragment.
+/// TLS servers get `https://<hostname>:<port>`; a loopback-only server without TLS gets
+/// `http://127.0.0.1:<port>` (same machine only); a remote server keeps the host of `--server`.
+fn web_link(
+    ctx: &Ctx,
+    sf: Option<&lb_proto::ServerFile>,
+    host: &str,
+    port: u64,
+    token: &str,
+) -> String {
+    let base = match (sf, ctx.remote()) {
+        (Some(sf), _) if sf.tls => format!("https://{host}:{port}"),
+        (Some(_), _) => format!("http://127.0.0.1:{port}"),
+        (None, Some(r)) => {
+            let r = r.trim_end_matches('/');
+            let r = r.strip_suffix("/ws").unwrap_or(r);
+            if let Some(rest) = r.strip_prefix("wss://") {
+                format!("https://{rest}")
+            } else if let Some(rest) = r.strip_prefix("ws://") {
+                format!("http://{rest}")
+            } else {
+                r.to_string()
+            }
+        }
+        (None, None) => format!("https://{host}:{port}"),
+    };
+    format!("{base}/app#token={token}")
 }
 
 /// "90s", "30m", "2h", "7d", "1h30m" or plain seconds → seconds.
@@ -118,6 +151,7 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
             read_only,
             expires,
             label,
+            web,
         } => {
             let mut p = json!({ "read_only": read_only });
             if let Some(s) = session {
@@ -166,6 +200,10 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
                 }
                 None => format!("lb --server <url> --token {token} attach <pane>"),
             };
+            let web_url = web.then(|| web_link(ctx, sf.as_ref(), host, port, token));
+            if let Some(u) = &web_url {
+                out["web_url"] = json!(u);
+            }
             let shown = clean_value(&res);
             ctx.out(&out, || {
                 let role = shown.get("role").and_then(Value::as_str).unwrap_or("?");
@@ -175,8 +213,12 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
                     .and_then(Value::as_str)
                     .map(|l| format!(", {l}"))
                     .unwrap_or_default();
+                let web = web_url
+                    .as_ref()
+                    .map(|u| format!("\nbrowser: {u}"))
+                    .unwrap_or_default();
                 format!(
-                    "share {id}: {role}, {}, {}{label}\ntoken {token}\n(shown once; revoke with `lb share revoke {id}`)\nconnect: {connect}",
+                    "share {id}: {role}, {}, {}{label}\ntoken {token}\n(shown once; revoke with `lb share revoke {id}`)\nconnect: {connect}{web}",
                     scope_text(&shown),
                     expiry_text(&shown),
                 )

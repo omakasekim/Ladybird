@@ -1,0 +1,31 @@
+# Dusk: a palette written for Ladybird's tests (not from any published theme).
+[colors.primary]
+background = '#1c1e26'
+foreground = "0xd5d8e0"
+
+[colors.cursor]
+text = '#1c1e26'
+cursor = '#f0c674'
+
+[colors.selection]
+background = '#33384a'
+
+[colors.normal]
+black = '#2a2d3a'
+red = '#e2707a'
+green = '#9bc77f'
+yellow = '#e3c27e'
+blue = '#67b0ec'
+magenta = '#c97fdc'
+cyan = '#5bb8c4'
+white = '#bfc4cf'
+
+[colors.bright]
+black = '#646b7c'
+red = '#ff808a'
+green = '#b4e594'
+yellow = '#fbd58d'
+blue = '#82aaff'
+magenta = '#d9a6ef'
+cyan = '#84d7e1'
+white = '#f0f2f6'

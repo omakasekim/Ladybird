@@ -2,6 +2,94 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.4.0 (2026-12-23)
+
+### Web client
+- `ladybirdd` serves a browser client at `/app` (crate `lb-web`, WASM): the tab's split layout,
+  tab and session pickers with status dots, and input for controller links. It is 75 KB
+  gzipped, has no dependencies, loads nothing from other sites and runs under a strict CSP. The
+  token travels in the URL fragment and the WebSocket subprotocol, never in a request line.
+  `lb share create --web` prints a browser link. See `docs/web.md`.
+- Its emulator is checked against `lb_term` by an oracle test (200k fuzz cases) and the client
+  by a headless end-to-end suite (30/30). Not yet supported: mouse reporting, images, OSC 52
+  and proxies.
+
+### Command blocks
+- OSC 133 commands are blocks in the GUI: gutter marks (failed only by default), a header with
+  the command, exit status and run time, and a tooltip on the mark.
+- New actions: `block.select`, `block.menu` (cmd+shift+b, ctrl+alt+shift+b off macOS),
+  `block.fold` (view-only folding), `block.unfold_all`, `block.copy_command`,
+  `block.copy_block`, `block.copy_last_output`, `block.rerun`, `block.search` (search inside
+  one block), `block.pager` and `block.send` (send a command to an agent pane).
+- Settings `block_marks` and `block_header`. Blocks carry start and end times over the
+  protocol and come back on attach.
+
+### Copy mode and quick select
+- `copy_mode.open` (cmd+shift+x, ctrl+shift+x off macOS): a keyboard cursor in the scrollback
+  with vi or emacs keys (`copy_mode_keys`), character, line and block selection, search and
+  jumps between prompts.
+- `hints.select` (cmd+shift+a, ctrl+shift+space off macOS): labels URLs, paths, UUIDs, IPs,
+  hashes and numbers on every visible pane. A label copies, Shift plus a label opens. Kinds and
+  extra regexes come from `hint_kinds` and `hint_patterns`.
+- `lb config check` reports binding clashes (a chord that hides a sequence, a printable key
+  with no modifier) and bad hint regexes.
+
+### Linux
+- A live GUI harness (`packaging/linux/live/`) runs the real app under Xvfb with llvmpipe and
+  lavapipe in a container: 15/15 checks pass (smoke, 9 backend runs, clipboard, IME). 18
+  frames are in `docs/screenshots/linux/`.
+- Bugs it found, now fixed: lone emoji drawn in monochrome before the colour font; keycap emoji
+  (1️⃣) falling back to plain digits; a kitty `a=T` image with no id answered with an internal
+  id that landed in the shell as typed text; the palette showing macOS key glyphs on Linux;
+  the sidebar calling the local server "this Mac".
+
+### Flow control, startup and size
+- Per-pane flow control: the GUI acknowledges what it has drawn (`conn.flow`, a new ACK frame)
+  and the server holds back a flooding pane instead of the whole connection. In the latency
+  bench, key-to-frame p99 with an unpaced flood is 7.8-37 ms (was 172-549 ms). With a real
+  `ladybirdd` end to end there is no measurable change (p50 0.4 ms both).
+- GPU and font setup start on a thread before the window exists: fonts and GPU after the window
+  take 0.6 ms median instead of 19.4 ms with a simulated 20 ms window.
+- Idle wakeups: a server with no panes wakes 0 times in 4 s (was 2-4), with one pane once (was
+  5-6).
+- `lb` is built with opt-level "s": 7.0 MB to 6.2 MB.
+- Cold scrollback (LZ4-compressed history rows) is in the tree but **off by default**. It cuts
+  memory per pane, but it still slows feeding by 17-30%, which is over the budget. Turn it on
+  with `LB_COLD=1`.
+
+### Conformance
+- A headless suite of 828 cases (`tests/conformance/`, `docs/conformance.md`): 704 pass, 28
+  differ on purpose (policy), 81 are not supported and 15 are known failures, with 0
+  unexpected results. A real-PTY loop covers replies.
+- The suite led to 32 fixes in the escape-sequence handler. Among them: cursor moves now honour margins and origin mode, CPR is
+  relative in DECOM, DECRC restores DECOM, LF honours LNM, wide characters split by an edit
+  are repaired, and XTVERSION, DECRQSS and the DEC DSRs answer.
+- Fixed a pane crash: a program pushing the kitty keyboard stack 4096 deep made the emulator
+  panic. The depth is now bounded.
+
+### Setup
+- `lb completions bash|zsh|fish|powershell`, including live pane and session names.
+- Man pages for `lb`, every subcommand, `ladybirdd` and `ladybird` (`scripts/gen-man.sh`), shipped
+  in the app bundle and the Linux tarball.
+- `lb init`: shell completion, a commented starter `init.lua`, theme and a health check. It
+  shows each change and asks first, and running it again changes nothing.
+- `lb theme import` reads iTerm2, Ghostty, kitty and Alacritty themes; `lb theme list`.
+- A local Homebrew cask and formula in `packaging/homebrew/` (not published).
+
+### Security
+- A red-team pass over everything added in 0.3.0 and 0.4.0 made 13 fixes, 6 of them Medium:
+  `lb attach` passed C1 controls encoded in UTF-8; share tokens followed reused pane and
+  session ids after a reset; `lb agent finish` trusted a forged worktree lineage; a symlinked
+  worktree root was followed; `lb doctor --fix` wrote through symlinks; and history missed some
+  secrets. The 7 Low fixes include clamping crafted pane sizes on restore and creating
+  recordings with mode 0600. Six new fuzz targets ran about 150M executions. See
+  `docs/SECURITY.md`.
+
+### Other
+- SGR-pixel mouse reports (mode 1016) from the GUI.
+- The local server's name and the quick-select footer are translated, and the footer names
+  the Shift key the platform's way.
+
 ## 0.3.0 (2026-12-23)
 
 ### Sharing and recording

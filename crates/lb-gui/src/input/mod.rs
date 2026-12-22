@@ -168,9 +168,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+o", "session.picker"),
     ("cmd+,", "settings.open"),
     ("cmd+shift+u", "hints.open"),
+    ("cmd+shift+a", "hints.select"),
+    ("cmd+shift+x", "copy_mode.open"),
     ("cmd+shift+c", "context.copy"),
     ("cmd+up", "block.prev"),
     ("cmd+down", "block.next"),
+    ("cmd+shift+b", "block.menu"),
+    ("cmd+shift+m", "block.select"),
+    ("cmd+shift+z", "block.fold"),
     ("cmd+shift+f", "pane.fork"),
 ];
 
@@ -207,8 +212,13 @@ fn bound(b: &Binding) -> Option<Bound> {
 impl Engine {
     /// Defaults, overridden by the config's keymap (same keys replace, action "none" unbinds).
     pub fn load(&mut self, cfg: Option<&ConfigResult>) {
+        // DEFAULTS are macOS chords. Elsewhere the server's keymap already holds the platform's
+        // defaults (ctrl+shift+…), so seeding these too would bind Super+… and show "Super+D"
+        // as the palette hint for split.right; they only cover the moment before config arrives.
+        let seed = cfg.is_none() || cfg!(target_os = "macos");
         let mut map: Vec<Bound> = DEFAULTS
             .iter()
+            .filter(|_| seed)
             .filter_map(|(k, a)| {
                 Some(Bound {
                     seq: parse_seq(k)?,
@@ -217,7 +227,7 @@ impl Engine {
                 })
             })
             .collect();
-        for i in 1..=9 {
+        for i in (1..=9).filter(|_| seed) {
             if let Some(seq) = parse_seq(&format!("cmd+{i}")) {
                 map.push(Bound {
                     seq,
@@ -430,10 +440,14 @@ mod tests {
             Outcome::Action("split.below".into(), Value::Null)
         );
         assert_eq!(e.key(&ch("cmd+k"), &[], None, now), Outcome::None);
-        assert_eq!(
-            e.key(&ch("cmd+3"), &[], None, now),
+        // macOS keeps the built-in cmd defaults under the config; elsewhere the server's
+        // keymap is the whole keymap (it already carries the platform's defaults).
+        let goto = if cfg!(target_os = "macos") {
             Outcome::Action("tab.goto".into(), serde_json::json!({"index": 2}))
-        );
+        } else {
+            Outcome::None
+        };
+        assert_eq!(e.key(&ch("cmd+3"), &[], None, now), goto);
     }
 
     #[test]

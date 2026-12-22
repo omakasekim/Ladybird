@@ -28,7 +28,10 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 base64.workspace = true
-clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "string"] }
+# `lb completions` and the man pages (`lb __man`, scripts/gen-man.sh).
+clap_complete = "4.6"
+clap_mangen = "0.3"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 # Session export files (zstd), pure Rust.
 ruzstd = "0.9"

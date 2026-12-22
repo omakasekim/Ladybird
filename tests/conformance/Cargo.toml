@@ -1,0 +1,18 @@
+[package]
+name = "lb_conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Headless terminal conformance suite for lb_term (esctest- and vttest-style checks)."
+
+[dependencies]
+lb_term = { path = "../../crates/lb-term" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+harness = false

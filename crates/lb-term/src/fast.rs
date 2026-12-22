@@ -132,6 +132,7 @@ impl Counting<'_> {
         let g = self.term.grid();
         let cs = &g.cursor.charsets;
         !self.term.mode().contains(TermMode::INSERT)
+            && self.mode.xt.single_shift.is_none()
             && !g.cursor.template.flags.intersects(WIDE_ANY)
             && [
                 CharsetIndex::G0,
@@ -150,7 +151,8 @@ impl Counting<'_> {
             C0::HT => self.put_tab(1),
             C0::BS => self.backspace(),
             C0::CR => self.carriage_return(),
-            C0::LF | C0::VT | C0::FF => self.linefeed(),
+            // As the forked parser: LF honours LNM.
+            C0::LF | C0::VT | C0::FF => self.newline(),
             C0::BEL => self.bell(),
             C0::SUB => self.substitute(),
             C0::SI => self.set_active_charset(CharsetIndex::G0),
@@ -318,15 +320,43 @@ impl RunHandler for Counting<'_> {
     }
 
     fn dcs_hook(&mut self, params: &[u16], intermediates: &[u8], action: char) {
+        // Graphics first: it drops any unfinished sixel, then ignores non-sixel DCS.
         crate::graphics::dcs_hook(self, params, intermediates, action);
+        self.mode.xt.rqss = None;
+        crate::xterm::rqss_hook(self, intermediates, action);
     }
 
     fn dcs_put(&mut self, bytes: &[u8]) {
-        self.gfx.dcs_put(bytes);
+        if !crate::xterm::rqss_put(self, bytes) {
+            self.gfx.dcs_put(bytes);
+        }
     }
 
     fn dcs_unhook(&mut self) {
-        crate::graphics::dcs_unhook(self);
+        if !crate::xterm::rqss_unhook(self) {
+            crate::graphics::dcs_unhook(self);
+        }
+    }
+
+    fn soft_reset(&mut self) {
+        crate::xterm::soft_reset(self);
+    }
+
+    fn xtversion(&mut self) {
+        crate::xterm::xtversion(self);
+    }
+
+    fn dec_device_status(&mut self, arg: u16) {
+        crate::xterm::dec_device_status(self, arg);
+    }
+
+    fn single_shift(&mut self, index: alacritty_terminal::vte::ansi::CharsetIndex) {
+        crate::xterm::single_shift(self, index);
+    }
+
+    fn cell_size_pixels(&mut self) {
+        let (w, h) = self.gfx.cell_px;
+        self.gfx.reply(format!("\x1b[6;{h};{w}t"));
     }
 
     fn osc_1337(&mut self, params: &[&[u8]]) {

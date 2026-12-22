@@ -38,6 +38,13 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 # Command history store (history.rs): SQLite + FTS5, compiled in (measured: docs/agents/history-v3.md).
 rusqlite = { version = "0.41", features = ["bundled"] }
 regex = "1"
+# /app asset fallback for clients that refuse gzip (web.rs).
+miniz_oxide = "0.8"
+
+[features]
+default = ["web"]
+# Serve the browser client (crates/lb-web/dist, embedded) at /app. docs/web.md
+web = []
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

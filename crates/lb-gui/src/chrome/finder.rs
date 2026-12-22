@@ -46,7 +46,20 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("block.prev", "Previous command"),
     ("block.next", "Next command"),
     ("block.copy_output", "Copy command output"),
+    ("block.copy_last_output", "Copy last output"),
+    ("block.copy_command", "Copy command"),
+    ("block.copy_block", "Copy command and output"),
+    ("block.select", "Select command output"),
+    ("block.menu", "Command actions…"),
+    ("block.rerun", "Rerun command"),
+    ("block.search", "Find in command output"),
+    ("block.fold", "Fold or unfold output"),
+    ("block.unfold_all", "Unfold all output"),
+    ("block.pager", "Open output in pager"),
+    ("block.send", "Send command to an agent…"),
     ("hints.open", "Open link or file"),
+    ("hints.select", "Quick select"),
+    ("copy_mode.open", "Copy mode"),
     ("context.copy", "Copy context"),
     ("context.send", "Send context to pane"),
     ("copy", "Copy"),
@@ -63,7 +76,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
 ];
 
 /// Actions that never appear as plain palette rows (they need arguments or are the palette).
-const HIDDEN: &[&str] = &["palette.open", "mode.enter", "tab.goto"];
+const HIDDEN: &[&str] = &["palette.open", "mode.enter", "tab.goto", "block.goto"];
 
 #[derive(Clone, Debug)]
 enum Act {
@@ -1456,7 +1469,12 @@ mod tests {
         let mut h = H::new();
         let (p, _) = h.frame(&st, S::Palette, &Input::default());
         assert!(p.has_text("Split right"));
-        assert!(p.has_text("⌘D"), "binding hint");
+        let hint = if cfg!(target_os = "macos") {
+            "⌘D"
+        } else {
+            "Super+D"
+        };
+        assert!(p.has_text(hint), "binding hint");
         assert_eq!(p.count_shadows(), 1);
         let all: Vec<_> = h.f.shown().collect();
         assert!(all.contains(&"Run deploy in a split"), "lua action");

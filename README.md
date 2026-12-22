@@ -189,38 +189,88 @@ Display P3 output on P3 screens.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+**Web client**<br>
+`ladybirdd` serves a small browser client at `/app`, phones included. A share link opens one
+session or pane, read-only or with typing ([`docs/web.md`](docs/web.md)).
+
+</td>
+<td valign="top">
+
+**Command blocks**<br>
+Every command is a block with its exit status and run time. Select, fold, copy, re-run or
+search one block, or send its command to an agent.
+
+</td>
+<td valign="top">
+
+**Copy mode and quick select**<br>
+Move through the scrollback with vi or emacs keys. Quick select labels URLs, paths, hashes and
+numbers on screen; type a label to copy or open it.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Tested against xterm**<br>
+A headless suite of 828 escape-sequence cases scores the emulator against xterm and the DEC
+standards ([`docs/conformance.md`](docs/conformance.md)).
+
+</td>
+<td valign="top">
+
+**Linux, verified live**<br>
+The real app runs under Xvfb in a container on GL and Vulkan software renderers
+([`docs/screenshots/linux/`](docs/screenshots/linux/)).
+
+</td>
+<td valign="top">
+
+**Easy setup**<br>
+`lb init`, shell completion with live pane names, man pages, and `lb theme import` for iTerm2,
+Ghostty, kitty and Alacritty themes.
+
+</td>
+</tr>
 </table>
 
 ## Quickstart
 
-Requirements: macOS 13+, a Rust toolchain (stable). For Linux, see
-[`docs/platforms.md`](docs/platforms.md).
+macOS 13+ and a stable Rust toolchain:
 
 ```sh
 git clone git@github.com:omakasekim/Ladybird.git ladybird && cd ladybird
-scripts/bundle-macos.sh          # builds dist/Ladybird.app (release, ad-hoc signed)
+scripts/bundle-macos.sh                      # dist/Ladybird.app (release, ad-hoc signed)
 open dist/Ladybird.app
-scripts/install.sh               # optional: symlinks `lb` into ~/.local/bin (asks first)
+dist/Ladybird.app/Contents/MacOS/lb init     # completion, starter config, theme, health check
 ```
 
-Linux (x86_64 or aarch64, glibc 2.28+): build a tarball with
-[`packaging/linux/make-tarball.sh`](packaging/linux/make-tarball.sh), then install it into
-`~/.local` (no sudo; `--prefix DIR` and `--uninstall` also work):
+Linux (x86_64 or aarch64, glibc 2.28+), installed into `~/.local` without sudo:
 
 ```sh
-packaging/linux/make-tarball.sh            # dist/ladybird-<ver>-<arch>-linux.tar.gz (+ .sha256)
+packaging/linux/make-tarball.sh              # dist/ladybird-<ver>-<arch>-linux.tar.gz
 tar xzf dist/ladybird-*-linux.tar.gz && cd ladybird-*/ && ./install.sh
+lb init
 ```
 
-See [`docs/platforms.md`](docs/platforms.md) for the support matrix and what was verified.
-
-From source without bundling:
+`lb init` shows the lines it would add to your shell's rc file and asks first. It writes a
+commented `~/.ladybird/init.lua` only if you have none, and running it again changes nothing.
+Then:
 
 ```sh
-cargo build --release
-target/release/ladybird          # the GUI; starts ladybirdd on demand
-target/release/lb ls             # the CLI; also starts ladybirdd on demand
+lb run --label tests -- cargo test           # a new pane; `lb wait <TAB>` completes its name
+lb wait tests && lb capture tests --last-block
+lb theme import ~/Downloads/Night.itermcolors --apply   # also Ghostty, kitty, Alacritty
+man lb                                       # or lb <command> --help
 ```
+
+Other ways to install: `cargo build --release` and run `target/release/ladybird`, or
+`scripts/install.sh`, which links `lb` into `~/.local/bin`. A local Homebrew cask and formula are in
+[`packaging/homebrew/`](packaging/homebrew/); they are not published. Platform support:
+[`docs/platforms.md`](docs/platforms.md).
 
 ## The `lb` CLI
 
@@ -361,6 +411,17 @@ Measured for 0.3.0 (see `docs/agents/*-v3.md`); the end-to-end table above was n
 - Text against a linear-light reference (SSIM, 1x): 0.966 → 0.997-0.999.
 - Crash test: 540 kill -9 rounds, all 219,049 acknowledged changes kept.
 - History, 100k commands: most queries 0.2-2.7 ms, full scans 18-19 ms.
+
+### 0.4.0 changes
+
+Measured for 0.4.0 (see `docs/agents/*-v4.md`); the end-to-end table above was not re-run.
+
+- Per-pane flow control, key to frame with an unpaced flood in another pane (latency bench,
+  p99): 172-549 → 7.8-37 ms. With a real `ladybirdd` end to end there is no measurable change.
+- Idle server wakeups in 4 s: 2-4 → 0 with no panes, 5-6 → 1 with one pane.
+- `lb` binary: 7.0 → 6.2 MB (opt-level "s").
+- Cold scrollback (compressed history) is opt-in with `LB_COLD=1`: it still slows feeding by
+  17-30%, so it is off by default.
 
 ## Architecture
 

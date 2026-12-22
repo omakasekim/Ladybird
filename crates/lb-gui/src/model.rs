@@ -142,6 +142,17 @@ pub struct AppState {
     pub presence: BTreeMap<ServerId, Presence>,
     /// Command history for the history finder (`history.search`).
     pub history: HistoryView,
+    /// The focused pane's latest command block (status bar), None without shell integration.
+    pub block_info: Option<BlockInfo>,
+}
+
+/// Status of the focused pane's latest command block (term/blocks_ui.rs fills it per frame).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockInfo {
+    pub exit: Option<i32>,
+    pub running: bool,
+    /// Run time so far (running) or in total; None when the start was not seen.
+    pub duration_ms: Option<u64>,
 }
 
 /// Who else is connected to one server (the `presence` event replaces `clients` wholesale).
@@ -179,6 +190,8 @@ pub struct SearchView {
     pub busy: bool,
     /// Bad regex.
     pub error: Option<String>,
+    /// Limited to one command block's output (`block.search`).
+    pub scoped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

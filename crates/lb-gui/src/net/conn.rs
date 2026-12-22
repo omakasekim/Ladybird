@@ -1,6 +1,7 @@
 //! One connection task: connect, run the session (reader + batching writer), reconnect with backoff.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -117,7 +118,8 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
             Ok(transport) => {
                 backoff = BACKOFF_START_MS;
                 let (tx, rx) = mpsc::unbounded_channel();
-                if !shared.register(&server, gen_id, tx) {
+                let flow = Arc::new(AtomicU32::new(0));
+                if !shared.register(&server, gen_id, tx, flow.clone()) {
                     return;
                 }
                 let guard = Guard {
@@ -125,6 +127,9 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                     server: server.clone(),
                     gen_id,
                 };
+                // Ask for per-pane flow control before the GUI's first request (so before any
+                // attach); an older server answers an error and we stay in the legacy mode.
+                request_flow(&shared, &server, &flow);
                 shared.push(NetEvent::Connected {
                     server: server.clone(),
                 });
@@ -135,6 +140,7 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                     warned: false,
                     batch: Vec::new(),
                     batch_bytes: 0,
+                    flow,
                 };
                 let reason = match transport {
                     #[cfg(unix)]
@@ -167,6 +173,29 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
     }
 }
 
+/// Send `conn.flow` and record the granted window when the answer comes.
+fn request_flow(shared: &Shared, server: &str, flow: &Arc<AtomicU32>) {
+    use lb_proto::frame::{FLOW_WINDOW_MAX, FLOW_WINDOW_MIN};
+    let window = shared.flow_req.load(Ordering::Acquire);
+    if window == 0 {
+        return;
+    }
+    let Some(reply) =
+        shared.call_internal(server, "conn.flow", serde_json::json!({ "window": window }))
+    else {
+        return;
+    };
+    let flow = flow.clone();
+    tokio::spawn(async move {
+        if let Ok(Ok(v)) = reply.await
+            && let Some(w) = v.get("window").and_then(serde_json::Value::as_u64)
+            && (FLOW_WINDOW_MIN as u64..=FLOW_WINDOW_MAX as u64).contains(&w)
+        {
+            flow.store(w as u32, Ordering::Release);
+        }
+    });
+}
+
 // ---------------------------------------------------------------- decoding
 
 struct Ctx<'a> {
@@ -176,6 +205,8 @@ struct Ctx<'a> {
     warned: bool,
     batch: Vec<NetEvent>,
     batch_bytes: usize,
+    /// Flow-control window granted (0 = off).
+    flow: Arc<AtomicU32>,
 }
 
 impl Ctx<'_> {
@@ -416,7 +447,9 @@ where
     let reader = async {
         let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
         loop {
-            shared.wait_for_room().await;
+            shared
+                .wait_for_room(ctx.flow.load(Ordering::Acquire) != 0)
+                .await;
             if buf.capacity() - buf.len() < READ_CHUNK / 4 {
                 buf.reserve(READ_CHUNK);
             }
@@ -609,7 +642,9 @@ async fn session_ws(
     };
     let reader = async {
         loop {
-            shared.wait_for_room().await;
+            shared
+                .wait_for_room(ctx.flow.load(Ordering::Acquire) != 0)
+                .await;
             let mut msg = stream.next().await;
             let mut n = 0;
             loop {

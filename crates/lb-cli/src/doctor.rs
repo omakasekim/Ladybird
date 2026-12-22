@@ -102,20 +102,9 @@ const FREE_WARN: u64 = 1 << 30;
 
 pub fn run(ctx: &Ctx, fix: bool, no_probe: bool) -> Result<i32> {
     let home = ctx.home()?;
+    let fixed = if fix { fix_home(&home) } else { Vec::new() };
     let mut report = diagnose(&home, !no_probe);
-    if fix {
-        let mut fixed = Vec::new();
-        for c in &report.checks {
-            for f in &c.safe_fixes {
-                match apply(f) {
-                    Ok(msg) => fixed.push(msg),
-                    Err(e) => fixed.push(format!("could not fix ({e}): {f:?}")),
-                }
-            }
-        }
-        report = diagnose(&home, !no_probe);
-        report.fixed = fixed;
-    }
+    report.fixed = fixed;
     let worst = report
         .checks
         .iter()
@@ -189,19 +178,126 @@ pub fn human(r: &Report) -> String {
     s
 }
 
+/// Plan and apply the safe fixes. The plan is made while holding the server's lock, so no
+/// server can start between the check and the fix (removing the server.json or socket it just
+/// wrote); when a server holds the lock, the plan has no runtime-file removals. Nothing is
+/// changed in a home owned by someone else.
+pub fn fix_home(home: &Path) -> Vec<String> {
+    let mut fixed = Vec::new();
+    let home_check = check_home(home);
+    if home_check.level == Level::Fail {
+        fixed.push(format!("nothing changed: {}", home_check.summary));
+        return fixed;
+    }
+    let guard = home.is_dir().then(|| lock_for_fix(home)).flatten();
+    let running = guard.is_none() && server_lock_held(home);
+    let plan = diagnose_at(home, false, running);
+    for c in &plan.checks {
+        for f in &c.safe_fixes {
+            match apply(f) {
+                Ok(msg) => fixed.push(msg),
+                Err(e) => fixed.push(format!("could not fix ({e}): {f:?}")),
+            }
+        }
+    }
+    drop(guard);
+    fixed
+}
+
+/// Take `ladybirdd.lock` (None: a server, or another doctor, holds it).
+fn lock_for_fix(home: &Path) -> Option<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(home.join("ladybirdd.lock")).ok()?;
+    f.try_lock().ok().map(|()| f)
+}
+
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// chmod that never follows a symlink: chmod(2) does, so a link planted in the home (or the
+/// user's own dotfile link) would change the mode of its target outside the home.
+#[cfg(unix)]
+fn chmod_nofollow(path: &Path, mode: u32) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::fs::PermissionsExt;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(rustix::fs::fchmod(&fd, Mode::from_raw_mode(mode as _))?),
+        Err(rustix::io::Errno::NOENT) => Err(std::io::ErrorKind::NotFound.into()),
+        Err(rustix::io::Errno::LOOP) => Err(std::io::Error::other("a symlink; not changed")),
+        // Not openable (a socket, or no read permission): check, then chmod by path.
+        Err(_) => {
+            if is_link(path) {
+                return Err(std::io::Error::other("a symlink; not changed"));
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        }
+    }
+}
+
+/// Keep the last `SERVER_LOG_KEEP` bytes of the log in `<log>.old` and empty the log. Neither
+/// file is followed if it is a symlink, and the log must be a regular file of ours.
+fn trim_log(path: &Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut o,
+        (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+    );
+    let mut f = o.open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.uid() != rustix::process::getuid().as_raw() {
+            return Err(std::io::Error::other("owned by another user"));
+        }
+    }
+    let len = md.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(SERVER_LOG_KEEP)))?;
+    let mut keep = Vec::new();
+    (&mut f).take(SERVER_LOG_KEEP).read_to_end(&mut keep)?;
+    let old = path.with_extension("log.old");
+    // A fresh file (O_EXCL never follows a link); whatever was at the name is unlinked first.
+    match std::fs::remove_file(&old) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut w = std::fs::OpenOptions::new();
+    w.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut w, 0o600);
+    w.open(&old)?.write_all(&keep)?;
+    // The server appends (O_APPEND), so truncating in place is safe while it runs.
+    f.set_len(0)?;
+    Ok(format!(
+        "trimmed {} ({} MiB; last {} KiB kept in {})",
+        path.display(),
+        len / MIB,
+        SERVER_LOG_KEEP / 1024,
+        old.display()
+    ))
+}
+
 fn apply(f: &SafeFix) -> std::io::Result<String> {
     match f {
         SafeFix::Chmod { path, mode } => {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                match std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)) {
-                    // Removed by an earlier fix in the same run (a stale file).
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(format!("{} is gone", path.display()));
-                    }
-                    r => r?,
+            match chmod_nofollow(path, *mode) {
+                // Removed by an earlier fix in the same run (a stale file).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(format!("{} is gone", path.display()));
                 }
+                r => r?,
             }
             #[cfg(not(unix))]
             let _ = mode;
@@ -211,38 +307,17 @@ fn apply(f: &SafeFix) -> std::io::Result<String> {
             std::fs::remove_file(path)?;
             Ok(format!("removed {}", path.display()))
         }
-        SafeFix::TrimLog { path } => {
-            let data = std::fs::read(path)?;
-            let keep = &data[data.len().saturating_sub(SERVER_LOG_KEEP as usize)..];
-            let old = path.with_extension("log.old");
-            {
-                use std::io::Write;
-                let mut o = std::fs::OpenOptions::new();
-                o.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-                o.open(&old)?.write_all(keep)?;
-            }
-            // The server appends (O_APPEND), so truncating in place is safe while it runs.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(path)?
-                .set_len(0)?;
-            Ok(format!(
-                "trimmed {} ({} MiB; last {} KiB kept in {})",
-                path.display(),
-                data.len() as u64 / MIB,
-                SERVER_LOG_KEEP / 1024,
-                old.display()
-            ))
-        }
+        SafeFix::TrimLog { path } => trim_log(path),
     }
 }
 
 /// Run every check.
 pub fn diagnose(home: &Path, probe: bool) -> Report {
+    diagnose_at(home, probe, server_lock_held(home))
+}
+
+fn diagnose_at(home: &Path, probe: bool, running: bool) -> Report {
     let mut checks = Vec::new();
-    let running = server_lock_held(home);
     checks.push(check_home(home));
     let info = check_server(home, running, &mut checks);
     checks.push(check_version(info.as_ref()));
@@ -288,14 +363,6 @@ fn human_bytes(n: u64) -> String {
     } else {
         format!("{n} B")
     }
-}
-
-#[cfg(unix)]
-fn mode_of(p: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::symlink_metadata(p)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o777)
 }
 
 /// Is the server's single-instance lock held (a live ladybirdd for this home)?
@@ -352,17 +419,31 @@ fn check_home(home: &Path) -> Check {
         );
     }
     let mut c = Check::new("home", Level::Ok, format!("{}", home.display()));
+    // The home itself may be a symlink to the real directory: judge (and fix) the target.
     #[cfg(unix)]
-    if let Some(m) = mode_of(home)
-        && m & 0o077 != 0
-    {
-        c.level = Level::Warn;
-        c.summary = format!("{} is {m:03o}; others can list it", home.display());
-        c = c.fix(format!("chmod 700 {}", home.display()));
-        c.safe_fixes.push(SafeFix::Chmod {
-            path: home.to_path_buf(),
-            mode: 0o700,
-        });
+    if let Ok(md) = std::fs::metadata(home) {
+        use std::os::unix::fs::MetadataExt;
+        let me = rustix::process::getuid().as_raw();
+        if md.uid() != me {
+            c.level = Level::Fail;
+            c.summary = format!(
+                "{} is owned by uid {}, not you (uid {me}): its owner controls every file in it",
+                home.display(),
+                md.uid()
+            );
+            return c
+                .fix("point LADYBIRD_HOME at a directory you own, e.g. the default ~/.ladybird");
+        }
+        let m = md.mode() & 0o777;
+        if m & 0o077 != 0 {
+            c.level = Level::Warn;
+            c.summary = format!("{} is {m:03o}; others can list it", home.display());
+            c = c.fix(format!("chmod 700 {}", home.display()));
+            c.safe_fixes.push(SafeFix::Chmod {
+                path: std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()),
+                mode: 0o700,
+            });
+        }
     }
     c
 }
@@ -528,6 +609,10 @@ fn check_permissions(home: &Path) -> Check {
             })
             .unwrap_or_default();
         for d in ["tls", "logs", "crashes", "scrollback"] {
+            // A symlinked subdirectory points outside the home: leave its contents alone.
+            if is_link(&home.join(d)) {
+                continue;
+            }
             if let Ok(rd) = std::fs::read_dir(home.join(d)) {
                 files.extend(rd.flatten().map(|e| e.path()));
             }
@@ -547,6 +632,10 @@ fn check_permissions(home: &Path) -> Check {
             let Ok(md) = std::fs::symlink_metadata(p) else {
                 continue;
             };
+            // A symlink's own mode means nothing, and chmod would follow it out of the home.
+            if md.file_type().is_symlink() {
+                continue;
+            }
             if md.uid() != uid {
                 foreign.push(p.display().to_string());
                 continue;
@@ -1041,7 +1130,7 @@ fn check_disk(home: &Path) -> Check {
 }
 
 /// Leftover `write_atomic` temp files: `.<name>.tmp<pid>.<seq>`.
-fn stale_temps(dir: &Path, running: bool) -> Vec<PathBuf> {
+fn stale_temps(dir: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1051,8 +1140,8 @@ fn stale_temps(dir: &Path, running: bool) -> Vec<PathBuf> {
             let rest = name.strip_prefix('.')?;
             let (_, tail) = rest.split_once(".tmp")?;
             let pid: u32 = tail.split('.').next()?.parse().ok()?;
-            // A running server may be mid-write; only its own pid's files can be live.
-            let live = running && pid_alive(pid);
+            // A live writer (the server, or an `lb` saving known_servers.json) may be mid-write.
+            let live = pid_alive(pid);
             (!live).then(|| e.path())
         })
         .collect()
@@ -1065,7 +1154,10 @@ fn check_locks(home: &Path, running: bool) -> Check {
         home.join("tls"),
         home.join("scrollback"),
     ] {
-        temps.extend(stale_temps(&d, running));
+        if is_link(&d) {
+            continue;
+        }
+        temps.extend(stale_temps(&d));
     }
     let mut c = Check::new(
         "locks",
@@ -1112,7 +1204,12 @@ fn check_logs(home: &Path) -> Check {
         }
     }
     let server_log = home.join("server.log");
-    let slen = std::fs::metadata(&server_log).map(|m| m.len()).unwrap_or(0);
+    // Not followed: a symlinked server.log is not ours to trim.
+    let slen = std::fs::symlink_metadata(&server_log)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let mut c = Check::new(
         "logs",
         Level::Ok,
@@ -1225,6 +1322,89 @@ mod tests {
         );
         assert!(human(&r).contains("Ladybird doctor"));
         let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// redteam: `--fix` never follows a symlink out of the home (chmod, log trim, temp
+    /// removal) and changes nothing in a home owned by someone else.
+    #[cfg(unix)]
+    #[test]
+    fn fix_never_follows_symlinks_out_of_home() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let h = tmp("links");
+        let out = tmp("links-outside");
+        std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // A 0644 file outside the home, linked from a name the permission check walks.
+        let victim = out.join("authorized_keys");
+        std::fs::write(&victim, b"ssh-ed25519 AAAA keep\n").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&victim, h.join("state.json")).unwrap();
+        // A linked-out subdirectory with a file and a stale-temp lookalike in it.
+        let sub = out.join("scroll");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(sub.join("p1.bin"), b"x").unwrap();
+        std::fs::set_permissions(sub.join("p1.bin"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        std::fs::write(sub.join(".x.tmp999999.1"), b"x").unwrap();
+        symlink(&sub, h.join("scrollback")).unwrap();
+        // server.log: a big file of attacker text; server.log.old: a link to the victim.
+        let big = vec![b'z'; (SERVER_LOG_WARN + 10) as usize];
+        let big_out = out.join("big.img");
+        std::fs::write(&big_out, &big).unwrap();
+        symlink(&big_out, h.join("server.log")).unwrap();
+        let fixed = fix_home(&h);
+        assert_eq!(mode(&victim), 0o644, "{fixed:?}");
+        assert_eq!(mode(&sub), 0o755, "{fixed:?}");
+        assert_eq!(mode(&sub.join("p1.bin")), 0o644, "{fixed:?}");
+        assert!(sub.join(".x.tmp999999.1").exists(), "{fixed:?}");
+        assert_eq!(std::fs::metadata(&big_out).unwrap().len(), big.len() as u64);
+        // A regular server.log with a symlinked .old: the link is replaced, not written through.
+        std::fs::remove_file(h.join("server.log")).unwrap();
+        std::fs::write(h.join("server.log"), &big).unwrap();
+        symlink(&victim, h.join("server.log.old")).unwrap();
+        let fixed = fix_home(&h);
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"ssh-ed25519 AAAA keep\n",
+            "{fixed:?}"
+        );
+        assert!(!is_link(&h.join("server.log.old")));
+        assert_eq!(std::fs::metadata(h.join("server.log")).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::metadata(h.join("server.log.old")).unwrap().len(),
+            SERVER_LOG_KEEP
+        );
+        // A home reached through a symlink is judged by its target.
+        let alias = out.join("alias");
+        symlink(&h, &alias).unwrap();
+        assert_eq!(
+            diagnose(&alias, false)
+                .checks
+                .iter()
+                .find(|c| c.id == "home")
+                .unwrap()
+                .level,
+            Level::Ok
+        );
+        let _ = std::fs::remove_dir_all(&h);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// redteam: a home owned by another uid (e.g. pre-created under /tmp) is a failure and
+    /// --fix changes nothing in it. Root-owned / is the stand-in for "someone else's".
+    #[cfg(unix)]
+    #[test]
+    fn foreign_home_is_refused() {
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        // check_home only: a full diagnose would size the whole disk.
+        let home = check_home(Path::new("/"));
+        assert_eq!(home.level, Level::Fail, "{}", home.summary);
+        let fixed = fix_home(Path::new("/"));
+        assert_eq!(fixed.len(), 1, "{fixed:?}");
+        assert!(fixed[0].starts_with("nothing changed"), "{fixed:?}");
     }
 
     #[cfg(unix)]

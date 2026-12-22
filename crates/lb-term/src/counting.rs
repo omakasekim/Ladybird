@@ -44,9 +44,50 @@ pub(crate) struct Counting<'a> {
     pub mode: &'a mut ModeState,
     /// Images (kitty graphics, sixel, iTerm2); see `graphics/`.
     pub gfx: &'a mut crate::graphics::Graphics,
+    /// Compressed cold scrollback (`cold.rs`).
+    pub cold: &'a mut crate::cold::Cold,
 }
 
 impl Counting<'_> {
+    /// Before a call that may recycle `n` rows of a full scrollback: save them (and the rest
+    /// of a block) to the cold store first. One comparison when nothing is due.
+    #[inline(always)]
+    fn archive_due(&mut self, n: usize) {
+        if self.extra.evicted + n as u64 >= self.cold.archive_at
+            && self.term.grid().history_size() + n > self.cold.max_hot
+        {
+            self.archive(n);
+        }
+    }
+
+    /// A line feed at a full scrollback is about to recycle the oldest hot row: move it to the
+    /// cold store first.
+    #[inline(always)]
+    fn save_oldest(&mut self) {
+        if self.cold.limit == 0 {
+            return;
+        }
+        let abs = self.extra.evicted as i64;
+        if !self.cold.is_empty() && self.cold.end_abs() > abs {
+            return;
+        }
+        let g = self.term.grid_mut();
+        let top = alacritty_terminal::index::Line(-(g.history_size() as i32));
+        // O(1): the row moves to the cold store; a spare takes its place and is reset by
+        // the scroll. The compressor thread encodes it later.
+        self.cold.take_row(abs, &mut g[top]);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn archive(&mut self, n: usize) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let upto = self.extra.evicted + (n + crate::cold::SAFETY) as u64;
+        crate::cold::archive(self.term, self.extra.evicted, self.cold, upto);
+    }
+
     /// Before a call that may scroll the whole screen: is the cursor on the last line with a
     /// full scrollback on the primary screen?
     #[inline(always)]
@@ -83,8 +124,14 @@ impl Counting<'_> {
         if g.history_size() < self.extra.limit {
             return;
         }
-        let top = alacritty_terminal::index::Line(-(g.history_size() as i32));
-        let row = &g[top];
+        // With cold scrollback that row moves to the cold store and a spare row is reset in
+        // its place: warm the spare.
+        // With cold scrollback that row moves to the cold store and a spare is reset in its
+        // place; warming the spare measured slower than not warming at all.
+        if self.cold.limit > 0 {
+            return;
+        }
+        let row = &g[alacritty_terminal::index::Line(-(g.history_size() as i32))];
         let len = row.len();
         let end = (self.extra.line_max * 2 + 8).min(len);
         // `Row::reset` also reads the last cell (to compare its background with the template).
@@ -108,6 +155,15 @@ impl Counting<'_> {
 impl Handler for Counting<'_> {
     #[inline(always)]
     fn input(&mut self, c: char) {
+        if self.mode.xt.single_shift.is_some() {
+            return crate::xterm::shifted_input(self, c);
+        }
+        if !self.mode.xt.irm_busy && self.term.mode().contains(TermMode::INSERT) {
+            return crate::xterm::insert_input(self, c);
+        }
+        if self.term.grid().cursor.input_needs_wrap && self.at_full_bottom() {
+            self.save_oldest();
+        }
         if self.extra.graphemes {
             // Widening a cluster in the last column wraps it to the next line, which may scroll
             // a full scrollback: count that eviction like an autowrap.
@@ -139,6 +195,9 @@ impl Handler for Counting<'_> {
     #[inline(always)]
     fn linefeed(&mut self) {
         let b = self.at_full_bottom();
+        if b {
+            self.save_oldest();
+        }
         self.term.linefeed();
         self.after_lf(b);
     }
@@ -146,12 +205,16 @@ impl Handler for Counting<'_> {
     #[inline(always)]
     fn newline(&mut self) {
         let b = self.at_full_bottom();
+        if b {
+            self.save_oldest();
+        }
         self.term.newline();
         self.after_lf(b);
     }
 
     #[inline(always)]
     fn scroll_up(&mut self, n: usize) {
+        self.archive_due(n.min(self.extra.limit));
         let g = self.term.grid();
         let full = self.extra.limit > 0
             && g.history_size() >= self.extra.limit
@@ -199,19 +262,19 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn goto_col(&mut self, a0: usize) {
-        self.term.goto_col(a0)
+        crate::xterm::goto_col(self, a0)
     }
     #[inline(always)]
     fn insert_blank(&mut self, a0: usize) {
-        self.term.insert_blank(a0)
+        crate::xterm::insert_blank(self, a0)
     }
     #[inline(always)]
     fn move_up(&mut self, a0: usize) {
-        self.term.move_up(a0)
+        crate::xterm::vertical(self, true, a0, false)
     }
     #[inline(always)]
     fn move_down(&mut self, a0: usize) {
-        self.term.move_down(a0)
+        crate::xterm::vertical(self, false, a0, false)
     }
     #[inline(always)]
     fn identify_terminal(&mut self, a0: Option<char>) {
@@ -225,7 +288,9 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn device_status(&mut self, a0: usize) {
-        self.term.device_status(a0)
+        if !crate::xterm::device_status(self, a0) {
+            self.term.device_status(a0)
+        }
     }
     #[inline(always)]
     fn move_forward(&mut self, a0: usize) {
@@ -237,15 +302,15 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn move_down_and_cr(&mut self, a0: usize) {
-        self.term.move_down_and_cr(a0)
+        crate::xterm::vertical(self, false, a0, true)
     }
     #[inline(always)]
     fn move_up_and_cr(&mut self, a0: usize) {
-        self.term.move_up_and_cr(a0)
+        crate::xterm::vertical(self, true, a0, true)
     }
     #[inline(always)]
     fn put_tab(&mut self, a0: u16) {
-        self.term.put_tab(a0)
+        crate::xterm::put_tab(self, a0)
     }
     #[inline(always)]
     fn backspace(&mut self) {
@@ -274,23 +339,25 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn insert_blank_lines(&mut self, a0: usize) {
-        self.term.insert_blank_lines(a0)
+        self.term.insert_blank_lines(a0);
+        crate::xterm::to_left_margin(self)
     }
     #[inline(always)]
     fn delete_lines(&mut self, a0: usize) {
-        self.term.delete_lines(a0)
+        self.term.delete_lines(a0);
+        crate::xterm::to_left_margin(self)
     }
     #[inline(always)]
     fn erase_chars(&mut self, a0: usize) {
-        self.term.erase_chars(a0)
+        crate::xterm::erase_chars(self, a0)
     }
     #[inline(always)]
     fn delete_chars(&mut self, a0: usize) {
-        self.term.delete_chars(a0)
+        crate::xterm::delete_chars(self, a0)
     }
     #[inline(always)]
     fn move_backward_tabs(&mut self, a0: u16) {
-        self.term.move_backward_tabs(a0)
+        crate::xterm::backward_tabs(self, a0)
     }
     #[inline(always)]
     fn move_forward_tabs(&mut self, a0: u16) {
@@ -298,15 +365,15 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn save_cursor_position(&mut self) {
-        self.term.save_cursor_position()
+        crate::xterm::save_cursor(self)
     }
     #[inline(always)]
     fn restore_cursor_position(&mut self) {
-        self.term.restore_cursor_position()
+        crate::xterm::restore_cursor(self)
     }
     #[inline(always)]
     fn clear_line(&mut self, a0: LineClearMode) {
-        self.term.clear_line(a0)
+        crate::xterm::clear_line(self, a0)
     }
     #[inline(always)]
     fn clear_screen(&mut self, a0: ClearMode) {
@@ -315,9 +382,26 @@ impl Handler for Counting<'_> {
         if matches!(a0, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.extra.evicted += self.term.grid().history_size() as u64;
             self.extra.history_cleared = true;
+            self.cold.clear();
+        } else if matches!(a0, ClearMode::All) {
+            // ED 2 on the primary screen pushes the screen into history.
+            self.archive_due(self.term.screen_lines());
         }
         crate::graphics::on_clear_screen(self, &a0);
-        self.term.clear_screen(a0)
+        let (above, below) = (
+            matches!(a0, ClearMode::Above),
+            matches!(a0, ClearMode::Below),
+        );
+        if above || below {
+            crate::xterm::clear_screen_split(self, above);
+        }
+        self.term.clear_screen(a0);
+        if above {
+            crate::xterm::clear_above_fix(self);
+        } else if below {
+            // ED 0 starting on a spacer must not leave half a wide char.
+            crate::xterm::repair_wide(self);
+        }
     }
     #[inline(always)]
     fn clear_tabs(&mut self, a0: TabulationClearMode) {
@@ -327,13 +411,18 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_tabs(&mut self, a0: u16) {
-        self.term.set_tabs(a0)
+        crate::xterm::set_tabs(self, a0)
     }
     #[inline(always)]
     fn reset_state(&mut self) {
         self.gfx.reset();
         self.mode.reset();
-        self.term.reset_state()
+        self.term.reset_state();
+        // xterm's RIS also drops OSC 4/10/11/12 colours and modifyOtherKeys; alacritty kept them.
+        for i in 0..alacritty_terminal::term::color::COUNT {
+            self.term.reset_color(i);
+        }
+        self.extra.modify_other_keys = 0
     }
     #[inline(always)]
     fn reverse_index(&mut self) {
@@ -341,7 +430,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn terminal_attribute(&mut self, a0: Attr) {
-        self.term.terminal_attribute(a0)
+        self.term.terminal_attribute(crate::xterm::attr(a0))
     }
     #[inline(always)]
     fn set_mode(&mut self, a0: Mode) {
@@ -357,6 +446,9 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_private_mode(&mut self, a0: PrivateMode) {
+        if crate::xterm::private_mode(self, &a0, true) {
+            return;
+        }
         if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
             self.mode.set_scrolling_region(1, None);
         }
@@ -364,6 +456,9 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn unset_private_mode(&mut self, a0: PrivateMode) {
+        if crate::xterm::private_mode(self, &a0, false) {
+            return;
+        }
         if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
             self.mode.set_scrolling_region(1, None);
         }
@@ -371,7 +466,10 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn report_private_mode(&mut self, a0: PrivateMode) {
-        self.term.report_private_mode(a0)
+        match crate::xterm::report_private_mode(self, &a0) {
+            Some(ps) => self.gfx.reply(format!("\x1b[?{};{ps}$y", a0.raw())),
+            None => self.term.report_private_mode(a0),
+        }
     }
     #[inline(always)]
     fn set_scrolling_region(&mut self, a0: usize, a1: Option<usize>) {
@@ -417,7 +515,9 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn decaln(&mut self) {
-        self.term.decaln()
+        self.term.decaln();
+        // DEC STD 070: DECALN also resets the margins and homes the cursor.
+        self.set_scrolling_region(1, None)
     }
     #[inline(always)]
     fn push_title(&mut self) {
@@ -445,15 +545,15 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn push_keyboard_mode(&mut self, a0: KeyboardModes) {
-        self.term.push_keyboard_mode(a0)
+        crate::xterm::kbd_push(self, a0)
     }
     #[inline(always)]
     fn pop_keyboard_modes(&mut self, a0: u16) {
-        self.term.pop_keyboard_modes(a0)
+        crate::xterm::kbd_pop(self, a0)
     }
     #[inline(always)]
     fn set_keyboard_mode(&mut self, a0: KeyboardModes, a1: KeyboardModesApplyBehavior) {
-        self.term.set_keyboard_mode(a0, a1)
+        crate::xterm::kbd_set(self, a0, a1)
     }
     #[inline(always)]
     fn set_scp(&mut self, a0: ScpCharPath, a1: ScpUpdateMode) {

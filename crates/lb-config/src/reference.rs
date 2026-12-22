@@ -167,6 +167,18 @@ pub static SETTINGS: &[SettingDoc] = &[
         doc: "Glide the cursor to its new cell over about 90 ms (big jumps snap).",
     },
     SettingDoc {
+        key: "block_marks",
+        kind: "string",
+        default: "\"failed\"",
+        doc: "Gutter marks next to command blocks: \"failed\" (failed commands only), \"all\" (every command, coloured by exit status) or \"off\".",
+    },
+    SettingDoc {
+        key: "block_header",
+        kind: "string",
+        default: "\"auto\"",
+        doc: "Sticky header with the command whose prompt scrolled away: \"auto\" (while scrolled back or while it runs), \"always\" or \"off\".",
+    },
+    SettingDoc {
         key: "notifications",
         kind: "bool",
         default: "true",
@@ -177,6 +189,24 @@ pub static SETTINGS: &[SettingDoc] = &[
         kind: "bool",
         default: "false",
         doc: "Render bold ANSI colours 0-7 using the bright 8-15 palette.",
+    },
+    SettingDoc {
+        key: "copy_mode_keys",
+        kind: "string",
+        default: "\"vi\"",
+        doc: "Copy mode key set: \"vi\" or \"emacs\" (see Copy mode below).",
+    },
+    SettingDoc {
+        key: "hint_kinds",
+        kind: "list of strings",
+        default: "{ \"url\", \"path\", \"uuid\", \"ip\", \"hash\", \"number\" }",
+        doc: "Built-in quick-select kinds labelled by hints.select / hints.open (see Quick select below).",
+    },
+    SettingDoc {
+        key: "hint_patterns",
+        kind: "list of tables",
+        default: "{}",
+        doc: "Extra quick-select patterns: { name, regex, open? }; open is an http(s)/mailto URL template where {0} is the match.",
     },
 ];
 
@@ -293,7 +323,53 @@ pub fn markdown() -> String {
         write_bindings_table(&mut s, &bindings);
     }
 
+    keyboard_section(&mut s);
     s
+}
+
+/// Copy mode and quick select: the keys inside them and the hint kinds.
+fn keyboard_section(s: &mut String) {
+    use crate::keyboard::{EMACS_KEYS, HINT_KIND_DOCS, VI_KEYS};
+    s.push_str(
+        "\n## Copy mode\n\n\
+         `copy_mode.open` puts a cursor in the focused pane's scrollback. Move it and select with \
+         the keys below, copy, and you are back at the prompt; output keeps arriving meanwhile. \
+         Motions follow the text, so wide (Hangul, CJK) characters are one step and soft-wrapped \
+         lines are one line. The pill in the pane's corner shows the mode and the line.\n",
+    );
+    for (title, keys) in [
+        ("vi keys (default)", VI_KEYS),
+        ("emacs keys (`copy_mode_keys = \"emacs\"`)", EMACS_KEYS),
+    ] {
+        let _ = write!(s, "\n### {title}\n\n| Keys | Does |\n|---|---|\n");
+        for (k, d) in keys {
+            let _ = writeln!(s, "| `{}` | {} |", escape_md_cell(k), escape_md_cell(d));
+        }
+    }
+    s.push_str(
+        "\n## Quick select\n\n\
+         `hints.select` labels everything below on screen (all visible panes) with one or two \
+         home-row letters. Type a label to copy that text; hold shift while typing it to open \
+         it (URLs in the browser, paths in `open_handler`; the same safety rules as cmd+click). \
+         `hints.open` labels only what can be opened, and there a plain label opens and shift copies. \
+         Identical texts share a label. \
+         Backspace undoes a letter, escape leaves.\n\n\
+         | Kind | Matches |\n|---|---|\n",
+    );
+    for (k, d) in HINT_KIND_DOCS {
+        let _ = writeln!(s, "| `{k}` | {} |", escape_md_cell(d));
+    }
+    s.push_str(
+        "\nAdd your own with `hint_patterns` (Rust regex syntax; a capture group 1, when \
+         present, is the part that is copied):\n\n\
+         ```lua\n\
+         ladybird.set {\n\
+         \x20 hint_patterns = {\n\
+         \x20   { name = \"jira\", regex = \"\\\\b[A-Z][A-Z0-9]+-\\\\d+\\\\b\", open = \"https://jira.example.com/browse/{0}\" },\n\
+         \x20 },\n\
+         }\n\
+         ```\n",
+    );
 }
 
 fn escape_md_cell(s: &str) -> String {

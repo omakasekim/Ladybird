@@ -5,6 +5,14 @@
 //! through a manager task); output is read into a large reusable buffer, decoded a whole frame at a time
 //! and handed to the GUI in batches under one lock. Output that has not been drained yet is capped at
 //! `BACKPRESSURE_LIMIT` bytes: above it the readers stop reading and the OS socket buffer pushes back.
+//!
+//! Per-pane flow control: on every connect the net task asks for `conn.flow` (ARCHITECTURE "Wire
+//! protocol"). When the server grants it, each pane has at most a window of unacked output in
+//! flight and the GUI acks bytes as its parsers consume them ([`Acker`]), so a flooding pane is
+//! held back on the server and its bytes never sit in front of another pane's echo here. Such
+//! connections read past `BACKPRESSURE_LIMIT` (up to `FLOW_BACKPRESSURE_LIMIT`); older servers
+//! refuse the method and the connection stays in the legacy mode. `LB_FLOW=0` turns it off,
+//! `LB_FLOW_WINDOW=<bytes>` sets the window asked for (default [`FLOW_WINDOW`]).
 
 pub mod clip;
 mod conn;
@@ -18,7 +26,7 @@ mod upload;
 mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -105,6 +113,69 @@ pub enum NetEvent {
 
 /// Readers pause while more than this many output bytes wait to be drained.
 pub const BACKPRESSURE_LIMIT: usize = 8 * 1024 * 1024;
+/// Flow-controlled connections (the server bounds each pane) read until this much is queued.
+pub const FLOW_BACKPRESSURE_LIMIT: usize = 64 * 1024 * 1024;
+/// Flow-control window asked for per pane (`LB_FLOW_WINDOW` overrides).
+pub const FLOW_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// The `conn.flow` window to ask for; None = flow control off (`LB_FLOW=0`).
+pub(crate) fn flow_request() -> Option<u32> {
+    if std::env::var("LB_FLOW").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    Some(
+        std::env::var("LB_FLOW_WINDOW")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(FLOW_WINDOW),
+    )
+}
+
+/// Flow-control credit for one pane of one connection: counts output bytes as they are consumed
+/// and sends a kind-5 ack once a quarter window has built up, or at once on `flush` (the pane's
+/// parser went idle). Clones share the count. Before the server grants flow control (and on
+/// servers without it) nothing is sent; acks after the connection dropped go nowhere.
+#[derive(Clone)]
+pub struct Acker {
+    inner: Arc<AckInner>,
+}
+
+struct AckInner {
+    tx: mpsc::UnboundedSender<Outgoing>,
+    /// Granted window (0 = off), shared with the connection.
+    flow: Arc<AtomicU32>,
+    pane: u32,
+    pending: AtomicUsize,
+}
+
+impl Acker {
+    pub fn consumed(&self, n: usize, flush: bool) {
+        let a = &self.inner;
+        let p = a.pending.fetch_add(n, Ordering::AcqRel) + n;
+        let window = a.flow.load(Ordering::Acquire) as usize;
+        if window == 0 {
+            // Not granted (yet): keep a bounded count; a late grant then credits it (the server
+            // clamps acks beyond what it has in flight).
+            if p > 1 << 30 {
+                a.pending.store(0, Ordering::Release);
+            }
+            return;
+        }
+        if p == 0 || (p < window / 4 && !flush) {
+            return;
+        }
+        let mut take = a.pending.swap(0, Ordering::AcqRel);
+        while take > 0 {
+            let n = take.min(u32::MAX as usize);
+            take -= n;
+            let mut payload = Vec::with_capacity(9);
+            lb_proto::frame::encode_ack(a.pane, n as u32, &mut payload);
+            if a.tx.send(Outgoing::Binary(payload)).is_err() {
+                return;
+            }
+        }
+    }
+}
 
 /// A frame for a connection's writer, not yet transport-encoded.
 pub(crate) enum Outgoing {
@@ -117,6 +188,8 @@ pub(crate) enum Outgoing {
 struct Live {
     gen_id: u64,
     tx: mpsc::UnboundedSender<Outgoing>,
+    /// Flow-control window granted by the server (0 = off).
+    flow: Arc<AtomicU32>,
     pending: HashSet<u64>,
     /// Calls made by the net thread itself (uploads): answered here, never shown to the GUI.
     internal: HashMap<u64, tokio::sync::oneshot::Sender<Result<serde_json::Value, RpcError>>>,
@@ -145,6 +218,8 @@ pub(crate) struct Shared {
     spawns: Mutex<HashMap<std::path::PathBuf, std::time::Instant>>,
     /// Request ids (GUI calls and internal calls share one sequence).
     next_id: AtomicU64,
+    /// `conn.flow` window asked for on connect (0 = flow control off).
+    pub(crate) flow_req: AtomicU32,
     #[cfg(test)]
     peak_bytes: AtomicUsize,
 }
@@ -213,12 +288,18 @@ impl Shared {
     }
 
     /// Wait until queued output is at or below the limit (or return at once if it already is).
-    pub(crate) async fn wait_for_room(&self) {
+    /// `flow`: the connection is flow-controlled (a higher limit, see the module docs).
+    pub(crate) async fn wait_for_room(&self, flow: bool) {
+        let limit = if flow {
+            FLOW_BACKPRESSURE_LIMIT
+        } else {
+            BACKPRESSURE_LIMIT
+        };
         loop {
             let notified = self.drained.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.queued_bytes.load(Ordering::Acquire) <= BACKPRESSURE_LIMIT {
+            if self.queued_bytes.load(Ordering::Acquire) <= limit {
                 return;
             }
             notified.await;
@@ -231,6 +312,7 @@ impl Shared {
         server: &str,
         gen_id: u64,
         tx: mpsc::UnboundedSender<Outgoing>,
+        flow: Arc<AtomicU32>,
     ) -> bool {
         let mut r = lock(&self.registry);
         if r.gens.get(server) != Some(&gen_id) {
@@ -241,6 +323,7 @@ impl Shared {
             Live {
                 gen_id,
                 tx,
+                flow,
                 pending: HashSet::new(),
                 internal: HashMap::new(),
             },
@@ -396,6 +479,7 @@ impl Net {
             closing: AtomicBool::new(false),
             spawns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            flow_req: AtomicU32::new(flow_request().unwrap_or(0)),
             #[cfg(test)]
             peak_bytes: AtomicUsize::new(0),
         });
@@ -536,10 +620,44 @@ impl Net {
         }
         if freed > 0 {
             let before = self.shared.queued_bytes.fetch_sub(freed, Ordering::AcqRel);
-            if before > BACKPRESSURE_LIMIT && before - freed <= BACKPRESSURE_LIMIT {
+            let after = before - freed;
+            if (before > BACKPRESSURE_LIMIT && after <= BACKPRESSURE_LIMIT)
+                || (before > FLOW_BACKPRESSURE_LIMIT && after <= FLOW_BACKPRESSURE_LIMIT)
+            {
                 self.shared.drained.notify_waiters();
             }
         }
+    }
+
+    /// The `conn.flow` window to ask for on the next connects (None = flow control off).
+    #[allow(dead_code)] // tests and benches; the GUI uses LB_FLOW / LB_FLOW_WINDOW
+    pub fn set_flow_request(&self, window: Option<u32>) {
+        self.shared
+            .flow_req
+            .store(window.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Flow-control credit handle for `server`'s pane (see [`Acker`]); None when offline. Bound
+    /// to the current connection: after a reconnect, get a new one.
+    pub fn acker(&self, server: &str, pane: u32) -> Option<Acker> {
+        let r = lock(&self.shared.registry);
+        let l = r.live.get(server)?;
+        Some(Acker {
+            inner: Arc::new(AckInner {
+                tx: l.tx.clone(),
+                flow: l.flow.clone(),
+                pane,
+                pending: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    /// The flow-control window `server` granted (0 = off, legacy server, or offline).
+    pub fn flow_window(&self, server: &str) -> u32 {
+        lock(&self.shared.registry)
+            .live
+            .get(server)
+            .map_or(0, |l| l.flow.load(Ordering::Acquire))
     }
 
     /// Output bytes queued but not yet drained.

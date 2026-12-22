@@ -3,19 +3,25 @@
 
 mod agent;
 mod attach;
+mod completions;
 mod config;
 mod conn;
 mod connect;
 mod doctor;
 mod forward;
+#[cfg(test)]
+mod fuzz_targets;
 mod history;
 mod home;
+mod init;
+mod man;
 mod mcp;
 mod open;
 mod plan;
 mod record;
 mod share;
 mod text;
+mod theme;
 mod tree;
 #[cfg(windows)]
 mod windows;
@@ -23,7 +29,7 @@ mod worktree;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use conn::{Conn, Incoming, ServerError};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
@@ -221,6 +227,21 @@ enum Cmd {
         #[arg(long)]
         no_probe: bool,
     },
+    /// First-run setup: shell completion in your rc file (shown first, asks), a starter
+    /// init.lua, a theme, then `lb doctor`. Safe to run again.
+    Init(init::InitArgs),
+    /// Print a shell completion script (pane and session names complete live in zsh, bash, fish).
+    /// zsh: `eval "$(lb completions zsh)"`; bash: `eval "$(lb completions bash)"`;
+    /// fish: `lb completions fish | source`.
+    Completions {
+        #[arg(value_enum)]
+        shell: completions::ShellArg,
+    },
+    /// List themes, or import one from iTerm2, Ghostty, kitty or Alacritty.
+    Theme {
+        #[command(subcommand)]
+        cmd: theme::ThemeCmd,
+    },
     /// Attach this terminal to a pane (ctrl+\ detaches).
     Attach {
         target: Option<String>,
@@ -353,6 +374,17 @@ enum Cmd {
     History(history::HistoryArgs),
     /// Regex search over the live scrollback of every pane on every connected server.
     Search(history::SearchArgs),
+    /// Completion candidates for the shell scripts (never starts a server, silent on errors).
+    #[command(name = "__complete", hide = true)]
+    Complete {
+        #[arg(value_enum)]
+        kind: completions::Kind,
+        #[arg(long, value_enum, default_value = "bash")]
+        shell: completions::ShellArg,
+    },
+    /// Write the man pages (lb, its subcommands, ladybirdd, ladybird) into DIR.
+    #[command(name = "__man", hide = true)]
+    Man { dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -622,6 +654,19 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Share { cmd } => return share::run(&ctx, cmd),
         Cmd::Record(a) => return record::record(&ctx, a),
         Cmd::Replay(a) => return record::replay(&ctx, a),
+        Cmd::Init(a) => return init::run(&ctx, a),
+        Cmd::Theme { cmd } => return theme::run(&ctx, cmd),
+        Cmd::Completions { shell } => {
+            let script = completions::script(Cli::command(), shell);
+            std::io::stdout().lock().write_all(script.as_bytes())?;
+        }
+        Cmd::Complete { kind, shell } => return Ok(completions::complete(&ctx, kind, shell)),
+        Cmd::Man { dir } => {
+            let files = man::generate(Cli::command(), &dir)?;
+            ctx.out(&json!({ "files": files }), || {
+                format!("wrote {} man pages to {}", files.len(), dir.display())
+            })?;
+        }
         Cmd::Version => {
             let server = match ctx.connect_existing() {
                 Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),

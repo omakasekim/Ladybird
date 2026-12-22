@@ -23,6 +23,7 @@ pub mod tls;
 pub mod tree;
 pub mod upload;
 pub mod watch;
+pub mod web;
 #[cfg(windows)]
 pub mod windows;
 
@@ -181,6 +182,15 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         let s = srv.clone();
         tokio::task::spawn_blocking(move || s.restore()).await?;
     }
+    // Before any client can connect: shares bound to panes or sessions that did not come back.
+    let stale = srv.shares.drop_stale(&srv.model.lock());
+    if !stale.is_empty() {
+        log(&format!(
+            "share: removed {} share(s) whose pane or session is gone: {}",
+            stale.len(),
+            stale.join(", ")
+        ));
+    }
 
     #[cfg(unix)]
     tokio::spawn(net::unix_accept(srv.clone(), unix));
@@ -201,6 +211,10 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         let s = srv.clone();
         tokio::spawn(async move {
             loop {
+                // Idle with nothing open: no timer (footprint, 0 idle wakeups).
+                if s.uploads.open_count() == 0 {
+                    s.uploads.kick.notified().await;
+                }
                 tokio::time::sleep(Duration::from_secs(600)).await;
                 s.uploads.reap(Duration::from_secs(600));
             }

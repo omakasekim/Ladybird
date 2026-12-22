@@ -83,7 +83,46 @@ pub fn check(home: &Path) -> CheckReport {
         }
     }
 
+    errors.extend(crate::keyboard::validate(&config.settings));
+    warnings.extend(binding_clashes(&config.keymap));
+
     CheckReport { errors, warnings }
+}
+
+/// Key bindings that can never fire as written, or that take keys from the terminal:
+/// - a chord bound on its own and also as the start of a sequence (`ctrl+a` and `ctrl+a d`):
+///   the sequence is unreachable;
+/// - a printable key with no cmd/ctrl/alt (`j`, `shift+g`): typing it would run the action
+///   instead of reaching the shell.
+pub fn binding_clashes(keymap: &[lb_proto::Binding]) -> Vec<String> {
+    let mut out = Vec::new();
+    let seqs: Vec<Vec<&str>> = keymap
+        .iter()
+        .map(|b| b.keys.split_whitespace().collect())
+        .collect();
+    for (i, a) in seqs.iter().enumerate() {
+        for (j, b) in seqs.iter().enumerate() {
+            if i != j && a.len() < b.len() && b.starts_with(a) {
+                out.push(format!(
+                    "binding \"{}\" ({}) hides the sequence \"{}\" ({})",
+                    keymap[i].keys, keymap[i].action, keymap[j].keys, keymap[j].action
+                ));
+            }
+        }
+        if let Some(first) = a.first() {
+            let mods = first.rsplit_once('+').map_or("", |(m, _)| m);
+            let key = first.rsplit_once('+').map_or(*first, |(_, k)| k);
+            let modified = mods.split('+').any(|m| matches!(m, "cmd" | "ctrl" | "alt"));
+            let printable = key.chars().count() == 1 || matches!(key, "space" | "plus");
+            if !modified && printable {
+                out.push(format!(
+                    "binding \"{}\" ({}) has no cmd/ctrl/alt: the key no longer reaches the terminal",
+                    keymap[i].keys, keymap[i].action
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn schema_key_for_setting(key: &str) -> &str {
@@ -357,6 +396,58 @@ mod tests {
         );
         // Deterministic across runs.
         assert_eq!(r, check(&h));
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn keyboard_settings_and_binding_clashes() {
+        let init = r#"
+            ladybird.set {
+                copy_mode_keys = "emacs",
+                hint_kinds = { "url", "hash" },
+                hint_patterns = { { name = "jira", regex = "[A-Z]+-\\d+" } },
+            }
+        "#;
+        let h = temp_home("kb-ok", &[("init.lua", init)]);
+        let r = check(&h);
+        assert!(r.ok(), "{r:?}");
+        assert!(r.warnings.is_empty(), "{r:?}");
+        let _ = fs::remove_dir_all(&h);
+
+        let init = r#"
+            ladybird.set {
+                copy_mode_keys = "helix",
+                hint_patterns = { { name = "bad", regex = "(" } },
+            }
+            ladybird.bind("ctrl+a", "tab.new")
+            ladybird.bind("ctrl+a d", "split.right")
+            ladybird.bind("j", "tab.next")
+        "#;
+        let h = temp_home("kb-bad", &[("init.lua", init)]);
+        let r = check(&h);
+        assert!(!r.ok());
+        assert!(
+            r.errors.iter().any(|e| e.contains("copy_mode_keys")),
+            "{r:?}"
+        );
+        assert!(
+            r.errors
+                .iter()
+                .any(|e| e.contains("hint_patterns: entry 1: bad regex")),
+            "{r:?}"
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("\"ctrl+a\" (tab.new) hides the sequence \"ctrl+a d\"")),
+            "{r:?}"
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("\"j\" (tab.next) has no cmd/ctrl/alt")),
+            "{r:?}"
+        );
         let _ = fs::remove_dir_all(&h);
     }
 

@@ -29,6 +29,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "conn.flow",
+        "Per-pane flow control: at most `window` unacked output bytes per pane (binary kind 5 acks); returns the window granted",
+        r#"{"window?":"number (bytes, 65536..16777216, default 2097152)"}"#,
+    ),
+    (
         "session.create",
         "New session with one tab and one pane",
         r#"{"name?":"string","cwd?":"string","command?":"[string]|string"}"#,
@@ -507,9 +512,17 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
         .pane_rt(num)
         .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
     let pane = pane_json(srv, num);
-    rt.attach(conn, |snap| {
-        let msg =
-            json!({ "id": id, "result": { "pane": pane, "snapshot_b64": B64.encode(&snap) } });
+    rt.attach(conn, |snap, term| {
+        // Command blocks ride along (the snapshot has no OSC 133 marks), with the lines that
+        // let the client move them into its own line space.
+        let blocks: Vec<&lb_term::Block> = term.blocks_iter().rev().take(500).collect();
+        let msg = json!({ "id": id, "result": {
+            "pane": pane,
+            "snapshot_b64": B64.encode(&snap),
+            "blocks": blocks,
+            "blocks_first_line": term.first_abs_line(),
+            "blocks_bottom_line": term.viewport_to_abs(usize::from(term.rows()).saturating_sub(1)),
+        } });
         conn.push_json(msg.to_string().into());
     });
     srv.shares.presence_dirty.notify_one();
@@ -545,6 +558,17 @@ pub async fn call(
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
             c.binary.store(true, Ordering::Relaxed);
             Ok(json!({}))
+        }
+        "conn.flow" => {
+            let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
+            let window = match p.get("window") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| ApiErr::bad("window must be a number of bytes"))?,
+                ),
+            };
+            Ok(json!({ "window": c.set_flow(window) }))
         }
         "session.create" => {
             let spec = NewPane {
@@ -955,6 +979,8 @@ pub async fn call(
                     output_end: b.output_end,
                     exit_code: b.exit_code,
                     command: b.command.clone(),
+                    started_ms: b.started_ms,
+                    ended_ms: b.ended_ms,
                 })
                 .collect();
             Ok(json!({ "blocks": out }))

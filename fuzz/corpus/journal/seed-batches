@@ -1,0 +1,2 @@
+{"seq":1,"ops":[{"op":"meta","meta":{"version":1,"shells":[1],"next_session":1,"next_tab":1,"next_pane":1,"active_session":"s1"}}]}
+{"seq":2,"ops":[{"op":"session_del","id":"s9"},{"op":"order","ids":["s1","s2"]},{"op":"pane_del","num":3}]}

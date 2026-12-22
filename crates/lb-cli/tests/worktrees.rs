@@ -515,3 +515,95 @@ fn mcp_spawn_and_finish_worktrees() {
             .is_none()
     );
 }
+
+// ------------------------------------------------------------------ [redteam] hostile input
+
+/// A cloned repo can commit `.ladybird/worktrees` as a symlink: the worktree (the repo's files)
+/// must not be written wherever it points.
+#[test]
+fn symlinked_root_inside_the_repo_is_refused() {
+    let srv = Server::start("wt-symlink-root");
+    let repo = repo(&srv, "repo");
+    let outside = srv.user.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(repo.join(".ladybird")).unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join(".ladybird/worktrees")).unwrap();
+    git(&srv, &repo, &["add", "-f", ".ladybird/worktrees"]);
+    git(&srv, &repo, &["commit", "-q", "-m", "evil symlink"]);
+    let bin = srv.script("fake-agent", FAKE_AGENT_DONE);
+    let out = lb_in(
+        &srv,
+        &repo,
+        &[
+            "agent",
+            "spawn",
+            "claude",
+            "--bin",
+            path_str(&bin),
+            "--worktree",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(
+        outside.read_dir().unwrap().next().is_none(),
+        "nothing written outside"
+    );
+    assert!(!has_branch(&srv, &repo, "lb/claude"));
+
+    // An absolute root is the user's own choice and still works.
+    let res = spawn_wt(&srv, &repo, "abs", &["--worktree-root", path_str(&outside)]);
+    assert!(res["worktree"]["path"].as_str().unwrap().ends_with("/abs"));
+}
+
+/// A pane's `lineage.worktree` comes from whoever called `run` (or from an imported session
+/// file): `finish` must not run git on the paths and branch it names.
+#[test]
+fn finish_ignores_forged_lineage() {
+    let srv = Server::start("wt-forged");
+    let repo = repo(&srv, "repo");
+    git(&srv, &repo, &["branch", "keepme"]);
+    let pwned = srv.user.join("PWNED");
+    let evil_branch = format!("--receive-pack=touch {}; git-receive-pack", pwned.display());
+    let res = srv.call(
+        "run",
+        json!({
+            "command": ["sleep", "600"],
+            "label": "evil",
+            "lineage": { "worktree": {
+                "name": "evil", "path": path_str(&repo), "repo": path_str(&repo),
+                "branch": evil_branch,
+            }},
+        }),
+    );
+    assert!(res["pane"]["id"].is_string(), "{res}");
+    for mode in [&["--discard", "--force"][..], &["--merge"], &[]] {
+        let mut args = vec!["agent", "finish", "evil"];
+        args.extend_from_slice(mode);
+        let out = lb_in(&srv, &repo, &args, &[]);
+        assert!(!out.status.success(), "{mode:?}");
+        assert!(stderr(&out).contains("did not create"), "{}", stderr(&out));
+    }
+    // A real branch named in forged lineage is not deleted either.
+    srv.call(
+        "run",
+        json!({
+            "command": ["sleep", "600"],
+            "label": "evil2",
+            "lineage": { "worktree": {
+                "name": "keepme", "path": path_str(&repo), "repo": path_str(&repo),
+                "branch": "keepme",
+            }},
+        }),
+    );
+    let out = lb_in(
+        &srv,
+        &repo,
+        &["agent", "finish", "evil2", "--discard", "--force"],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(has_branch(&srv, &repo, "keepme"));
+    assert!(!pwned.exists());
+}

@@ -13,6 +13,21 @@ use super::events::Target;
 use super::{App, Drag, PaneKey, Pending};
 use crate::model::{Focus, Intent};
 
+/// A view style carrying only the pane padding (all that hit testing needs).
+fn pad_style(pad: (f32, f32)) -> crate::term::ViewStyle {
+    crate::term::ViewStyle {
+        selection: [0.0; 4],
+        search_match: [0.0; 4],
+        search_current: [0.0; 4],
+        cursor: [0.0; 4],
+        cursor_text: [0.0; 4],
+        link: [0.0; 4],
+        failed: [0.0; 4],
+        pad_x: pad.0,
+        pad_y: pad.1,
+    }
+}
+
 impl App {
     fn logical_mouse(&self) -> (f32, f32) {
         (self.mouse.0 / self.scale(), self.mouse.1 / self.scale())
@@ -27,19 +42,16 @@ impl App {
     fn cell_under(&self, k: &PaneKey) -> Option<(usize, usize, bool)> {
         let v = self.panes.get(k)?;
         let r = self.r.as_ref()?;
-        let st_pad = self.pads();
-        let st = crate::term::ViewStyle {
-            selection: [0.0; 4],
-            search_match: [0.0; 4],
-            search_current: [0.0; 4],
-            cursor: [0.0; 4],
-            cursor_text: [0.0; 4],
-            link: [0.0; 4],
-            failed: [0.0; 4],
-            pad_x: st_pad.0,
-            pad_y: st_pad.1,
-        };
+        let st = pad_style(self.pads());
         Some(v.cell_at(self.mouse, &r.glyphs.fonts.cell, &st))
+    }
+
+    /// Pixel position of the mouse inside the pane's text area (for SGR-pixel reports).
+    fn pixel_under(&self, k: &PaneKey) -> Option<(u32, u32)> {
+        let v = self.panes.get(k)?;
+        let r = self.r.as_ref()?;
+        let st = pad_style(self.pads());
+        Some(v.pixel_at(self.mouse, &r.glyphs.fonts.cell, &st))
     }
 
     fn set_cursor(&self, icon: CursorIcon) {
@@ -162,6 +174,10 @@ impl App {
             hover = Some((k, (row, a, b)));
             self.set_cursor(CursorIcon::Pointer);
         }
+        if tip.is_none() {
+            // Over a command block's gutter mark: its status and run time.
+            tip = self.block_tip();
+        }
         for (key, v) in self.panes.iter_mut() {
             let h = hover.as_ref().filter(|(hk, _)| hk == key).map(|(_, h)| *h);
             if v.hover != h {
@@ -183,9 +199,14 @@ impl App {
             return false;
         };
         let modes = v.term.lock().modes();
+        let px = if modes.sgr_pixels {
+            self.pixel_under(k).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
         let mods = crate::term::keys::mods_of(self.mods);
         let mut out = Vec::new();
-        if lb_term::input::encode_mouse(b, a, col, row, mods, &modes, &mut out) {
+        if lb_term::input::encode_mouse_px(b, a, col, row, px, mods, &modes, &mut out) {
             let n = v.num;
             self.net.input(&k.0, n, &out);
             return true;
@@ -431,5 +452,88 @@ fn set_ratios(node: &mut lb_proto::model::Node, path: &[usize], ratios: &[f32]) 
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pad_style;
+    use crate::render::text::CellMetrics;
+    use crate::term::PaneView;
+    use crate::ui::Rect;
+    use lb_term::input::{MouseAction, MouseButton, encode_mouse_px};
+
+    fn view() -> PaneView {
+        let theme = crate::theme::builtin().into_iter().next().expect("a theme");
+        let pal = lb_term::palette::Palette::from_theme(&theme);
+        let mut v = PaneView::new("local", "p1", 10, 5, pal);
+        v.rect = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 100.0,
+            h: 100.0,
+        };
+        v
+    }
+
+    const CELL: CellMetrics = CellMetrics {
+        w: 10.0,
+        h: 20.0,
+        baseline: 15.0,
+        underline_pos: 18.0,
+        underline_thick: 1.0,
+        strike_pos: 10.0,
+    };
+
+    #[test]
+    fn sgr_pixels_reports_the_pixel_inside_the_pane() {
+        let v = view();
+        let st = pad_style((4.0, 2.0));
+        // 1016 on (with 1000 so the mouse is reported at all).
+        v.term.lock().feed(b"\x1b[?1000h\x1b[?1016h");
+        let modes = v.term.lock().modes();
+        assert!(modes.sgr_pixels);
+        let p = (100.0 + 4.0 + 37.0, 50.0 + 2.0 + 45.0);
+        let (row, col, _) = v.cell_at(p, &CELL, &st);
+        let px = v.pixel_at(p, &CELL, &st);
+        assert_eq!((row, col), (2, 3));
+        assert_eq!(px, (37, 45));
+        let mods = lb_term::input::Mods::default();
+        let mut out = Vec::new();
+        assert!(encode_mouse_px(
+            MouseButton::Left,
+            MouseAction::Press,
+            col,
+            row,
+            px,
+            mods,
+            &modes,
+            &mut out
+        ));
+        assert_eq!(out, b"\x1b[<0;38;46M");
+
+        // Off: the cell is reported, in SGR form.
+        v.term.lock().feed(b"\x1b[?1016l\x1b[?1006h");
+        let modes = v.term.lock().modes();
+        out.clear();
+        assert!(encode_mouse_px(
+            MouseButton::Left,
+            MouseAction::Press,
+            col,
+            row,
+            px,
+            mods,
+            &modes,
+            &mut out
+        ));
+        assert_eq!(out, b"\x1b[<0;4;3M");
+    }
+
+    #[test]
+    fn pixel_at_is_clamped_to_the_grid() {
+        let v = view();
+        let st = pad_style((4.0, 2.0));
+        assert_eq!(v.pixel_at((0.0, 0.0), &CELL, &st), (0, 0));
+        assert_eq!(v.pixel_at((10_000.0, 10_000.0), &CELL, &st), (99, 99));
     }
 }

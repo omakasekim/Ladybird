@@ -195,15 +195,19 @@ pub fn record(ctx: &Ctx, a: RecordArgs) -> Result<i32> {
             .map_or(0, |d| d.as_secs());
         PathBuf::from(format!("{pane_id}-{ts}.cast"))
     });
-    let file = if a.force {
-        std::fs::File::create(&path)
+    // 0600: a cast holds the screen and, with --input, what was typed (passwords).
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if a.force {
+        opts.create(true).truncate(true);
     } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        opts.create_new(true);
     }
-    .with_context(|| format!("create {}", path.display()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
     let mut header = json!({
         "version": 2,
         "width": pane.get("cols").and_then(Value::as_u64).unwrap_or(80),

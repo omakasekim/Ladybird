@@ -115,7 +115,7 @@ and `--token`, or set `LADYBIRD_SERVER` / `LADYBIRD_TOKEN` in the client's `env`
 
 ```
 → {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"command":"cargo test","label":"tests","split":"right","wait":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
-← {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{...}"}],"structuredContent":{"pane":{"id":"p4","label":"tests",...},"exit_code":0,"state":"done","output":"test result: ok. 42 passed..."},"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"ladybird","version":"0.3.0"}}}}
+← {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{...}"}],"structuredContent":{"pane":{"id":"p4","label":"tests",...},"exit_code":0,"state":"done","output":"test result: ok. 42 passed..."},"isError":false,"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"ladybird","version":"0.4.0"}}}}
 ```
 
 ## 2. Session tree

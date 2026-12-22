@@ -1,0 +1,25 @@
+[package]
+name = "lb_web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ladybird web client core (WASM): VT parser, grid, damage, key encoding"
+
+[lib]
+name = "lb_web"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vte = { version = "0.15", default-features = false, features = ["std", "ansi"] }
+unicode-width = "0.2"
+# Must match the wasm-bindgen CLI used by build.sh exactly.
+wasm-bindgen = "=0.2.129"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+# The oracle test replays lb_term snapshots (native only: alacritty_terminal is not wasm-ready).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+lb_term = { path = "../lb-term" }

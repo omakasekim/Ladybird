@@ -19,6 +19,11 @@ done
 app=dev.ladybird.Ladybird
 files="bin/ladybird bin/ladybirdd bin/lb bin/lb-probe share/applications/$app.desktop share/metainfo/$app.metainfo.xml share/icons/hicolor/scalable/apps/$app.svg"
 for s in 16 32 64 128 256 512; do files="$files share/icons/hicolor/${s}x${s}/apps/$app.png"; done
+# Man pages (whatever this tarball ships) and shell completions.
+for m in "$here"/share/man/man1/*.1; do
+    if [ -e "$m" ]; then files="$files share/man/man1/$(basename "$m")"; fi
+done
+files="$files share/bash-completion/completions/lb share/zsh/site-functions/_lb share/fish/vendor_completions.d/lb.fish"
 
 if [ "$uninstall" = 1 ]; then
     for f in $files; do rm -f "$prefix/$f"; done
@@ -41,6 +46,7 @@ else
         > "$prefix/share/systemd/user/ladybirdd.service"
     echo "installed Ladybird into $prefix (binaries in $prefix/bin)"
     case ":$PATH:" in *":$prefix/bin:"*) ;; *) echo "note: add $prefix/bin to PATH" ;; esac
+    echo "next: lb init   (shell completion, a starter config, a theme, a health check)"
 fi
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$prefix/share/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" 2>/dev/null || true

@@ -1106,6 +1106,9 @@ impl Server {
                     }
                 }
             }
+            // Bounded like `pane.resize`, whatever state.json or the journal says.
+            p.cols = p.cols.clamp(2, 1000);
+            p.rows = p.rows.clamp(1, 500);
             p.pid = None;
             p.exit_code = None;
             p.status = Status {

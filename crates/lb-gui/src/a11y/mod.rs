@@ -82,6 +82,13 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
                 open: false,
             });
         }
+        (Target::Block(f, id), Action::Click | Action::Focus) => {
+            e.intents.push(Intent::Focus(f.clone()));
+            e.intents.push(Intent::Action {
+                name: "block.goto".into(),
+                args: serde_json::json!({ "id": id }),
+            });
+        }
         (Target::Locale(code), Action::Click) => {
             e.intents
                 .extend(set_setting(st, "locale", serde_json::json!(code)));

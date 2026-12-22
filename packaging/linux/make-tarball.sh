@@ -84,6 +84,19 @@ for b in "${bins[@]}"; do
     [ -x "$src" ] || { echo "missing $src (build first or drop --skip-build)" >&2; exit 1; }
     install -m 755 "$src" "$root/bin/$b"
 done
+# Man pages and shell completions. They are the same on every platform, so when the target lb
+# cannot run here (a cross build) gen-man.sh uses a host build of lb instead.
+gen="$stage/gen"
+host_lb=""
+if "$root/bin/lb" __man --help >/dev/null 2>&1; then host_lb="$root/bin/lb"; fi
+"$repo/scripts/gen-man.sh" "$gen" "$host_lb" >/dev/null
+mkdir -p "$root/share/man/man1" "$root/share/bash-completion/completions" \
+    "$root/share/zsh/site-functions" "$root/share/fish/vendor_completions.d"
+install -m 644 "$gen"/man/man1/*.1 "$root/share/man/man1/"
+install -m 644 "$gen/completions/lb.bash" "$root/share/bash-completion/completions/lb"
+install -m 644 "$gen/completions/_lb" "$root/share/zsh/site-functions/_lb"
+install -m 644 "$gen/completions/lb.fish" "$root/share/fish/vendor_completions.d/lb.fish"
+rm -rf "$gen"
 here="$repo/packaging/linux"
 install -m 644 "$here/$app.desktop" "$root/share/applications/"
 install -m 644 "$here/$app.metainfo.xml" "$root/share/metainfo/"
@@ -104,6 +117,7 @@ Ladybird $version for Linux ($arch, glibc >= $glibc)
   ./install.sh --uninstall
 
 Run: ladybird (GUI; Wayland or X11, Vulkan or OpenGL), lb (CLI), ladybirdd (server).
+Then: lb init (shell completion, a starter init.lua, a theme, lb doctor). man lb for the CLI.
 lb-probe is the GPU and font probe that lb doctor runs.
 Optional: systemctl --user enable --now ladybirdd
 TXT

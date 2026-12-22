@@ -19,6 +19,9 @@ impl App {
                 .and_then(|v| v.as_str()),
         );
         if crate::i18n::set(l) {
+            if let Some(sv) = self.state.servers.get_mut(crate::app::LOCAL) {
+                sv.name = crate::app::local_name().into();
+            }
             #[cfg(target_os = "macos")]
             if self.window.is_some() {
                 self.install_menu();
@@ -63,6 +66,7 @@ impl App {
                     } else {
                         (None, tree::pane_text_cursor(&term))
                     };
+                    let blocks = crate::app::blocks::a11y_blocks(&term, lb_term::unix_ms());
                     drop(term);
                     snaps.push(super::PaneSnap {
                         server: server.clone(),
@@ -72,6 +76,7 @@ impl App {
                         cursor,
                         cell,
                         pad,
+                        blocks,
                     });
                 }
             }

@@ -1,6 +1,6 @@
 target/
 node_modules/
-dist/
+/dist/
 app/src-tauri/target/
 app/src-tauri/gen/
 .DS_Store
@@ -12,3 +12,8 @@ fuzz/target/
 fuzz/artifacts/
 fuzz/coverage/
 *.profraw
+# lb-web: the gzipped client in crates/lb-web/dist/ is embedded by ladybirdd and is tracked;
+# wasm-bindgen / wasm-pack output and e2e leftovers are not.
+crates/lb-web/pkg/
+crates/lb-web/e2e/out/
+crates/lb-web/e2e/*.png

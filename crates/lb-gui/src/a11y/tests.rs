@@ -49,6 +49,7 @@ fn pane(server: &str, id: &str, lines: &[&str], cursor: Option<(usize, usize)>) 
         cursor,
         cell: (16.0, 32.0),
         pad: (20.0, 16.0),
+        blocks: Vec::new(),
     }
 }
 
@@ -585,4 +586,126 @@ fn paste_and_activity_overlays() {
     let e = effect(b.target(id).unwrap(), &req, &st);
     assert!(matches!(e.intents.as_slice(),
         [Intent::Focus(f), Intent::SetOverlay { open: false, .. }] if f.pane == "p1"));
+}
+
+#[test]
+fn keyboard_mode_changes_are_announced_at_once() {
+    // [keyboard] copy mode / quick select call `Announcer::say` (app/keyboard.rs).
+    let mut st = fixture();
+    let mut b = Builder::default();
+    let t0 = Instant::now();
+    let mut tree = Tree::new(b.update(&snap(&st, two_panes()), t0), true);
+    set_status(&mut st, "p2", StatusState::Waiting);
+    tree.update_and_process_changes(b.update(&snap(&st, two_panes()), t0), &mut Quiet);
+    let live = by_id(&tree, LIVE).label().unwrap_or_default();
+    assert_eq!(
+        live.trim_end_matches('\u{200B}'),
+        "codex is waiting for you"
+    );
+    // Said right away, inside the status gap, and it reaches the live region node.
+    b.announcer
+        .say(i18n::t(i18n::K::AxAnnCopyMode).to_owned(), t0);
+    assert_eq!(b.next_due(t0), Some(t0));
+    let t1 = t0 + Duration::from_millis(100);
+    tree.update_and_process_changes(b.update(&snap(&st, two_panes()), t1), &mut Quiet);
+    let live = by_id(&tree, LIVE).label().unwrap_or_default();
+    assert!(live.starts_with("Copy mode."), "{live}");
+    // The status that piled up meanwhile follows after the gap.
+    set_status(&mut st, "p3", StatusState::Failed);
+    let t2 = t1 + live::GAP;
+    tree.update_and_process_changes(b.update(&snap(&st, two_panes()), t2), &mut Quiet);
+    let live = by_id(&tree, LIVE).label().unwrap_or_default();
+    assert!(live.contains("failed"), "{live}");
+    // Leaving is announced too; Korean.
+    let prev = i18n::current();
+    i18n::set(Locale::Ko);
+    b.announcer
+        .say(i18n::t(i18n::K::AxAnnCopyModeOff).to_owned(), t2);
+    tree.update_and_process_changes(b.update(&snap(&st, two_panes()), t2), &mut Quiet);
+    let live = by_id(&tree, LIVE).label().unwrap_or_default();
+    assert_eq!(live.trim_end_matches('\u{200B}'), "복사 모드 끔");
+    i18n::set(prev);
+    // A message nobody asked for within the TTL is dropped.
+    b.announcer.say("stale".into(), t2);
+    let late = t2 + live::SAY_TTL + Duration::from_secs(1);
+    assert_ne!(live_text(&mut b, &st, late), "stale");
+}
+
+/// Command blocks (OSC 133) are groups under "Commands in <pane>": named by the command,
+/// described by exit status and run time, and pressing one jumps to it (blocks agent).
+#[test]
+fn command_blocks_are_groups_with_status_and_a_jump_action() {
+    i18n::set(Locale::En);
+    let st = fixture();
+    let mut t = lb_term::Terminal::new(40, 10, 100);
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\n\x1b]133;D;0\x07");
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07");
+    t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 9\r\n\x1b]133;C\x07");
+    let mut panes = two_panes();
+    panes[0].blocks = crate::app::blocks::a11y_blocks(&t, 0);
+    // Fixed times so descriptions are stable.
+    for (b, d) in panes[0]
+        .blocks
+        .iter_mut()
+        .zip([Some(2_400), Some(100), Some(12_000)])
+    {
+        b.duration_ms = d;
+    }
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&snap(&st, panes), Instant::now()), true);
+    let group = find(&tree, &|n| {
+        n.role() == Role::Group && n.label().as_deref() == Some("Commands in claude")
+    })
+    .expect("blocks group");
+    let rows: Vec<(String, String)> = group
+        .children()
+        .map(|c| {
+            (
+                c.label().unwrap_or_default(),
+                c.description().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("ls".to_string(), "exit 0 · 2.4 s".to_string()),
+            ("false".to_string(), "exit 1 · 0.1 s".to_string()),
+            ("sleep 9".to_string(), "running · 12 s".to_string()),
+        ]
+    );
+    let second = group.children().nth(1).unwrap();
+    assert!(second.data().supports_action(Action::Click));
+    let id = local_id(&second);
+    let req = ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: id,
+        data: None,
+    };
+    let e = effect(b.target(id).expect("block target"), &req, &st);
+    assert!(
+        matches!(e.intents.as_slice(),
+            [Intent::Focus(f), Intent::Action { name, args }]
+                if f.pane == "p1" && name == "block.goto" && args["id"] == 1),
+        "{:?}",
+        e.intents
+    );
+    // No blocks, no group (p2 has no shell integration).
+    assert!(
+        find(&tree, &|n| n.label().as_deref()
+            == Some("Commands in codex"))
+        .is_none()
+    );
+    // Korean.
+    i18n::set(Locale::Ko);
+    let mut b = Builder::default();
+    let mut panes = two_panes();
+    panes[0].blocks = crate::app::blocks::a11y_blocks(&t, 0);
+    panes[0].blocks[1].duration_ms = Some(100);
+    let tree = Tree::new(b.update(&snap(&st, panes), Instant::now()), true);
+    let group = find(&tree, &|n| n.label().as_deref() == Some("claude의 명령")).expect("ko");
+    let d = group.children().nth(1).and_then(|c| c.description());
+    assert_eq!(d.as_deref(), Some("종료 코드 1 · 0.1초"));
+    i18n::set(Locale::En);
 }

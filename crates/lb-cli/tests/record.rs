@@ -122,6 +122,13 @@ fn record_writes_asciicast_v2_and_replays() {
     assert!(out_a.contains("pane exited"), "{out_a}");
     assert!(out_b.contains("pane exited"), "{out_b}");
 
+    // Casts hold typed input: owner-only (redteam v0.4.0).
+    #[cfg(unix)]
+    for f in [&with_input, &plain] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(f).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{} is {mode:o}", f.display());
+    }
     let (h, ev) = validate_cast(&std::fs::read_to_string(&with_input).unwrap());
     assert_eq!(h["env"]["TERM"], "xterm-256color");
     let o = joined(&ev, "o");

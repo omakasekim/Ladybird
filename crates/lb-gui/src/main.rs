@@ -17,6 +17,7 @@ mod perfbench;
 mod render;
 mod term;
 mod theme;
+mod timing;
 mod ui;
 
 const HELP: &str = "ladybird - GPU terminal multiplexer for agents and shells
@@ -30,9 +31,11 @@ Environment:
   LADYBIRD_HOME      data directory (server.json, socket, config)
   LADYBIRD_NO_SPAWN  never start ladybirdd; only connect to a running one
   LADYBIRD_TRACE     print frame / latency / startup timings to stderr
+  LB_TIMING          print startup phase timings (`timing: <phase> <ms>`) to stderr
 ";
 
 fn main() {
+    timing::init();
     let mut args = std::env::args().skip(1);
     if let Some(a) = args.next() {
         match a.as_str() {

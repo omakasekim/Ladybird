@@ -8,6 +8,7 @@ mod display;
 pub mod glyphs;
 pub mod image;
 pub mod painter;
+pub(crate) mod prewarm;
 #[cfg(test)]
 mod quality_tests;
 #[cfg(test)]
@@ -345,14 +346,24 @@ fn make_tex(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> wg
     })
 }
 
+/// The device request shared by the window, offscreen and prewarm paths.
+fn device_desc(limits: &wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
+        label: Some("ladybird"),
+        required_features: wgpu::Features::empty(),
+        required_limits: limits.clone(),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    }
+}
+
 impl Renderer {
-    fn build_resources(
+    /// The quad pipeline and its bind group layout for `format` (shader compile: the slow
+    /// part of GPU init on a cold shader cache).
+    fn build_pipeline(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-        max_tex: u32,
-        glyphs_fonts: text::Fonts,
-        lap: &mut dyn FnMut(&str),
-    ) -> GpuResources {
+    ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout) {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ladybird"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -438,6 +449,23 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        (pipeline, layout)
+    }
+
+    /// Everything else: buffers, atlases, bind group. `pre` is a pipeline already built for
+    /// `format` (by the prewarm thread), else it is built here.
+    fn build_resources(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        max_tex: u32,
+        glyphs_fonts: text::Fonts,
+        pre: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+        lap: &mut dyn FnMut(&str),
+    ) -> GpuResources {
+        let (pipeline, layout) = match pre {
+            Some(p) => p,
+            None => Self::build_pipeline(device, format),
+        };
         lap("pipeline");
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
@@ -474,6 +502,55 @@ impl Renderer {
         }
     }
 
+    /// Join the prewarm thread and create the window surface from its instance. None (use
+    /// the synchronous path) when it failed or its adapter cannot present to `window`.
+    fn adopt_prewarm(
+        p: prewarm::Pending,
+        window: &Arc<Window>,
+        tr: bool,
+    ) -> Option<(wgpu::Surface<'static>, prewarm::Prewarmed)> {
+        let since_start = p.started().elapsed();
+        let (r, wait) = p.join();
+        crate::timing::phase("gpu-join-wait", wait);
+        let w = match r {
+            Ok(w) => w,
+            Err(e) => {
+                if tr || crate::timing::on() {
+                    eprintln!("lb-trace gpu prewarm failed ({e:#}); initializing synchronously");
+                }
+                return None;
+            }
+        };
+        let l = w.laps;
+        crate::timing::phase("gpu-instance", l.instance);
+        crate::timing::phase("gpu-adapter", l.adapter);
+        crate::timing::phase("gpu-device", l.device);
+        crate::timing::phase("gpu-pipeline", l.pipeline);
+        if tr {
+            eprintln!(
+                "lb-trace   gpu.prewarm started {:.1} ms before join, waited {:.1} ms",
+                since_start.as_secs_f64() * 1e3,
+                wait.as_secs_f64() * 1e3
+            );
+        }
+        let surface = match w.instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                if tr || crate::timing::on() {
+                    eprintln!("lb-trace gpu prewarm: surface failed ({e}); synchronous path");
+                }
+                return None;
+            }
+        };
+        if !w.adapter.is_surface_supported(&surface) {
+            if tr || crate::timing::on() {
+                eprintln!("lb-trace gpu prewarm: adapter cannot present here; synchronous path");
+            }
+            return None;
+        }
+        Some((surface, w))
+    }
+
     pub fn new(window: Arc<Window>, glyphs_fonts: text::Fonts) -> anyhow::Result<Renderer> {
         let size = window.inner_size();
         let tr = std::env::var_os("LADYBIRD_STARTUP").is_some();
@@ -487,19 +564,40 @@ impl Renderer {
             }
         };
         let screen_p3 = display::screen_covers_p3(&window);
-        let (surface, adapter) = surface_adapter(window)?;
-        lap("instance+surface+adapter");
-        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        // Instance, adapter, device and pipeline from the prewarm thread when it worked and
+        // its adapter can present to this window; else the old synchronous path.
+        let (surface, adapter, device, queue, limits, pre) = match prewarm::take()
+            .and_then(|p| Self::adopt_prewarm(p, &window, tr))
+        {
+            Some((surface, w)) => {
+                lap("prewarm-join+surface");
+                (
+                    surface,
+                    w.adapter,
+                    w.device,
+                    w.queue,
+                    w.limits,
+                    Some(w.pipeline),
+                )
+            }
+            None => {
+                let (surface, adapter) = surface_adapter(window)?;
+                lap("instance+surface+adapter");
+                let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+                let (device, queue) =
+                    pollster::block_on(adapter.request_device(&device_desc(&limits)))?;
+                lap("device");
+                (surface, adapter, device, queue, limits, None)
+            }
+        };
+        if tr || std::env::var_os("LADYBIRD_TRACE").is_some() {
+            let i = adapter.get_info();
+            eprintln!(
+                "lb-trace   gpu.adapter {:?} {:?} {} ({})",
+                i.backend, i.device_type, i.name, i.driver_info
+            );
+        }
         let max_tex = limits.max_texture_dimension_2d.min(8192);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("ladybird"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }))?;
-        lap("device");
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -572,9 +670,12 @@ impl Renderer {
             color_space,
         };
         surface.configure(&device, &config);
+        crate::timing::mark("surface-configured@");
 
         lap("configure");
-        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, &mut lap);
+        // The prewarmed pipeline is only valid for the format it was built for.
+        let pre = pre.filter(|_| format == prewarm::GUESS_FORMAT);
+        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, pre, &mut lap);
         Ok(Renderer {
             target: Target::Surface(surface),
             device,
@@ -659,17 +760,56 @@ impl Renderer {
         }))?;
         lap("adapter");
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-        let max_tex = limits.max_texture_dimension_2d.min(8192);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("ladybird"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_desc(&limits)))?;
         lap("device");
-        let format = wgpu::TextureFormat::Bgra8Unorm;
+        Ok(Self::offscreen_finish(
+            width,
+            height,
+            glyphs_fonts,
+            device,
+            queue,
+            &limits,
+            None,
+            lap,
+        ))
+    }
+
+    /// Offscreen renderer from a prewarmed device and pipeline (what `Renderer::new` does
+    /// with a window, minus the surface): used by perfbench to time the overlapped startup.
+    #[cfg(test)]
+    pub(crate) fn new_offscreen_prewarmed(
+        width: u32,
+        height: u32,
+        glyphs_fonts: text::Fonts,
+        w: prewarm::Prewarmed,
+    ) -> Renderer {
+        let pre = Some(w.pipeline);
+        Self::offscreen_finish(
+            width,
+            height,
+            glyphs_fonts,
+            w.device,
+            w.queue,
+            &w.limits,
+            pre,
+            &mut |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn offscreen_finish(
+        width: u32,
+        height: u32,
+        glyphs_fonts: text::Fonts,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        limits: &wgpu::Limits,
+        pre: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+        lap: &mut dyn FnMut(&str),
+    ) -> Renderer {
+        let max_tex = limits.max_texture_dimension_2d.min(8192);
+        let format = prewarm::GUESS_FORMAT;
         let width = width.max(1);
         let height = height.max(1);
         let tex = make_offscreen_tex(&device, width, height, format);
@@ -684,9 +824,9 @@ impl Renderer {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, lap);
+        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, pre, lap);
         let present_mode = config.present_mode;
-        Ok(Renderer {
+        Renderer {
             target: Target::Offscreen(tex),
             device,
             queue,
@@ -706,7 +846,7 @@ impl Renderer {
             text: color::TextTuning::for_scale(1.0),
             p3: false,
             sent_globals: None,
-        })
+        }
     }
 
     /// Retune text for the window's scale factor (Retina needs less contrast than 1x).

@@ -56,6 +56,9 @@ pub struct Filter {
     overflow: bool,
     /// A colour OSC passed, so [`Filter::reset_bytes`] resets the palette.
     touched_colors: bool,
+    /// A `0xc2` lead byte is held back until its continuation shows whether the character is a
+    /// C1 control (U+0080..U+009F, dropped) or text.
+    held_c2: bool,
 }
 
 impl Default for Filter {
@@ -72,6 +75,7 @@ impl Filter {
             utf8_left: 0,
             overflow: false,
             touched_colors: false,
+            held_c2: false,
         }
     }
 
@@ -102,7 +106,9 @@ impl Filter {
                 0x20..=0x2f => self.push_capped(b, MAX_CSI),
                 0x30..=0x7e => {
                     self.seq.push(b);
-                    if !self.overflow {
+                    // DOCS (`ESC % @`, `ESC % G`, ...) would switch the outer terminal out of UTF-8,
+                    // where the continuation bytes 0x80..0x9f of ordinary text become C1 controls.
+                    if !self.overflow && self.seq[1] != b'%' {
                         out.extend_from_slice(&self.seq);
                     }
                     self.state = State::Ground;
@@ -185,6 +191,9 @@ impl Filter {
                     out.push(b);
                     self.state = State::Ground;
                 }
+                // Sixel data is 7-bit; an 8-bit byte could be a C1 ST (0x9c) that ends the string
+                // early in the outer terminal, so what follows would be parsed as commands.
+                0x80..=0xff => {}
                 _ => out.push(b),
             },
             State::StrPassEsc => {
@@ -211,6 +220,23 @@ impl Filter {
     }
 
     fn ground(&mut self, b: u8, out: &mut Vec<u8>) {
+        // UTF-8-encoded C1 controls (`c2 80`..`c2 9f`): xterm, VTE and mlterm run them as CSI,
+        // OSC, DCS, ST..., so `c2 9d 52;c;...` would write the clipboard. Dropped like raw C1.
+        if std::mem::take(&mut self.held_c2) {
+            match b {
+                0x80..=0x9f => {
+                    self.utf8_left = 0;
+                    return;
+                }
+                0xa0..=0xbf => {
+                    self.utf8_left = 0;
+                    out.extend_from_slice(&[0xc2, b]);
+                    return;
+                }
+                // A lone lead byte: dropped, then `b` as usual.
+                _ => self.utf8_left = 0,
+            }
+        }
         match b {
             ESC => {
                 self.utf8_left = 0;
@@ -236,7 +262,11 @@ impl Filter {
                 }
                 // A stray 0x80..0x9f is an 8-bit C1 control (CSI, OSC, DCS…): dropped.
             }
-            0xc2..=0xdf => {
+            0xc2 => {
+                self.utf8_left = 1;
+                self.held_c2 = true;
+            }
+            0xc3..=0xdf => {
                 self.utf8_left = 1;
                 out.push(b);
             }
@@ -404,7 +434,20 @@ struct OscKeep {
 /// prompt marks. Titles (0/1/2), cwd (7), notifications (9/99/777), clipboard (52), fonts (50),
 /// iTerm2 (1337), kitty file transfer (5113), Ladybird's own 7711 and anything else: dropped.
 fn osc_allowed(body: &[u8]) -> Option<OscKeep> {
+    // Passed-through bodies are UTF-8 without controls: a C1 ST (raw `9c` or UTF-8 `c2 9c`) would
+    // end the OSC early in terminals that honour C1, and the rest would run as commands.
+    if std::str::from_utf8(body)
+        .ok()?
+        .chars()
+        .any(char::is_control)
+    {
+        return None;
+    }
     let num_end = body.iter().position(|&b| b == b';').unwrap_or(body.len());
+    // Digits only: `str::parse` also takes `+8`, which another terminal may read differently.
+    if num_end == 0 || num_end > 5 || !body[..num_end].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
     let num: u32 = std::str::from_utf8(&body[..num_end]).ok()?.parse().ok()?;
     let args = body.get(num_end + 1..).unwrap_or_default();
     let keep = |colors| Some(OscKeep { body: None, colors });
@@ -453,6 +496,14 @@ fn kitty_apc(body: &[u8]) -> Option<Vec<u8>> {
         Some(i) => (&rest[..i], Some(&rest[i..])),
         None => (rest, None),
     };
+    // Control data is `key=value` pairs of ASCII letters and digits (a 0x9c here could end the APC
+    // early in a C1-honouring terminal).
+    if !ctrl
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || b"=,-".contains(b))
+    {
+        return None;
+    }
     let mut keys: Vec<&[u8]> = Vec::new();
     for kv in ctrl.split(|&b| b == b',').filter(|kv| !kv.is_empty()) {
         let i = kv.iter().position(|&b| b == b'=')?;
@@ -592,6 +643,50 @@ mod tests {
         // The same byte values inside UTF-8 characters stay (U+06DB is d6 9b).
         let s = "\u{6db}\u{e9d}\u{2f9c}".as_bytes();
         assert_eq!(run_split(s), s);
+    }
+
+    /// Security regression (redteam v0.4.0): C1 controls encoded in UTF-8 (`c2 9b` is CSI,
+    /// `c2 9d` OSC, `c2 9c` ST) are run by xterm, VTE and mlterm, so they must not pass, neither
+    /// in text nor inside a passed-through OSC, sixel or kitty string. DOCS, which would make the
+    /// outer terminal read 8-bit C1 from ordinary UTF-8 continuation bytes, is dropped too.
+    #[test]
+    fn utf8_c1_controls_and_docs_are_dropped() {
+        assert_eq!(run_split(b"a\xc2\x9b6nb"), b"a6nb");
+        assert_eq!(
+            run_split(b"\xc2\x9d52;c;ZXZpbA==\xc2\x9cok"),
+            b"52;c;ZXZpbA==ok"
+        );
+        assert_eq!(run_split(b"\xc2\x90$qm\xc2\x9c"), b"$qm");
+        // U+00A0..U+00FF stay; a lone c2 lead is dropped.
+        assert_eq!(run_split("\u{a0}é©ÿ".as_bytes()), "\u{a0}é©ÿ".as_bytes());
+        assert_eq!(run_split(b"\xc2x\xc2\x1b[1m"), b"x\x1b[1m");
+        // Strings that pass must not carry a C1 ST.
+        for evil in [
+            &b"\x1b]11;#000\xc2\x9c\xc2\x9d52;c;ZXZpbA==\x07"[..],
+            b"\x1b]133;A\x9c\x9d52;c;ZXZpbA==\x07",
+            b"\x1b]8;id=\xc2\x9c;https://e.example/\x07",
+            b"\x1b]4;1;red\x05\x07",
+        ] {
+            let out = run_split(evil);
+            assert!(
+                !out.windows(2).any(|w| w == b"\x1b]"),
+                "{evil:?} -> {out:?}"
+            );
+            assert!(!out.windows(2).any(|w| w == b"\xc2\x9c" || w == b"\xc2\x9d"));
+            assert!(
+                !out.contains(&0x9c) && !out.contains(&0x9d),
+                "{evil:?} -> {out:?}"
+            );
+        }
+        let six = run_split(b"\x1bPq#0~~\x9c\x9d52;c;eA==\x07~\x1b\\");
+        assert!(!six.contains(&0x9c) && !six.contains(&0x9d), "{six:?}");
+        assert_eq!(run_split(b"\x1b_Ga=T\x9c;AAAA\x1b\\ok"), b"ok");
+        // OSC numbers are plain digits (found by the attach_filter fuzz target: `+8` parsed as 8).
+        assert_eq!(run_split(b"\x1b]+8;;http://x/\x07ok"), b"ok");
+        assert_eq!(run_split(b"\x1b]+110\x07ok"), b"ok");
+        // DOCS (select a non-UTF-8 charset) is dropped; other ESC + intermediate sequences pass.
+        assert_eq!(run_split(b"\x1b%@\xe2\x9b21t"), b"\xe2\x9b21t");
+        assert_eq!(run_split(b"\x1b%G\x1b(0"), b"\x1b(0");
     }
 
     #[test]

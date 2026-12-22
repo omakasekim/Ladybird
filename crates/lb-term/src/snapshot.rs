@@ -47,7 +47,7 @@ impl GfxHooks<'static> {
 
 const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
 
-fn push_row_text(row: &[Cell], out: &mut String) {
+pub(crate) fn push_row_text(row: &[Cell], out: &mut String) {
     for c in row {
         if c.flags.intersects(SPACERS) {
             continue;
@@ -82,7 +82,7 @@ fn starts_wide(row: &[Cell]) -> bool {
         .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR))
 }
 
-fn wraps(row: &[Cell]) -> bool {
+pub(crate) fn wraps(row: &[Cell]) -> bool {
     row.last()
         .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
 }
@@ -830,12 +830,22 @@ fn cursor_is_default(c: &Cursor<Cell>) -> bool {
 }
 
 /// Emit history + screen of `grid` (primary screen layout: rows flow, scrolling into history).
-fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
+fn emit_flow(
+    e: &mut Emitter,
+    grid: &Grid<Cell>,
+    gfx: &GfxHooks<'_>,
+    cold: Option<(&crate::cold::Cold, i64)>,
+) {
     let top = -(grid.history_size() as i32);
     let rows = grid.screen_lines() as i32;
+    // Cold rows go first, like the oldest history rows (no images live in them).
+    let (pre, cold_pending) = match cold {
+        Some((c, hot_first)) if !c.is_empty() => emit_cold(e, grid, c, hot_first),
+        _ => (0, false),
+    };
     // Without history, trailing blank screen rows need not be written.
     let mut bottom = rows - 1;
-    if grid.history_size() == 0 {
+    if grid.history_size() == 0 && pre == 0 {
         while bottom >= 0 && grid[Line(bottom)][..].iter().all(cell_is_blank) {
             bottom -= 1;
         }
@@ -850,7 +860,7 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
     while gfx_idx < primary.len() && primary[gfx_idx] < top {
         gfx_idx += 1;
     }
-    let mut pending = false;
+    let mut pending = cold_pending;
     let mut l = top;
     while l <= bottom {
         let row = &grid[Line(l)][..];
@@ -863,7 +873,7 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
         // Flush any image line that would scroll off the top of the screen when advancing to l+1
         // (long soft-wrap chains or 1-row terminals).
         if l != bottom && gfx_idx < primary.len() && (l + 1) - primary[gfx_idx] >= rows {
-            let cur_screen_row = ((l - top) as usize).min(rows as usize - 1);
+            let cur_screen_row = ((l - top) as usize + pre).min(rows as usize - 1);
             let screen_top = l - cur_screen_row as i32;
             let old_pen = e.pen.clone();
             let old_link = e.link.clone();
@@ -912,7 +922,7 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
     e.flush_deferred_tab(grid.columns());
     // Visit any remaining image lines still on the rebuilding terminal's screen.
     if gfx_idx < primary.len() {
-        let total = bottom - top + 1;
+        let total = bottom - top + 1 + pre as i32;
         let screen_origin = if total >= rows {
             bottom - (rows - 1)
         } else {
@@ -927,6 +937,46 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
             }
         }
     }
+}
+
+/// Emit the cold rows (oldest first) as flowing lines; returns how many were written. Ends
+/// like a finished history row: on a fresh line, or pending a soft wrap into the hot top.
+fn emit_cold(
+    e: &mut Emitter,
+    grid: &Grid<Cell>,
+    cold: &crate::cold::Cold,
+    hot_first: i64,
+) -> (usize, bool) {
+    let cols = grid.columns();
+    let hot_top_wide = grid.history_size() + grid.screen_lines() > 0
+        && starts_wide(&grid[Line(-(grid.history_size() as i32))][..]);
+    let mut prev: Option<Vec<Cell>> = None;
+    let mut pending = false;
+    let mut n = 0;
+    let put = |e: &mut Emitter, row: &[Cell], next_wide: bool, pending: &mut bool| {
+        e.row(row, *pending, next_wide);
+        *pending = wraps(row);
+        if !*pending {
+            if !e.pen.is_default() && !(e.pen.bg == VColor::Named(NamedColor::Background)) {
+                set_pen(&mut e.out, &mut e.pen, &Pen::default_pen());
+            }
+            e.out.extend_from_slice(b"\r\n");
+        }
+    };
+    cold.rows(cold.first_abs(), hot_first, cols, |_, cells| {
+        if let Some(p) = prev.as_mut() {
+            put(e, p, starts_wide(cells), &mut pending);
+            p.clear();
+            p.extend_from_slice(cells);
+        } else {
+            prev = Some(cells.to_vec());
+        }
+        n += 1;
+    });
+    if let Some(p) = prev {
+        put(e, &p, hot_top_wide, &mut pending);
+    }
+    (n, pending)
 }
 
 /// Emit a screen with absolute positioning (alternate screen).
@@ -1106,13 +1156,22 @@ fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Curso
     e.set_charsets(cursor.charsets);
 }
 
-fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>) {
-    if cursor_is_default(&grid.saved_cursor) && !e.saved_clobbered {
+/// `saved_origin`: DECSC also saved DECOM (xterm; `xterm.rs`). The replay's region is still the
+/// full screen here, so with DECOM on CUP stays absolute.
+fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>, saved_origin: bool) {
+    if cursor_is_default(&grid.saved_cursor) && !e.saved_clobbered && !saved_origin {
         return;
     }
     let full = 0..grid.screen_lines();
-    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, None, &full);
+    if saved_origin {
+        e.out.extend_from_slice(b"\x1b[?6h");
+    }
+    let origin_start = saved_origin.then_some(0);
+    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, origin_start, &full);
     e.out.extend_from_slice(b"\x1b7");
+    if saved_origin {
+        e.out.extend_from_slice(b"\x1b[?6l");
+    }
     // Rewriting row[last] to set input_needs_wrap clears WRAPLINE; restore it if the row wrapped.
     if rewrote_wrap {
         let p = grid.saved_cursor.point;
@@ -1215,6 +1274,20 @@ pub(crate) fn snapshot_with_mode(
     mode: &ModeState,
     gfx: &GfxHooks<'_>,
 ) -> Vec<u8> {
+    snapshot_with_cold(term, title, mok, in_sync, mode, gfx, None)
+}
+
+/// [`snapshot_with_mode`] plus the cold scrollback rows (`cold.rs`), emitted before the hot
+/// history: `(store, absolute line of the oldest hot row)`.
+pub(crate) fn snapshot_with_cold(
+    term: &mut Term<Listener>,
+    title: &str,
+    mok: u8,
+    in_sync: bool,
+    mode: &ModeState,
+    gfx: &GfxHooks<'_>,
+    cold: Option<(&crate::cold::Cold, i64)>,
+) -> Vec<u8> {
     let mut e = Emitter {
         out: Vec::with_capacity(4096),
         pen: Pen::default_pen(),
@@ -1261,7 +1334,7 @@ pub(crate) fn snapshot_with_mode(
         let alt_grid = term.grid().clone();
         let selection = term.selection.take();
         term.swap_alt();
-        emit_flow(&mut e, term.grid(), gfx);
+        emit_flow(&mut e, term.grid(), gfx, cold);
         // 1049h saves the primary cursor (point, wrap, pen, charsets) into primary.saved_cursor.
         let full = 0..term.screen_lines();
         emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None, &full);
@@ -1280,9 +1353,10 @@ pub(crate) fn snapshot_with_mode(
             }
         }
     } else {
-        emit_flow(&mut e, term.grid(), gfx);
+        emit_flow(&mut e, term.grid(), gfx, cold);
     }
-    emit_saved_cursor(&mut e, term.grid());
+    let saved_origin = mode.xt.saved_origin[usize::from(alt)];
+    emit_saved_cursor(&mut e, term.grid(), saved_origin);
     emit_scroll_region(&mut e.out, mode);
     let origin = term.mode().contains(TermMode::ORIGIN);
     if origin {
@@ -1292,7 +1366,8 @@ pub(crate) fn snapshot_with_mode(
         let same_side = (cur_line < mode.scroll_region.start
             && saved_line < mode.scroll_region.start)
             || (cur_line >= mode.scroll_region.end && saved_line >= mode.scroll_region.end);
-        if !mode.scroll_region.contains(&cur_line) && same_side {
+        // ESC 8 restores DECOM too, so it only helps when DECSC saved it on.
+        if !mode.scroll_region.contains(&cur_line) && same_side && saved_origin {
             emit_cursor_outside_region(&mut e, term.grid(), &term.grid().cursor);
         } else {
             emit_cursor_state(
@@ -1303,7 +1378,8 @@ pub(crate) fn snapshot_with_mode(
                 &mode.scroll_region,
             );
         }
-    } else if term.grid().cursor.input_needs_wrap
+    } else if !saved_origin
+        && term.grid().cursor.input_needs_wrap
         && term.grid().saved_cursor.input_needs_wrap
         && term.grid().cursor.point == term.grid().saved_cursor.point
     {

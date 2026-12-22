@@ -16,6 +16,9 @@ gif = "0.13"
 zune-jpeg = "0.5"
 zune-core = "0.5"
 miniz_oxide = "0.8"
+parking_lot = "0.12"
+# Cold scrollback blocks (cold.rs). Fast encoder; the decoder is the safe, bounds-checked one.
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-decode", "checked-decode", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 

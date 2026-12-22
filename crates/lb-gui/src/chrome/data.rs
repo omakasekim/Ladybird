@@ -156,8 +156,13 @@ pub fn needs_you_count(state: &AppState) -> usize {
         .count()
 }
 
-/// Formats a binding like "cmd+shift+p" as "⇧⌘P" and "ctrl+a r" as "⌃A R".
+/// Formats a binding for this platform: macOS glyphs ("cmd+shift+p" as "⇧⌘P", "ctrl+a r" as
+/// "⌃A R"), elsewhere words ("ctrl+shift+p" as "Ctrl+Shift+P", "super+d" as "Super+D").
 pub fn format_keys(keys: &str, out: &mut String) {
+    format_keys_for(keys, cfg!(target_os = "macos"), out);
+}
+
+pub fn format_keys_for(keys: &str, mac: bool, out: &mut String) {
     out.clear();
     for (i, chord) in keys.split_whitespace().enumerate() {
         if i > 0 {
@@ -177,33 +182,44 @@ pub fn format_keys(keys: &str, out: &mut String) {
                 _ => key = part,
             }
         }
-        if ctrl {
-            out.push('⌃');
+        if mac {
+            for (on, glyph) in [(ctrl, '⌃'), (alt, '⌥'), (shift, '⇧'), (cmd, '⌘')] {
+                if on {
+                    out.push(glyph);
+                }
+            }
+        } else {
+            for (on, word) in [
+                (ctrl, "Ctrl+"),
+                (alt, "Alt+"),
+                (shift, "Shift+"),
+                (cmd, "Super+"),
+            ] {
+                if on {
+                    out.push_str(word);
+                }
+            }
         }
-        if alt {
-            out.push('⌥');
-        }
-        if shift {
-            out.push('⇧');
-        }
-        if cmd {
-            out.push('⌘');
-        }
-        let named = match key.to_ascii_lowercase().as_str() {
-            "enter" | "return" => Some("↩"),
-            "escape" | "esc" => Some("⎋"),
-            "tab" => Some("⇥"),
-            "backspace" => Some("⌫"),
-            "delete" => Some("⌦"),
-            "left" => Some("←"),
-            "right" => Some("→"),
-            "up" => Some("↑"),
-            "down" => Some("↓"),
-            "space" => Some("Space"),
-            "plus" => Some("+"),
-            "minus" => Some("-"),
-            "pageup" => Some("PgUp"),
-            "pagedown" => Some("PgDn"),
+        let named = match (key.to_ascii_lowercase().as_str(), mac) {
+            ("enter" | "return", true) => Some("↩"),
+            ("enter" | "return", false) => Some("Enter"),
+            ("escape" | "esc", true) => Some("⎋"),
+            ("escape" | "esc", false) => Some("Esc"),
+            ("tab", true) => Some("⇥"),
+            ("tab", false) => Some("Tab"),
+            ("backspace", true) => Some("⌫"),
+            ("backspace", false) => Some("Backspace"),
+            ("delete", true) => Some("⌦"),
+            ("delete", false) => Some("Del"),
+            ("left", _) => Some("←"),
+            ("right", _) => Some("→"),
+            ("up", _) => Some("↑"),
+            ("down", _) => Some("↓"),
+            ("space", _) => Some("Space"),
+            ("plus", _) => Some("+"),
+            ("minus", _) => Some("-"),
+            ("pageup", _) => Some("PgUp"),
+            ("pagedown", _) => Some("PgDn"),
             _ => None,
         };
         match named {
@@ -258,14 +274,31 @@ mod tests {
     #[test]
     fn key_formatting() {
         let mut s = String::new();
-        format_keys("cmd+shift+p", &mut s);
+        let mac = |k: &str, s: &mut String| format_keys_for(k, true, s);
+        mac("cmd+shift+p", &mut s);
         assert_eq!(s, "⇧⌘P");
-        format_keys("ctrl+a r", &mut s);
+        mac("ctrl+a r", &mut s);
         assert_eq!(s, "⌃A R");
-        format_keys("cmd+enter", &mut s);
+        mac("cmd+enter", &mut s);
         assert_eq!(s, "⌘↩");
-        format_keys("alt+left", &mut s);
+        mac("alt+left", &mut s);
         assert_eq!(s, "⌥←");
+    }
+
+    #[test]
+    fn key_formatting_linux_uses_words() {
+        let mut s = String::new();
+        let other = |k: &str, s: &mut String| format_keys_for(k, false, s);
+        other("ctrl+shift+d", &mut s);
+        assert_eq!(s, "Ctrl+Shift+D");
+        other("ctrl+alt+shift+enter", &mut s);
+        assert_eq!(s, "Ctrl+Alt+Shift+Enter");
+        other("ctrl+a r", &mut s);
+        assert_eq!(s, "Ctrl+A R");
+        other("super+escape", &mut s);
+        assert_eq!(s, "Super+Esc");
+        other("ctrl+alt+left", &mut s);
+        assert_eq!(s, "Ctrl+Alt+←");
     }
 
     #[test]

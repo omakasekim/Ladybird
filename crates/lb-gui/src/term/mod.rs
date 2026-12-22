@@ -1,7 +1,10 @@
 //! One attached pane: its client-side terminal (lb_term), cached per-row instances, cursor,
 //! selection, search highlights and preedit.
 
+pub mod blocks_ui;
+pub mod copymode;
 pub mod cursor_anim;
+pub mod hints;
 pub mod keys;
 pub mod open;
 pub mod pane_term;
@@ -92,6 +95,8 @@ pub struct PaneView {
     pub has_snapshot: bool,
     /// Palette overrides may have changed (OSC 4/10/11).
     pub palette_dirty: bool,
+    /// Command-block UI state: keyboard pick, folds, decorations (term/blocks_ui.rs).
+    pub blocks: blocks_ui::PaneBlocks,
 }
 
 impl PaneView {
@@ -132,6 +137,7 @@ impl PaneView {
             cursor_anim: None,
             has_snapshot: false,
             palette_dirty: false,
+            blocks: blocks_ui::PaneBlocks::default(),
         }
     }
 
@@ -207,6 +213,17 @@ impl PaneView {
         let row = ((y / cell.h) as usize).min(rows.saturating_sub(1) as usize);
         let right = (x / cell.w).fract() >= 0.5;
         (row, col, right)
+    }
+
+    /// Pixel position (0-based, physical px) of a point inside the pane's text area, clamped to
+    /// the grid: the coordinates of SGR-pixel mouse reports (DECSET 1016).
+    pub fn pixel_at(&self, p: (f32, f32), cell: &CellMetrics, st: &ViewStyle) -> (u32, u32) {
+        let (cols, rows) = self.grid_size();
+        let max_x = (f32::from(cols) * cell.w - 1.0).max(0.0);
+        let max_y = (f32::from(rows) * cell.h - 1.0).max(0.0);
+        let x = (p.0 - self.rect.x - st.pad_x).clamp(0.0, max_x);
+        let y = (p.1 - self.rect.y - st.pad_y).clamp(0.0, max_y);
+        (x as u32, y as u32)
     }
 
     /// Should this pane's frame be held back (DEC 2026 synchronized update in progress)?

@@ -319,6 +319,58 @@ fn shares_survive_a_restart() {
     assert_eq!(g.call("server.info", json!({}))["role"], "viewer");
 }
 
+/// Security regression (redteam v0.4.0): pane and session ids restart at p1/s1 when the state
+/// is not restored, so a share bound to `p1` must not carry over to a new, unrelated `p1`.
+#[test]
+fn stale_shares_do_not_follow_reused_ids() {
+    let mut s = setup("shstale");
+    let pane = s
+        .owner
+        .call("share.create", json!({ "pane": s.a, "label": "p" }));
+    let sess = s.owner.call(
+        "share.create",
+        json!({ "session": "one", "read_only": true }),
+    );
+    let all = s.owner.call("share.create", json!({ "read_only": true }));
+    let (pane_tok, sess_tok, all_tok) = (
+        pane["token"].as_str().unwrap().to_string(),
+        sess["token"].as_str().unwrap().to_string(),
+        all["token"].as_str().unwrap().to_string(),
+    );
+    // A restart that restores keeps the shares working.
+    s.srv.stop();
+    let srv = Server::start(&s._home);
+    let port = srv.info()["port"].as_u64().unwrap() as u16;
+    let mut g = Guest::connect(port, &pane_tok);
+    g.call("pane.attach", json!({ "target": s.a }));
+    drop(g);
+    let mut srv = srv;
+    srv.stop();
+    // Start empty: the next pane is p1 in s1 again, but it is not the shared one.
+    let srv = Server::start_args(&s._home, &["--no-restore"]);
+    let port = srv.info()["port"].as_u64().unwrap() as u16;
+    let mut owner = srv.client();
+    let r = owner.call(
+        "session.create",
+        json!({ "name": "fresh", "command": ["cat"] }),
+    );
+    assert_eq!(r["pane"]["id"].as_str().unwrap(), s.a);
+    assert_eq!(r["session"]["id"].as_str().unwrap(), s.sa);
+    assert!(
+        http_status(port, &pane_tok).contains("401"),
+        "stale pane share"
+    );
+    assert!(
+        http_status(port, &sess_tok).contains("401"),
+        "stale session share"
+    );
+    // An unscoped share is not bound to an id and stays.
+    let mut g = Guest::connect(port, &all_tok);
+    assert_eq!(g.call("server.info", json!({}))["role"], "viewer");
+    let ls = owner.call("share.list", json!({}));
+    assert_eq!(ls["shares"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn controller_is_limited_to_its_panes() {
     let mut s = setup("shctl");

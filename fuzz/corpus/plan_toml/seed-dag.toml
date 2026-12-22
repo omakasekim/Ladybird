@@ -1,0 +1,25 @@
+name = "demo"
+max_parallel = 2
+split = "tab"
+
+[[task]]
+id = "a"
+command = "true"
+
+[[task]]
+id = "b"
+command = ["sh", "-c", "exit 0"]
+depends_on = ["a"]
+worktree = "feature-x"
+
+[[task]]
+id = "c"
+agent = "claude"
+prompt = "do it"
+depends_on = ["a", "b"]
+worktree = true
+timeout = 30
+retries = 1
+[task.success]
+regex = "done"
+lines = 50

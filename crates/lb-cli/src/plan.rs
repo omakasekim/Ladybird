@@ -234,7 +234,16 @@ fn ctx_json(ctx: &Ctx) -> bool {
     ctx.json_mode()
 }
 
-fn read_limited(p: &Path) -> Result<String> {
+/// Inline plan text (MCP `plan_run`) has the same 1 MiB cap as a plan file.
+fn check_plan_size(text: &str) -> Result<()> {
+    if text.len() as u64 > MAX_PLAN_BYTES {
+        bail!("plan text is larger than 1 MiB");
+    }
+    Ok(())
+}
+
+/// Read a plan or prompt file, at most 1 MiB (also MCP `plan_run {path}`).
+pub(crate) fn read_limited(p: &Path) -> Result<String> {
     use std::io::Read;
     let f = std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
     let mut s = String::new();
@@ -405,7 +414,11 @@ fn join_dir(base: &Path, rel: Option<&str>) -> PathBuf {
 
 /// Validate a parsed plan and resolve paths against the plan file's directory.
 pub fn resolve(f: PlanFile, base: &Path, stem: &str) -> Result<Plan> {
-    let name = worktree::sanitize_name(f.name.as_deref().unwrap_or(stem));
+    // At most 59 chars, so a taken id's `-9999` suffix still passes `valid_id` (64).
+    let mut name = worktree::sanitize_name(f.name.as_deref().unwrap_or(stem));
+    if name.len() > 59 {
+        name = worktree::sanitize_name(&name[..59]);
+    }
     if f.tasks.is_empty() {
         bail!("plan has no [[task]]");
     }
@@ -1681,6 +1694,7 @@ pub fn render(st: &PlanState, now: f64) -> String {
 
 /// Start a plan in the background from TOML text (MCP `plan_run`); returns its id.
 pub fn start_detached(ctx: &Ctx, text: &str, base: &Path, stem: &str) -> Result<String> {
+    check_plan_size(text)?;
     let plan = resolve(parse(text)?, base, stem)?;
     let st = create_state(ctx, plan, Hooks::default(), None)?;
     detach(ctx, &st.id)?;
@@ -1860,5 +1874,62 @@ mod tests {
         // The state file round-trips.
         let back: PlanState = serde_json::from_value(json!(st)).unwrap();
         assert_eq!(back.tasks.len(), 2);
+    }
+
+    // [redteam] hostile plan text (MCP plan_run, plan files from a cloned repo).
+    #[test]
+    fn hostile_plans_fail_cleanly() {
+        // Deep nesting: an error, not a stack overflow.
+        for open in ["[", "{a="] {
+            let text = format!("x={}", open.repeat(100_000));
+            assert!(parse(&text).is_err());
+        }
+        // A 256-task chain and a wide fan-in with duplicate deps validate quickly.
+        let mut t = String::new();
+        for i in 0..MAX_TASKS {
+            t.push_str(&format!("[[task]]\nid='t{i}'\ncommand='x'\n"));
+            if i > 0 {
+                let deps = vec![format!("'t{}'", i - 1); 200].join(",");
+                t.push_str(&format!("depends_on=[{deps}]\n"));
+            }
+        }
+        let p = plan(&t).unwrap();
+        assert_eq!(levels(&p.tasks).unwrap().len(), MAX_TASKS);
+        t.push_str("[[task]]\nid='one-too-many'\ncommand='x'\n");
+        assert!(plan(&t).is_err());
+        // Values never become keys: a newline in a string stays data.
+        let p = plan("[[task]]\nid='a'\ncommand=\"x\\n[[task]]\\nid='b'\"\n").unwrap();
+        assert_eq!(p.tasks.len(), 1);
+        // Worktree names and the plan name are sanitized.
+        let p =
+            plan("name='../../x'\n[[task]]\nid='a'\ncommand='x'\nworktree='../-c core.x=y/..'\n")
+                .unwrap();
+        assert_eq!(p.name, "x");
+        let wt = p.tasks[0].worktree.as_deref().unwrap();
+        assert!(
+            !wt.contains('/') && !wt.starts_with('-') && !wt.contains(".."),
+            "{wt}"
+        );
+    }
+
+    #[test]
+    fn long_plan_names_leave_room_for_a_suffix() {
+        let p = plan(&format!(
+            "name='{}'\n[[task]]\nid='a'\ncommand='x'\n",
+            "n".repeat(200)
+        ))
+        .unwrap();
+        assert!(valid_id(&format!("{}-9999", p.name)), "{}", p.name);
+    }
+
+    #[test]
+    fn inline_plans_are_size_capped() {
+        let big = format!(
+            "[[task]]\nid='a'\ncommand='{}'\n",
+            "x".repeat(MAX_PLAN_BYTES as usize)
+        );
+        let e = check_plan_size(&big).unwrap_err();
+        assert!(format!("{e:#}").contains("1 MiB"), "{e:#}");
+        assert!(check_plan_size("[[task]]\nid='a'\ncommand='x'\n").is_ok());
     }
 }

@@ -605,3 +605,18 @@ fn real_cell_pixels_size_images() {
     t.set_cell_pixels(0, 0);
     assert_eq!(t.cell_pixels(), (1, 1));
 }
+
+#[test]
+fn anonymous_transmit_gets_no_reply() {
+    // `a=T` with neither i nor I (what most `icat`-style tools send): no reply, even though
+    // the image is stored under an internal id. A reply would reach the shell as typed input.
+    let mut t = Terminal::new(80, 24, 100);
+    let ev = t.feed(&apc("a=T,f=32,s=8,v=16", &rgba(8, 16, [1, 2, 3, 255])));
+    assert!(replies(&ev).is_empty(), "{:?}", replies(&ev));
+    assert_eq!(t.graphics().placements().len(), 1);
+    let ev = t.feed(&apc("a=t,f=32,s=8,v=16", &rgba(8, 16, [1, 2, 3, 255])));
+    assert!(replies(&ev).is_empty(), "{:?}", replies(&ev));
+    // With a number the client asked: the reply names the assigned id and the number.
+    let ev = t.feed(&apc("a=t,f=32,s=8,v=16,I=4", &rgba(8, 16, [1, 2, 3, 255])));
+    assert!(replies(&ev)[0].contains(",I=4;OK"), "{:?}", replies(&ev));
+}

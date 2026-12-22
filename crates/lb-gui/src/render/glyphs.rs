@@ -390,8 +390,8 @@ mod tests {
 
     #[test]
     fn cluster_caches_one_entry_and_handles_emoji_accents_flags() {
-        let fonts = Fonts::new("Menlo", 28.0, None);
-        let has_color = fonts.faces.iter().any(|f| f.color);
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        let has_color = fonts.has_color_face();
         let mut cache = GlyphCache::new(fonts, 1024, 2048, 1024, 2048);
         let style = Style {
             bold: false,

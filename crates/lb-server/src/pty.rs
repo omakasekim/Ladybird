@@ -132,7 +132,8 @@ impl PaneRt {
             num,
             id: format!("p{num}"),
             inner: Mutex::new(PaneInner {
-                term: Terminal::new(cols.max(2), rows.max(1), SCROLLBACK_LINES),
+                // Same bounds as `resize`: a crafted state.json or journal could ask for 65535x65535.
+                term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), SCROLLBACK_LINES),
                 tracker: StatusTracker::new(is_agent),
                 dirty: false,
             }),
@@ -230,7 +231,7 @@ impl PaneRt {
 
     /// Subscribe `conn` and return the snapshot it starts from; `then` runs while both locks
     /// are held (queue the response there so no output can overtake it).
-    pub fn attach(&self, conn: &Arc<ConnQueue>, then: impl FnOnce(Vec<u8>)) {
+    pub fn attach(&self, conn: &Arc<ConnQueue>, then: impl FnOnce(Vec<u8>, &lb_term::Terminal)) {
         let mut inner = self.inner.lock();
         let mut f = self.feed.lock();
         let snap = Self::snapshot_locked(&mut inner, &f);
@@ -239,7 +240,7 @@ impl PaneRt {
         }
         conn.attached.lock().insert(self.num);
         conn.drop_pane(self.num);
-        then(snap);
+        then(snap, &inner.term);
     }
 
     pub fn detach(&self, conn: &Arc<ConnQueue>) {

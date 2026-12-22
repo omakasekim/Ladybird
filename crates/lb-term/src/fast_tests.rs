@@ -1,71 +1,48 @@
 //! Differential test for the bulk-print fast path (`fast.rs`) and the forked parser (`vt/`).
 //!
 //! Every case feeds the same bytes, split at the same random chunk boundaries, into
-//! (a) `lb_term::Terminal::feed` and (b) unmodified alacritty `Term` driven by the upstream
-//! `vte::ansi::Processor`, then asserts identical grids (every cell of screen and scrollback:
+//! (a) `lb_term::Terminal::feed` and (b) a second `Terminal` driven by the upstream
+//! `vte::ansi::Processor` through the same handler (`Terminal::feed_upstream`: alacritty `Term`
+//! plus the xterm fixes in `xterm.rs`, no fork, no fast path, no OSC pre-scan), then asserts
+//! identical grids (every cell of screen and scrollback:
 //! char, colours, flags, zero-width chars, underline colour, hyperlink), cursor and saved cursor
 //! (position, template, charsets, pending wrap), modes, history size, damage, bell count and
 //! sync-update state.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
-use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Cursor, Dimensions};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::{Cell, Hyperlink};
-use alacritty_terminal::term::{Config, Term, TermDamage};
+use alacritty_terminal::term::{Term, TermDamage};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::{TermEvent, Terminal};
 
-#[derive(Clone, Default)]
-struct Bells(Arc<Mutex<usize>>);
-
-impl EventListener for Bells {
-    fn send_event(&self, event: Event) {
-        if matches!(event, Event::Bell)
-            && let Ok(mut n) = self.0.lock()
-        {
-            *n += 1;
-        }
-    }
-}
-
-struct Size(usize, usize);
-
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.1
-    }
-    fn screen_lines(&self) -> usize {
-        self.1
-    }
-    fn columns(&self) -> usize {
-        self.0
-    }
-}
-
-/// Reference: plain alacritty + upstream vte.
+/// Reference: upstream vte driving the same handler (see the module doc). Inputs that reach a
+/// sequence the fork dispatches differently ([`crate::fork_semantics`]) are only checked for
+/// panics.
 struct Reference {
-    term: Term<Bells>,
+    term: Terminal,
     parser: Processor,
-    bells: Bells,
+    bells: usize,
 }
 
 impl Reference {
     fn new(cols: usize, rows: usize, scrollback: usize) -> Reference {
-        let bells = Bells::default();
-        let config = Config {
-            scrolling_history: scrollback,
-            kitty_keyboard: true,
-            ..Config::default()
-        };
+        let mut term = Terminal::new(cols as u16, rows as u16, scrollback);
+        term.set_grapheme_clusters(false);
         Reference {
-            term: Term::new(config, &Size(cols, rows), bells.clone()),
+            term,
             parser: Processor::new(),
-            bells,
+            bells: 0,
         }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut out = Vec::new();
+        self.term.feed_upstream(&mut self.parser, bytes, &mut out);
+        self.bells += out.iter().filter(|e| matches!(e, TermEvent::Bell)).count();
     }
 }
 
@@ -471,12 +448,12 @@ fn compare_terms(
 }
 
 fn compare(a: &mut Terminal, b: &mut Reference, bells_a: usize, ctx: &str) {
-    let bells_b = b.bells.0.lock().map_or(0, |n| *n);
+    let bells_b = b.bells;
     let sync_a = a.in_sync_update();
     let sync_b = b.parser.sync_timeout().sync_timeout().is_some();
     compare_terms(
         &mut a.term,
-        &mut b.term,
+        &mut b.term.term,
         sync_a,
         sync_b,
         bells_a,
@@ -493,10 +470,17 @@ fn run_case(
     scrollback: usize,
     data: &[u8],
     rng: &mut Rng,
-) {
+) -> bool {
     let mut a = Terminal::new(cols as u16, rows as u16, scrollback);
-    // Unmodified alacritty does not cluster emoji graphemes.
+    // Keep the per-char grapheme path out of this test (see `differential_fast_path_graphemes_on`).
     a.set_grapheme_clusters(false);
+    if crate::fork_semantics(data) {
+        // The fork dispatches these differently from upstream vte on purpose: no panic only.
+        for r in chunks(rng, data) {
+            a.feed(&data[r]);
+        }
+        return false;
+    }
     let mut b = Reference::new(cols, rows, scrollback);
     let mut bells = 0;
     let parts = chunks(rng, data);
@@ -507,7 +491,7 @@ fn run_case(
             .iter()
             .filter(|e| matches!(e, TermEvent::Bell))
             .count();
-        b.parser.advance(&mut b.term, &data[r.clone()]);
+        b.feed(&data[r.clone()]);
         if i == check_at {
             compare(
                 &mut a,
@@ -531,8 +515,9 @@ fn run_case(
         .iter()
         .filter(|e| matches!(e, TermEvent::Bell))
         .count();
-    b.parser.advance(&mut b.term, tail);
+    b.feed(tail);
     compare(&mut a, &mut b, bells, &ctx);
+    true
 }
 
 #[test]
@@ -540,6 +525,7 @@ fn differential_fast_path_vs_alacritty() {
     let seed = 0xFA57_9A7E_2026_1337u64;
     let mut rng = Rng(seed);
     let cases = 6000;
+    let mut compared = 0;
     for case in 0..cases {
         let (cols, rows) = if rng.chance(15) {
             (rng.range(60, 200), rng.range(10, 50))
@@ -548,8 +534,15 @@ fn differential_fast_path_vs_alacritty() {
         };
         let scrollback = *rng.pick(&[0, 1, 5, 20, 100]);
         let data = gen_case(&mut rng, cols, rows);
-        run_case(seed, case, cols, rows, scrollback, &data, &mut rng);
+        compared += usize::from(run_case(
+            seed, case, cols, rows, scrollback, &data, &mut rng,
+        ));
     }
+    // Inputs with fork-only sequences (LNM, DECSTR, SS2/SS3) are skipped; most must not be.
+    assert!(
+        compared * 10 >= cases * 8,
+        "only {compared} of {cases} compared"
+    );
 }
 
 /// Differential test with grapheme clustering enabled: compares the bulk-print fast path against
@@ -668,7 +661,7 @@ fn differential_long_streams() {
                 b"\n"
             });
         }
-        run_case(seed, case, cols, rows, 50, &data, &mut rng);
+        let _ = run_case(seed, case, cols, rows, 50, &data, &mut rng);
     }
 }
 

@@ -9,6 +9,13 @@ pub const KIND_SNAPSHOT: u8 = 3;
 /// Both directions: bytes of a `tcp.forward` channel (the u32 is the channel id, not a pane).
 /// A zero-length payload closes the channel.
 pub const KIND_TCP: u8 = 4;
+/// Client → server (flow control, after `conn.flow`): `u8 kind, u32 LE pane, u32 LE bytes`, the
+/// number of output bytes of that pane the client has consumed (the payloads of Output and
+/// Snapshot frames after their 5-byte header). Servers without flow control ignore it.
+pub const KIND_ACK: u8 = 5;
+/// Smallest and largest window a server grants for `conn.flow`.
+pub const FLOW_WINDOW_MIN: u32 = 64 * 1024;
+pub const FLOW_WINDOW_MAX: u32 = 16 * 1024 * 1024;
 /// Refuse frames above this size (protects both ends).
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -59,6 +66,24 @@ pub fn decode_data(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
     Some((payload[0], pane, &payload[5..]))
 }
 
+/// A complete KIND_ACK data payload (wrap it in a binary frame / WebSocket binary message).
+pub fn encode_ack(pane: u32, bytes: u32, out: &mut Vec<u8>) {
+    out.reserve(9);
+    out.push(KIND_ACK);
+    out.extend_from_slice(&pane.to_le_bytes());
+    out.extend_from_slice(&bytes.to_le_bytes());
+}
+
+/// (pane, bytes) of a KIND_ACK payload; None if it is not one or is malformed.
+pub fn decode_ack(payload: &[u8]) -> Option<(u32, u32)> {
+    match decode_data(payload)? {
+        (KIND_ACK, pane, b) if b.len() == 4 => {
+            Some((pane, u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +100,22 @@ mod tests {
         let (k2, p2, _) = decode_frame(&v[used..]).unwrap().unwrap();
         assert_eq!((k2, p2), (FRAME_JSON, &b"{}"[..]));
         assert_eq!(decode_frame(&v[..3]).unwrap(), None);
+    }
+
+    #[test]
+    fn ack_roundtrip_and_malformed() {
+        let mut p = Vec::new();
+        encode_ack(42, 0xdead_beef, &mut p);
+        assert_eq!(p.len(), 9);
+        assert_eq!(decode_ack(&p), Some((42, 0xdead_beef)));
+        assert_eq!(decode_data(&p).map(|d| d.0), Some(KIND_ACK));
+        assert_eq!(decode_ack(&p[..8]), None, "short");
+        let mut long = p.clone();
+        long.push(0);
+        assert_eq!(decode_ack(&long), None, "long");
+        let mut other = p.clone();
+        other[0] = KIND_OUTPUT;
+        assert_eq!(decode_ack(&other), None, "other kind");
+        assert_eq!(decode_ack(&[]), None);
     }
 }

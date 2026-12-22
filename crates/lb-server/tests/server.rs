@@ -230,6 +230,117 @@ fn single_instance() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
 }
 
+/// Per-pane flow control (`conn.flow` + kind 5 acks): a flooding pane that is not acked stops at
+/// its window (plus resync snapshots), while another pane's echo still arrives at once; acks
+/// release more output.
+#[test]
+fn flow_control_bounds_unacked_pane() {
+    let home = Home::new("flow");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let r = c.call("session.create", json!({ "command": ["sh"] }));
+    let a = r["pane"]["id"].as_str().unwrap().to_string();
+    let r = c.call(
+        "pane.split",
+        json!({ "target": a, "direction": "right", "command": ["sh"] }),
+    );
+    let b = r["pane"]["id"].as_str().unwrap().to_string();
+    let (na, nb) = (pane_num(&a), pane_num(&b));
+    c.call("conn.binary", json!({}));
+    let e = c.call_raw("conn.flow", json!({ "window": "big" }));
+    assert_eq!(e["error"]["code"], "bad_request", "{e}");
+    let window = 64 * 1024;
+    let r = c.call("conn.flow", json!({ "window": window }));
+    assert_eq!(r["window"], window);
+    c.call("pane.attach", json!({ "target": a }));
+    c.call("pane.attach", json!({ "target": b }));
+    c.send_input(na, b"yes 0123456789abcdefghijklmnopqrstuvwxyz\n");
+    // Read without acking pane A for a while.
+    let mut out_a = 0usize;
+    let mut snap_a = 0usize;
+    let mut text_b = Vec::new();
+    let read_for = |c: &mut Client,
+                    d: Duration,
+                    out_a: &mut usize,
+                    snap_a: &mut usize,
+                    text_b: &mut Vec<u8>| {
+        c.s.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let t = Instant::now();
+        while t.elapsed() < d {
+            let mut tmp = [0u8; 65536];
+            match c.s.read(&mut tmp) {
+                Ok(0) => panic!("server closed"),
+                Ok(n) => c.buf_extend(&tmp[..n]),
+                Err(_) => {}
+            }
+            while let Some(f) = c.next_buffered() {
+                if let Frame::Bin(p) = f {
+                    let pane = u32::from_le_bytes([p[1], p[2], p[3], p[4]]);
+                    let n = p.len() - 5;
+                    match (p[0], pane) {
+                        (1, x) if x == na => *out_a += n,
+                        (3, x) if x == na => *snap_a += n,
+                        (1 | 3, x) if x == nb => text_b.extend_from_slice(&p[5..]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+    read_for(
+        &mut c,
+        Duration::from_millis(1000),
+        &mut out_a,
+        &mut snap_a,
+        &mut text_b,
+    );
+    eprintln!("flow: unacked pane A got {out_a} output + {snap_a} snapshot bytes in 1 s");
+    assert!(out_a > 0, "the flood started");
+    // In flight at most the window plus one PTY read (64 KiB); a full hold resyncs instead.
+    assert!(
+        out_a <= window + 64 * 1024,
+        "output past the window: {out_a}"
+    );
+    // Pane B is not behind pane A.
+    let t = Instant::now();
+    c.send_input(nb, b"echo flow-$((6*7))\n");
+    while !String::from_utf8_lossy(&text_b).contains("flow-42") {
+        assert!(t.elapsed() < Duration::from_secs(5), "no echo from pane B");
+        read_for(
+            &mut c,
+            Duration::from_millis(20),
+            &mut out_a,
+            &mut snap_a,
+            &mut text_b,
+        );
+    }
+    eprintln!(
+        "flow: pane B echo after {:?} with pane A stalled",
+        t.elapsed()
+    );
+    // Acks release more of pane A.
+    let before = out_a;
+    for _ in 0..20 {
+        let credit = (out_a + snap_a) as u32;
+        c.send_ack(na, credit);
+        read_for(
+            &mut c,
+            Duration::from_millis(50),
+            &mut out_a,
+            &mut snap_a,
+            &mut text_b,
+        );
+        if out_a > before + 4 * window {
+            break;
+        }
+    }
+    assert!(
+        out_a > before + window,
+        "acks released nothing: {before} -> {out_a}"
+    );
+}
+
 #[test]
 fn slow_client_does_not_stall_pty() {
     let home = Home::new("slow");

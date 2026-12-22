@@ -12,8 +12,10 @@
 
 mod en;
 mod ko;
+#[cfg(any(target_os = "macos", test))]
 mod menu;
 
+#[cfg(target_os = "macos")]
 pub use menu::menu;
 
 use std::cell::Cell;
@@ -111,6 +113,16 @@ keys! {
     AxOn, AxOff, AxSidebar,
     // Agent overview and command history (sidebar, palette).
     Agents, ActHistory, AxHistory, HistoryLoading, HistoryEmpty, HistoryPlaceholder, HistoryOldServer,
+    // Copy mode and quick select (term/copymode.rs, term/hints.rs).
+    ActCopyMode, ActQuickSelect, CmCopy, CmVisual, CmVisualLine, CmVisualBlock, CmNotFound,
+    CmNoPrompts, HintsCopy, HintsOpen, AxAnnCopyMode, AxAnnCopyModeEmacs, AxAnnCopyModeOff,
+    AxAnnCopied, AxAnnHints, AxAnnHintsNone, AxAnnHintsOff, LocalMac, LocalComputer,
+    // Command blocks (term/blocks_ui.rs, app/blocks.rs).
+    ActBlockMenu, ActSelectBlock, ActCopyCommand, ActCopyBlock, ActCopyLastOutput, ActRerun,
+    ActPager, ActSearchBlock, ActFoldBlock, ActUnfoldAll, ActSendBlock, BlockUntitled, BlockFold,
+    BlockUnfold, SendToAgent, NoAgents, SendConfirm, Send, BlockNone, BlockCantFold, BlockExit,
+    BlockRunning, BlockDone, DurS, DurMinS, DurHMin, BlockHidden, BlockHiddenOne, AxBlocks,
+    FindInBlock,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that
@@ -237,6 +249,19 @@ pub fn action(name: &str) -> Option<&'static str> {
         "mode.exit" => ActExitMode,
         "config.reload" => ActReloadConfig,
         "history.open" => ActHistory,
+        "copy_mode.open" => ActCopyMode,
+        "hints.select" => ActQuickSelect,
+        "block.menu" => ActBlockMenu,
+        "block.select" => ActSelectBlock,
+        "block.copy_command" => ActCopyCommand,
+        "block.copy_block" => ActCopyBlock,
+        "block.copy_last_output" => ActCopyLastOutput,
+        "block.rerun" => ActRerun,
+        "block.pager" => ActPager,
+        "block.search" => ActSearchBlock,
+        "block.fold" => ActFoldBlock,
+        "block.unfold_all" => ActUnfoldAll,
+        "block.send" => ActSendBlock,
         _ => return None,
     };
     Some(t(k))

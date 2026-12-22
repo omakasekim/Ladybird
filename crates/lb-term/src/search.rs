@@ -12,6 +12,10 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::{Config, Term, TermMode};
+
 use crate::Terminal;
 
 /// One match: inclusive start and end cells, `(absolute line, column)`.
@@ -30,7 +34,16 @@ pub struct Search {
     done: bool,
     /// Stop collecting after this many matches (count shows "N+").
     pub limit: usize,
+    /// Only lines at or after this absolute line (search within one command block).
+    floor: Option<i64>,
+    /// Cold scrollback rows (cold.rs) are searched in a scratch grid decoded per chunk.
+    scratch: Option<Term<VoidListener>>,
+    cold_rows: Vec<Vec<Cell>>,
 }
+
+/// Cold rows searched per step (plus up to 64 rows to finish a wrapped line).
+const COLD_CHUNK: usize = 512;
+const WRAP_MAX: usize = 64;
 
 impl Search {
     /// `case_sensitive`: `None` = smart case (case-insensitive unless the pattern has capitals).
@@ -48,7 +61,21 @@ impl Search {
             next_abs: None,
             done: pattern.is_empty(),
             limit: 100_000,
+            floor: None,
+            scratch: None,
+            cold_rows: Vec::new(),
         })
+    }
+
+    /// Search only absolute lines `start..=end` (one command block's output). Call before the
+    /// first [`step`](Self::step).
+    pub fn within(mut self, start: i64, end: i64) -> Search {
+        self.floor = Some(start);
+        self.next_abs = Some(end.saturating_add(1));
+        if end < start {
+            self.done = true;
+        }
+        self
     }
 
     pub fn is_done(&self) -> bool {
@@ -64,9 +91,17 @@ impl Search {
         let term = t.term();
         let grid = term.grid();
         let top_abs = t.top_abs();
-        let first_line = -(grid.history_size() as i32);
+        let mut first_line = -(grid.history_size() as i32);
+        if let Some(f) = self.floor {
+            first_line =
+                first_line.max((f - top_abs).clamp(i64::from(i32::MIN), 0x3fff_ffff) as i32);
+        }
         let last_line = grid.screen_lines() as i32 - 1;
         let upto_abs = self.next_abs.unwrap_or(top_abs + i64::from(last_line) + 1);
+        let hot_first = top_abs - grid.history_size() as i64;
+        if upto_abs <= hot_first && !t.term().mode().contains(TermMode::ALT_SCREEN) {
+            return self.step_cold(t, upto_abs, max_lines);
+        }
         // Grid line just above which we stop (exclusive end).
         let end_line = (upto_abs - top_abs - 1).min(i64::from(last_line)) as i32;
         if end_line < first_line {
@@ -97,8 +132,98 @@ impl Search {
             }
         }
         self.next_abs = Some(top_abs + i64::from(start_line));
-        if start_line <= first_line {
+        if start_line <= first_line && !self.done {
+            // Hot rows done; cold rows (if any, and above the floor) come next.
+            self.done = t.term().mode().contains(TermMode::ALT_SCREEN)
+                || self.cold_floor(t).is_none_or(|lo| lo >= hot_first);
+        }
+        self.done
+    }
+
+    /// Oldest cold line this search covers.
+    fn cold_floor(&self, t: &Terminal) -> Option<i64> {
+        if t.cold.is_empty() {
+            return None;
+        }
+        Some(t.cold.first_abs().max(self.floor.unwrap_or(i64::MIN)))
+    }
+
+    /// One chunk of cold rows ending before `upto` (absolute, exclusive).
+    fn step_cold(&mut self, t: &Terminal, upto: i64, max_lines: usize) -> bool {
+        let Some(lo) = self.cold_floor(t) else {
             self.done = true;
+            return true;
+        };
+        let upto = upto.min(t.hot_first_abs());
+        if upto <= lo {
+            self.done = true;
+            self.scratch = None;
+            return true;
+        }
+        let n = max_lines.clamp(1, COLD_CHUNK) as i64;
+        let from = (upto - n).max(lo);
+        let ext = (from - WRAP_MAX as i64).max(lo);
+        let cols = usize::from(t.cols());
+        t.cold.decode_range(ext, upto, cols, &mut self.cold_rows);
+        // Do not split a soft-wrapped logical line between chunks.
+        let mut i = (from - ext) as usize;
+        while i > 0
+            && self.cold_rows[i - 1]
+                .last()
+                .is_some_and(|c| c.flags.contains(crate::CellFlags::WRAPLINE))
+        {
+            i -= 1;
+        }
+        let from = ext + i as i64;
+        let rows = &self.cold_rows[i..];
+        let want = COLD_CHUNK + WRAP_MAX;
+        let fits = self
+            .scratch
+            .as_ref()
+            .is_some_and(|s| s.columns() == cols && s.screen_lines() == want);
+        if !fits {
+            let config = Config {
+                scrolling_history: 0,
+                ..Config::default()
+            };
+            self.scratch = Some(Term::new(
+                config,
+                &crate::Size { cols, rows: want },
+                VoidListener,
+            ));
+        }
+        if let Some(scratch) = self.scratch.as_mut() {
+            let grid = scratch.grid_mut();
+            for (r, cells) in rows.iter().enumerate() {
+                let row = &mut grid[Line(r as i32)];
+                for (c, cell) in cells.iter().enumerate().take(cols) {
+                    row[Column(c)] = cell.clone();
+                }
+            }
+        }
+        if let Some(scratch) = self.scratch.as_ref()
+            && !rows.is_empty()
+        {
+            let start = Point::new(Line(0), Column(0));
+            let end = Point::new(Line(rows.len() as i32 - 1), Column(cols - 1));
+            for m in RegexIter::new(start, end, Direction::Right, scratch, &mut self.regex) {
+                let (s, e) = (m.start(), m.end());
+                self.matches.push(SearchMatch {
+                    start: (from + i64::from(s.line.0), s.column.0),
+                    end: (from + i64::from(e.line.0), e.column.0),
+                });
+                self.sorted = false;
+                if self.matches.len() >= self.limit {
+                    self.done = true;
+                    break;
+                }
+            }
+        }
+        self.next_abs = Some(from);
+        if from <= lo || self.done {
+            self.done = true;
+            self.scratch = None;
+            self.cold_rows = Vec::new();
         }
         self.done
     }
@@ -150,6 +275,30 @@ impl Search {
     pub fn visible(&mut self, t: &Terminal, out: &mut Vec<(usize, usize, usize)>) {
         out.clear();
         self.sort();
+        if let Some(view) = t.view_rows() {
+            // Folded view (GUI): rows are not consecutive lines.
+            let cols = usize::from(t.cols());
+            for (row, r) in view.iter().enumerate() {
+                if r.hidden > 0 {
+                    continue;
+                }
+                let line = r.abs;
+                let from = self.matches.partition_point(|m| m.end.0 < line);
+                for m in &self.matches[from..] {
+                    if m.start.0 > line {
+                        break;
+                    }
+                    let s = if line == m.start.0 { m.start.1 } else { 0 };
+                    let e = if line == m.end.0 {
+                        m.end.1
+                    } else {
+                        cols.saturating_sub(1)
+                    };
+                    out.push((row, s, e));
+                }
+            }
+            return;
+        }
         let top = t.viewport_to_abs(0);
         let bottom = top + i64::from(t.rows()) - 1;
         let cols = usize::from(t.cols());

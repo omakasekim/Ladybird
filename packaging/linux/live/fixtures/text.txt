@@ -1,0 +1,7 @@
+ASCII  The quick brown fox jumps over the lazy dog 0123456789 {}[]()<>=+-*/~|
+Shapes ┌─┬─┐ ╭───╮ ▁▂▃▄▅▆▇█ ░▒▓ ⣿ ● ◆ ★ → ⇒ ✓ ✗
+Colour [31mred[0m [32mgreen[0m [33myellow[0m [34mblue[0m [35mmagenta[0m [36mcyan[0m [1mbold[0m [3mitalic[0m [4munderline[0m
+Emoji  😀 🎉 🚀 🐞 👍🏽 👨‍👩‍👧 🇰🇷 ❤️ 1️⃣ #️⃣
+Korean 안녕하세요, 한글 렌더링 테스트입니다.
+CJK    日本語のテキスト 中文字符 繁體中文
+Wide   |ＡＢＣ|한|中|😀|

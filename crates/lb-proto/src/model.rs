@@ -176,6 +176,11 @@ pub struct Block {
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub command: Option<String>,
+    /// Wall clock (Unix ms) when the command started / finished, as the server saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
 }
 
 /// "p17" -> 17

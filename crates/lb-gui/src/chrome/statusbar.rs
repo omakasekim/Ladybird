@@ -42,7 +42,21 @@ pub fn draw(cx: &mut Ctx, r: Rect) {
     let Some(sv) = cx.state.servers.get(&f.server) else {
         return;
     };
-    let right = r.right() - 12.0;
+    let mut right = r.right() - 12.0;
+    // The latest command block, at the right: "exit 1 · 2.4 s" / "running · 12 s".
+    if let Some(b) = &cx.state.block_info {
+        let s = crate::term::blocks_ui::status_text(b.exit, b.running, b.duration_ms);
+        let (bw, _) = cx.m.measure(cx.p, &s, FONT_XS, Weight::Regular);
+        if right - bw > x + 80.0 {
+            let failed = b.exit.is_some_and(|c| c != 0);
+            let color = if failed { t.failed } else { t.text_faint };
+            cx.p.text((right - bw).round(), y, &s, FONT_XS, Weight::Regular, color);
+            right -= bw + 16.0;
+        }
+        if b.running {
+            cx.want_redraw_in(1.0);
+        }
+    }
     let w = cx.m.draw_fit(
         cx.p,
         x,

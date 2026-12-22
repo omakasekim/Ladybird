@@ -2,8 +2,10 @@
 //! input. Redraws only on damage, input or a timed animation (`ControlFlow::Wait`).
 
 mod actions;
+pub(crate) mod blocks;
 mod events;
 mod ime;
+mod keyboard;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -41,6 +43,15 @@ use crate::ui::{self, Painter, Rect};
 pub type PaneKey = (String, String);
 
 pub const LOCAL: &str = "local";
+
+/// The local server's display name, in the chrome language ("this Mac" / "this computer").
+pub(crate) fn local_name() -> &'static str {
+    crate::i18n::t(if cfg!(target_os = "macos") {
+        crate::i18n::K::LocalMac
+    } else {
+        crate::i18n::K::LocalComputer
+    })
+}
 /// Height of the custom title bar (the chrome's tab bar), logical points.
 #[cfg(target_os = "macos")]
 const TITLEBAR_H: f64 = 36.0;
@@ -54,6 +65,9 @@ pub enum UserEvent {
     Menu(String),
     /// A link target was checked off-thread: (path, exists, open it now).
     Checked(String, bool, bool),
+    /// First frame presented: build the macOS menu bar now (deferred for startup).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    BuildMenu,
     /// Assistive tech asked for the tree, ran an action, or went away (a11y/).
     A11y(accesskit_winit::Event),
 }
@@ -90,11 +104,7 @@ pub(crate) enum Drag {
     Report(PaneKey),
 }
 
-pub(crate) struct Hints {
-    pub targets: Vec<(PaneKey, usize, usize, events::Target)>,
-    pub labels: Vec<String>,
-    pub input: crate::input::hints::HintInput,
-}
+pub(crate) use keyboard::{CopyState, Hints};
 
 pub struct Trace {
     pub on: bool,
@@ -147,6 +157,8 @@ pub struct App {
     pub(crate) redraw_at: Option<Instant>,
     pub(crate) needs_redraw: bool,
     pub(crate) hints: Option<Hints>,
+    /// Keyboard copy mode in one pane (app/keyboard.rs).
+    pub(crate) copy: Option<CopyState>,
     /// Replays the key winit drops after a Hangul commit (app/ime.rs).
     pub(crate) ime_fix: ime::CommitKey,
     /// System appearance (dark?) for `follow_system_appearance`; None until known.
@@ -184,6 +196,8 @@ pub struct App {
     pub(crate) parse: parse::ParseState,
     /// Screen reader bridge (dormant until assistive tech connects).
     pub(crate) a11y: crate::a11y::A11y,
+    /// Command-block surfaces in flight (menu, send to agent) and settings (app/blocks.rs).
+    pub(crate) blocks: blocks::State,
 }
 
 pub fn ladybird_home() -> PathBuf {
@@ -223,6 +237,7 @@ fn default_state() -> AppState {
         previews: Default::default(),
         presence: Default::default(),
         history: Default::default(),
+        block_info: None,
     }
 }
 
@@ -250,6 +265,9 @@ fn fallback_theme() -> lb_proto::Theme {
 
 pub fn run() -> anyhow::Result<()> {
     let t0 = Instant::now();
+    // GPU instance/adapter/device/pipeline on a background thread while the event loop and
+    // window are created (render/prewarm.rs); `Renderer::new` joins it.
+    crate::render::prewarm::start();
     let tr = std::env::var_os("LADYBIRD_STARTUP").is_some();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     if tr {
@@ -335,6 +353,7 @@ impl App {
             redraw_at: None,
             needs_redraw: true,
             hints: None,
+            copy: None,
             paste_queue: VecDeque::new(),
             paste_held: None,
             exists: HashMap::new(),
@@ -376,6 +395,7 @@ impl App {
             pumped: false,
             pump_again: false,
             a11y: Default::default(),
+            blocks: Default::default(),
             parse: parse::ParseState::new(),
         }
     }
@@ -387,7 +407,7 @@ impl App {
             LOCAL.into(),
             ServerView {
                 id: LOCAL.into(),
-                name: "this Mac".into(),
+                name: local_name().into(),
                 url,
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
@@ -802,6 +822,10 @@ impl App {
             .unwrap_or(false);
         let blink = self.cursor_blink_enabled() && self.focused_window;
         let cursor_on = !blink || self.blink_on;
+        let block_settings = self.block_settings();
+        let now_ms = lb_term::unix_ms();
+        let mut block_info = None;
+        let mut block_tick = false;
         let order = self.visible_panes();
         for key in &order {
             if let Some(v) = self.panes.get_mut(key) {
@@ -818,22 +842,28 @@ impl App {
                     continue;
                 }
                 let focused = Some(key) == focus_key.as_ref() && self.focused_window;
-                let failed: Vec<i64> = if t.has_shell_integration() {
-                    t.blocks()
-                        .iter()
-                        .filter(|b| b.exit_code.is_some_and(|c| c != 0))
-                        .map(|b| b.prompt_line)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                // Command blocks: folds (view map), then marks/header (drawn in the over
+                // layer, app/blocks.rs) and the focused pane's status line.
+                v.blocks.prepare(&mut t, &block_settings, now_ms);
+                if Some(key) == focus_key.as_ref() {
+                    block_info = Some(blocks::info(&t, now_ms));
+                }
+                block_tick |= v.blocks.deco.ticking;
                 v.set_ligatures(ligatures || r.glyphs.fonts.features_shape_runs());
                 v.set_cursor_smooth(smooth);
-                v.build_with(&mut t, &mut r.glyphs, &st, focused, cursor_on, &failed);
+                v.build_with(&mut t, &mut r.glyphs, &st, focused, cursor_on, &[]);
                 gliding |= v.cursor_animating();
                 let cell = r.glyphs.fonts.cell;
                 v.build_images_with(&t, &mut r.images, &cell, &st);
             }
+        }
+        if let Some(bi) = block_info {
+            self.state.block_info = bi;
+        }
+        if block_tick {
+            // A running command's time in the sticky header: once a second.
+            let t = now + Duration::from_secs(1);
+            self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
         }
         // Core layer: placeholder, dividers, dimming, hints, tooltip.
         let s = self.scale();
@@ -874,6 +904,8 @@ impl App {
         let cell = r.glyphs.fonts.cell;
         {
             let mut p = UiPainter::new(&mut r.glyphs, &mut over, s);
+            // Command-block marks, fold rows and sticky headers (under the dimming).
+            self.draw_blocks(&mut p, &resolved, (cell.w, cell.h), focus_key.as_ref());
             if self.layout.panes.len() > 1 {
                 for pr in &self.layout.panes {
                     let key = (
@@ -900,6 +932,7 @@ impl App {
                 }
             }
             self.draw_hints(&mut p, cell, &resolved);
+            self.draw_copy_mode(&mut p, cell, &resolved);
             if let Some(tip) = &self.hover_tip {
                 let (tw, th) = p.measure(tip, 11.0, ui::Weight::Regular);
                 let (mx, my) = (self.mouse.0 / s, self.mouse.1 / s);
@@ -963,6 +996,11 @@ impl App {
         self.r = Some(r);
         if self.first_frame {
             self.first_frame = false;
+            crate::timing::mark("first-frame-submitted@");
+            // The menu bar is built on the next event-loop turn, after this frame is
+            // presented (it is not needed to draw, and building it costs a few ms).
+            #[cfg(target_os = "macos")]
+            let _ = self.proxy.send_event(UserEvent::BuildMenu);
             if self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some() {
                 eprintln!(
                     "lb-trace first-frame {} ms",
@@ -1166,6 +1204,7 @@ impl App {
         let window = Arc::new(el.create_window(attrs)?);
         self.a11y.attach(el, &window, self.proxy.clone());
         window.set_visible(true);
+        crate::timing::mark("window-created@");
         if tr {
             eprintln!(
                 "lb-trace window {:.1} ms (since start {:.1} ms)",
@@ -1178,6 +1217,7 @@ impl App {
         let px = self.font_px();
         let tf = Instant::now();
         let fonts = Fonts::new("Menlo", px, self.db.clone());
+        crate::timing::phase("fonts", tf.elapsed());
         if tr {
             eprintln!("lb-trace fonts {:.1} ms", tf.elapsed().as_secs_f64() * 1e3);
         }
@@ -1359,6 +1399,15 @@ impl ApplicationHandler<UserEvent> for App {
                 self.menu_action(&action);
             }
             UserEvent::A11y(e) => self.a11y_event(e),
+            UserEvent::BuildMenu => {
+                #[cfg(target_os = "macos")]
+                {
+                    let t = Instant::now();
+                    self.install_menu();
+                    crate::timing::phase("menu-build", t.elapsed());
+                    crate::timing::mark("menu-built@");
+                }
+            }
             UserEvent::Checked(path, exists, open) => {
                 self.exists.insert(path.clone(), exists);
                 if open && exists {
@@ -1561,6 +1610,9 @@ impl ime::ImeSink for ImeTarget<'_> {
         self.0.ui_in.text.push_str(text);
     }
     fn commit_to_pane(&mut self, text: &str) {
-        self.0.send_text(text);
+        // Copy mode / quick select: never type into the shell.
+        if !self.0.mode_text(text) {
+            self.0.send_text(text);
+        }
     }
 }

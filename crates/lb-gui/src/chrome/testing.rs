@@ -326,6 +326,7 @@ pub fn fixture() -> AppState {
         previews: Default::default(),
         presence: Default::default(),
         history: Default::default(),
+        block_info: None,
     }
 }
 

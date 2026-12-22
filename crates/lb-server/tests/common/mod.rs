@@ -193,6 +193,34 @@ impl Client {
         self.s.write_all(&out).unwrap();
     }
 
+    /// Flow-control credit (binary kind 5).
+    pub fn send_ack(&mut self, pane: u32, bytes: u32) {
+        let mut p = Vec::new();
+        frame::encode_ack(pane, bytes, &mut p);
+        let mut out = Vec::new();
+        frame::encode_frame(FRAME_BINARY, &p, &mut out);
+        self.s.write_all(&out).unwrap();
+    }
+
+    pub fn buf_extend(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+
+    /// The next complete frame already read (backlog first), without reading the socket.
+    pub fn next_buffered(&mut self) -> Option<Frame> {
+        if let Some(f) = self.backlog.pop_front() {
+            return Some(f);
+        }
+        let (k, p, used) = frame::decode_frame(&self.buf).unwrap()?;
+        let f = if k == FRAME_JSON {
+            Frame::Json(serde_json::from_slice(p).unwrap())
+        } else {
+            Frame::Bin(p.to_vec())
+        };
+        self.buf.drain(..used);
+        Some(f)
+    }
+
     pub fn read_frame(&mut self) -> Frame {
         loop {
             if let Some((k, p, used)) = frame::decode_frame(&self.buf).unwrap() {

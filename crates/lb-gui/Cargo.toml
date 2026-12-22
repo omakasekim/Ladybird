@@ -29,6 +29,8 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 unicode-width = "0.2"
+# Quick-select patterns (term/hints.rs): same syntax lb config check validates.
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 parking_lot = "0.12"
 # Screen readers (VoiceOver, Narrator, Orca). The adapter stays dormant until assistive tech
 # asks for the tree, so it costs nothing otherwise.
@@ -47,6 +49,8 @@ notify-rust = { version = "4", default-features = false, features = ["z"] }
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06", "accesskit_unix", "async-io"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Process start time for LB_TIMING (proc_pidinfo).
+libc = "0.2"
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSThread", "NSProcessInfo", "NSBundle", "NSGeometry", "NSError", "NSUserDefaults", "NSArray"] }
@@ -54,6 +58,8 @@ objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSMenu", "NSMen
 objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 
 [dev-dependencies]
+# Key tables and hint kinds the GUI must match (term/copymode_tests.rs, term/hints_tests.rs).
+lb_config = { path = "../lb-config" }
 # Validates the accessibility tree the way the platform adapters read it (tests only).
 accesskit_consumer = "0.39"
 tempfile = "3"

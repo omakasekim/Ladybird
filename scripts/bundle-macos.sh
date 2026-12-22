@@ -114,6 +114,9 @@ VERSION_ESCAPED="$(printf '%s' "${VERSION}" | sed -e 's/[\/&\\]/\\&/g')"
 sed "s/@VERSION@/${VERSION_ESCAPED}/g" "${PLIST_TEMPLATE}" > "${CONTENTS_DIR}/Info.plist"
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 
+# Man pages (Resources/man/man1) and shell completions (Resources/completions), from this lb.
+"${SCRIPT_DIR}/gen-man.sh" "${RESOURCES_DIR}" "${MACOS_DIR}/lb"
+
 codesign --force --deep --sign - "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
 

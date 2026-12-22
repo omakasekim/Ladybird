@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
 use lb_proto::frame::{
-    self, FRAME_BINARY, FRAME_JSON, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT, KIND_TCP,
+    self, FRAME_BINARY, FRAME_JSON, KIND_ACK, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT, KIND_TCP,
 };
 use lb_proto::{ErrorCode, Request, RpcError};
 use serde_json::json;
@@ -150,6 +150,12 @@ async fn handle_binary(
         }
         Some((KIND_TCP, channel, data)) if conn.grant.get().is_none() => {
             mux.data(channel, data).await
+        }
+        Some((KIND_ACK, _, _)) => {
+            // Flow control credit (conn.flow); malformed acks are ignored.
+            if let Some((pane, bytes)) = frame::decode_ack(payload) {
+                conn.ack(pane, bytes);
+            }
         }
         _ => conn.binary.store(true, Ordering::Relaxed),
     }
@@ -377,7 +383,7 @@ async fn tcp_dispatch(
 ) {
     let local_loopback = stream.local_addr().is_ok_and(|a| a.ip().is_loopback());
     let Some(tls) = tls else {
-        return tcp_conn(srv, stream, true, local_loopback).await;
+        return tcp_conn(srv, stream, true, local_loopback, false).await;
     };
     let mut first = [0u8; 1];
     let peeked = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await;
@@ -386,12 +392,12 @@ async fn tcp_dispatch(
             let hs =
                 tokio::time::timeout(Duration::from_secs(10), tls.acceptor.accept(stream)).await;
             match hs {
-                Ok(Ok(s)) => tcp_conn(srv, s, true, local_loopback).await,
+                Ok(Ok(s)) => tcp_conn(srv, s, true, local_loopback, true).await,
                 Ok(Err(e)) => crate::log(&format!("tls handshake from {peer}: {e}")),
                 Err(_) => crate::log(&format!("tls handshake from {peer}: timeout")),
             }
         }
-        Ok(Ok(1)) => tcp_conn(srv, stream, peer_is_loopback(&peer), local_loopback).await,
+        Ok(Ok(1)) => tcp_conn(srv, stream, peer_is_loopback(&peer), local_loopback, false).await,
         _ => {}
     }
 }
@@ -527,8 +533,9 @@ async fn reply<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, ctype: &str,
 }
 
 /// One HTTP request, maybe upgraded to a WebSocket. `may_auth`: false for plain-text connections from
-/// the network while TLS is on; those only get `/health`.
-async fn tcp_conn<S>(srv: Arc<Server>, mut stream: S, may_auth: bool, loopback: bool)
+/// the network while TLS is on; those only get `/health` (and a redirect from `/app` to https).
+/// `secure`: the connection is TLS (the web client's origin is then `https://`).
+async fn tcp_conn<S>(srv: Arc<Server>, mut stream: S, may_auth: bool, loopback: bool, secure: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -554,6 +561,22 @@ where
         .await;
         return;
     }
+    if crate::web::is_app_path(&head.path) && crate::web::enabled() {
+        let host = head.header("host");
+        let resp = if may_auth {
+            let gz = crate::web::accepts_gzip(head.header("accept-encoding"));
+            crate::web::response(&head.path, host, secure, gz)
+        } else {
+            match crate::web::redirect_https(&head.path, host) {
+                Some(r) => r,
+                None => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            }
+        };
+        let _ = stream.write_all(&resp).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
     match head.path.as_str() {
         "/health" => {
             let body = json!({ "ok": true, "version": lb_proto::VERSION }).to_string();
@@ -573,7 +596,12 @@ where
                 .header("authorization")
                 .and_then(|v| v.strip_prefix("Bearer "));
             let origins = std::env::var("LADYBIRD_WS_ORIGINS").unwrap_or_default();
-            if !origin_allowed(head.header("origin"), &origins) {
+            let origin = head.header("origin");
+            // The web client at /app is same-origin with this listener (web.rs).
+            let web_origin = origin.is_some()
+                && crate::web::enabled()
+                && crate::web::same_origin(origin, head.header("host"), secure);
+            if !web_origin && !origin_allowed(origin, &origins) {
                 reply(
                     &mut stream,
                     "403 Forbidden",
@@ -583,7 +611,14 @@ where
                 .await;
                 return;
             }
-            let token = query_param(&head.query, "token").or(bearer).unwrap_or("");
+            // Browsers can't set headers on a WebSocket: the web client sends its token as a
+            // subprotocol (`ladybird, lb.token.<token>`), so it never appears in a URL.
+            let (proto_token, proto_offered) =
+                crate::web::protocol_token(head.header("sec-websocket-protocol"));
+            let token = query_param(&head.query, "token")
+                .or(bearer)
+                .or(proto_token)
+                .unwrap_or("");
             // Owner token, else a scoped share token (hashed, see share.rs).
             let grant = if token_ok(token, &srv.token) {
                 None
@@ -615,8 +650,13 @@ where
             };
             let accept =
                 tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let proto = if proto_offered {
+                format!("Sec-WebSocket-Protocol: {}\r\n", crate::web::SUBPROTOCOL)
+            } else {
+                String::new()
+            };
             let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{proto}\r\n"
             );
             if stream.write_all(resp.as_bytes()).await.is_err() {
                 return;
@@ -669,6 +709,7 @@ where
     let conn = srv.new_conn();
     if let Some(g) = grant {
         let _ = conn.grant.set(g);
+        srv.shares.reaper_kick.notify_one();
     }
     let (mux, mut tcp_rx) = TcpMux::new();
     let (mut sink, mut stream) = ws.split();

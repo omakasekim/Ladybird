@@ -31,8 +31,10 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
   - `uploads/`: files dropped into the GUI.
   - `init.lua`: user config (optional). `themes/*.json`: user themes (optional).
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
-  - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401.
-  - `GET /health` → `{"ok":true,"version":"0.3.0"}` (no token).
+  - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401. (v0.4) The token may also come as
+    `Authorization: Bearer` or, for browsers, as the subprotocol `lb.token.<token>` next to `ladybird`.
+  - (v0.4) `GET /app`, `/app/<asset>`: the embedded web client (docs/web.md), strict CSP, cargo feature `web`.
+  - `GET /health` → `{"ok":true,"version":"0.4.0"}` (no token).
   - `--listen 0.0.0.0` is opt-in (for phones on the LAN / Tailscale); token always required.
 - The Unix socket needs no token (file mode 0600 protects it).
 
@@ -47,6 +49,17 @@ Two kinds of frames share one connection:
 - `pane.output` events and `pane.input` with `data_b64` exist for JSON-only clients and tests, but the GUI
   uses binary frames: once a connection sends a binary frame or calls `conn.binary {}`, output for its
   attached panes arrives as binary frames instead of `pane.output` events.
+- Per-pane flow control (optional, additive): a client calls `conn.flow {"window": n}` (the server clamps
+  it to 64 KiB..16 MiB, default 2 MiB, and answers `{"window": granted}`; older servers answer an unknown-method
+  error and the client stays in the legacy mode). From then on each pane has at most `window` output bytes in
+  flight (sent or queued, not acked). The client acks consumed bytes with binary kind 5
+  `u8 5, u32 LE pane, u32 LE bytes`, counting the payloads of kind 1 output and kind 3 snapshot frames after
+  their 5-byte header (decoded `pane.output`/`pane.resync` bytes for JSON clients). Output past the window
+  waits in that pane's server-side hold, so it never delays control messages or other panes; a hold past
+  4 MiB is dropped and the pane resyncs (the snapshot is sent regardless of credit and counts as in flight).
+  Acks for unknown panes or beyond what is in flight are clamped. Clients that never call `conn.flow` see no
+  change. The GUI acks when a pane's parser has consumed the bytes (`LB_FLOW=0` turns it off,
+  `LB_FLOW_WINDOW` sets the window).
 
 Request: `{"id": 7, "method": "pane.split", "params": {...}}`
 Response: `{"id": 7, "result": {...}}` or `{"id": 7, "error": {"code": "not_found", "message": "..."}}`
@@ -131,7 +144,10 @@ Config / UI
   pane.resize.left/right/up/down tab.new tab.close tab.next tab.prev tab.goto(index)
   session.new session.picker palette.open activity.toggle sidebar.toggle settings.open
   mode.enter(name) mode.exit copy paste font.bigger font.smaller font.reset pane.fork pane.restart
-  clear search.open`.
+  clear search.open history.open config.reload context.copy context.send copy_mode.open hints.open
+  hints.select block.prev block.next block.goto(id) block.select block.menu block.copy_output
+  block.copy_last_output block.copy_command block.copy_block block.rerun block.search block.fold
+  block.unfold_all block.pager block.send`.
   Custom actions are Lua functions defined with `ladybird.action(name, desc, fn)` and run in the server.
 - Lua → GUI prompts: a running Lua action may call `ladybird.ui.pick{title, items}` / `ladybird.ui.input{title, placeholder}`.
   Server sends event `ui.request {request_id, kind:"pick"|"input", title, items?, placeholder?}` to the

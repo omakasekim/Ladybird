@@ -17,6 +17,9 @@ The token (`lbs_…`) is printed once. The server keeps only its SHA-256, in
 - Neither can run commands, open or close panes, change the layout, or touch the clipboard, the
   config or uploads. Typing into a shell is still running commands, so share shells read-only.
 
+Add `--web` to also print a browser link (`https://host:port/app#token=…`, see docs/web.md): a
+guest needs nothing installed, a phone works too.
+
 Guests connect with the normal `lb` remote flags:
 
 ```sh

@@ -46,8 +46,14 @@ const PRUNE_EVERY: u64 = 500;
 /// Secrets: a command matching one is not recorded; matches in output are replaced.
 pub const DEFAULT_EXCLUDES: &[&str] = &[
     // key=value / key: value / --password value style assignments of secret-looking names.
-    r"(?i)\b[\w.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?\b\s*[=:]\s*\S+",
-    r"(?i)--(password|passwd|token|secret|api-key)(=|\s+)\S+",
+    // A quoted value is redacted whole (`TOKEN="a b"`), not just up to its first space.
+    r#"(?i)\b[\w.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?\b\s*[=:]\s*("[^"\n]*"?|'[^'\n]*'?|\S+)"#,
+    // Any flag ending in a secret word: --password x, --client-secret x, --access-token x.
+    r"(?i)--[\w-]*(password|passwd|token|secret|api-key)(=|\s+)\S+",
+    // fish: set -gx GITHUB_TOKEN value
+    r"(?i)\bset\s+(-[a-z]+\s+)*[\w.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|credential)s?\s+\S+",
+    // curl -u user:pass / --user user:pass
+    r"(?i)\bcurl\b.*\s(-u\s*|--user[=\s]\s*)['\x22]?[^\s:'\x22]+:\S+",
     r"(?i)\bauthorization:\s*(bearer|basic|token)\s+\S+",
     r"(?i)\b(bearer)\s+[a-z0-9._~+/-]{20,}=*",
     // Credentials inside URLs: scheme://user:pass@host
@@ -62,8 +68,18 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     r"\bAIza[0-9A-Za-z_-]{35}\b",
     r"\bnpm_[A-Za-z0-9]{36}\b",
     r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    // The whole PEM block, not just its first line (`cat id_ed25519` output); a block cut by
+    // the head/tail split is redacted to the end of the head, or from the start of the tail.
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(-----END [A-Z ]*PRIVATE KEY-----|\z)",
+    r"(?s)\A.*?-----END [A-Z ]*PRIVATE KEY-----",
+    r"\b[sr]k_(live|test)_[A-Za-z0-9]{16,}\b",
+    r"\bhf_[A-Za-z0-9]{30,}\b",
 ];
+
+/// The PEM private-key patterns of [`DEFAULT_EXCLUDES`] (applied in order, see `Cfg::redact`).
+fn is_pem(r: &Regex) -> bool {
+    r.as_str().contains("PRIVATE KEY-----")
+}
 
 /// Settings that the parse thread needs (cheap, no regexes).
 #[derive(Clone, Debug, PartialEq)]
@@ -130,12 +146,56 @@ impl Cfg {
         self.exclude.iter().any(|r| r.is_match(command))
     }
 
+    /// Replace every match of every pattern, all found in the original text and merged. Applying
+    /// the patterns one after another let an earlier match swallow the key of a later one:
+    /// `token= --password hunter2` became `[redacted] hunter2` (found by the history_secrets
+    /// fuzz target).
+    ///
+    /// Matches are also searched from inside earlier matches of the same pattern, so a quote
+    /// opened by one value (`token=" … KEY="secret"`) can't hide the next assignment. The PEM
+    /// patterns go first, one after the other: the "up to an END line" one is only meant for a
+    /// block whose BEGIN was cut off.
     fn redact(&self, text: &mut String) {
-        for r in &self.exclude {
+        for r in self.exclude.iter().filter(|r| is_pem(r)) {
             if r.is_match(text) {
                 *text = r.replace_all(text, "[redacted]").into_owned();
             }
         }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for r in self.exclude.iter().filter(|r| !is_pem(r)) {
+            let mut pos = 0;
+            while let Some(m) = r.find_at(text, pos) {
+                spans.push((m.start(), m.end()));
+                pos = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+                if pos > text.len() {
+                    break;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+        spans.sort_unstable();
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        let mut i = 0;
+        while i < spans.len() {
+            let (start, mut end) = spans[i];
+            i += 1;
+            while i < spans.len() && spans[i].0 <= end {
+                end = end.max(spans[i].1);
+                i += 1;
+            }
+            if start > at {
+                out.push_str(&text[at..start]);
+            }
+            if end > at {
+                out.push_str("[redacted]");
+                at = end;
+            }
+        }
+        out.push_str(&text[at..]);
+        *text = out;
     }
 }
 
@@ -607,6 +667,8 @@ pub fn open_db(path: &Path) -> anyhow::Result<Connection> {
 
 fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
     let mut since_prune = 0u64;
+    // Inserts since the last prune (the hourly one included).
+    let mut dirty_since_prune = 0u64;
     if let Err(e) = prune(&db, &cfg) {
         crate::log(&format!("history: prune: {e}"));
     }
@@ -616,12 +678,23 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
     loop {
         let job = match deferred.take() {
             Some(j) => j,
-            None => match rx.recv_timeout(Duration::from_secs(600)) {
+            // Idle: block until the next job, or until the hourly prune is due when there
+            // were inserts since the last one (no periodic wakeups otherwise; footprint).
+            None => match if dirty_since_prune == 0 {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(
+                    Duration::from_secs(3600)
+                        .saturating_sub(last_prune.elapsed())
+                        .max(Duration::from_secs(1)),
+                )
+            } {
                 Ok(j) => j,
                 Err(RecvTimeoutError::Timeout) => {
-                    if last_prune.elapsed() > Duration::from_secs(3600) {
+                    if last_prune.elapsed() >= Duration::from_secs(3600) {
                         let _ = prune(&db, &cfg);
                         last_prune = Instant::now();
+                        dirty_since_prune = 0;
                     }
                     continue;
                 }
@@ -656,6 +729,7 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
                 }
                 batch.clear();
                 since_prune += n;
+                dirty_since_prune += n;
                 if since_prune >= PRUNE_EVERY {
                     since_prune = 0;
                     let _ = prune(&db, &cfg);
@@ -702,6 +776,9 @@ fn push_filtered(cfg: &Cfg, mut r: Record, out: &mut Vec<Record>) {
         return;
     }
     clip(&mut r.command, MAX_COMMAND_BYTES);
+    // Redact before clipping: cutting the tail's front could part a secret from its key.
+    cfg.redact(&mut r.head);
+    cfg.redact(&mut r.tail);
     clip(&mut r.head, MAX_SIDE_BYTES);
     // The tail keeps its end.
     if r.tail.len() > MAX_SIDE_BYTES {
@@ -711,9 +788,22 @@ fn push_filtered(cfg: &Cfg, mut r: Record, out: &mut Vec<Record>) {
         }
         r.tail.replace_range(..i, "");
     }
-    cfg.redact(&mut r.head);
-    cfg.redact(&mut r.tail);
     out.push(r);
+}
+
+/// What the store would keep for `command` with `output` as its output head, under the default
+/// settings: None when the command is excluded. Pure; for the fuzz target and tests.
+pub fn scrub_for_fuzz(command: &str, output: &str) -> Option<(String, String)> {
+    static CFG: OnceLock<Cfg> = OnceLock::new();
+    let cfg = CFG.get_or_init(|| Cfg::from(&json!({})));
+    let rec = Record {
+        command: command.to_owned(),
+        head: output.to_owned(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    push_filtered(cfg, rec, &mut out);
+    out.pop().map(|r| (r.command, r.head))
 }
 
 fn insert(db: &Connection, batch: &mut [Record]) -> rusqlite::Result<()> {
@@ -1262,6 +1352,133 @@ mod tests {
         );
         h.close();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// redteam: FTS5 query syntax in user queries is matched literally, never parsed.
+    #[test]
+    fn fts_syntax_in_queries_is_literal() {
+        let d = tmp("ftsinj");
+        let h = History::open(&d, &json!({}));
+        let s = h.current_settings();
+        h.submit(rec("echo plain", "/", 0, now_ms()), s.clone());
+        h.submit(rec("echo a\"b NEAR(x y) command:z", "/", 0, now_ms()), s);
+        wait_count(&h, 2);
+        for q in [
+            "\"",
+            "\"\"\"",
+            "NEAR(",
+            "command:",
+            "*",
+            "^ech",
+            "a\"b",
+            "x) OR (y",
+            "'; DROP TABLE cmd; --",
+            "%",
+            "_",
+            "\\",
+        ] {
+            for output in [false, true] {
+                let r = h.search(Query {
+                    query: Some(q.into()),
+                    output,
+                    limit: 10,
+                    ..Default::default()
+                });
+                let r = r.unwrap_or_else(|e| panic!("{q:?}: {}", e.message));
+                let n = entries(&r).len();
+                let want = usize::from(matches!(q, "\"" | "NEAR(" | "command:" | "a\"b"));
+                assert_eq!(n, want, "{q:?} output={output}: {r}");
+            }
+        }
+        assert_eq!(h.stats().unwrap()["count"], 2);
+        h.close();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// redteam: commonly typed secret forms the default patterns used to miss.
+    #[test]
+    fn default_excludes_cover_common_secret_forms() {
+        let cfg = Cfg::from(&json!({}));
+        for c in [
+            "export AWS_SECRET_ACCESS_KEY=abc",
+            "FOO_TOKEN=x make deploy",
+            "env GITHUB_TOKEN=x gh pr list",
+            "$env:API_KEY=\"x\"",
+            "vault write auth --client-secret s3cr3t",
+            "npm publish --auth-token abcdef",
+            "set -gx OPENAI_API_KEY abc",
+            "set -x DB_PASSWORD hunter2",
+            "curl -u admin:hunter2 https://example.com",
+            "curl --user=admin:hunter2 https://example.com",
+            "curl -s -uadmin:hunter2 https://example.com",
+            "stripe login --api-key sk_live_0123456789abcdefABCD",
+            "huggingface-cli login hf_abcdefghijklmnopqrstuvwxyz012345",
+        ] {
+            assert!(cfg.excluded(c), "not excluded: {c}");
+        }
+        // No false positives on everyday commands.
+        for c in [
+            "docker run -u 1000:1000 alpine",
+            "curl -u admin https://example.com",
+            "set -x",
+            "git log --oneline",
+            "export PATH=$PATH:/opt/bin",
+            "grep -r token src/",
+        ] {
+            assert!(!cfg.excluded(c), "excluded: {c}");
+        }
+        // One match never swallows the key of another (history_secrets fuzz target).
+        for (inp, gone) in [
+            ("token= --password hunter2 ok", "hunter2"),
+            ("secret: --api-key=sk9x9x9 ok", "sk9x9x9"),
+            ("password= AWS_SECRET_ACCESS_KEY=\"q1w2e3\" ok", "q1w2e3"),
+            (
+                "?token=\" export AWS_SECRET_ACCESS_KEY=\"q1w2e3\" ok",
+                "q1w2e3",
+            ),
+        ] {
+            let mut t = inp.to_string();
+            cfg.redact(&mut t);
+            assert!(!t.contains(gone) && t.ends_with(" ok"), "{inp:?} -> {t:?}");
+        }
+        // Searching inside earlier matches stays fast on hostile output (8 KiB, many matches).
+        for unit in ["token=x ", "curl -u a:b ", "\"token=\" ", "password: "] {
+            let mut t = unit.repeat(8192 / unit.len());
+            let t0 = std::time::Instant::now();
+            cfg.redact(&mut t);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(2),
+                "{unit:?} took {:?}",
+                t0.elapsed()
+            );
+        }
+        // Quoted values go whole; PEM bodies go whole, even split by head/tail.
+        let mut t = "TOKEN=\"two words\" done".to_string();
+        cfg.redact(&mut t);
+        assert!(!t.contains("words"), "{t}");
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQUJDREVGR0g=\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        let mut t = format!("before\n{key}");
+        cfg.redact(&mut t);
+        assert!(!t.contains("b3BlbnNz") && !t.contains("QUJD"), "{t}");
+        assert!(t.contains("before") && t.contains("after"), "{t}");
+        let mut head = "x\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA".to_string();
+        let mut tail = "c2VjcmV0Ym9keQ==\n-----END RSA PRIVATE KEY-----\n$ ".to_string();
+        cfg.redact(&mut head);
+        cfg.redact(&mut tail);
+        assert!(
+            !head.contains("MIIE") && !tail.contains("c2Vj"),
+            "{head} / {tail}"
+        );
+        assert!(tail.ends_with("$ "), "{tail}");
+        // A secret near the front of an over-long tail is redacted before the tail is clipped.
+        let mut r = rec("make", "/", 0, 1);
+        r.tail = format!("API_KEY={}\n{}", "Z".repeat(64), "y".repeat(MAX_SIDE_BYTES));
+        let mut out = Vec::new();
+        push_filtered(&cfg, r, &mut out);
+        assert!(!out[0].tail.contains("ZZZZ"), "secret survived the clip");
+        assert_eq!(scrub_for_fuzz("export TOKEN=x", ""), None);
+        let (c, o) = scrub_for_fuzz("cat .env", "API_KEY=abc\nok").unwrap();
+        assert_eq!((c.as_str(), o.as_str()), ("cat .env", "[redacted]\nok"));
     }
 
     #[test]

@@ -1,9 +1,13 @@
 //! Processor and `Perform` -> `Handler` dispatch, forked from `vte` 0.15.0 (`src/ansi.rs`,
 //! Apache-2.0 OR MIT, originally from Alacritty; see `LICENSE-MIT` in this folder).
 //!
-//! The only behavioural change is in [`Performer::print_str`]: runs of printable text reach
-//! the handler through [`RunHandler::input_run`] instead of one `input` call per char.
-//! Everything else is vte's code, so escape handling stays byte-for-byte the same.
+//! Behavioural changes: in [`Performer::print_str`], runs of printable text reach the handler
+//! through [`RunHandler::input_run`] instead of one `input` call per char; DCS/APC/OSC 1337 go
+//! to the graphics hooks; and a few sequences vte drops or misroutes are dispatched for xterm
+//! conformance (docs/conformance.md): LF/VT/FF call `newline` (LNM), `CSI ! p` (DECSTR),
+//! `CSI > q` (XTVERSION), `CSI ? Ps n` (DEC DSR), `ESC N`/`ESC O` (SS2/SS3) and `ESC n`/`ESC o`
+//! (LS2/LS3). Everything else is vte's code. `lb_term::fork_semantics` detects inputs that
+//! reach these, so differential tests against upstream vte can skip them.
 
 use std::fmt::Write;
 use std::mem;
@@ -58,6 +62,28 @@ pub(crate) trait RunHandler: Handler {
     /// XTSMGRAPHICS `CSI ? Pi ; Pa S`. Default: no answer.
     #[inline]
     fn xtsmgraphics(&mut self, _item: u16, _action: u16) {}
+
+    /// DECSTR soft reset `CSI ! p` (fork addition, docs/conformance.md). Default: ignored, as
+    /// in vte.
+    #[inline]
+    fn soft_reset(&mut self) {}
+
+    /// XTVERSION `CSI > Ps q` (fork addition). Default: no answer.
+    #[inline]
+    fn xtversion(&mut self) {}
+
+    /// DEC-style DSR `CSI ? Ps n` (fork addition). Default: no answer.
+    #[inline]
+    fn dec_device_status(&mut self, _arg: u16) {}
+
+    /// SS2 / SS3 (`ESC N` / `ESC O`): the next printed char comes from G2 / G3 (fork
+    /// addition). Default: ignored, as in vte.
+    #[inline]
+    fn single_shift(&mut self, _index: CharsetIndex) {}
+
+    /// XTWINOPS `CSI 16 t`, cell size in pixels (fork addition). Default: no answer.
+    #[inline]
+    fn cell_size_pixels(&mut self) {}
 
     #[inline]
     fn input_run(&mut self, text: &str) {
@@ -411,7 +437,9 @@ where
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
             C0::CR => self.handler.carriage_return(),
-            C0::LF | C0::VT | C0::FF => self.handler.linefeed(),
+            // Fork: `newline` honours LNM (vte calls `linefeed`, so LNM never applied). IND
+            // (`ESC D`) still calls `linefeed`.
+            C0::LF | C0::VT | C0::FF => self.handler.newline(),
             C0::BEL => self.handler.bell(),
             C0::SUB => self.handler.substitute(),
             C0::SI => self.handler.set_active_charset(CharsetIndex::G0),
@@ -840,7 +868,11 @@ where
                 }
             }
             ('n', []) => handler.device_status(next_param_or(0) as usize),
+            // DEC-style DSR, fork addition.
+            ('n', [b'?']) => handler.dec_device_status(next_param_or(0)),
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
+            // DECSTR, fork addition.
+            ('p', [b'!']) => handler.soft_reset(),
             ('p', [b'$']) => {
                 let mode = next_param_or(0);
                 handler.report_mode(mode_new(mode));
@@ -849,6 +881,8 @@ where
                 let mode = next_param_or(0);
                 handler.report_private_mode(private_mode_new(mode));
             }
+            // XTVERSION, fork addition.
+            ('q', [b'>']) if next_param_or(0) == 0 => handler.xtversion(),
             ('q', [b' ']) => {
                 // DECSCUSR (CSI Ps SP q) -- Set Cursor Style.
                 let cursor_style_id = next_param_or(0);
@@ -889,7 +923,11 @@ where
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
+                16 => handler.cell_size_pixels(),
                 18 => handler.text_area_size_chars(),
+                // 22/23 ; 1 push/pop the icon title only; there is no icon (fork: vte treated
+                // them as the window title).
+                22 | 23 if next_param_or(0) == 1 => {}
                 22 => handler.push_title(),
                 23 => handler.pop_title(),
                 _ => unhandled!(),
@@ -955,6 +993,11 @@ where
                 self.handler.carriage_return();
             }
             (b'H', []) => self.handler.set_horizontal_tabstop(),
+            // Single and locking shifts of G2/G3, fork addition.
+            (b'N', []) => self.handler.single_shift(CharsetIndex::G2),
+            (b'O', []) => self.handler.single_shift(CharsetIndex::G3),
+            (b'n', []) => self.handler.set_active_charset(CharsetIndex::G2),
+            (b'o', []) => self.handler.set_active_charset(CharsetIndex::G3),
             (b'M', []) => self.handler.reverse_index(),
             (b'Z', []) => self.handler.identify_terminal(None),
             (b'c', []) => self.handler.reset_state(),

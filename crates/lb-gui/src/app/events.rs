@@ -246,6 +246,10 @@ impl App {
             eprintln!("lb-trace key->output {} us", k.elapsed().as_micros());
         }
         let Some(v) = self.panes.get_mut(&key) else {
+            // Nobody shows this pane: consumed all the same (flow-control credit).
+            if let Some(a) = self.net.acker(server, pane) {
+                a.consumed(data.len(), true);
+            }
             return;
         };
         if reset {
@@ -255,6 +259,8 @@ impl App {
         let mut evs = std::mem::take(&mut self.term_events);
         evs.clear();
         v.term.lock().feed_into(data, &mut evs);
+        super::parse::ensure_ack(&self.net, server, pane, &v.term);
+        v.term.ack(data.len(), true);
         for e in evs.drain(..) {
             match e {
                 TermEvent::ClipboardSet(text) => self.set_clipboard(&text, true),
@@ -323,6 +329,8 @@ impl App {
                     view.term.lock().set_cell_pixels(w, h);
                 }
                 view.term.lock().feed_raw(&snap);
+                // The snapshot carries no OSC 133 marks: adopt the server's command blocks.
+                super::blocks::import(&mut view, &v);
                 view.has_snapshot = true;
                 view.palette_dirty = true;
                 self.start_parser(&mut view);

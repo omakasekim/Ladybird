@@ -213,17 +213,21 @@ fn run(h: &mut Counting<'_>, mut c: Cmd, payload: &[u8]) {
                 reply(h, &c, id, Ok(()));
                 return;
             }
+            // No i and no I: the image gets an internal id, but the client never asked for a
+            // reply (one would land in the shell's input as typed text).
+            let anon = c.id == 0 && c.number == 0;
             let id = if c.id != 0 { c.id } else { h.gfx.alloc_id() };
+            let rid = if anon { 0 } else { id };
             if !h.gfx.store(id, c.number, data, png) {
-                reply(h, &c, id, Err(("ENOSPC", "image over the memory cap")));
+                reply(h, &c, rid, Err(("ENOSPC", "image over the memory cap")));
                 return;
             }
             if c.action == b'T' {
                 c.id = id;
                 let r = place(h, &c);
-                reply(h, &c, id, r);
+                reply(h, &c, rid, r);
             } else {
-                reply(h, &c, id, Ok(()));
+                reply(h, &c, rid, Ok(()));
             }
         }
         b'p' => {

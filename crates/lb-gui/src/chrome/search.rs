@@ -122,7 +122,7 @@ impl SearchField {
             cx.input,
             input_r,
             cx.t,
-            i18n::t(K::Find),
+            i18n::t(if sv.scoped { K::FindInBlock } else { K::Find }),
             self.focused,
             FONT_SM,
         );

@@ -11,6 +11,7 @@
 //! Driven by `lbfuzz` (stable toolchain, `src/bin/lbfuzz.rs`) and replayed from `fuzz/corpus/`
 //! by `tests/corpus.rs` on every `cargo test`.
 
+pub mod redteam;
 pub mod targets;
 
 /// A fuzz target: must not panic on any input.
@@ -27,6 +28,11 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("lua_config", targets::lua_config),
     ("upload_name", targets::upload_name),
     ("http_head", targets::http_head),
+    ("journal", redteam::journal),
+    ("feed_split", redteam::feed_split),
+    ("cast_feed", redteam::cast_feed),
+    ("attach_filter", redteam::attach_filter),
+    ("history_secrets", redteam::history_secrets),
 ];
 
 pub fn target(name: &str) -> Option<fn(&[u8])> {

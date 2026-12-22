@@ -1,7 +1,7 @@
 //! Default keymaps (macOS: cmd-based; Linux and others: ctrl+shift-based) and modes.
 //!
 //! Every built-in action has at least one default binding (tested), except `mode.exit`, which
-//! only makes sense inside a mode.
+//! only makes sense inside a mode, and the [`PALETTE_ONLY`] ones.
 
 use lb_proto::Binding;
 use serde_json::{Value, json};
@@ -64,10 +64,53 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("block.prev", "Jump to previous command"),
     ("block.next", "Jump to next command"),
     ("block.copy_output", "Copy command output"),
+    ("block.copy_last_output", "Copy the last command's output"),
+    ("block.copy_command", "Copy the command line of a block"),
+    ("block.copy_block", "Copy a block's command and output"),
+    ("block.select", "Select a block's output"),
+    (
+        "block.menu",
+        "Command block actions (copy, rerun, pager, search, fold, send)",
+    ),
+    ("block.rerun", "Run a block's command again"),
+    ("block.search", "Find in a block's output"),
+    ("block.fold", "Fold or unfold a block's output (view only)"),
+    ("block.unfold_all", "Unfold every folded output"),
+    (
+        "block.pager",
+        "Open a block's output in a pager pane (less)",
+    ),
+    (
+        "block.send",
+        "Send a block's command and output to an agent pane",
+    ),
+    ("block.goto", "Jump to a block by id (args: { id })"),
     ("hints.open", "Open a link or file on screen"),
+    (
+        "hints.select",
+        "Quick select: label URLs, paths, hashes, IPs, UUIDs and numbers; a label copies, shift+label opens",
+    ),
+    (
+        "copy_mode.open",
+        "Copy mode: move over the scrollback and select with the keyboard (vi or emacs keys)",
+    ),
     ("context.copy", "Copy context (output, cwd, selection)"),
     ("context.send", "Send context to another pane"),
     ("config.reload", "Reload config"),
+];
+
+/// Built-in actions with no default key: reached from the palette and the block menu
+/// (`block.menu`), or bindable in init.lua.
+pub const PALETTE_ONLY: &[&str] = &[
+    "block.copy_last_output",
+    "block.copy_command",
+    "block.copy_block",
+    "block.rerun",
+    "block.search",
+    "block.unfold_all",
+    "block.pager",
+    "block.send",
+    "block.goto",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -136,11 +179,23 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
         b(&k("up"), "block.prev"),
         b(&k("down"), "block.next"),
         b(&ks("o"), "block.copy_output"),
+        b(&ks("b"), "block.menu"),
+        b(&ks("m"), "block.select"),
+        b(&ks("z"), "block.fold"),
         b(&ks("h"), "hints.open"),
         b(&ks("c"), "context.copy"),
         b(&ks("s"), "context.send"),
         b(&ks(","), "config.reload"),
     ];
+    // Keyboard selection: wezterm's keys on Linux; on macOS cmd+shift (cmd+x stays cut and
+    // cmd+shift+space belongs to the scratchpad recipe).
+    let (copy_mode, quick) = if mac {
+        ("cmd+shift+x", "cmd+shift+a")
+    } else {
+        ("ctrl+shift+x", "ctrl+shift+space")
+    };
+    v.push(b(copy_mode, "copy_mode.open"));
+    v.push(b(quick, "hints.select"));
     // Pane focus and resize.
     let (focus, resize) = if mac {
         ("cmd+alt+", "cmd+ctrl+")
@@ -213,6 +268,9 @@ mod tests {
                     assert!(modes[0].1.iter().any(|b| b.action == "mode.exit"));
                     continue;
                 }
+                if PALETTE_ONLY.contains(name) {
+                    continue;
+                }
                 assert!(
                     km.iter().any(|b| b.action == *name),
                     "{platform:?}: {name} has no default binding"
@@ -229,6 +287,19 @@ mod tests {
                     assert!(!first.starts_with("cmd+"), "{first} on linux");
                 }
             }
+        }
+        for platform in [Platform::Mac, Platform::Other] {
+            let clashes = crate::check::binding_clashes(&default_keymap(platform));
+            assert!(clashes.is_empty(), "{platform:?}: {clashes:?}");
+        }
+        for (platform, cm, qs) in [
+            (Platform::Mac, "cmd+shift+x", "cmd+shift+a"),
+            (Platform::Other, "ctrl+shift+x", "ctrl+shift+space"),
+        ] {
+            let km = default_keymap(platform);
+            let find = |k: &str| km.iter().find(|b| b.keys == k).map(|b| b.action.as_str());
+            assert_eq!(find(cm), Some("copy_mode.open"));
+            assert_eq!(find(qs), Some("hints.select"));
         }
         assert_eq!(
             default_keymap(Platform::Mac)

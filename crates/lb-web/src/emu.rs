@@ -1,0 +1,1763 @@
+//! A compact VT emulator for the web client, driven by the same `vte::ansi` parser that
+//! alacritty_terminal (and so lb_term) uses. alacritty_terminal itself does not build for
+//! `wasm32-unknown-unknown` (it pulls in `polling` for its PTY loop), so this file re-implements
+//! the grid semantics it needs, following alacritty's behaviour closely enough that an lb_term
+//! `snapshot()` replays to the same screen (checked by `tests/oracle.rs`).
+
+use std::collections::VecDeque;
+use unicode_width::UnicodeWidthChar;
+use vte::ansi::{
+    Attr, CharsetIndex, ClearMode, Color, CursorShape, CursorStyle, Handler, LineClearMode, Mode,
+    NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb, StandardCharset,
+    TabulationClearMode,
+};
+
+/// Cell flags (also the wire format of [`crate::WebTerm::row`]).
+pub mod flags {
+    pub const BOLD: u16 = 1;
+    pub const DIM: u16 = 1 << 1;
+    pub const ITALIC: u16 = 1 << 2;
+    pub const UNDERLINE: u16 = 1 << 3;
+    pub const DOUBLE_UNDERLINE: u16 = 1 << 4;
+    pub const UNDERCURL: u16 = 1 << 5;
+    pub const DOTTED_UNDERLINE: u16 = 1 << 6;
+    pub const DASHED_UNDERLINE: u16 = 1 << 7;
+    pub const INVERSE: u16 = 1 << 8;
+    pub const HIDDEN: u16 = 1 << 9;
+    pub const STRIKE: u16 = 1 << 10;
+    pub const WIDE: u16 = 1 << 11;
+    pub const SPACER: u16 = 1 << 12;
+    pub const LEADING_SPACER: u16 = 1 << 13;
+    /// The cell carries zero-width marks (see `cell_text`).
+    pub const EXTRA: u16 = 1 << 14;
+    /// alacritty's WRAPLINE flag moved off the last column by DCH: the line no longer wraps,
+    /// but the cell still counts as non-empty (ED 2's scroll count). Not drawn.
+    pub const STRAY_WRAP: u16 = 1 << 15;
+    pub const ALL_UNDERLINES: u16 =
+        UNDERLINE | DOUBLE_UNDERLINE | UNDERCURL | DOTTED_UNDERLINE | DASHED_UNDERLINE;
+}
+
+/// Colour encoding: 0 = default, `INDEXED | i` = palette index, `RGB | 0xRRGGBB` = true colour.
+pub const INDEXED: u32 = 0x0100_0000;
+pub const RGB: u32 = 0x0200_0000;
+
+/// Mode bits (wire format of [`crate::WebTerm::modes`]).
+pub mod modes {
+    pub const LINE_WRAP: u32 = 1;
+    pub const ORIGIN: u32 = 1 << 1;
+    pub const INSERT: u32 = 1 << 2;
+    pub const LNM: u32 = 1 << 3;
+    pub const APP_CURSOR: u32 = 1 << 4;
+    pub const APP_KEYPAD: u32 = 1 << 5;
+    pub const BRACKETED_PASTE: u32 = 1 << 6;
+    pub const SHOW_CURSOR: u32 = 1 << 7;
+    pub const ALT_SCREEN: u32 = 1 << 8;
+    pub const FOCUS: u32 = 1 << 9;
+    pub const MOUSE_CLICK: u32 = 1 << 10;
+    pub const MOUSE_DRAG: u32 = 1 << 11;
+    pub const MOUSE_MOTION: u32 = 1 << 12;
+    pub const SGR_MOUSE: u32 = 1 << 13;
+    pub const ALTERNATE_SCROLL: u32 = 1 << 14;
+    pub const MOUSE_ANY: u32 = MOUSE_CLICK | MOUSE_DRAG | MOUSE_MOTION;
+    pub const DEFAULT: u32 = LINE_WRAP | SHOW_CURSOR | ALTERNATE_SCROLL;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u16,
+    /// 1-based index into the line's `extra` strings (zero-width marks); 0 = none.
+    pub extra: u16,
+}
+
+impl Cell {
+    pub const BLANK: Cell = Cell {
+        ch: ' ',
+        fg: 0,
+        bg: 0,
+        flags: 0,
+        extra: 0,
+    };
+    fn blank(bg: u32) -> Cell {
+        Cell { bg, ..Cell::BLANK }
+    }
+    fn is_empty(&self) -> bool {
+        // alacritty's `Cell::is_empty`: a zero-width mark or a visible decoration counts.
+        const VISIBLE: u16 = flags::INVERSE
+            | flags::UNDERLINE
+            | flags::DOUBLE_UNDERLINE
+            | flags::UNDERCURL
+            | flags::DOTTED_UNDERLINE
+            | flags::DASHED_UNDERLINE
+            | flags::STRIKE
+            | flags::EXTRA
+            | flags::STRAY_WRAP
+            | flags::SPACER
+            | flags::LEADING_SPACER;
+        (self.ch == ' ' || self.ch == '\t')
+            && self.bg == 0
+            && self.fg == 0
+            && self.flags & VISIBLE == 0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub cells: Vec<Cell>,
+    pub extra: Vec<String>,
+    /// Soft-wrapped into the next line (alacritty's WRAPLINE on the last cell).
+    pub wrapped: bool,
+}
+
+impl Line {
+    fn new(cols: usize, bg: u32) -> Line {
+        Line {
+            cells: vec![Cell::blank(bg); cols],
+            extra: Vec::new(),
+            wrapped: false,
+        }
+    }
+    fn reset(&mut self, bg: u32) {
+        for c in &mut self.cells {
+            *c = Cell::blank(bg);
+        }
+        self.extra.clear();
+        self.wrapped = false;
+    }
+    fn is_blank(&self) -> bool {
+        self.cells.iter().all(Cell::is_empty)
+    }
+    /// Text of the line, wide spacers skipped, trailing blanks trimmed.
+    pub fn text(&self) -> String {
+        self.text_range(0, self.cells.len())
+    }
+    pub fn text_range(&self, from: usize, to: usize) -> String {
+        let mut s = String::new();
+        let to = to.min(self.cells.len());
+        for c in self.cells.get(from..to).unwrap_or(&[]) {
+            if c.flags & (flags::SPACER | flags::LEADING_SPACER) != 0 {
+                continue;
+            }
+            s.push(if c.ch == '\t' { ' ' } else { c.ch });
+            if c.extra != 0
+                && let Some(z) = self.extra.get(c.extra as usize - 1)
+            {
+                s.push_str(z);
+            }
+        }
+        let t = s.trim_end().len();
+        s.truncate(t);
+        s
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pen {
+    fg: u32,
+    bg: u32,
+    flags: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cursor {
+    row: usize,
+    col: usize,
+    needs_wrap: bool,
+    pen: Pen,
+    charsets: [StandardCharset; 4],
+}
+
+impl Default for Cursor {
+    fn default() -> Cursor {
+        Cursor {
+            row: 0,
+            col: 0,
+            needs_wrap: false,
+            pen: Pen {
+                fg: 0,
+                bg: 0,
+                flags: 0,
+            },
+            charsets: [StandardCharset::Ascii; 4],
+        }
+    }
+}
+
+struct Screen {
+    lines: Vec<Line>,
+    cursor: Cursor,
+    saved: Cursor,
+}
+
+impl Screen {
+    fn new(cols: usize, rows: usize) -> Screen {
+        Screen {
+            lines: (0..rows).map(|_| Line::new(cols, 0)).collect(),
+            cursor: Cursor::default(),
+            saved: Cursor::default(),
+        }
+    }
+}
+
+fn encode_color(c: Color) -> u32 {
+    match c {
+        Color::Spec(Rgb { r, g, b }) => {
+            RGB | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)
+        }
+        Color::Indexed(i) => INDEXED | u32::from(i),
+        Color::Named(n) => {
+            let i = n as usize;
+            if i < 16 {
+                return INDEXED | i as u32;
+            }
+            match n {
+                NamedColor::DimBlack => INDEXED,
+                NamedColor::DimRed => INDEXED | 1,
+                NamedColor::DimGreen => INDEXED | 2,
+                NamedColor::DimYellow => INDEXED | 3,
+                NamedColor::DimBlue => INDEXED | 4,
+                NamedColor::DimMagenta => INDEXED | 5,
+                NamedColor::DimCyan => INDEXED | 6,
+                NamedColor::DimWhite => INDEXED | 7,
+                _ => 0,
+            }
+        }
+    }
+}
+
+/// Cursor shape codes for the wire: 0 block, 1 underline, 2 beam, 3 hollow block.
+fn shape_code(s: CursorShape) -> u8 {
+    match s {
+        CursorShape::Underline => 1,
+        CursorShape::Beam => 2,
+        CursorShape::HollowBlock => 3,
+        _ => 0,
+    }
+}
+
+pub struct Emu {
+    cols: usize,
+    rows: usize,
+    primary: Screen,
+    alt: Screen,
+    alt_active: bool,
+    history: VecDeque<Line>,
+    max_history: usize,
+    /// Lines scrolled back from the live screen (0 = following output).
+    display_offset: usize,
+    /// Scroll region: `top..bottom` (bottom exclusive).
+    top: usize,
+    bottom: usize,
+    tabs: Vec<bool>,
+    active_charset: usize,
+    pub mode: u32,
+    pub title: String,
+    title_stack: Vec<String>,
+    cursor_shape: u8,
+    /// OSC 4/10/11/12 overrides: 0..256 palette, 256 fg, 257 bg, 258 cursor.
+    pub palette: Vec<Option<u32>>,
+    pub palette_gen: u32,
+    dirty: Vec<bool>,
+    full_damage: bool,
+    /// Where the cursor was last drawn (viewport row, col, visible).
+    drawn_cursor: Option<(usize, usize)>,
+    pub bells: u32,
+    /// DECOM saved by DECSC, per screen.
+    saved_origin: [bool; 2],
+    /// Alternate screen entered with 47/1047: the primary's saved cursor from before.
+    alt_saved: Option<Cursor>,
+    /// Inside an insert-mode print (see `input`).
+    irm_busy: bool,
+}
+
+impl Emu {
+    pub fn new(cols: usize, rows: usize, max_history: usize) -> Emu {
+        let (cols, rows) = (cols.clamp(1, 1000), rows.clamp(1, 500));
+        Emu {
+            cols,
+            rows,
+            primary: Screen::new(cols, rows),
+            alt: Screen::new(cols, rows),
+            alt_active: false,
+            history: VecDeque::new(),
+            max_history,
+            display_offset: 0,
+            top: 0,
+            bottom: rows,
+            tabs: Self::default_tabs(cols),
+            active_charset: 0,
+            mode: modes::DEFAULT,
+            title: String::new(),
+            title_stack: Vec::new(),
+            cursor_shape: 0,
+            palette: vec![None; 259],
+            palette_gen: 0,
+            dirty: vec![true; rows],
+            full_damage: true,
+            drawn_cursor: None,
+            bells: 0,
+            saved_origin: [false; 2],
+            alt_saved: None,
+            irm_busy: false,
+        }
+    }
+
+    fn default_tabs(cols: usize) -> Vec<bool> {
+        (0..cols).map(|i| i % 8 == 0).collect()
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn history_len(&self) -> usize {
+        if self.alt_active {
+            0
+        } else {
+            self.history.len()
+        }
+    }
+    pub fn display_offset(&self) -> usize {
+        self.display_offset
+    }
+
+    /// Full reset (RIS-like, also clears history): before replaying a snapshot.
+    pub fn hard_reset(&mut self) {
+        let (c, r, h) = (self.cols, self.rows, self.max_history);
+        *self = Emu::new(c, r, h);
+    }
+
+    fn scr(&self) -> &Screen {
+        if self.alt_active {
+            &self.alt
+        } else {
+            &self.primary
+        }
+    }
+    fn scr_mut(&mut self) -> &mut Screen {
+        if self.alt_active {
+            &mut self.alt
+        } else {
+            &mut self.primary
+        }
+    }
+    fn cur(&mut self) -> &mut Cursor {
+        &mut self.scr_mut().cursor
+    }
+    fn has(&self, m: u32) -> bool {
+        self.mode & m != 0
+    }
+
+    // ------------------------------------------------------------------ damage
+
+    fn damage_row(&mut self, row: usize) {
+        if self.display_offset != 0 {
+            self.full_damage = true;
+            return;
+        }
+        if let Some(d) = self.dirty.get_mut(row) {
+            *d = true;
+        }
+    }
+    fn damage_all(&mut self) {
+        self.full_damage = true;
+    }
+
+    /// Mark rows `from..=to` of the viewport dirty (selection changes, atlas resets).
+    pub fn touch(&mut self, from: usize, to: usize) {
+        for r in from..=to.min(self.rows.saturating_sub(1)) {
+            self.dirty[r] = true;
+        }
+    }
+    pub fn touch_all(&mut self) {
+        self.full_damage = true;
+    }
+
+    /// Viewport rows to redraw since the last call (cursor moves included).
+    pub fn take_damage(&mut self) -> Vec<u16> {
+        let cur = self.cursor_view();
+        let now = cur.filter(|_| self.has(modes::SHOW_CURSOR));
+        if now != self.drawn_cursor {
+            if let Some((r, _)) = self.drawn_cursor {
+                self.dirty[r.min(self.rows - 1)] = true;
+            }
+            if let Some((r, _)) = now {
+                self.dirty[r] = true;
+            }
+            self.drawn_cursor = now;
+        }
+        let out: Vec<u16> = if self.full_damage {
+            (0..self.rows as u16).collect()
+        } else {
+            (0..self.rows)
+                .filter(|&r| self.dirty[r])
+                .map(|r| r as u16)
+                .collect()
+        };
+        self.full_damage = false;
+        self.dirty.iter_mut().for_each(|d| *d = false);
+        out
+    }
+
+    // ------------------------------------------------------------------ viewport
+
+    /// The line shown at viewport row `row`.
+    pub fn view_line(&self, row: usize) -> Option<&Line> {
+        let off = if self.alt_active {
+            0
+        } else {
+            self.display_offset
+        };
+        if row < off {
+            let h = &self.history;
+            h.get(h.len() - off + row)
+        } else {
+            self.scr().lines.get(row - off)
+        }
+    }
+
+    /// Cursor position in viewport coordinates (None when scrolled out of view).
+    pub fn cursor_view(&self) -> Option<(usize, usize)> {
+        let c = &self.scr().cursor;
+        let off = if self.alt_active {
+            0
+        } else {
+            self.display_offset
+        };
+        let row = c.row + off;
+        if row >= self.rows {
+            return None;
+        }
+        let mut col = c.col.min(self.cols - 1);
+        if col > 0 && self.scr().lines[c.row].cells[col].flags & flags::SPACER != 0 {
+            col -= 1;
+        }
+        Some((row, col))
+    }
+
+    pub fn cursor_shape(&self) -> u8 {
+        self.cursor_shape
+    }
+
+    pub fn scroll_view(&mut self, delta: i32) {
+        let max = self.history_len();
+        let next = (self.display_offset as i64 + i64::from(delta)).clamp(0, max as i64) as usize;
+        if next != self.display_offset {
+            self.display_offset = next;
+            self.full_damage = true;
+        }
+    }
+    pub fn scroll_to_bottom(&mut self) {
+        if self.display_offset != 0 {
+            self.display_offset = 0;
+            self.full_damage = true;
+        }
+    }
+
+    /// Text between two viewport cells (inclusive start, exclusive end column on the last row).
+    /// Soft-wrapped rows are joined without a newline.
+    pub fn text(&self, r0: usize, c0: usize, r1: usize, c1: usize) -> String {
+        let ((r0, c0), (r1, c1)) = if (r0, c0) <= (r1, c1) {
+            ((r0, c0), (r1, c1))
+        } else {
+            ((r1, c1), (r0, c0))
+        };
+        let mut out = String::new();
+        for r in r0..=r1.min(self.rows - 1) {
+            let Some(line) = self.view_line(r) else { break };
+            let from = if r == r0 { c0 } else { 0 };
+            let to = if r == r1 { c1 } else { self.cols };
+            out.push_str(&line.text_range(from, to));
+            if r != r1 && !line.wrapped {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------ resize
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let (cols, rows) = (cols.clamp(1, 1000), rows.clamp(1, 500));
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        for alt in [false, true] {
+            let scr = if alt {
+                &mut self.alt
+            } else {
+                &mut self.primary
+            };
+            for l in &mut scr.lines {
+                l.cells.resize(cols, Cell::BLANK);
+            }
+            // Shrink: drop blank lines below the cursor first, then push the top into history.
+            while scr.lines.len() > rows {
+                let last = scr.lines.len() - 1;
+                if last > scr.cursor.row && scr.lines[last].is_blank() {
+                    scr.lines.pop();
+                } else {
+                    let l = scr.lines.remove(0);
+                    if !alt {
+                        self.history.push_back(l);
+                    }
+                    scr.cursor.row = scr.cursor.row.saturating_sub(1);
+                    scr.saved.row = scr.saved.row.saturating_sub(1);
+                }
+            }
+            // Grow: pull lines back from history (primary), else add blank lines at the bottom.
+            while scr.lines.len() < rows {
+                match (!alt).then(|| self.history.pop_back()).flatten() {
+                    Some(mut l) => {
+                        l.cells.resize(cols, Cell::BLANK);
+                        scr.lines.insert(0, l);
+                        scr.cursor.row += 1;
+                        scr.saved.row += 1;
+                    }
+                    None => scr.lines.push(Line::new(cols, 0)),
+                }
+            }
+            for c in [&mut scr.cursor, &mut scr.saved] {
+                c.row = c.row.min(rows - 1);
+                c.col = c.col.min(cols - 1);
+                c.needs_wrap = false;
+            }
+        }
+        for l in &mut self.history {
+            l.cells.resize(cols, Cell::BLANK);
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.top = 0;
+        self.bottom = rows;
+        self.tabs = Self::default_tabs(cols);
+        self.dirty = vec![true; rows];
+        self.display_offset = self.display_offset.min(self.history_len());
+        self.drawn_cursor = None;
+        self.full_damage = true;
+    }
+
+    // ------------------------------------------------------------------ grid ops
+
+    fn line_mut(&mut self, row: usize) -> &mut Line {
+        let r = row.min(self.rows - 1);
+        &mut self.scr_mut().lines[r]
+    }
+
+    /// The line above screen row `row`, history included (alacritty's `line - 1`).
+    fn prev_line_mut(&mut self, row: usize) -> Option<&mut Line> {
+        if row > 0 {
+            Some(self.line_mut(row - 1))
+        } else if self.alt_active {
+            None
+        } else {
+            self.history.back_mut()
+        }
+    }
+
+    fn push_history(&mut self, l: Line) {
+        if self.max_history == 0 {
+            return;
+        }
+        self.history.push_back(l);
+        if self.history.len() > self.max_history {
+            self.history.pop_front();
+        } else if self.display_offset != 0 {
+            self.display_offset += 1;
+        }
+    }
+
+    /// Text moves up inside `origin..bottom`; blank lines appear at the bottom.
+    fn scroll_up_from(&mut self, origin: usize, n: usize) {
+        let n = n.min(self.bottom - self.top);
+        if n == 0 || origin >= self.bottom {
+            return;
+        }
+        let bg = self.scr().cursor.pen.bg;
+        let (bottom, cols) = (self.bottom, self.cols);
+        if origin == 0 && !self.alt_active {
+            // Lines leaving the top go to history.
+            let n = n.min(bottom);
+            for i in 0..n {
+                let l = std::mem::replace(&mut self.primary.lines[i], Line::new(cols, bg));
+                self.push_history(l);
+            }
+            self.primary.lines[..bottom].rotate_left(n);
+        } else {
+            let n = n.min(bottom - origin);
+            let lines = &mut self.scr_mut().lines;
+            lines[origin..bottom].rotate_left(n);
+            for l in &mut lines[bottom - n..bottom] {
+                l.reset(bg);
+            }
+        }
+        self.damage_all();
+    }
+
+    /// Text moves down inside `origin..bottom`; blank lines appear at `origin`.
+    fn scroll_down_from(&mut self, origin: usize, n: usize) {
+        let bottom = self.bottom;
+        if origin >= bottom {
+            return;
+        }
+        let n = n.min(self.bottom - self.top).min(bottom - origin);
+        if n == 0 {
+            return;
+        }
+        let bg = self.scr().cursor.pen.bg;
+        let lines = &mut self.scr_mut().lines;
+        lines[origin..bottom].rotate_right(n);
+        for l in &mut lines[origin..origin + n] {
+            l.reset(bg);
+        }
+        self.damage_all();
+    }
+
+    fn wrapline(&mut self) {
+        if !self.has(modes::LINE_WRAP) {
+            return;
+        }
+        let row = self.scr().cursor.row;
+        self.line_mut(row).wrapped = true;
+        if row + 1 >= self.bottom {
+            self.linefeed();
+        } else {
+            self.cur().row += 1;
+        }
+        let c = self.cur();
+        c.col = 0;
+        c.needs_wrap = false;
+    }
+
+    fn write_at_cursor(&mut self, ch: char, extra_flags: u16) {
+        let cols = self.cols;
+        let ch = {
+            let c = self.scr().cursor;
+            c.charsets[self.active_charset].map(ch)
+        };
+        let (row, col, pen) = {
+            let c = &self.scr().cursor;
+            (c.row, c.col.min(cols - 1), c.pen)
+        };
+        // Overwriting half of a wide char clears the other half.
+        let f = self.scr().lines[row].cells[col].flags;
+        if f & (flags::WIDE | flags::SPACER) != 0 {
+            let line = self.line_mut(row);
+            if f & flags::WIDE != 0 && col + 1 < cols {
+                line.cells[col + 1].flags &= !flags::SPACER;
+            } else if col > 0 {
+                // alacritty `clear_wide`: also drops the zero-width marks.
+                let left = &mut line.cells[col - 1];
+                left.flags &= !(flags::WIDE | flags::EXTRA);
+                left.ch = ' ';
+                left.extra = 0;
+            }
+            if col <= 1
+                && let Some(prev) = self.prev_line_mut(row)
+            {
+                prev.cells[cols - 1].flags &= !flags::LEADING_SPACER;
+            }
+        }
+        let line = self.line_mut(row);
+        line.cells[col] = Cell {
+            ch,
+            fg: pen.fg,
+            bg: pen.bg,
+            flags: pen.flags | extra_flags,
+            extra: 0,
+        };
+        self.damage_row(row);
+    }
+
+    fn goto_abs(&mut self, row: i64, col: usize) {
+        let (off, max) = if self.has(modes::ORIGIN) {
+            (self.top as i64, self.bottom as i64 - 1)
+        } else {
+            (0, self.rows as i64 - 1)
+        };
+        let r = (row + off).min(max).max(0) as usize;
+        let cols = self.cols;
+        let c = self.cur();
+        c.row = r;
+        c.col = col.min(cols - 1);
+        c.needs_wrap = false;
+    }
+
+    fn reset_cells(&mut self, row: usize, from: usize, to: usize) {
+        let bg = self.scr().cursor.pen.bg;
+        let line = self.line_mut(row);
+        let to = to.min(line.cells.len());
+        if to == line.cells.len() && from < to {
+            line.wrapped = false; // alacritty keeps WRAPLINE on the last cell
+        }
+        for c in &mut line.cells[from.min(to)..to] {
+            *c = Cell::blank(bg);
+        }
+        self.damage_row(row);
+    }
+
+    fn swap_alt(&mut self) {
+        if !self.alt_active {
+            self.alt.cursor = self.primary.cursor;
+            self.primary.saved = self.primary.cursor;
+            let (cols, bg) = (self.cols, self.alt.cursor.pen.bg);
+            for l in &mut self.alt.lines {
+                *l = Line::new(cols, bg);
+            }
+        }
+        self.alt_active = !self.alt_active;
+        self.mode ^= modes::ALT_SCREEN;
+        self.display_offset = 0;
+        self.damage_all();
+    }
+}
+
+impl Handler for Emu {
+    fn set_title(&mut self, t: Option<String>) {
+        self.title = t.unwrap_or_default();
+    }
+
+    fn set_cursor_style(&mut self, s: Option<CursorStyle>) {
+        self.cursor_shape = s.map_or(0, |s| shape_code(s.shape));
+        self.damage_row(self.scr().cursor.row);
+    }
+
+    fn set_cursor_shape(&mut self, shape: CursorShape) {
+        self.cursor_shape = shape_code(shape);
+    }
+
+    fn input(&mut self, c: char) {
+        if self.has(modes::INSERT) && !self.irm_busy {
+            // lb_term `xterm::insert_input`: print, then repair wide chars the shift split.
+            if !self.scr().cursor.needs_wrap {
+                self.split_at(self.scr().cursor.col);
+            }
+            self.irm_busy = true;
+            self.input(c);
+            self.irm_busy = false;
+            self.repair_wide();
+            return;
+        }
+        if self.join(c) {
+            return;
+        }
+        let Some(width) = c.width() else { return };
+        let cols = self.cols;
+        if width == 0 {
+            let cur = self.scr().cursor;
+            let mut col = cur.col.min(cols - 1);
+            if !cur.needs_wrap {
+                col = col.saturating_sub(1);
+            }
+            let row = cur.row;
+            if self.scr().lines[row].cells[col].flags & flags::SPACER != 0 {
+                col = col.saturating_sub(1);
+            }
+            let line = self.line_mut(row);
+            let cell = line.cells[col];
+            if cell.extra == 0 {
+                if line.extra.len() < u16::MAX as usize {
+                    line.extra.push(c.to_string());
+                    let idx = line.extra.len() as u16;
+                    let cell = &mut line.cells[col];
+                    cell.extra = idx;
+                    cell.flags |= flags::EXTRA;
+                }
+            } else if let Some(s) = line.extra.get_mut(cell.extra as usize - 1)
+                && s.len() < 64
+            {
+                s.push(c);
+            }
+            self.damage_row(row);
+            return;
+        }
+        if self.scr().cursor.needs_wrap {
+            self.wrapline();
+        }
+        if self.has(modes::INSERT) {
+            let cur = self.scr().cursor;
+            if cur.col + width < cols {
+                // alacritty's swap loop, verbatim (with width 2 it is not a plain rotation).
+                let line = self.line_mut(cur.row);
+                for i in (cur.col..cols - width).rev() {
+                    line.cells.swap(i + width, i);
+                }
+                line.wrapped = false; // the WRAPLINE cell ends under the cursor
+            }
+        }
+        if width == 1 {
+            self.write_at_cursor(c, 0);
+        } else {
+            if self.scr().cursor.col + 1 >= cols {
+                if self.has(modes::LINE_WRAP) {
+                    self.write_at_cursor(' ', flags::LEADING_SPACER);
+                    self.wrapline();
+                } else {
+                    self.cur().needs_wrap = true;
+                    return;
+                }
+            }
+            self.write_at_cursor(c, flags::WIDE);
+            self.cur().col += 1;
+            self.write_at_cursor(' ', flags::SPACER);
+        }
+        let cur = self.cur();
+        if cur.col + 1 < cols {
+            cur.col += 1;
+        } else {
+            cur.needs_wrap = true;
+        }
+    }
+
+    fn decaln(&mut self) {
+        for row in 0..self.rows {
+            let line = self.line_mut(row);
+            line.cells.fill(Cell {
+                ch: 'E',
+                ..Cell::BLANK
+            });
+            line.extra.clear();
+        }
+        self.damage_all();
+        // DEC STD 070 (lb_term): DECALN also resets the margins and homes the cursor.
+        self.set_scrolling_region(1, None);
+    }
+
+    fn goto(&mut self, line: i32, col: usize) {
+        self.goto_abs(i64::from(line), col);
+    }
+
+    fn goto_line(&mut self, line: i32) {
+        let col = self.scr().cursor.col;
+        self.goto_abs(i64::from(line), col);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        // xterm: column only (alacritty re-applied the DECOM row offset).
+        let cols = self.cols;
+        let c = self.cur();
+        c.col = col.min(cols - 1);
+        c.needs_wrap = false;
+    }
+
+    fn insert_blank(&mut self, count: usize) {
+        let cols = self.cols;
+        let c0 = self.scr().cursor.col;
+        self.split_at(c0);
+        // The cells from `cols - n` fall off the row.
+        if count.max(1) < cols.saturating_sub(c0) {
+            self.split_at(cols - count.max(1));
+        }
+        let cur = self.scr().cursor;
+        let col = cur.col.min(cols - 1);
+        let count = count.min(cols - col);
+        let bg = cur.pen.bg;
+        let line = self.line_mut(cur.row);
+        line.cells[col..].rotate_right(count);
+        if count > 0 {
+            line.wrapped = false; // alacritty's WRAPLINE cell falls into the blanked range
+        }
+        for c in &mut line.cells[col..col + count] {
+            *c = Cell::blank(bg);
+        }
+        self.damage_row(cur.row);
+        self.repair_wide();
+    }
+
+    fn move_up(&mut self, n: usize) {
+        self.vertical(true, n, false);
+    }
+
+    fn move_down(&mut self, n: usize) {
+        self.vertical(false, n, false);
+    }
+
+    fn move_forward(&mut self, n: usize) {
+        let cols = self.cols;
+        let c = self.cur();
+        c.col = (c.col + n).min(cols - 1);
+        c.needs_wrap = false;
+    }
+
+    fn move_backward(&mut self, n: usize) {
+        let c = self.cur();
+        c.col = c.col.saturating_sub(n);
+        c.needs_wrap = false;
+    }
+
+    fn move_down_and_cr(&mut self, n: usize) {
+        self.vertical(false, n, true);
+    }
+
+    fn move_up_and_cr(&mut self, n: usize) {
+        self.vertical(true, n, true);
+    }
+
+    fn put_tab(&mut self, mut count: u16) {
+        // xterm: with a pending wrap the cursor stays put (alacritty broke the line).
+        if self.scr().cursor.needs_wrap {
+            return;
+        }
+        let cols = self.cols;
+        while self.scr().cursor.col < cols && count != 0 {
+            count -= 1;
+            let c = self.scr().cursor;
+            let ch = c.charsets[self.active_charset].map('\t');
+            let cell = &mut self.line_mut(c.row).cells[c.col];
+            if cell.ch == ' ' {
+                cell.ch = ch;
+            }
+            loop {
+                let cur = self.cur();
+                if cur.col + 1 == cols {
+                    break;
+                }
+                cur.col += 1;
+                let col = cur.col;
+                if self.tabs[col] {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        let c = self.cur();
+        if c.col > 0 {
+            c.col -= 1;
+            c.needs_wrap = false;
+        }
+    }
+
+    fn carriage_return(&mut self) {
+        let c = self.cur();
+        c.col = 0;
+        c.needs_wrap = false;
+    }
+
+    fn linefeed(&mut self) {
+        let row = self.scr().cursor.row;
+        let next = row + 1;
+        if next == self.bottom {
+            self.scroll_up_from(self.top, 1);
+        } else if next < self.rows {
+            self.cur().row += 1;
+        }
+    }
+
+    fn bell(&mut self) {
+        self.bells = self.bells.wrapping_add(1);
+    }
+
+    fn newline(&mut self) {
+        self.linefeed();
+        if self.has(modes::LNM) {
+            self.carriage_return();
+        }
+    }
+
+    fn set_horizontal_tabstop(&mut self) {
+        let col = self.scr().cursor.col.min(self.cols - 1);
+        self.tabs[col] = true;
+    }
+
+    fn scroll_up(&mut self, n: usize) {
+        self.scroll_up_from(self.top, n);
+    }
+
+    fn scroll_down(&mut self, n: usize) {
+        self.scroll_down_from(self.top, n);
+    }
+
+    fn insert_blank_lines(&mut self, n: usize) {
+        let row = self.scr().cursor.row;
+        if (self.top..self.bottom).contains(&row) {
+            self.scroll_down_from(row, n);
+        }
+        self.home_column_in_region();
+    }
+
+    fn delete_lines(&mut self, n: usize) {
+        let row = self.scr().cursor.row;
+        let n = n.min(self.rows - row);
+        if n > 0 && (self.top..self.bottom).contains(&row) {
+            self.scroll_up_from(row, n);
+        }
+        self.home_column_in_region();
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        let c = self.scr().cursor;
+        self.split_at(c.col);
+        self.split_at(c.col.saturating_add(count.max(1)));
+        let start = c.col.min(self.cols - 1);
+        self.reset_cells(c.row, start, start + count);
+        self.repair_wide();
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        let cols = self.cols;
+        let c = self.scr().cursor;
+        // xterm: at most the cells right of the cursor (lb_term `xterm::delete_chars`).
+        let count = count.max(1).min(cols - c.col.min(cols - 1));
+        self.split_at(c.col);
+        self.split_at(c.col + count);
+        let start = c.col.min(cols - 1);
+        let end = (start + count).min(cols - 1);
+        let num = cols - end;
+        let bg = c.pen.bg;
+        let line = self.line_mut(c.row);
+        for off in 0..num {
+            line.cells.swap(start + off, end + off);
+        }
+        // The last cell (alacritty's WRAPLINE carrier) moves left or is blanked below.
+        if line.wrapped && end > start && cols - 1 - (end - start) < cols - count {
+            line.cells[cols - 1 - (end - start)].flags |= flags::STRAY_WRAP;
+        }
+        line.wrapped = false;
+        for cell in &mut line.cells[cols - count..] {
+            *cell = Cell::blank(bg);
+        }
+        self.damage_row(c.row);
+        self.repair_wide();
+    }
+
+    fn move_backward_tabs(&mut self, count: u16) {
+        // xterm (lb_term `xterm::backward_tabs`): drop a pending wrap; no stop left → column 1.
+        self.cur().needs_wrap = false;
+        for _ in 0..count {
+            let col = self.scr().cursor.col;
+            if col == 0 {
+                break;
+            }
+            let mut to = col;
+            for i in (0..col).rev() {
+                if self.tabs[i] {
+                    to = i;
+                    break;
+                }
+            }
+            self.cur().col = to;
+        }
+        let col = self.scr().cursor.col;
+        if col > 0 && !self.tabs.get(col).copied().unwrap_or(false) {
+            self.cur().col = 0;
+        }
+    }
+
+    fn move_forward_tabs(&mut self, count: u16) {
+        let cols = self.cols;
+        for _ in 0..count {
+            let mut col = self.scr().cursor.col;
+            if col == cols - 1 {
+                break;
+            }
+            // The next tab stop, else the last column.
+            col = (col + 1..cols).find(|&i| self.tabs[i]).unwrap_or(cols - 1);
+            self.cur().col = col;
+        }
+    }
+
+    fn save_cursor_position(&mut self) {
+        let i = usize::from(self.alt_active);
+        self.saved_origin[i] = self.has(modes::ORIGIN);
+        let s = self.scr_mut();
+        s.saved = s.cursor;
+    }
+
+    fn restore_cursor_position(&mut self) {
+        // xterm: DECRC restores DECOM too (setting it homes the cursor), then the cursor.
+        let want = self.saved_origin[usize::from(self.alt_active)];
+        self.set_origin(want);
+        let s = self.scr_mut();
+        s.cursor = s.saved;
+        let (rows, cols) = (self.rows, self.cols);
+        let c = self.cur();
+        c.row = c.row.min(rows - 1);
+        c.col = c.col.min(cols - 1);
+    }
+
+    fn clear_line(&mut self, mode: LineClearMode) {
+        // xterm (lb_term `xterm::clear_line`): EL drops a pending wrap first, so EL 0 then
+        // erases the last column too; partial erases repair split wide chars.
+        self.cur().needs_wrap = false;
+        let c = self.scr().cursor;
+        let col = c.col.min(self.cols - 1);
+        match mode {
+            LineClearMode::Right => self.split_at(c.col),
+            LineClearMode::Left => self.split_at(c.col + 1),
+            LineClearMode::All => {}
+        }
+        match mode {
+            LineClearMode::Right => self.reset_cells(c.row, col, self.cols),
+            LineClearMode::Left => self.reset_cells(c.row, 0, col + 1),
+            LineClearMode::All => self.reset_cells(c.row, 0, self.cols),
+        }
+        if !matches!(mode, LineClearMode::All) {
+            self.repair_wide();
+        }
+    }
+
+    fn set_color(&mut self, index: usize, color: Rgb) {
+        if let Some(slot) = self.palette.get_mut(index) {
+            *slot =
+                Some((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b));
+            self.palette_gen = self.palette_gen.wrapping_add(1);
+            self.damage_all();
+        }
+    }
+
+    fn reset_color(&mut self, index: usize) {
+        if let Some(slot) = self.palette.get_mut(index) {
+            *slot = None;
+            self.palette_gen = self.palette_gen.wrapping_add(1);
+            self.damage_all();
+        }
+    }
+
+    fn clear_screen(&mut self, mode: ClearMode) {
+        let c = self.scr().cursor;
+        match mode {
+            ClearMode::Above => self.split_at(c.col + 1),
+            ClearMode::Below => self.split_at(c.col),
+            _ => {}
+        }
+        let bg = c.pen.bg;
+        match mode {
+            ClearMode::Above => {
+                // Every row above (lb_term `xterm::clear_above_fix`), then the cursor row.
+                for r in 0..c.row {
+                    self.line_mut(r).reset(bg);
+                }
+                self.reset_cells(c.row, 0, c.col + 1);
+                self.repair_wide();
+            }
+            ClearMode::Below => {
+                self.reset_cells(c.row, c.col.min(self.cols - 1), self.cols);
+                for r in c.row + 1..self.rows {
+                    self.line_mut(r).reset(bg);
+                }
+                // ED 0 starting on a spacer must not leave half a wide char.
+                self.repair_wide();
+            }
+            ClearMode::All => {
+                if self.alt_active {
+                    for r in 0..self.rows {
+                        self.line_mut(r).reset(bg);
+                    }
+                } else {
+                    // Like alacritty: scroll the used part of the screen into history.
+                    let used = self.used_lines();
+                    let (top, bottom) = (self.top, self.bottom);
+                    self.top = 0;
+                    self.bottom = self.rows;
+                    self.scroll_up_from(0, used);
+                    self.top = top;
+                    self.bottom = bottom;
+                    for r in 0..self.rows {
+                        self.line_mut(r).reset(bg);
+                    }
+                }
+            }
+            ClearMode::Saved => {
+                if !self.alt_active {
+                    self.history.clear();
+                    self.display_offset = 0;
+                }
+            }
+        }
+        self.damage_all();
+    }
+
+    fn clear_tabs(&mut self, mode: TabulationClearMode) {
+        match mode {
+            TabulationClearMode::Current => {
+                let col = self.scr().cursor.col.min(self.cols - 1);
+                self.tabs[col] = false;
+            }
+            TabulationClearMode::All => self.tabs.iter_mut().for_each(|t| *t = false),
+        }
+    }
+
+    fn set_tabs(&mut self, interval: u16) {
+        // DECST8C only (lb_term `xterm::set_tabs`).
+        if interval == 8 {
+            self.tabs = Self::default_tabs(self.cols);
+        }
+    }
+
+    fn reset_state(&mut self) {
+        let (c, r, h) = (self.cols, self.rows, self.max_history);
+        let mut fresh = Emu::new(c, r, h);
+        // RIS keeps nothing; alacritty clears history too.
+        fresh.palette_gen = self.palette_gen.wrapping_add(1);
+        *self = fresh;
+    }
+
+    fn reverse_index(&mut self) {
+        let row = self.scr().cursor.row;
+        if row == self.top {
+            self.scroll_down_from(self.top, 1);
+        } else {
+            self.cur().row = row.saturating_sub(1);
+        }
+    }
+
+    fn terminal_attribute(&mut self, attr: Attr) {
+        use flags::*;
+        let p = &mut self.cur().pen;
+        match attr {
+            Attr::Foreground(c) => p.fg = encode_color(c),
+            Attr::Background(c) => p.bg = encode_color(c),
+            Attr::Reset => {
+                p.fg = 0;
+                p.bg = 0;
+                p.flags = 0;
+            }
+            Attr::Reverse => p.flags |= INVERSE,
+            Attr::CancelReverse => p.flags &= !INVERSE,
+            Attr::Bold => p.flags |= BOLD,
+            // vte maps SGR 21 to CancelBold; xterm and lb_term make it double underline.
+            Attr::CancelBold => p.flags = (p.flags & !ALL_UNDERLINES) | DOUBLE_UNDERLINE,
+            Attr::Dim => p.flags |= DIM,
+            Attr::CancelBoldDim => p.flags &= !(BOLD | DIM),
+            Attr::Italic => p.flags |= ITALIC,
+            Attr::CancelItalic => p.flags &= !ITALIC,
+            Attr::Underline => p.flags = (p.flags & !ALL_UNDERLINES) | UNDERLINE,
+            Attr::DoubleUnderline => p.flags = (p.flags & !ALL_UNDERLINES) | DOUBLE_UNDERLINE,
+            Attr::Undercurl => p.flags = (p.flags & !ALL_UNDERLINES) | UNDERCURL,
+            Attr::DottedUnderline => p.flags = (p.flags & !ALL_UNDERLINES) | DOTTED_UNDERLINE,
+            Attr::DashedUnderline => p.flags = (p.flags & !ALL_UNDERLINES) | DASHED_UNDERLINE,
+            Attr::CancelUnderline => p.flags &= !ALL_UNDERLINES,
+            Attr::Hidden => p.flags |= HIDDEN,
+            Attr::CancelHidden => p.flags &= !HIDDEN,
+            Attr::Strike => p.flags |= STRIKE,
+            Attr::CancelStrike => p.flags &= !STRIKE,
+            _ => {}
+        }
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        match mode {
+            Mode::Named(NamedMode::Insert) => self.mode |= modes::INSERT,
+            Mode::Named(NamedMode::LineFeedNewLine) => self.mode |= modes::LNM,
+            _ => {}
+        }
+    }
+
+    fn unset_mode(&mut self, mode: Mode) {
+        match mode {
+            Mode::Named(NamedMode::Insert) => self.mode &= !modes::INSERT,
+            Mode::Named(NamedMode::LineFeedNewLine) => self.mode &= !modes::LNM,
+            _ => {}
+        }
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if self.xterm_private_mode(mode, true) {
+            return;
+        }
+        let PrivateMode::Named(m) = mode else { return };
+        use NamedPrivateMode as P;
+        match m {
+            P::SwapScreenAndSetRestoreCursor => {
+                if !self.alt_active {
+                    self.swap_alt();
+                }
+            }
+            P::ShowCursor => self.mode |= modes::SHOW_CURSOR,
+            P::CursorKeys => self.mode |= modes::APP_CURSOR,
+            P::ReportMouseClicks => {
+                self.mode = (self.mode & !modes::MOUSE_ANY) | modes::MOUSE_CLICK;
+            }
+            P::ReportCellMouseMotion => {
+                self.mode = (self.mode & !modes::MOUSE_ANY) | modes::MOUSE_DRAG;
+            }
+            P::ReportAllMouseMotion => {
+                self.mode = (self.mode & !modes::MOUSE_ANY) | modes::MOUSE_MOTION;
+            }
+            P::ReportFocusInOut => self.mode |= modes::FOCUS,
+            P::BracketedPaste => self.mode |= modes::BRACKETED_PASTE,
+            P::SgrMouse => self.mode |= modes::SGR_MOUSE,
+            P::AlternateScroll => self.mode |= modes::ALTERNATE_SCROLL,
+            P::LineWrap => self.mode |= modes::LINE_WRAP,
+            P::Origin => {
+                self.mode |= modes::ORIGIN;
+                self.goto_abs(0, 0);
+            }
+            P::ColumnMode => self.deccolm(),
+            _ => {}
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if self.xterm_private_mode(mode, false) {
+            return;
+        }
+        let PrivateMode::Named(m) = mode else { return };
+        use NamedPrivateMode as P;
+        match m {
+            P::SwapScreenAndSetRestoreCursor => {
+                if self.alt_active {
+                    self.swap_alt();
+                }
+            }
+            P::ShowCursor => self.mode &= !modes::SHOW_CURSOR,
+            P::CursorKeys => self.mode &= !modes::APP_CURSOR,
+            P::ReportMouseClicks => self.mode &= !modes::MOUSE_CLICK,
+            P::ReportCellMouseMotion => self.mode &= !modes::MOUSE_DRAG,
+            P::ReportAllMouseMotion => self.mode &= !modes::MOUSE_MOTION,
+            P::ReportFocusInOut => self.mode &= !modes::FOCUS,
+            P::BracketedPaste => self.mode &= !modes::BRACKETED_PASTE,
+            P::SgrMouse => self.mode &= !modes::SGR_MOUSE,
+            P::AlternateScroll => self.mode &= !modes::ALTERNATE_SCROLL,
+            P::LineWrap => {
+                // DECAWM reset also drops a pending wrap (DEC STD 070).
+                self.mode &= !modes::LINE_WRAP;
+                self.cur().needs_wrap = false;
+            }
+            P::Origin => {
+                // DECOM reset homes the cursor, as set does.
+                self.mode &= !modes::ORIGIN;
+                let c = self.cur();
+                c.row = 0;
+                c.col = 0;
+                c.needs_wrap = false;
+            }
+            P::ColumnMode => self.deccolm(),
+            _ => {}
+        }
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let bottom = bottom.unwrap_or(self.rows);
+        if top >= bottom {
+            return;
+        }
+        self.top = (top.max(1) - 1).min(self.rows);
+        self.bottom = bottom.min(self.rows);
+        self.goto_abs(0, 0);
+    }
+
+    fn set_keypad_application_mode(&mut self) {
+        self.mode |= modes::APP_KEYPAD;
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        self.mode &= !modes::APP_KEYPAD;
+    }
+
+    fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.cur().charsets[index as usize] = charset;
+    }
+
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.active_charset = index as usize;
+    }
+
+    fn push_title(&mut self) {
+        if self.title_stack.len() < 4096 {
+            self.title_stack.push(self.title.clone());
+        }
+    }
+
+    fn pop_title(&mut self) {
+        if let Some(t) = self.title_stack.pop() {
+            self.title = t;
+        }
+    }
+}
+
+const ZWJ: char = '\u{200D}';
+const VS15: char = '\u{FE0E}';
+const VS16: char = '\u{FE0F}';
+
+impl Emu {
+    /// lb_term `xterm::repair_wide`, on the cursor row: blank a wide char without its spacer
+    /// and a spacer without its wide char.
+    fn repair_wide(&mut self) {
+        let row = self.scr().cursor.row;
+        let bg = self.scr().cursor.pen.bg;
+        let cols = self.cols;
+        let line = self.line_mut(row);
+        let mut prev_wide = false;
+        for i in 0..cols {
+            let f = line.cells[i].flags;
+            let wide = f & flags::WIDE != 0;
+            if f & flags::SPACER != 0 && !prev_wide {
+                line.cells[i] = Cell::blank(bg);
+            }
+            if wide {
+                let ok = i + 1 < cols && line.cells[i + 1].flags & flags::SPACER != 0;
+                if !ok {
+                    line.cells[i] = Cell::blank(bg);
+                }
+                prev_wide = ok;
+            } else {
+                prev_wide = false;
+            }
+        }
+        self.damage_row(row);
+    }
+
+    /// alacritty's `clear_viewport` count: walk back from the bottom-right cell to the last
+    /// non-empty one; reaching history scrolls nothing, reaching
+    /// the top of an empty grid with no history scrolls one line.
+    fn used_lines(&self) -> usize {
+        let cols = self.cols;
+        for i in (0..self.rows * cols).rev() {
+            let line = &self.primary.lines[i / cols];
+            // alacritty keeps WRAPLINE on the row's last cell.
+            let wrap = i % cols == cols - 1 && line.wrapped;
+            if wrap || !line.cells[i % cols].is_empty() {
+                return i / cols + 1;
+            }
+        }
+        usize::from(self.history.is_empty())
+    }
+
+    /// lb_term `xterm::split_at`: an edit boundary at column `x` that falls on a wide char's
+    /// spacer would cut the glyph in half: blank both halves first.
+    fn split_at(&mut self, x: usize) {
+        let cols = self.cols;
+        if x == 0 || x >= cols {
+            return;
+        }
+        let row = self.scr().cursor.row;
+        let bg = self.scr().cursor.pen.bg;
+        let line = self.line_mut(row);
+        if line.cells[x].flags & flags::SPACER != 0 && line.cells[x - 1].flags & flags::WIDE != 0 {
+            line.cells[x - 1] = Cell::blank(bg);
+            line.cells[x] = Cell::blank(bg);
+        }
+    }
+
+    /// IL/DL leave the cursor at the left margin when the cursor is in the region.
+    fn home_column_in_region(&mut self) {
+        let row = self.scr().cursor.row;
+        if (self.top..self.bottom).contains(&row) {
+            let c = self.cur();
+            c.col = 0;
+            c.needs_wrap = false;
+        }
+    }
+
+    /// CUU/CUD/CNL/CPL as xterm (lb_term `xterm::vertical`): stop at the scroll margins when
+    /// inside them, at the screen edge otherwise; no DECOM offset.
+    fn vertical(&mut self, up: bool, n: usize, cr: bool) {
+        let (top, bottom, rows) = (self.top, self.bottom, self.rows);
+        let c = self.cur();
+        let cur = c.row;
+        let n = n.max(1);
+        c.row = if up {
+            let lo = if cur >= top { top } else { 0 };
+            cur.saturating_sub(n).max(lo)
+        } else {
+            let hi = if cur < bottom {
+                bottom.saturating_sub(1)
+            } else {
+                rows - 1
+            };
+            cur.saturating_add(n).min(hi)
+        };
+        if cr {
+            c.col = 0;
+        }
+        c.needs_wrap = false;
+    }
+
+    fn set_origin(&mut self, on: bool) {
+        if on == self.has(modes::ORIGIN) {
+            return;
+        }
+        if on {
+            self.set_private_mode(PrivateMode::Named(NamedPrivateMode::Origin));
+        } else {
+            // alacritty's own reset (flag only): lb_term calls the Term directly here, so
+            // DECRC/1049 keep the restored cursor, pending wrap included.
+            self.mode &= !modes::ORIGIN;
+        }
+    }
+
+    /// lb_term `xterm::private_mode`: 47/1047/1048, DECCOLM ignored, 1049 with DECOM.
+    fn xterm_private_mode(&mut self, mode: PrivateMode, on: bool) -> bool {
+        match mode {
+            PrivateMode::Unknown(1048) => {
+                if on {
+                    self.save_cursor_position();
+                } else {
+                    self.restore_cursor_position();
+                }
+                true
+            }
+            PrivateMode::Unknown(47 | 1047) => {
+                self.alt_no_save(on);
+                true
+            }
+            PrivateMode::Named(NamedPrivateMode::ColumnMode) => true,
+            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
+                if on && !self.alt_active {
+                    self.saved_origin[0] = self.has(modes::ORIGIN);
+                    self.alt_saved = None;
+                } else if !on && self.alt_active {
+                    if self.alt_saved.is_some() {
+                        self.alt_no_save(false);
+                        return true;
+                    }
+                    self.swap_alt();
+                    let p = self.primary.cursor;
+                    let want = self.saved_origin[0];
+                    self.set_origin(want);
+                    let c = self.cur();
+                    c.row = p.row;
+                    c.col = p.col;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// 47/1047: switch screens without saving the cursor (shared between screens).
+    fn alt_no_save(&mut self, on: bool) {
+        if on && !self.alt_active {
+            let saved = self.primary.saved;
+            self.swap_alt();
+            self.alt_saved = Some(saved);
+            self.saved_origin[1] = false;
+        } else if !on && self.alt_active {
+            let cursor = self.alt.cursor;
+            self.swap_alt();
+            self.primary.cursor = cursor;
+            if let Some(saved) = self.alt_saved.take() {
+                self.primary.saved = saved;
+            }
+        }
+    }
+
+    /// lb_term's grapheme join (`lb-term/src/grapheme.rs`), on this grid: returns true when
+    /// `c` joined the previous cell's cluster.
+    fn join(&mut self, c: char) -> bool {
+        use crate::grapheme::*;
+        let cur = self.scr().cursor;
+        let cols = self.cols;
+        let col = if cur.needs_wrap {
+            cur.col.min(cols - 1)
+        } else {
+            match cur.col.checked_sub(1) {
+                Some(c) => c,
+                None => return false,
+            }
+        };
+        let row = cur.row;
+        let line = &self.scr().lines[row];
+        let f = line.cells[col].flags;
+        let prev = if f & flags::SPACER != 0 {
+            match col.checked_sub(1) {
+                Some(b) if line.cells[b].flags & flags::WIDE != 0 => b,
+                _ => return false,
+            }
+        } else if f & flags::LEADING_SPACER != 0 {
+            return false;
+        } else {
+            col
+        };
+        let cell = line.cells[prev];
+        let base = cell.ch;
+        let is_wide = cell.flags & flags::WIDE != 0;
+        let zw: &str = if cell.extra == 0 {
+            ""
+        } else {
+            line.extra
+                .get(cell.extra as usize - 1)
+                .map_or("", String::as_str)
+        };
+        let zw_empty = zw.is_empty();
+        let zw_last = zw.chars().last();
+        let widen = if zw_last == Some(ZWJ) && is_extended_pictographic(c) {
+            if !is_extended_pictographic(base) {
+                return false;
+            }
+            !is_wide && c.width() == Some(2)
+        } else if is_emoji_modifier(c) {
+            let ok = is_extended_pictographic(base)
+                && (zw_empty
+                    || zw_last == Some(VS16)
+                    || zw_last.is_some_and(is_extended_pictographic));
+            if !ok {
+                return false;
+            }
+            !is_wide && c.width() == Some(2)
+        } else if is_regional_indicator(c) {
+            if !(is_regional_indicator(base) && zw_empty) {
+                return false;
+            }
+            !is_wide
+        } else if c == VS16
+            && !is_wide
+            && ((is_emoji(base) && zw_empty)
+                || (zw_last != Some(VS15) && zw_last.is_some_and(is_extended_pictographic)))
+        {
+            true
+        } else {
+            return false;
+        };
+        self.push_zerowidth(row, prev, c);
+        if widen {
+            self.widen(row, prev);
+        }
+        self.damage_row(row);
+        true
+    }
+
+    fn push_zerowidth(&mut self, row: usize, col: usize, c: char) {
+        let line = self.line_mut(row);
+        let cell = line.cells[col];
+        if cell.extra == 0 {
+            if line.extra.len() < u16::MAX as usize {
+                line.extra.push(c.to_string());
+                let idx = line.extra.len() as u16;
+                let cell = &mut line.cells[col];
+                cell.extra = idx;
+                cell.flags |= flags::EXTRA;
+            }
+        } else if let Some(s) = line.extra.get_mut(cell.extra as usize - 1)
+            && s.len() < 64
+        {
+            s.push(c);
+        }
+    }
+
+    /// Widen the narrow cell at (row, x) to two columns (lb_term `grapheme::widen`).
+    fn widen(&mut self, row: usize, x: usize) {
+        let cols = self.cols;
+        if cols < 2 {
+            return;
+        }
+        const CLEAR: u16 = flags::WIDE | flags::SPACER | flags::LEADING_SPACER;
+        if x + 1 < cols {
+            let mut clear_prev_leading = false;
+            {
+                let line = self.line_mut(row);
+                let tf = line.cells[x + 1].flags;
+                if tf & (flags::WIDE | flags::SPACER) != 0 {
+                    if tf & flags::WIDE != 0 && x + 2 < cols {
+                        line.cells[x + 2].flags &= !flags::SPACER;
+                    }
+                    if x == 0 {
+                        clear_prev_leading = true;
+                    }
+                }
+                let mut wide = line.cells[x];
+                wide.flags |= flags::WIDE;
+                let spacer = Cell {
+                    ch: ' ',
+                    fg: wide.fg,
+                    bg: wide.bg,
+                    flags: (wide.flags & !CLEAR & !flags::EXTRA) | flags::SPACER,
+                    extra: 0,
+                };
+                line.cells[x] = wide;
+                line.cells[x + 1] = spacer;
+            }
+            if clear_prev_leading && let Some(prev) = self.prev_line_mut(row) {
+                prev.cells[cols - 1].flags &= !flags::LEADING_SPACER;
+            }
+            let c = self.cur();
+            if x + 2 < cols {
+                c.col = x + 2;
+                c.needs_wrap = false;
+            } else {
+                c.col = cols - 1;
+                c.needs_wrap = true;
+            }
+            return;
+        }
+        // Last column: move the cluster to the next line behind a leading spacer.
+        if !self.has(modes::LINE_WRAP) {
+            return;
+        }
+        let (mut cluster, zw) = {
+            let line = self.line_mut(row);
+            let cell = line.cells[x];
+            let zw = if cell.extra != 0 {
+                line.extra.get(cell.extra as usize - 1).cloned()
+            } else {
+                None
+            };
+            line.cells[x] = Cell {
+                ch: ' ',
+                fg: cell.fg,
+                bg: cell.bg,
+                flags: (cell.flags & !CLEAR & !flags::EXTRA) | flags::LEADING_SPACER,
+                extra: 0,
+            };
+            line.wrapped = true;
+            (cell, zw)
+        };
+        cluster.flags = (cluster.flags & !flags::LEADING_SPACER) | flags::WIDE;
+        self.damage_row(row);
+        self.linefeed();
+        let nrow = self.scr().cursor.row;
+        {
+            let line = self.line_mut(nrow);
+            if line.cells[1].flags & flags::WIDE != 0 && cols > 2 {
+                line.cells[2].flags &= !flags::SPACER;
+            }
+            let spacer = Cell {
+                ch: ' ',
+                fg: cluster.fg,
+                bg: cluster.bg,
+                flags: (cluster.flags & !CLEAR & !flags::EXTRA) | flags::SPACER,
+                extra: 0,
+            };
+            cluster.extra = 0;
+            cluster.flags &= !flags::EXTRA;
+            line.cells[0] = cluster;
+            line.cells[1] = spacer;
+        }
+        if let Some(z) = zw {
+            for ch in z.chars() {
+                self.push_zerowidth(nrow, 0, ch);
+            }
+        }
+        let c = self.cur();
+        if cols > 2 {
+            c.col = 2;
+            c.needs_wrap = false;
+        } else {
+            c.col = 1;
+            c.needs_wrap = true;
+        }
+        self.damage_row(nrow);
+    }
+
+    fn deccolm(&mut self) {
+        self.set_scrolling_region(1, None);
+        let bg = self.scr().cursor.pen.bg;
+        for r in 0..self.rows {
+            self.line_mut(r).reset(bg);
+        }
+        self.damage_all();
+    }
+
+    /// Row text of a viewport row (for tests and copy).
+    pub fn row_text(&self, row: usize) -> String {
+        self.view_line(row).map(Line::text).unwrap_or_default()
+    }
+
+    /// Raw cursor (screen row, col, pending wrap) for tests.
+    pub fn raw_cursor(&self) -> (usize, usize, bool) {
+        let c = &self.scr().cursor;
+        (c.row, c.col, c.needs_wrap)
+    }
+
+    pub fn history_text(&self, i: usize) -> Option<String> {
+        self.history.get(i).map(Line::text)
+    }
+}

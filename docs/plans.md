@@ -31,7 +31,9 @@ worktree, which resolves to the main checkout. Details:
 
 - **Name.** The default name is the label, else the agent kind. A taken name gets `-2`, `-3`...
 - **Root.** The default root is `<repo>/.ladybird/worktrees`. Change it with `--worktree-root
-  DIR` or `$LADYBIRD_WORKTREE_ROOT`; a relative path resolves against the repository.
+  DIR` or `$LADYBIRD_WORKTREE_ROOT`; a relative path resolves against the repository. A
+  relative root that goes through a symlink inside the repository (a cloned repo could commit
+  `.ladybird/worktrees` as one) is refused; pass an absolute root if you mean it.
 - **Clean `git status`.** `/.ladybird/` is added to `.git/info/exclude`, which is never
   committed, so the main checkout's status stays clean.
 - **Lineage.** The pane's lineage gets `worktree: {name, path, branch, repo, base}`. `lb tree`
@@ -43,7 +45,8 @@ worktree, which resolves to the main checkout. Details:
 - **Local only.** `--worktree` needs a local server, because git runs on this machine.
 
 `lb agent finish TARGET` takes the pane id or label, or the worktree name. It closes the agent's
-pane before it removes the directory.
+pane before it removes the directory. It only acts on worktrees lb recorded itself: a pane whose
+lineage names a worktree with no record (an imported session, a hand-made `run`) is refused.
 
 | Mode | What it does | Refuses when |
 |---|---|---|

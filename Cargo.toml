@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "fuzz"]
+members = ["crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "crates/lb-web", "fuzz", "tests/conformance"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "UNLICENSED"
 publish = false
@@ -22,3 +22,12 @@ lto = "fat"
 codegen-units = 1
 strip = true
 debug = false
+
+# lb-web ships as WASM: smaller beats faster for a download (docs/web.md).
+[profile.release.package.lb_web]
+opt-level = "s"
+
+# lb is a short-lived client with no hot loop: 7.00 -> 6.23 MB (footprint v4). The crates it
+# shares with ladybirdd and ladybird keep opt-level 3.
+[profile.release.package.lb_cli]
+opt-level = "s"

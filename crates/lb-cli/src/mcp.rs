@@ -1003,8 +1003,7 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
                 }
                 (None, Some(path)) => {
                     let path = std::path::Path::new(path);
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
+                    let text = crate::plan::read_limited(path)?;
                     let base = path
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())

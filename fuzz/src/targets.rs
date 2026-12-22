@@ -1,11 +1,9 @@
 //! The fuzz targets. See the crate docs for the oracle each one checks.
 
 use crate::Bytes;
-use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 use lb_term::alacritty_terminal;
 
@@ -89,26 +87,7 @@ pub fn proto_json(data: &[u8]) {
     let _ = serde_json::from_slice::<lb_proto::StateSnapshot>(data);
 }
 
-// ---------- lb_term vs stock alacritty ----------
-
-#[derive(Clone, Default)]
-struct Null;
-impl EventListener for Null {
-    fn send_event(&self, _: Event) {}
-}
-
-struct Size(usize, usize);
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.1
-    }
-    fn screen_lines(&self) -> usize {
-        self.1
-    }
-    fn columns(&self) -> usize {
-        self.0
-    }
-}
+// ---------- lb_term (fork + fast path) vs upstream vte ----------
 
 fn same_cell(a: &Cell, b: &Cell) -> bool {
     a.c == b.c
@@ -165,6 +144,11 @@ fn differential_ok(input: &[u8]) -> bool {
     if dcs.0 {
         return false;
     }
+    // Sequences the forked parser dispatches differently from upstream vte on purpose (xterm
+    // conformance: LNM, DECSTR, SS2/SS3, LS2/LS3).
+    if lb_term::fork_semantics(input) {
+        return false;
+    }
     let has = |n: &[u8]| input.windows(n.len()).any(|w| w == n);
     if has(b"\x1bP")
         || has(b"\x1b_")
@@ -183,7 +167,8 @@ fn differential_ok(input: &[u8]) -> bool {
 
 /// Size and chunking from the first bytes, then the rest is PTY output. lb_term::Terminal
 /// (forked vte + bulk-print fast path + OSC pre-scan) must leave exactly the grid, cursor and
-/// modes that stock alacritty + upstream vte leave.
+/// modes that upstream vte leaves when it drives the same handler (`Terminal::feed_upstream`:
+/// alacritty plus lb_term's xterm conformance fixes).
 pub fn term_feed(data: &[u8]) {
     let mut r = Bytes::new(data);
     let cols = 2 + usize::from(r.u8() % 40);
@@ -203,19 +188,15 @@ pub fn term_feed(data: &[u8]) {
         let _ = a.snapshot();
         return;
     }
-    let config = Config {
-        scrolling_history: scrollback,
-        kitty_keyboard: true,
-        ..Config::default()
-    };
-    let mut b: Term<Null> = Term::new(config, &Size(cols, rows), Null);
+    let mut rb = lb_term::Terminal::new(cols as u16, rows as u16, scrollback);
     let mut parser: Processor = Processor::new();
     let mut events = Vec::new();
     for part in input.chunks(chunk) {
         events.clear();
         a.feed_into(part, &mut events);
-        parser.advance(&mut b, part);
+        rb.feed_upstream(&mut parser, part, &mut events);
     }
+    let b = rb.term();
     let ctx = format!("{cols}x{rows} sb {scrollback} chunk {chunk}");
     assert_eq!(a.term().mode(), b.mode(), "{ctx}: modes");
     assert_eq!(
@@ -227,7 +208,8 @@ pub fn term_feed(data: &[u8]) {
     // Leave sync mode and the alternate screen so the primary grid is compared too.
     let tail = b"\x1b[?2026l\x1b[?1049l\x1b[0mtail\r\n";
     a.feed_into(tail, &mut events);
-    parser.advance(&mut b, tail);
+    rb.feed_upstream(&mut parser, tail, &mut events);
+    let b = rb.term();
     assert_eq!(a.term().mode(), b.mode(), "{ctx}: modes after tail");
     compare_grids(a.term().grid(), b.grid(), &format!("{ctx} after tail"));
 }

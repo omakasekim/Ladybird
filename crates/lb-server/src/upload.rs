@@ -177,6 +177,8 @@ pub struct Uploads {
     dir: PathBuf,
     limit: u64,
     open: Mutex<HashMap<String, Open>>,
+    /// An upload was left open: the reaper starts its timer (no idle wakeups otherwise).
+    pub kick: tokio::sync::Notify,
 }
 
 impl Uploads {
@@ -185,6 +187,7 @@ impl Uploads {
             dir,
             limit: MAX_UPLOAD,
             open: Mutex::new(HashMap::new()),
+            kick: tokio::sync::Notify::new(),
         }
     }
 
@@ -194,6 +197,7 @@ impl Uploads {
             dir,
             limit,
             open: Mutex::new(HashMap::new()),
+            kick: tokio::sync::Notify::new(),
         }
     }
 
@@ -226,6 +230,7 @@ impl Uploads {
             return Ok((path, None));
         }
 
+        self.kick.notify_one();
         let mut map = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let mut id = generate_id();
         while map.contains_key(&id) {
@@ -284,6 +289,14 @@ impl Uploads {
 
     /// Remove partial uploads idle longer than `max_idle` (delete their files).
     /// Called by the server occasionally.
+    /// Uploads still open (waiting for more chunks).
+    pub fn open_count(&self) -> usize {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     pub fn reap(&self, max_idle: Duration) {
         let now = Instant::now();
         let expired: Vec<Open> = {

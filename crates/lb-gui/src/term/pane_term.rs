@@ -15,6 +15,10 @@
 //! Wakeups: the parser marks the pane dirty after every chunk and wakes the UI at the end of a
 //! message (an echo is one small message, so it wakes at once) or every [`WAKE_EVERY`] while a
 //! big message is being parsed, and never again until the UI has [`collect`](PaneTerm::collect)ed.
+//!
+//! Flow control: with an ack function ([`PaneTerm::set_ack`]) every byte this pane consumes is
+//! reported as it is parsed (inline or on the parse thread), and also bytes it throws away (pane
+//! closed, held output dropped), so the server's credit for the pane tracks parse speed.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -32,6 +36,8 @@ pub const QUEUE_LIMIT: usize = 16 * 1024 * 1024;
 pub const WAKE_EVERY: Duration = Duration::from_millis(2);
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
+/// Flow-control credit: `(bytes consumed, the parser is idle now)`.
+pub type AckFn = Box<dyn Fn(usize, bool) + Send + Sync>;
 
 enum Msg {
     Data(Vec<u8>),
@@ -57,6 +63,16 @@ struct Shared {
     parsed: AtomicU64,
     /// The pane is gone: the parser drops what is still queued.
     closed: AtomicBool,
+    /// Flow-control credit for consumed bytes.
+    ack: std::sync::OnceLock<AckFn>,
+}
+
+impl Shared {
+    fn ack(&self, n: usize, idle: bool) {
+        if let Some(a) = self.ack.get() {
+            a(n, idle);
+        }
+    }
 }
 
 fn thread_token() -> u64 {
@@ -90,6 +106,9 @@ impl Drop for PaneTerm {
     fn drop(&mut self) {
         // The parse thread ends when the channel closes; it skips the rest of its queue.
         self.sh.closed.store(true, Ordering::Release);
+        if self.held_bytes > 0 {
+            self.sh.ack(self.held_bytes, true);
+        }
     }
 }
 
@@ -173,6 +192,7 @@ impl PaneTerm {
                 queued: AtomicUsize::new(0),
                 parsed: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                ack: std::sync::OnceLock::new(),
             }),
             tx: None,
             sent: 0,
@@ -200,6 +220,20 @@ impl PaneTerm {
     /// Run `f` with the terminal locked.
     pub fn with<R>(&self, f: impl FnOnce(&mut Terminal) -> R) -> R {
         f(&mut self.lock())
+    }
+
+    /// Report consumed bytes to `f` from now on (flow control). The first one set stays.
+    pub fn set_ack(&self, f: AckFn) {
+        let _ = self.sh.ack.set(f);
+    }
+
+    pub fn has_ack(&self) -> bool {
+        self.sh.ack.get().is_some()
+    }
+
+    /// Bytes of this pane consumed outside [`push`](Self::push) (the UI parsed them itself).
+    pub fn ack(&self, n: usize, idle: bool) {
+        self.sh.ack(n, idle);
     }
 
     /// Whether a parse thread owns parsing for this pane.
@@ -282,6 +316,7 @@ impl PaneTerm {
             }
             None => msg,
         };
+        let n = msg_len(&msg);
         let mut t = self.lock();
         match msg {
             Msg::Data(d) => t.feed_into(&d, evs),
@@ -292,6 +327,7 @@ impl PaneTerm {
             }
         }
         drop(t);
+        self.sh.ack(n, true);
         self.sh.dirty.store(true, Ordering::Release);
         self.sent += 1;
         self.sh.parsed.fetch_add(1, Ordering::AcqRel);
@@ -363,6 +399,7 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
     };
     while let Ok(msg) = rx.recv() {
         if sh.closed.load(Ordering::Acquire) {
+            sh.ack(msg_len(&msg), true);
             continue;
         }
         let (reset, data) = match msg {
@@ -384,16 +421,20 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
                 sh.reset.store(true, Ordering::Release);
             }
             sh.queued.fetch_sub(end - off, Ordering::AcqRel);
+            sh.ack(end - off, false);
             if !evs.is_empty() {
                 sh.events.lock().append(&mut evs);
             }
             off = end;
             if off >= data.len() || sh.closed.load(Ordering::Acquire) {
+                // Closed mid-message: the rest is consumed too.
+                sh.ack(data.len() - off, false);
                 break;
             }
             notify(false, &mut last_wake);
         }
         sh.parsed.fetch_add(1, Ordering::AcqRel);
+        sh.ack(0, sh.queued.load(Ordering::Acquire) == 0);
         notify(true, &mut last_wake);
     }
 }
@@ -488,5 +529,59 @@ mod tests {
         waits.sort();
         let median = waits[waits.len() / 2];
         assert!(median < Duration::from_millis(10), "median wait {median:?}");
+    }
+
+    fn counting_ack(p: &PaneTerm) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let total = Arc::new(AtomicUsize::new(0));
+        let idles = Arc::new(AtomicUsize::new(0));
+        let (t, i) = (total.clone(), idles.clone());
+        p.set_ack(Box::new(move |n, idle| {
+            t.fetch_add(n, Ordering::SeqCst);
+            if idle {
+                i.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        (total, idles)
+    }
+
+    /// Every byte pushed is acked once parsed, inline or threaded, snapshots included.
+    #[test]
+    fn acks_track_parsed_bytes() {
+        let mut evs = Vec::new();
+        let mut inline = term();
+        let (total, _) = counting_ack(&inline);
+        assert!(inline.has_ack());
+        inline.push(b"abc".to_vec(), &mut evs);
+        inline.push_reset(b"de".to_vec(), &mut evs);
+        assert_eq!(total.load(Ordering::SeqCst), 5);
+
+        let mut p = term();
+        let (total, idles) = counting_ack(&p);
+        p.start_parser("ack", Arc::new(|| {}));
+        let big = CHUNK * 5 + 3;
+        p.push(vec![b'x'; big], &mut evs);
+        p.push_reset(b"snap".to_vec(), &mut evs);
+        p.push(b"y".to_vec(), &mut evs);
+        assert!(p.wait_idle(Duration::from_secs(10)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while total.load(Ordering::SeqCst) < big + 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(total.load(Ordering::SeqCst), big + 5);
+        assert!(idles.load(Ordering::SeqCst) >= 1, "idle flush at the end");
+    }
+
+    /// Output dropped with the pane (held on the UI side) is still credited.
+    #[test]
+    fn dropped_pane_acks_what_it_held() {
+        let mut p = term();
+        let (total, _) = counting_ack(&p);
+        let mut evs = Vec::new();
+        p.start_parser("hold", Arc::new(|| {}));
+        p.sh.queued.fetch_add(QUEUE_LIMIT + 1, Ordering::SeqCst); // pretend the queue is full
+        p.push(vec![b'z'; 1000], &mut evs);
+        assert_eq!(p.held_bytes(), 1000);
+        drop(p);
+        assert_eq!(total.load(Ordering::SeqCst), 1000);
     }
 }

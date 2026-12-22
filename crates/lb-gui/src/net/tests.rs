@@ -798,3 +798,230 @@ fn real_clipboard_sync_across_two_servers() {
     );
     assert_eq!(events, 4);
 }
+
+// ---------------------------------------------------------------- flow control (real ladybirdd)
+
+struct FlowRun {
+    lat_ms: Vec<f64>,
+    lost: usize,
+    flood_mib: f64,
+    secs: f64,
+    granted: u32,
+    snapshots: usize,
+}
+
+impl FlowRun {
+    fn pct(&self, p: usize) -> f64 {
+        crate::perfbench::percentile(&self.lat_ms, p)
+    }
+    fn print(&self, tag: &str) {
+        println!(
+            "{tag}: window {} snapshots {} echoes {} lost {}, echo p50 {:.2} ms p90 {:.2} p99 {:.2} max {:.2}; pane A {:.1} MiB in {:.1} s = {:.1} MiB/s",
+            self.granted,
+            self.snapshots,
+            self.lat_ms.len(),
+            self.lost,
+            self.pct(50),
+            self.pct(90),
+            self.pct(99),
+            self.lat_ms.last().copied().unwrap_or(0.0),
+            self.flood_mib,
+            self.secs,
+            self.flood_mib / self.secs.max(1e-9),
+        );
+    }
+}
+
+/// A real ladybirdd, the real Net client and a real parse thread (term/pane_term.rs) for pane A,
+/// consumed the way App::pump does (legacy: stop draining while A's held output is over
+/// `app::parse::HELD_LIMIT`; flow: keep draining, ack as A's parser consumes). Pane A runs
+/// `yes`; keys go to pane B (`cat`, so the tty echoes them) one at a time, and the latency is
+/// key sent → its echo drained from the net queue.
+fn flow_echo_run(window: Option<u32>, secs: f64) -> FlowRun {
+    use crate::term::PaneTerm;
+    let srv = RealServer::start(false);
+    let (net, _) = start();
+    net.set_flow_request(window);
+    net.connect(
+        "s".into(),
+        Endpoint::Local {
+            home: srv.home(),
+            spawn: false,
+        },
+    );
+    wait_connected(&net, "s");
+    let call = |m: &str, p: serde_json::Value| -> serde_json::Value {
+        let id = net.call("s", m, p);
+        let evs = wait_for(&net, m, |e| is_response(e, id));
+        response(&evs, id)
+            .clone()
+            .unwrap_or_else(|e| panic!("{m}: {e:?}"))
+    };
+    let num =
+        |v: &serde_json::Value| -> u32 { v["pane"]["id"].as_str().unwrap()[1..].parse().unwrap() };
+    let na = num(&call("session.create", json!({ "command": ["sh"] })));
+    let nb = num(&call(
+        "pane.split",
+        json!({ "target": format!("p{na}"), "direction": "right", "command": ["sh"] }),
+    ));
+    call("conn.binary", json!({}));
+    let granted = net.flow_window("s");
+    assert_eq!(
+        granted > 0,
+        window.is_some(),
+        "flow control granted {granted}"
+    );
+    call("pane.attach", json!({ "target": format!("p{na}") }));
+    call("pane.attach", json!({ "target": format!("p{nb}") }));
+    let mut term = lb_term::Terminal::new(120, 40, 10_000);
+    term.set_replies(false);
+    let mut a = PaneTerm::new(term);
+    a.start_parser("flow-a", Arc::new(|| {}));
+    let ack_b = net.acker("s", nb).unwrap();
+    if let Some(ack) = net.acker("s", na) {
+        a.set_ack(Box::new(move |n, idle| ack.consumed(n, idle)));
+    }
+    net.input("s", nb, b"exec cat > /dev/null\n");
+    std::thread::sleep(Duration::from_millis(300));
+    net.input("s", na, b"yes 0123456789abcdefghijklmnopqrstuvwxyz\n");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut evs = Vec::new();
+    let mut tevs = Vec::new();
+    let mut lat_ms = Vec::new();
+    let mut lost = 0usize;
+    let mut flood = 0usize;
+    let mut snapshots = 0usize;
+    let mut ks_seen = 0usize;
+    let mut ks_sent = 0usize;
+    let mut key_at: Option<Instant> = None;
+    let mut next_key = Instant::now();
+    let t0 = Instant::now();
+    let end = t0 + Duration::from_secs_f64(secs);
+    while Instant::now() < end {
+        let now = Instant::now();
+        if key_at.is_none() && now >= next_key {
+            // Every 40 keys a newline, so cat's line never grows long.
+            let k: &[u8] = if ks_sent % 40 == 39 { b"k\n" } else { b"k" };
+            net.input("s", nb, k);
+            ks_sent += 1;
+            key_at = Some(now);
+        }
+        if window.is_some() || a.held_bytes() <= crate::app::parse::HELD_LIMIT {
+            net.drain(&mut evs);
+        }
+        for e in evs.drain(..) {
+            match e {
+                NetEvent::Output { pane, data, .. } if pane == na => {
+                    flood += data.len();
+                    a.push(data, &mut tevs);
+                }
+                NetEvent::Snapshot { pane, data, .. } if pane == na => {
+                    flood += data.len();
+                    snapshots += 1;
+                    a.push_reset(data, &mut tevs);
+                }
+                NetEvent::Output { pane, data, .. } | NetEvent::Snapshot { pane, data, .. }
+                    if pane == nb =>
+                {
+                    ack_b.consumed(data.len(), true);
+                    ks_seen += data.iter().filter(|&&c| c == b'k').count();
+                }
+                _ => {}
+            }
+        }
+        tevs.clear();
+        a.flush_held(&mut tevs);
+        a.collect(&mut tevs);
+        if let Some(t) = key_at {
+            if ks_seen >= ks_sent {
+                lat_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                key_at = None;
+                next_key = Instant::now() + Duration::from_millis(30);
+            } else if t.elapsed() > Duration::from_secs(2) {
+                lost += 1;
+                ks_seen = ks_sent; // give up on it
+                key_at = None;
+                next_key = Instant::now();
+            }
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    net.input("s", na, b"\x03");
+    lat_ms.sort_by(f64::total_cmp);
+    FlowRun {
+        lat_ms,
+        lost,
+        flood_mib: flood as f64 / 1048576.0,
+        secs,
+        granted,
+        snapshots,
+    }
+}
+
+/// With flow control a flooding pane's output never sits in front of another pane's echo.
+#[test]
+fn real_flow_echo_with_flooding_neighbour() {
+    let r = flow_echo_run(Some(super::FLOW_WINDOW), 2.0);
+    r.print("real_flow_echo_with_flooding_neighbour");
+    assert_eq!(r.granted, super::FLOW_WINDOW);
+    assert!(r.lat_ms.len() >= 10, "echoes {}", r.lat_ms.len());
+    assert!(r.flood_mib > 1.0, "the flood moved: {} MiB", r.flood_mib);
+    // Loose (debug build, loaded machine): the median echo is not stuck behind the flood.
+    let p50 = r.pct(50);
+    assert!(p50 < 100.0, "echo p50 {p50:.1} ms");
+}
+
+/// Old servers (the mock answers `conn.flow` without a window) stay in the legacy mode: no acks.
+#[test]
+fn flow_not_granted_by_old_server() {
+    let (net, _) = start();
+    let (dir, _sock, mock) = unix_setup();
+    connect_local(&net, dir.path());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Got::Req { method } = mock.got.recv_timeout(Duration::from_secs(5)).unwrap()
+            && method == "conn.flow"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(net.flow_window("s"), 0);
+    let ack = net.acker("s", 3).unwrap();
+    ack.consumed(10 << 20, true);
+    let id = net.call("s", "server.info", json!({}));
+    wait_for(&net, "server.info", |e| is_response(e, id));
+    while let Ok(g) = mock.got.try_recv() {
+        assert!(
+            !matches!(
+                g,
+                Got::Bin {
+                    kind: lb_proto::frame::KIND_ACK,
+                    ..
+                }
+            ),
+            "acked a legacy server"
+        );
+    }
+}
+
+/// Echo latency with a flooding neighbour pane, flow control on vs off (real ladybirdd, release):
+/// `LADYBIRD_NO_OSASCRIPT=1 nice -n 15 cargo test --release -p lb_gui real_flow_bench -- --ignored --nocapture --test-threads=1`
+/// Knobs: `LB_LAT_SECS` (default 8), `LB_FLOW_WINDOW`.
+#[test]
+#[ignore]
+fn real_flow_bench() {
+    let secs: f64 = std::env::var("LB_LAT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8.0);
+    let window = std::env::var("LB_FLOW_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(super::FLOW_WINDOW);
+    flow_echo_run(None, secs).print("real_flow_bench.legacy");
+    flow_echo_run(Some(window), secs).print("real_flow_bench.flow");
+}

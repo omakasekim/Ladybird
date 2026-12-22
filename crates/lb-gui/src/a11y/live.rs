@@ -24,7 +24,13 @@ pub struct Announcer {
     text: String,
     /// Alternates a trailing zero-width space so a repeated message is announced again.
     flip: bool,
+    /// A message the user caused (copy mode on/off, quick select): said at the next update,
+    /// ahead of the status throttle. Dropped if no update comes within [`SAY_TTL`].
+    said: Option<(String, Instant)>,
 }
+
+/// How long a [`Announcer::say`] message waits for assistive tech to ask for an update.
+pub const SAY_TTL: Duration = Duration::from_secs(5);
 
 fn worth_saying(s: StatusState, agent: bool) -> bool {
     match s {
@@ -35,8 +41,7 @@ fn worth_saying(s: StatusState, agent: bool) -> bool {
 }
 
 impl Announcer {
-    /// Notes status changes and returns the live-region text for this update.
-    pub fn step(&mut self, st: &AppState, now: Instant) -> String {
+    fn note_statuses(&mut self, st: &AppState) {
         for sv in st.servers.values() {
             for p in sv.panes.values() {
                 let key = (sv.id.clone(), p.id.clone());
@@ -55,6 +60,28 @@ impl Announcer {
                 .is_some_and(|sv| sv.panes.contains_key(pane))
         });
         self.seeded = true;
+    }
+
+    /// Announce `msg` at the next update (the latest one wins).
+    pub fn say(&mut self, msg: String, now: Instant) {
+        self.said = Some((msg, now));
+    }
+
+    /// Notes status changes and returns the live-region text for this update.
+    pub fn step(&mut self, st: &AppState, now: Instant) -> String {
+        self.note_statuses(st);
+        if let Some((msg, at)) = self.said.take()
+            && now.saturating_duration_since(at) <= SAY_TTL
+        {
+            self.flip = !self.flip;
+            self.text = msg;
+            if self.flip {
+                self.text.push('\u{200B}');
+            }
+            // Status changes keep piling up and follow after the gap.
+            self.last_emit = Some(now);
+            return self.text.clone();
+        }
         if !self.pending.is_empty() && self.last_emit.is_none_or(|t| now >= t + GAP) {
             let msg = match self.pending.as_slice() {
                 [(name, s)] => i18n::f(
@@ -98,6 +125,9 @@ impl Announcer {
 
     /// When a held-back announcement becomes due.
     pub fn due(&self, now: Instant) -> Option<Instant> {
+        if self.said.is_some() {
+            return Some(now);
+        }
         if self.pending.is_empty() {
             return None;
         }

@@ -1,0 +1,355 @@
+//! lb-web's emulator against lb_term (alacritty_terminal), natively.
+//!
+//! 1. Direct: the same bytes into both; every viewport cell, the cursor and the history must match.
+//! 2. Snapshot: lb_term's `snapshot()` (what `pane.attach` sends) replayed into a fresh WebTerm
+//!    must rebuild the same screen and history.
+#![cfg(not(target_arch = "wasm32"))]
+
+use lb_term::{CellFlags, Color, Terminal};
+use lb_web::WebTerm;
+use lb_web::emu::{INDEXED, RGB, flags};
+
+fn color(c: Color) -> u32 {
+    match c {
+        Color::Fg | Color::Bg => 0,
+        Color::Indexed(i) => INDEXED | u32::from(i),
+        Color::Rgb(r, g, b) => RGB | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+    }
+}
+
+fn want_flags(f: CellFlags) -> u32 {
+    let map = [
+        (CellFlags::BOLD, flags::BOLD),
+        (CellFlags::DIM, flags::DIM),
+        (CellFlags::ITALIC, flags::ITALIC),
+        (CellFlags::UNDERLINE, flags::UNDERLINE),
+        (CellFlags::DOUBLE_UNDERLINE, flags::DOUBLE_UNDERLINE),
+        (CellFlags::UNDERCURL, flags::UNDERCURL),
+        (CellFlags::DOTTED_UNDERLINE, flags::DOTTED_UNDERLINE),
+        (CellFlags::DASHED_UNDERLINE, flags::DASHED_UNDERLINE),
+        (CellFlags::INVERSE, flags::INVERSE),
+        (CellFlags::HIDDEN, flags::HIDDEN),
+        (CellFlags::STRIKEOUT, flags::STRIKE),
+        (CellFlags::WIDE_CHAR, flags::WIDE),
+        (CellFlags::WIDE_CHAR_SPACER, flags::SPACER),
+        (CellFlags::LEADING_WIDE_CHAR_SPACER, flags::LEADING_SPACER),
+    ];
+    map.iter()
+        .filter(|(a, _)| f.contains(*a))
+        .fold(0u32, |acc, (_, b)| acc | u32::from(*b))
+}
+
+/// Compare the visible screens; `ctx` names the case in failures.
+fn same_screen(t: &Terminal, w: &WebTerm, ctx: &str) -> Result<(), String> {
+    let rows = t.rows() as usize;
+    for r in 0..rows {
+        let want = t.row_text(r).replace('\t', " ");
+        let got = w.emu().row_text(r);
+        if want != got {
+            return Err(format!(
+                "{ctx}: row {r} text\n want {want:?}\n  got {got:?}"
+            ));
+        }
+        let cells = w.row(r as u16);
+        for (c, cv) in t.row(r).enumerate() {
+            let g = &cells[c * 4..c * 4 + 4];
+            let mask = !u32::from(flags::EXTRA | flags::STRAY_WRAP);
+            let wc = if cv.c == '\t' { ' ' } else { cv.c };
+            let gc = char::from_u32(g[0]).map(|c| if c == '\t' { ' ' } else { c });
+            let want = (Some(wc), color(cv.fg), color(cv.bg), want_flags(cv.flags));
+            let got = (gc, g[1], g[2], g[3] & mask);
+            if want != got {
+                return Err(format!(
+                    "{ctx}: cell {r},{c}\n want {want:x?}\n  got {got:x?}\n row {:?}",
+                    t.row_text(r)
+                ));
+            }
+        }
+    }
+    let tc = t.cursor();
+    let wc = w.cursor();
+    let want = (
+        tc.row.map_or(-1, |r| r as i32),
+        tc.col as i32,
+        i32::from(tc.visible),
+    );
+    let got = (wc[0], wc[1], wc[3]);
+    if tc.row.is_some() && want != got {
+        return Err(format!("{ctx}: cursor want {want:?} got {got:?}"));
+    }
+    Ok(())
+}
+
+/// Screens plus every history line (scrolled into view page by page).
+fn same_all(t: &mut Terminal, w: &mut WebTerm, ctx: &str) -> Result<(), String> {
+    same_screen(t, w, ctx)?;
+    let th = t.history_size();
+    let wh = w.history_len() as usize;
+    if th != wh {
+        return Err(format!("{ctx}: history want {th} got {wh}"));
+    }
+    let rows = t.rows() as i32;
+    let mut off = 0;
+    while off < th as i32 {
+        let step = rows.min(th as i32 - off);
+        t.scroll(step);
+        w.scroll(step);
+        off += step;
+        let r = same_screen(t, w, &format!("{ctx} (scrolled {off})"));
+        if r.is_err() {
+            t.scroll_to_bottom();
+            w.scroll_to_bottom();
+            return r;
+        }
+    }
+    t.scroll_to_bottom();
+    w.scroll_to_bottom();
+    Ok(())
+}
+
+fn check(cols: u16, rows: u16, bytes: &[u8], ctx: &str) {
+    if let Err(e) = try_check(cols, rows, bytes, ctx) {
+        panic!("{e}");
+    }
+}
+
+fn try_check(cols: u16, rows: u16, bytes: &[u8], ctx: &str) -> Result<(), String> {
+    let mut t = Terminal::new(cols, rows, 2000);
+    t.set_replies(false);
+    let mut w = WebTerm::new(cols, rows, 2000);
+    t.feed(bytes);
+    w.feed(bytes);
+    same_all(&mut t, &mut w, &format!("{ctx} [direct]"))?;
+    // Compare with lb_term's own replay of the snapshot: what a GUI mirror shows (snapshot
+    // fidelity itself is lb_term's business, tested there).
+    let snap = t.snapshot();
+    let mut t2 = Terminal::new(cols, rows, 2000);
+    t2.set_replies(false);
+    t2.feed(&snap);
+    let mut w2 = WebTerm::new(cols, rows, 2000);
+    w2.feed(&snap);
+    same_all(&mut t2, &mut w2, &format!("{ctx} [snapshot]"))
+        .map_err(|e| format!("{e}\nsnapshot: {:?}", String::from_utf8_lossy(&snap)))
+}
+
+#[test]
+fn shell_output_with_colours_and_wraps() {
+    let mut s = String::new();
+    for i in 0..120 {
+        s.push_str(&format!(
+            "\x1b[1;32muser@host\x1b[0m:\x1b[34m~/p{i}\x1b[0m$ ls -la \x1b[38;5;208mfile{i}\x1b[0m \x1b[38;2;10;20;30;48;5;17mtrue\x1b[49m colour\r\n"
+        ));
+        if i % 7 == 0 {
+            s.push_str(&"long line that wraps around the edge ".repeat(4));
+            s.push_str("\r\n");
+        }
+    }
+    s.push_str("\x1b[4mund\x1b[24m \x1b[3mit\x1b[23m \x1b[7mrev\x1b[27m \x1b[9mstr\x1b[29m \x1b[2mdim\x1b[22m$ ");
+    check(80, 24, s.as_bytes(), "shell");
+    check(33, 10, s.as_bytes(), "shell narrow");
+}
+
+#[test]
+fn hangul_wide_and_combining() {
+    let s = "안녕하세요 세계! 한국어 입력 테스트입니다. 가나다라마바사아자차카타파하\r\n\
+             e\u{301}te\u{301} cafe\u{301} 🦀 crab 🇰🇷 flag\r\n\
+             ab한\x1b[1;80H한\x1b[2;79H글자\r\n\
+             中文字符測試中文字符測試中文字符測試中文字符測試中文字符測試中文字符測試中文字符測試\r\n";
+    check(80, 12, s.as_bytes(), "hangul 80");
+    check(11, 6, s.as_bytes(), "hangul 11");
+    check(10, 6, s.as_bytes(), "hangul 10");
+}
+
+#[test]
+fn full_screen_tui() {
+    let mut s = String::from("before\r\nlines\r\n");
+    s.push_str("\x1b[?1049h\x1b[H\x1b[2J\x1b[2;20r\x1b[?25l");
+    for i in 0..40 {
+        s.push_str(&format!("\x1b[20;1Hline {i} \x1b[K\n"));
+    }
+    s.push_str("\x1b[5;10Hab\x1b[2@X\x1b[3P\x1b[1;1H\x1bM\x1bM top\x1b[10;1H\x1b[3L\x1b[2M");
+    s.push_str("\x1b[4h insert \x1b[4l\x1b[12;5H\x1b[1K\x1b[13;5H\x1b[2K\x1b[14;5H\x1b[5X");
+    s.push_str("\x1b[r\x1b[24;1Hstatus \x1b[7m NORMAL \x1b[0m\x1b[?25h\x1b[3;3H");
+    check(60, 24, s.as_bytes(), "tui alt");
+    // Leave the alternate screen again: the primary must come back intact.
+    let back = format!("{s}\x1b[?1049lafter\r\n");
+    check(60, 24, back.as_bytes(), "tui back");
+}
+
+#[test]
+fn tabs_origin_charsets_and_saves() {
+    let s = "a\tb\tc\x1b[3g\x1b[1;5H\x1bH\x1b[1;20H\x1bH\r\n\tx\tY\tz\r\n\
+             \x1b(0lqqqk\r\nx  x\r\nmqqqj\x1b(B ok\r\n\
+             \x1b[5;10r\x1b[?6h\x1b[2;3Horg\x1b7\x1b[1;1Hzz\x1b8!\x1b[?6l\x1b[r\
+             \x1b[10;1H\x1b[?7lno-wrap-line-that-is-longer-than-the-terminal-width-for-sure-yes\x1b[?7h\r\n\
+             \x1b[20b\x1b[2J\x1b[Hafter clear\r\n";
+    check(40, 12, s.as_bytes(), "tabs");
+}
+
+#[test]
+fn erase_and_clear_modes() {
+    let mut s = String::new();
+    for i in 0..30 {
+        s.push_str(&format!("{i:03} abcdefghijklmnopqrstuvwxyz\r\n"));
+    }
+    s.push_str("\x1b[5;5H\x1b[1J\x1b[8;8H\x1b[0J\x1b[41m\x1b[3;1H\x1b[K\x1b[0m\x1b[2;1H\x1b[3J");
+    check(30, 10, s.as_bytes(), "erase");
+    check(30, 10, b"one\r\ntwo\x1b[2;1H\x1b[1J", "erase above line 1");
+    check(30, 10, b"x\x1b[44m\x1b[2J\x1b[0my", "bg clear");
+}
+
+/// Deterministic fuzz over a token set of common sequences.
+#[test]
+fn fuzz_against_lb_term() {
+    let tokens: &[&str] = &[
+        "a",
+        "hello ",
+        "한",
+        "글",
+        "中",
+        "é",
+        "e\u{301}",
+        "🦀",
+        "\t",
+        "\r",
+        "\n",
+        "\r\n",
+        "\x08",
+        "\x1b[A",
+        "\x1b[B",
+        "\x1b[C",
+        "\x1b[3D",
+        "\x1b[H",
+        "\x1b[5;7H",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[2@",
+        "\x1b[P",
+        "\x1b[3X",
+        "\x1b[L",
+        "\x1b[2M",
+        "\x1b[S",
+        "\x1b[T",
+        "\x1bM",
+        "\x1bD",
+        "\x1bE",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[3;8r",
+        "\x1b[r",
+        "\x1b[1m",
+        "\x1b[0m",
+        "\x1b[31m",
+        "\x1b[44m",
+        "\x1b[7m",
+        "\x1b[38;5;99m",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b[G",
+        "\x1b[20G",
+        "\x1b[d",
+        "\x1b[4d",
+        "\x1b[Z",
+        "\x1b[I",
+        "\x1b[2b",
+        "\x1b(0q",
+        "\x1b(B",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1bH",
+        "\x1b[g",
+        "\x1b[E",
+        "\x1b[F",
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+        // xterm conformance fixes in lb-term/src/xterm.rs (docs/agents/conformance-v4.md).
+        "\x1b#8",
+        "\x1b[?5W",
+        "\x1b[3g\x1b[?5W",
+        "\x1b[3Z",
+        "\x1b[99P",
+        "\x1b[99@",
+        "\x1b[99X",
+        "\x1b[0P",
+        "\x1b[3J",
+        "\x1b[2J",
+        "\x1b[?47h",
+        "\x1b[?47l",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[?1048h",
+        "\x1b[?1048l",
+        "\x1b[21m",
+        "\x1b[2A",
+        "\x1b[3B",
+        "\x1b[2E",
+        "\x1b[2F",
+        "\x1b[5`",
+        "\x1b[3e",
+        "\x1b[2a",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[3;1H\x1b[2L",
+    ];
+    let mut seed: u64 = 0x5eed_1ad7_b12d;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // LB_WEB_FUZZ=<cases> for longer runs.
+    let cases: u32 = std::env::var("LB_WEB_FUZZ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    for case in 0..cases {
+        let (cols, rows) = (5 + (next() % 40) as u16, 3 + (next() % 12) as u16);
+        let mut picked: Vec<&str> = (0..(20 + next() % 300))
+            .map(|_| tokens[(next() % tokens.len() as u64) as usize])
+            .collect();
+        let fails = |p: &[&str]| try_check(cols, rows, p.concat().as_bytes(), "").is_err();
+        if !fails(&picked) {
+            continue;
+        }
+        // Shrink to a small reproducer before reporting.
+        let mut i = 0;
+        while i < picked.len() {
+            let mut shorter = picked.clone();
+            shorter.remove(i);
+            if fails(&shorter) {
+                picked = shorter;
+            } else {
+                i += 1;
+            }
+        }
+        let s = picked.concat();
+        check(
+            cols,
+            rows,
+            s.as_bytes(),
+            &format!("fuzz {case} {cols}x{rows} {s:?}"),
+        );
+    }
+}
+
+#[test]
+fn damage_is_row_precise() {
+    let mut w = WebTerm::new(20, 5, 100);
+    let _ = w.damaged_rows();
+    w.feed(b"\x1b[3;1Hx");
+    let d = w.damaged_rows();
+    // Row 2 has the new char; the cursor moved from row 0 to row 2.
+    assert_eq!(d, vec![0, 2]);
+    assert!(w.damaged_rows().is_empty());
+    w.feed(b"\x1b[5;1H\n");
+    assert_eq!(w.damaged_rows().len(), 5, "a scroll redraws everything");
+}

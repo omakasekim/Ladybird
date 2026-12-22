@@ -130,13 +130,40 @@ pub fn sanitize_name(raw: &str) -> String {
     if s.is_empty() { "wt".to_string() } else { s }
 }
 
+/// The configured root: `--worktree-root`, else `$LADYBIRD_WORKTREE_ROOT`, else the default.
+fn root_setting(root: Option<&str>) -> PathBuf {
+    PathBuf::from(
+        root.map(String::from)
+            .or_else(|| std::env::var(ROOT_ENV).ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| DEFAULT_ROOT.to_string()),
+    )
+}
+
 fn root_dir(repo: &Path, root: Option<&str>) -> PathBuf {
-    let r = root
-        .map(String::from)
-        .or_else(|| std::env::var(ROOT_ENV).ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| DEFAULT_ROOT.to_string());
-    let p = PathBuf::from(r);
+    let p = root_setting(root);
     if p.is_absolute() { p } else { repo.join(p) }
+}
+
+/// [redteam] Refuse a relative root that goes through a symlink inside the repository: a cloned
+/// repo can commit `.ladybird/worktrees` (or `.ladybird`) as a symlink, and `git worktree add`
+/// would then write the repo's files wherever it points. An absolute root is the user's choice.
+fn check_root(repo: &Path, root: &Path) -> Result<()> {
+    let Ok(rel) = root.strip_prefix(repo) else {
+        return Ok(());
+    };
+    let mut cur = repo.to_path_buf();
+    for c in rel.components() {
+        cur.push(c);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!(
+                "worktree root {} goes through the symlink {} inside the repository; \
+                 pass an absolute --worktree-root if that is intended",
+                root.display(),
+                cur.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Keep the default worktree root out of `git status` of the main checkout (`.git/info/exclude`,
@@ -187,7 +214,11 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// taken (directory or branch) gets a `-2`, `-3`... suffix.
 pub fn create(dir: &Path, name: &str, base: Option<&str>, root: Option<&str>) -> Result<Worktree> {
     let repo = main_repo(dir)?;
+    let relative_root = root_setting(root).is_relative();
     let root = root_dir(&repo, root);
+    if relative_root {
+        check_root(&repo, &root)?;
+    }
     let base_ref = base.unwrap_or("HEAD");
     let base_sha = git(
         &repo,
@@ -216,7 +247,7 @@ pub fn create(dir: &Path, name: &str, base: Option<&str>, root: Option<&str>) ->
     git(
         &repo,
         &[
-            "worktree", "add", "--quiet", "-b", &branch, &path_s, &base_sha,
+            "worktree", "add", "--quiet", "-b", &branch, "--", &path_s, &base_sha,
         ],
     )?;
     // Canonical path, so it matches what the pane reports as its cwd.
@@ -237,8 +268,8 @@ pub fn create(dir: &Path, name: &str, base: Option<&str>, root: Option<&str>) ->
 /// Undo `create` after the agent failed to start (the branch is new and has no commits).
 pub fn rollback(w: &Worktree) {
     let repo = Path::new(&w.repo);
-    let _ = git(repo, &["worktree", "remove", "--force", &w.path]);
-    let _ = git(repo, &["branch", "-D", &w.branch]);
+    let _ = git(repo, &["worktree", "remove", "--force", "--", &w.path]);
+    let _ = git(repo, &["branch", "-D", "--", &w.branch]);
 }
 
 // ------------------------------------------------------------------ records
@@ -312,7 +343,18 @@ fn resolve(ctx: &Ctx, target: &str) -> Result<(Worktree, Option<String>)> {
     }
     let recs = records(ctx);
     if let Some(w) = from_pane {
-        let rec = recs.into_iter().find(|r| r.path == w.path).unwrap_or(w);
+        // [redteam] A pane's lineage is data anyone with the token, or an imported session
+        // file, can set: use only a worktree lb itself recorded, never paths/branches from it.
+        let rec = recs
+            .into_iter()
+            .find(|r| r.path == w.path && r.repo == w.repo)
+            .ok_or_else(|| {
+                anyhow!(
+                    "pane {target} names worktree {} that lb did not create here (no record in \
+                     $LADYBIRD_HOME/worktrees); finish it with git yourself",
+                    w.path
+                )
+            })?;
         return Ok((rec, pane_id));
     }
     if pane_id.is_some() {
@@ -496,7 +538,7 @@ pub fn finish(ctx: &Ctx, target: &str, o: &FinishOpts) -> Result<(Value, i32)> {
                 let msg = format!("Merge {} ({})", w.branch, w.name);
                 if let Err(e) = git(
                     &repo,
-                    &["merge", "--no-ff", "--no-edit", "-m", &msg, &w.branch],
+                    &["merge", "--no-ff", "--no-edit", "-m", &msg, "--", &w.branch],
                 ) {
                     let _ = git(&repo, &["merge", "--abort"]);
                     bail!("merge failed and was aborted; the worktree is kept: {e:#}");
@@ -520,7 +562,7 @@ pub fn finish(ctx: &Ctx, target: &str, o: &FinishOpts) -> Result<(Value, i32)> {
                 );
             }
             // Never --force: a rejected push is reported as is.
-            git(&wt, &["push", "--quiet", "-u", &o.remote, &w.branch])?;
+            git(&wt, &["push", "--quiet", "-u", "--", &o.remote, &w.branch])?;
             let out = Command::new("gh")
                 .current_dir(&wt)
                 .args([
@@ -571,6 +613,7 @@ pub fn finish(ctx: &Ctx, target: &str, o: &FinishOpts) -> Result<(Value, i32)> {
         if o.force {
             args.push("--force");
         }
+        args.push("--");
         args.push(&w.path);
         git(&repo, &args)?;
     } else if remove_wt {
@@ -583,7 +626,7 @@ pub fn finish(ctx: &Ctx, target: &str, o: &FinishOpts) -> Result<(Value, i32)> {
         } else {
             "-d"
         };
-        git(&repo, &["branch", flag, &w.branch])?;
+        git(&repo, &["branch", flag, "--", &w.branch])?;
     }
     if remove_wt {
         remove_record(ctx, &w);

@@ -1,0 +1,8 @@
+[[task]]
+id = "x"
+command = "true"
+depends_on = ["y"]
+[[task]]
+id = "y"
+command = "true"
+depends_on = ["x"]

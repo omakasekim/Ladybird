@@ -135,6 +135,9 @@ pub struct Shares {
     recs: Mutex<Vec<ShareRec>>,
     presence: Mutex<HashMap<u64, Presence>>,
     pub presence_dirty: Notify,
+    /// A share-token connection authenticated: the reaper starts ticking (footprint: no
+    /// idle wakeups while nobody is connected with a share token).
+    pub reaper_kick: Notify,
     taps: Mutex<HashMap<u32, Vec<Weak<ConnQueue>>>>,
     any_taps: AtomicBool,
     carry: Mutex<HashMap<u32, Vec<u8>>>,
@@ -189,6 +192,7 @@ impl Shares {
             recs: Mutex::new(recs),
             presence: Mutex::new(HashMap::new()),
             presence_dirty: Notify::new(),
+            reaper_kick: Notify::new(),
             taps: Mutex::new(HashMap::new()),
             any_taps: AtomicBool::new(false),
             carry: Mutex::new(HashMap::new()),
@@ -279,6 +283,33 @@ impl Shares {
             return Err(e);
         }
         Ok(gone)
+    }
+
+    /// Startup, after restore: remove shares whose pane or session is not in `m`. Pane and session
+    /// ids are only unique within one model history; after `--no-restore` or a lost state file,
+    /// numbering starts again at `p1`/`s1`, and a stale `--pane p1` token would reach whatever
+    /// new pane got that number. Returns the ids removed.
+    pub fn drop_stale(&self, m: &crate::server::Model) -> Vec<String> {
+        let mut recs = self.recs.lock();
+        let exists = |r: &ShareRec| match (&r.pane, &r.session) {
+            (Some(p), _) => {
+                lb_proto::model::pane_number(p).is_some_and(|n| m.panes.contains_key(&n))
+            }
+            (None, Some(s)) => m.sessions.iter().any(|x| x.id == *s),
+            (None, None) => true,
+        };
+        let gone: Vec<String> = recs
+            .iter()
+            .filter(|r| !exists(r))
+            .map(|r| r.id.clone())
+            .collect();
+        if !gone.is_empty() {
+            recs.retain(|r| !gone.contains(&r.id));
+            if let Err(e) = self.save(&recs) {
+                crate::log(&format!("shares.json: {e}"));
+            }
+        }
+        gone
     }
 
     /// Connection gone.
@@ -409,7 +440,7 @@ fn scoped_method(method: &str) -> Option<&'static str> {
     Some(match method {
         "api.list" => "free",
         "server.info" | "state.get" | "presence.list" | "presence.set" => "local",
-        "conn.binary" | "events.subscribe" => "free",
+        "conn.binary" | "conn.flow" | "events.subscribe" => "free",
         "pane.attach" | "pane.detach" | "pane.capture" | "pane.blocks" | "wait" => "read",
         "pane.resize" => "resize",
         "pane.input" => "input",
@@ -658,18 +689,12 @@ pub async fn call(
                 .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
             let clean = {
                 let mut carry = srv.shares.carry.lock();
-                let mut buf = carry.remove(&num).unwrap_or_default();
-                buf.extend_from_slice(&raw);
-                let cut = if flush {
-                    buf.len()
-                } else {
-                    complete_prefix(&buf)
-                };
-                let tail = buf.split_off(cut);
-                if !tail.is_empty() && tail.len() <= MAX_CARRY {
-                    carry.insert(num, tail);
+                let mut held = carry.remove(&num).unwrap_or_default();
+                let clean = feed_chunk(&mut held, &raw, flush);
+                if !held.is_empty() {
+                    carry.insert(num, held);
                 }
-                crate::tree::sanitize_snapshot(&buf)
+                clean
             };
             if !clean.is_empty() {
                 rt.inject(&clean);
@@ -699,6 +724,24 @@ fn share_json(srv: &Server, r: &ShareRec) -> Value {
         "expired": !r.live(now),
         "connected": connected,
     })
+}
+
+/// One `pane.feed` call: `carry` (bytes held back by the previous call) plus `raw`, cut after the
+/// last complete sequence (everything with `flush`) and sanitized. The incomplete rest is left in
+/// `carry` (dropped when it outgrows [`MAX_CARRY`]). Fuzzed as `feed_split`.
+pub fn feed_chunk(carry: &mut Vec<u8>, raw: &[u8], flush: bool) -> Vec<u8> {
+    let mut buf = std::mem::take(carry);
+    buf.extend_from_slice(raw);
+    let cut = if flush {
+        buf.len()
+    } else {
+        complete_prefix(&buf)
+    };
+    let tail = buf.split_off(cut);
+    if tail.len() <= MAX_CARRY {
+        *carry = tail;
+    }
+    crate::tree::sanitize_snapshot(&buf)
 }
 
 /// Length of the prefix of `buf` that ends outside any escape sequence, and outside a
@@ -865,6 +908,12 @@ pub fn close_dead(srv: &Server) -> usize {
 /// Every second: cut off expired shares.
 pub async fn reaper(srv: Arc<Server>) {
     loop {
+        // Idle (no share-token connection): sleep until one authenticates.
+        let any = srv.conns.lock().iter().any(|c| c.grant.get().is_some());
+        if !any {
+            srv.shares.reaper_kick.notified().await;
+            continue;
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
         let n = close_dead(&srv);
         if n > 0 {

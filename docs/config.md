@@ -59,8 +59,13 @@ All functions live on the global `ladybird` table:
 | `option_as_alt` | bool | `true` | Treat the macOS Option key as Alt/Meta in the terminal. |
 | `cursor_blink` | bool | `false` | Blink the terminal cursor. |
 | `cursor_smooth` | bool | `false` | Glide the cursor to its new cell over about 90 ms (big jumps snap). |
+| `block_marks` | string | `"failed"` | Gutter marks next to command blocks: "failed" (failed commands only), "all" (every command, coloured by exit status) or "off". |
+| `block_header` | string | `"auto"` | Sticky header with the command whose prompt scrolled away: "auto" (while scrolled back or while it runs), "always" or "off". |
 | `notifications` | bool | `true` | Allow desktop notifications. |
 | `bold_is_bright` | bool | `false` | Render bold ANSI colours 0-7 using the bright 8-15 palette. |
+| `copy_mode_keys` | string | `"vi"` | Copy mode key set: "vi" or "emacs" (see Copy mode below). |
+| `hint_kinds` | list of strings | `{ "url", "path", "uuid", "ip", "hash", "number" }` | Built-in quick-select kinds labelled by hints.select / hints.open (see Quick select below). |
+| `hint_patterns` | list of tables | `{}` | Extra quick-select patterns: { name, regex, open? }; open is an http(s)/mailto URL template where {0} is the match. |
 
 ## Built-in actions
 
@@ -106,7 +111,21 @@ All functions live on the global `ladybird` table:
 | `block.prev` | Jump to previous command |
 | `block.next` | Jump to next command |
 | `block.copy_output` | Copy command output |
+| `block.copy_last_output` | Copy the last command's output |
+| `block.copy_command` | Copy the command line of a block |
+| `block.copy_block` | Copy a block's command and output |
+| `block.select` | Select a block's output |
+| `block.menu` | Command block actions (copy, rerun, pager, search, fold, send) |
+| `block.rerun` | Run a block's command again |
+| `block.search` | Find in a block's output |
+| `block.fold` | Fold or unfold a block's output (view only) |
+| `block.unfold_all` | Unfold every folded output |
+| `block.pager` | Open a block's output in a pager pane (less) |
+| `block.send` | Send a block's command and output to an agent pane |
+| `block.goto` | Jump to a block by id (args: { id }) |
 | `hints.open` | Open a link or file on screen |
+| `hints.select` | Quick select: label URLs, paths, hashes, IPs, UUIDs and numbers; a label copies, shift+label opens |
+| `copy_mode.open` | Copy mode: move over the scrollback and select with the keyboard (vi or emacs keys) |
 | `context.copy` | Copy context (output, cwd, selection) |
 | `context.send` | Send context to another pane |
 | `config.reload` | Reload config |
@@ -149,10 +168,15 @@ All functions live on the global `ladybird` table:
 | `cmd+up` | `block.prev` | - |
 | `cmd+down` | `block.next` | - |
 | `cmd+shift+o` | `block.copy_output` | - |
+| `cmd+shift+b` | `block.menu` | - |
+| `cmd+shift+m` | `block.select` | - |
+| `cmd+shift+z` | `block.fold` | - |
 | `cmd+shift+h` | `hints.open` | - |
 | `cmd+shift+c` | `context.copy` | - |
 | `cmd+shift+s` | `context.send` | - |
 | `cmd+shift+,` | `config.reload` | - |
+| `cmd+shift+x` | `copy_mode.open` | - |
+| `cmd+shift+a` | `hints.select` | - |
 | `cmd+alt+left` | `pane.focus.left` | - |
 | `cmd+ctrl+left` | `pane.resize.left` | - |
 | `cmd+alt+right` | `pane.focus.right` | - |
@@ -209,10 +233,15 @@ All functions live on the global `ladybird` table:
 | `ctrl+shift+up` | `block.prev` | - |
 | `ctrl+shift+down` | `block.next` | - |
 | `ctrl+alt+shift+o` | `block.copy_output` | - |
+| `ctrl+alt+shift+b` | `block.menu` | - |
+| `ctrl+alt+shift+m` | `block.select` | - |
+| `ctrl+alt+shift+z` | `block.fold` | - |
 | `ctrl+alt+shift+h` | `hints.open` | - |
 | `ctrl+alt+shift+c` | `context.copy` | - |
 | `ctrl+alt+shift+s` | `context.send` | - |
 | `ctrl+alt+shift+,` | `config.reload` | - |
+| `ctrl+shift+x` | `copy_mode.open` | - |
+| `ctrl+shift+space` | `hints.select` | - |
 | `ctrl+alt+left` | `pane.focus.left` | - |
 | `ctrl+alt+shift+left` | `pane.resize.left` | - |
 | `ctrl+alt+right` | `pane.focus.right` | - |
@@ -258,3 +287,72 @@ All functions live on the global `ladybird` table:
 | `escape` | `mode.exit` | - |
 | `enter` | `mode.exit` | - |
 | `q` | `mode.exit` | - |
+
+## Copy mode
+
+`copy_mode.open` puts a cursor in the focused pane's scrollback. Move it and select with the keys below, copy, and you are back at the prompt; output keeps arriving meanwhile. Motions follow the text, so wide (Hangul, CJK) characters are one step and soft-wrapped lines are one line. The pill in the pane's corner shows the mode and the line.
+
+### vi keys (default)
+
+| Keys | Does |
+|---|---|
+| `h j k l, arrows` | Left, down, up, right |
+| `w b e` | Next word, previous word, end of word |
+| `W B E` | The same over WORDs (runs of non-blanks) |
+| `0 ^ $` | Start, first non-blank, end of the (wrapped) line |
+| `gg G` | Top of the scrollback, bottom (`5G`: line 5) |
+| `ctrl+u ctrl+d` | Half a page up, down |
+| `ctrl+b ctrl+f, pageup pagedown` | A page up, down |
+| `H M L` | Top, middle, bottom of the view |
+| `f t F T + char` | Jump to (or before) a character on the line; `;` `,` repeat |
+| `%` | Matching bracket |
+| `/ ?` | Search forward, backward (regex, smart case); `n` `N` repeat |
+| `[[ ]]` | Previous, next prompt (OSC 133 shell integration) |
+| `v V ctrl+v` | Select characters, lines, a block |
+| `o` | Swap the selection ends |
+| `y, enter` | Copy the selection (or the current line) and leave |
+| `escape` | Clear the selection, then leave |
+| `q, ctrl+c` | Leave |
+
+### emacs keys (`copy_mode_keys = "emacs"`)
+
+| Keys | Does |
+|---|---|
+| `ctrl+f ctrl+b ctrl+n ctrl+p, arrows` | Right, left, down, up |
+| `alt+f alt+b` | Next word, previous word |
+| `ctrl+a ctrl+e` | Start, end of the (wrapped) line |
+| `alt+m` | First non-blank of the line |
+| `alt+< alt+>` | Top of the scrollback, bottom |
+| `ctrl+v alt+v, pagedown pageup` | A page down, up |
+| `alt+r` | Cycle top, middle, bottom of the view |
+| `ctrl+s ctrl+r` | Search forward, backward; again repeats |
+| `alt+{ alt+}` | Previous, next prompt (OSC 133) |
+| `ctrl+space` | Set the mark (start selecting) |
+| `alt+ctrl+space` | Rectangle (block) selection |
+| `ctrl+x ctrl+x` | Swap point and mark |
+| `alt+w, enter` | Copy the region (or the current line) and leave |
+| `ctrl+g` | Drop the mark, then leave |
+| `q, escape` | Leave |
+
+## Quick select
+
+`hints.select` labels everything below on screen (all visible panes) with one or two home-row letters. Type a label to copy that text; hold shift while typing it to open it (URLs in the browser, paths in `open_handler`; the same safety rules as cmd+click). `hints.open` labels only what can be opened, and there a plain label opens and shift copies. Identical texts share a label. Backspace undoes a letter, escape leaves.
+
+| Kind | Matches |
+|---|---|
+| `url` | http(s), mailto, file and other URLs, plus OSC 8 hyperlinks |
+| `path` | file paths, with `:line[:col]`, `(line,col)` and traceback forms |
+| `uuid` | UUIDs (8-4-4-4-12 hex) |
+| `ip` | IPv4 addresses (optional `:port`) and IPv6 addresses |
+| `hash` | git hashes: 7 to 40 hex digits with at least one letter and one digit |
+| `number` | numbers of 3 or more digits (also decimals and 0x hex) |
+
+Add your own with `hint_patterns` (Rust regex syntax; a capture group 1, when present, is the part that is copied):
+
+```lua
+ladybird.set {
+  hint_patterns = {
+    { name = "jira", regex = "\\b[A-Z][A-Z0-9]+-\\d+\\b", open = "https://jira.example.com/browse/{0}" },
+  },
+}
+```

@@ -14,7 +14,7 @@ Status words:
 | Target | `ladybirdd` (server) | `lb` (CLI) | `ladybird` (GUI) |
 |---|---|---|---|
 | macOS arm64 / x86_64 | built, run, full test suite | built, run | built, run |
-| Linux aarch64 (glibc ≥ 2.28) | built, run: container smoke test, plus the server's whole test suite | built, run: smoke test plus the CLI test suite | built (release, links); unit tests run; window never opened (no display here) |
+| Linux aarch64 (glibc ≥ 2.28) | built, run: container smoke test, plus the server's whole test suite | built, run: smoke test plus the CLI test suite | built, run: real window under Xvfb with Mesa (lavapipe Vulkan, llvmpipe GL) in a container, driven by xdotool ([live harness](#live-gui-harness-packaginglinuxlive)); unit tests run |
 | Linux x86_64 (glibc ≥ 2.28) | built, run: container smoke test under Docker's amd64 emulation | built, run: smoke test | built (release, links); not run |
 | FreeBSD x86_64 | checked | checked | checked |
 | Windows x86_64 (gnu) | checked | checked | checked |
@@ -86,6 +86,38 @@ lb_term, lb_config, lb_server, lb_cli and lb_gui. Result: 747 passed, 0 failed, 
 | `dev.ladybird.Ladybird.metainfo.xml` | AppStream metadata. |
 | `ladybirdd.service` | Optional systemd user unit, so the server outlives GUI restarts. |
 | `smoke-container.sh` | Headless e2e test: `ladybirdd` and `lb` in a throwaway container with no network and no display. Exits 77 if Docker isn't running. |
+| `live/run.sh [scenario]` | Runs the real GUI in a container on a virtual display (Xvfb, Mesa llvmpipe/lavapipe), drives it with xdotool and saves PNG frames. See [Live GUI harness](#live-gui-harness-packaginglinuxlive). |
+
+### Live GUI harness (`packaging/linux/live/`)
+
+The real `ladybird` binary runs inside a Debian trixie container on its own X server, so
+nothing appears on the host's screen.
+
+```sh
+packaging/linux/live/run.sh            # all scenarios; cross-builds first
+packaging/linux/live/run.sh chrome --skip-build
+```
+
+- **Image** (`Dockerfile`, built once and needs the network): Xvfb, Mesa llvmpipe (GL) and
+  lavapipe (Vulkan), DejaVu, Noto CJK and Noto Color Emoji, xdotool, xclip, imagemagick,
+  D-Bus, at-spi2-core, ibus-hangul and libsixel.
+- **Run:** `--network none`, `--hostname ladybird`. The binaries are mounted read-only.
+  `inside.sh` starts Xvfb :99 at 1280x800, a session bus and the AT-SPI bus, then launches
+  `ladybird` in a fresh `LADYBIRD_HOME`. The prompt is `demo ~ $`.
+- **Output:** frames go to `.scratch/linux-live/<scenario>/<scenario>-NN-<name>.png` plus the
+  GUI log. `results.txt` has PASS/FAIL lines, and the script exits non-zero on a FAIL.
+
+| Scenario | What it does and checks |
+|---|---|
+| `smoke` | The window maps and is viewable after the AccessKit hidden-then-shown start; WM_CLASS is `dev.ladybird.Ladybird`; typing reaches the shell. |
+| `backends` | `WGPU_BACKEND=vulkan` (lavapipe), `=gl` (llvmpipe through EGL), and no Vulkan ICD at all (the default order has to fall back to GL). With `LADYBIRD_TRACE` set, the log shows `gpu.adapter <backend> ...`, and the check is on that line. |
+| `text` | ASCII, box drawing, ANSI colours and styles, colour emoji (lone, ZWJ, skin tone, flag), Hangul, CJK, full-width text, the same at a larger size, then a kitty-protocol PNG and a sixel image. |
+| `chrome` | Splits, tabs, sidebar, palette, settings, history picker, copy mode and quick select, then pane statuses from `lb status` (agents overview, tab dots, activity), a presence badge from a second client on the socket (`fixtures/presence.py`), and the config error and reloaded toasts. |
+| `korean` | `locale = "ko"`: sidebar, palette and settings in Korean. |
+| `clipboard` | xclip to the GUI (Ctrl+Shift+V), and a mouse selection back to xclip (Ctrl+Shift+C). |
+| `ime` | ibus over XIM with the Hangul engine: preedit shown in the cell, then Return with a syllable still composing commits it first. |
+
+Curated frames are in `docs/screenshots/linux/`.
 
 ## FreeBSD
 
@@ -156,9 +188,14 @@ glibc 2.41).
 
 ## Not verified
 
-- No Linux, BSD or Windows GUI has run: there is no display or GPU here. Window creation, the
-  Vulkan-to-GL fallback, Wayland vs X11 behaviour, IME, clipboard, notifications and font
-  rendering are compile-checked only.
+- The Linux GUI has run only on X11 (Xvfb) with Mesa's software drivers, in a container on
+  aarch64. The live harness checked window creation, the Vulkan and GL backends and the
+  Vulkan-to-GL fallback, text, emoji, CJK, images, the chrome, the Korean locale, the clipboard
+  (xclip) and Hangul input through ibus (XIM).
+  - Not seen yet: Wayland (no compositor in the container), a real GPU, HiDPI scale factors
+    other than 1, desktop notifications (no notification daemon), the urgency hint under a
+    real window manager, and x86_64.
+- No BSD or Windows GUI has run.
 - On Windows nothing has run: ConPTY output and input, pipe accept, console raw mode.
 - FreeBSD binaries have not run.
 - The x86_64 Linux test suite was not run (only the smoke test). The glibc 2.28 floor was checked

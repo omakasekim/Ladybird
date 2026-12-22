@@ -49,6 +49,15 @@ fn cluster_prefers_color(base: char, zerowidth: &[char]) -> bool {
     base > '\u{007F}' && base.properties().is_emoji()
 }
 
+/// Default emoji presentation (Emoji_Presentation=Yes), e.g. 😀 ⭐ ⌚: drawn in colour even
+/// without U+FE0F. All such code points are East Asian Wide, while text-default emoji
+/// (© ↔ ✔) are narrow, so emoji + width 2 tells them apart without another table.
+fn default_emoji_presentation(c: char) -> bool {
+    c > '\u{007F}'
+        && c.properties().is_emoji()
+        && unicode_width::UnicodeWidthChar::width(c) == Some(2)
+}
+
 fn cluster_script(base: char, zerowidth: &[char]) -> Script {
     let s = base.properties().script();
     if matches!(s, Script::Common | Script::Inherited | Script::Unknown) {
@@ -350,7 +359,11 @@ pub struct Fonts {
     fallback_families: Vec<String>,
     /// Resolved user fallback face indices, tried in order before `fallback`.
     user_fallback: Vec<usize>,
+    /// Built-in fallback faces loaded so far (`FALLBACK_FILES` order, then system DB finds).
     fallback: Vec<usize>,
+    /// Next `FALLBACK_FILES` entry to load: fallback files are opened lazily, only when a
+    /// glyph misses every face loaded so far (startup perf), in the same order as before.
+    pending_fallback: usize,
     ui: [Option<usize>; 3],
     db: Option<Arc<fontdb::Database>>,
     /// Faces from the full system DB already tried (by path+index), to avoid reloading.
@@ -395,6 +408,7 @@ impl Fonts {
             fallback_families: Vec::new(),
             user_fallback: Vec::new(),
             fallback: Vec::new(),
+            pending_fallback: 0,
             ui: [None; 3],
             db,
             tried: HashMap::new(),
@@ -420,14 +434,42 @@ impl Fonts {
             family: family.to_string(),
         };
         f.load_mono(family);
-        for p in FALLBACK_FILES {
-            if let Some(i) = f.load_path(Path::new(p), 0, &[]) {
-                f.fallback.push(i);
-            }
-        }
+        // Fallback files are loaded on the first glyph miss (`next_fallback`), not here.
         f.load_ui();
         f.compute_metrics();
         f
+    }
+
+    /// Load the next not-yet-opened `FALLBACK_FILES` entry into `fallback`. False when none
+    /// are left. Files that fail to open are skipped, as the eager loop did.
+    fn next_fallback(&mut self) -> bool {
+        while let Some(p) = FALLBACK_FILES.get(self.pending_fallback) {
+            self.pending_fallback += 1;
+            if let Some(i) = self.load_path(Path::new(p), 0, &[]) {
+                self.fallback.push(i);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Open every remaining `FALLBACK_FILES` entry (before colour lookups and the DB scan,
+    /// which must see the same faces as an eager load would).
+    fn load_all_fallbacks(&mut self) {
+        while self.next_fallback() {}
+    }
+
+    /// The old eager startup behaviour, for before/after benchmarks.
+    #[cfg(test)]
+    pub(crate) fn load_all_fallbacks_for_bench(&mut self) {
+        self.load_all_fallbacks();
+    }
+
+    /// Whether any colour (emoji) face is available among the built-in fallbacks.
+    #[cfg(test)]
+    pub(crate) fn has_color_face(&mut self) -> bool {
+        self.load_all_fallbacks();
+        self.faces.iter().any(|f| f.color)
     }
 
     fn load_path(&mut self, path: &Path, index: u32, vars: &[(&str, f32)]) -> Option<usize> {
@@ -698,6 +740,14 @@ impl Fonts {
         if let Some(r) = self.char_face.get(&(c, style)) {
             return *r;
         }
+        // A colour emoji face before any text face: DejaVu Sans (a common Linux fallback)
+        // has monochrome 😀..🙏, which would otherwise win over Noto Color Emoji.
+        if default_emoji_presentation(c)
+            && let Some(r) = self.color_face_styled(c, style)
+        {
+            self.char_face.insert((c, style), Some(r));
+            return Some(r);
+        }
         let (mi, _, _) = self.mono[style_index(style)];
         let mut r = None;
         let mut g = self.face_has(mi, c);
@@ -717,10 +767,19 @@ impl Fonts {
             }
         }
         if r.is_none() {
-            for &fi in &self.fallback {
-                let g = self.face_has(fi, c);
-                if g != 0 {
-                    r = Some((fi, g));
+            // Loaded fallbacks first, then open the next file only on a miss. Faces found by
+            // `search_db` are appended after all files, so the order matches an eager load.
+            let mut k = 0;
+            loop {
+                while r.is_none() && k < self.fallback.len() {
+                    let fi = self.fallback[k];
+                    let g = self.face_has(fi, c);
+                    if g != 0 {
+                        r = Some((fi, g));
+                    }
+                    k += 1;
+                }
+                if r.is_some() || !self.next_fallback() {
                     break;
                 }
             }
@@ -740,29 +799,37 @@ impl Fonts {
         zerowidth: &[char],
         style: Style,
     ) -> Option<(usize, u16)> {
-        if cluster_prefers_color(base, zerowidth) {
-            let (mi, _, _) = self.mono[style_index(style)];
-            if self.faces.get(mi).is_some_and(|f| f.color) {
-                let g = self.face_has(mi, base);
-                if g != 0 {
-                    return Some((mi, g));
-                }
-            }
-            for &fi in self.user_fallback.iter().chain(self.fallback.iter()) {
-                if self.faces.get(fi).is_some_and(|f| f.color) {
-                    let g = self.face_has(fi, base);
-                    if g != 0 {
-                        return Some((fi, g));
-                    }
-                }
-            }
-            if !self.faces.iter().any(|f| f.color)
-                && let Some(r) = self.search_db_color(base)
-            {
-                return Some(r);
-            }
+        if cluster_prefers_color(base, zerowidth)
+            && let Some(r) = self.color_face_styled(base, style)
+        {
+            return Some(r);
         }
         self.resolve(base, style)
+    }
+
+    /// A colour face that has `c`: the primary face if it is a colour font, then the
+    /// fallbacks in order, then (when no colour face is loaded yet) the system DB.
+    fn color_face_styled(&mut self, c: char, style: Style) -> Option<(usize, u16)> {
+        self.load_all_fallbacks();
+        let (mi, _, _) = self.mono[style_index(style)];
+        if self.faces.get(mi).is_some_and(|f| f.color) {
+            let g = self.face_has(mi, c);
+            if g != 0 {
+                return Some((mi, g));
+            }
+        }
+        for &fi in self.user_fallback.iter().chain(self.fallback.iter()) {
+            if self.faces.get(fi).is_some_and(|f| f.color) {
+                let g = self.face_has(fi, c);
+                if g != 0 {
+                    return Some((fi, g));
+                }
+            }
+        }
+        if !self.faces.iter().any(|f| f.color) {
+            return self.search_db_color(c);
+        }
+        None
     }
 
     /// Search the system DB for a colour emoji face containing `c`.
@@ -817,14 +884,19 @@ impl Fonts {
         let is_mono_face = self.mono.iter().any(|m| m.0 == face);
         let size = self.size;
         let cell = self.cell;
-        let mut text = String::with_capacity(base.len_utf8() + zerowidth.len() * 4);
-        text.push(base);
-        for &z in zerowidth {
-            text.push(z);
-        }
         let script = cluster_script(base, zerowidth);
         let f = self.faces.get(face)?;
         let font = f.font();
+        let mut text = String::with_capacity(base.len_utf8() + zerowidth.len() * 4);
+        text.push(base);
+        for &z in zerowidth {
+            // A variation selector the face does not map shapes to .notdef and fails the whole
+            // cluster. Debian's Noto Color Emoji has no U+FE0F and its keycaps are "1 U+20E3".
+            if matches!(z, '\u{FE0E}' | '\u{FE0F}') && font.charmap().map(z) == 0 {
+                continue;
+            }
+            text.push(z);
+        }
         let color = f.color;
         let size_px = if color {
             (cell.h * 0.92).min(cell.w * cells as f32 * 0.92)
@@ -1882,7 +1954,7 @@ mod tests {
     #[test]
     fn cluster_family_emoji_is_single_color_raster_distinct_from_base() {
         let mut fonts = Fonts::new("Menlo", 28.0, None);
-        if !fonts.faces.iter().any(|f| f.color) {
+        if !fonts.has_color_face() {
             eprintln!("skipping cluster_family_emoji: no colour emoji font installed");
             return;
         }
@@ -1945,10 +2017,105 @@ mod tests {
         );
     }
 
+    /// Where a resolved face sits: the primary/UI faces by index, fallbacks by their rank.
+    fn face_slot(f: &Fonts, r: Option<(usize, u16)>) -> Option<(String, u16)> {
+        let (fi, g) = r?;
+        let slot = match f.fallback.iter().position(|&x| x == fi) {
+            Some(k) => format!("fallback{k}"),
+            None => format!("face{fi}"),
+        };
+        Some((slot, g))
+    }
+
+    #[test]
+    fn fallbacks_load_lazily_in_eager_order() {
+        let mut lazy = Fonts::new("Menlo", 28.0, None);
+        assert!(
+            lazy.fallback.is_empty(),
+            "no fallback file opened at startup"
+        );
+        assert_eq!(lazy.pending_fallback, 0);
+        let primary = lazy.faces.len();
+        // ASCII is in the primary face: still nothing opened.
+        assert!(lazy.resolve('A', REGULAR).is_some());
+        assert!(lazy.fallback.is_empty());
+        let mut eager = Fonts::new("Menlo", 28.0, None);
+        eager.load_all_fallbacks();
+        assert_eq!(
+            eager.pending_fallback,
+            FALLBACK_FILES.len(),
+            "every file tried"
+        );
+        // Faces before the fallbacks are the same in both, so `faceN` slots compare directly.
+        assert_eq!(eager.faces.len() - eager.fallback.len(), primary);
+        for c in [
+            'A',
+            'λ',
+            '한',
+            '日',
+            '→',
+            '█',
+            '\u{1F600}',
+            '\u{2603}',
+            '\u{10FFFD}',
+        ] {
+            for style in [
+                REGULAR,
+                Style {
+                    bold: true,
+                    italic: false,
+                },
+            ] {
+                let a = lazy.resolve(c, style);
+                let b = eager.resolve(c, style);
+                assert_eq!(
+                    face_slot(&lazy, a).map(|x| x.1),
+                    face_slot(&eager, b).map(|x| x.1),
+                    "glyph for {c:?}"
+                );
+                // Fallback ranks agree (primary faces get different indices once fallbacks
+                // are interleaved, so only compare fallback slots by rank).
+                let (sa, sb) = (face_slot(&lazy, a), face_slot(&eager, b));
+                if let (Some((x, _)), Some((y, _))) = (&sa, &sb)
+                    && (x.starts_with("fallback") || y.starts_with("fallback"))
+                {
+                    assert_eq!(x, y, "fallback rank for {c:?}");
+                }
+            }
+        }
+        // A miss opened files only up to the one that had the glyph.
+        let mut part = Fonts::new("Menlo", 28.0, None);
+        if part.resolve('한', REGULAR).is_some() {
+            assert!(part.pending_fallback <= FALLBACK_FILES.len());
+            assert!(!part.fallback.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_emoji_presentation_splits_emoji_from_text_symbols() {
+        for c in ['😀', '🙏', '⭐', '⌚', '🚀'] {
+            assert!(default_emoji_presentation(c), "{c}");
+        }
+        for c in ['A', '#', '©', '↔', '✔', '★', '日', '한', '┌'] {
+            assert!(!default_emoji_presentation(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn lone_emoji_prefers_colour_face() {
+        let mut fonts = Fonts::new("Menlo", 14.0, None);
+        if fonts.color_face_styled('😀', REGULAR).is_none() {
+            eprintln!("skipping lone_emoji_prefers_colour_face: no colour emoji font installed");
+            return;
+        }
+        let (face, _) = fonts.resolve('😀', REGULAR).expect("😀 resolves");
+        assert!(fonts.faces[face].color, "😀 should use a colour face");
+    }
+
     #[test]
     fn cluster_flag_kr_shapes_to_single_glyph() {
         let mut fonts = Fonts::new("Menlo", 28.0, None);
-        if !fonts.faces.iter().any(|f| f.color) {
+        if !fonts.has_color_face() {
             eprintln!("skipping cluster_flag_kr: no colour emoji font installed");
             return;
         }
@@ -1987,7 +2154,7 @@ mod tests {
     #[test]
     fn cluster_skin_tone_and_keycap_shape_to_single_glyph() {
         let mut fonts = Fonts::new("Menlo", 28.0, None);
-        if !fonts.faces.iter().any(|f| f.color) {
+        if !fonts.has_color_face() {
             eprintln!("skipping cluster_skin_tone_and_keycap: no colour emoji font installed");
             return;
         }

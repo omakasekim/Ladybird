@@ -6,7 +6,12 @@
 //!   slices with an 8 ms budget per turn, frames paced at the display interval;
 //! - `threaded` (v0.3): per-pane parse threads (term/pane_term.rs), the UI only forwards bytes
 //!   and builds damaged rows, and an echo of a key just sent gets an early frame
-//!   (app/parse.rs, `ParseState::early_frame_ok`).
+//!   (app/parse.rs, `ParseState::early_frame_ok`);
+//! - `flow` (v0.4): threaded plus per-pane flow control (`conn.flow`): the server sends pane A
+//!   only while its unacked bytes are under the window (`LB_FLOW_WINDOW`, default
+//!   `net::FLOW_WINDOW`), pane B's echo never waits for credit, and the UI acks A's bytes as its
+//!   parse thread consumes them (the real `PaneTerm` ack hook and `net::Acker` coalescing: a
+//!   quarter window, or when the parser goes idle). The UI keeps draining (no `HELD_LIMIT` stop).
 //!
 //! The "server" is a thread that pushes the flood into a shared net queue at a fixed rate (with
 //! the net layer's 8 MiB backpressure) and echoes each key to pane B through the same queue, so
@@ -17,7 +22,8 @@
 //!
 //! Full run (needs `.scratch/perf/mixed100.txt`, see bench/baselines/gen_mixed.py):
 //! `nice -n 15 cargo test --release -p lb_gui latbench -- --ignored --nocapture --test-threads=1`
-//! Knobs: `LB_CORPUS`, `LB_LAT_SECS` (default 8), `LB_FLOOD_MBPS` (default 90; 0 = unpaced).
+//! Knobs: `LB_CORPUS`, `LB_LAT_SECS` (default 8), `LB_FLOOD_MBPS` (default 90; 0 = unpaced),
+//! `LB_LAT_MODES` (comma list of inline,threaded,flow; default all), `LB_FLOW_WINDOW`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,6 +54,7 @@ const KEY_EVERY: Duration = Duration::from_millis(30);
 pub enum Mode {
     Inline,
     Threaded,
+    Flow,
 }
 
 enum Ui {
@@ -97,7 +104,10 @@ pub struct Report {
     pub lat_ms: Vec<f64>,
     /// Key timestamp → the UI loop handled it (UI thread busy elsewhere).
     pub input_ms: Vec<f64>,
+    /// Pane A bytes handed to the pane (drained from the net queue).
     pub flood_mib: f64,
+    /// Pane A bytes actually parsed (equal to `flood_mib` inline).
+    pub parsed_mib: f64,
     pub secs: f64,
     pub frames: usize,
     pub frame_ms_p99: f64,
@@ -111,9 +121,10 @@ impl Report {
         let name = match self.mode {
             Mode::Inline => "inline",
             Mode::Threaded => "threaded",
+            Mode::Flow => "flow",
         };
         println!(
-            "{tag}.{name}: keys {} echoed {}, key->frame p50 {:.2} ms, p90 {:.2}, p99 {:.2}, max {:.2}; flood {:.1} MiB in {:.2} s = {:.1} MiB/s; frames {} (build+submit p99 {:.2} ms)",
+            "{tag}.{name}: keys {} echoed {}, key->frame p50 {:.2} ms, p90 {:.2}, p99 {:.2}, max {:.2}; flood {:.1} MiB in {:.2} s = {:.1} MiB/s (parsed {:.1} MiB/s); frames {} (build+submit p99 {:.2} ms)",
             self.keys,
             self.lat_ms.len(),
             self.pct(50),
@@ -123,6 +134,7 @@ impl Report {
             self.flood_mib,
             self.secs,
             self.flood_mib / self.secs.max(1e-9),
+            self.parsed_mib / self.secs.max(1e-9),
             self.frames,
             self.frame_ms_p99,
         );
@@ -191,7 +203,34 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
     let mut a = rig.pane("p1", Rect::new(0.0, 0.0, half, HEIGHT as f32));
     let mut b = rig.pane("p2", Rect::new(half, 0.0, half, HEIGHT as f32));
     let (ui_tx, ui_rx) = mpsc::channel::<Ui>();
-    if mode == Mode::Threaded {
+    // Flow mode: pane A's unacked bytes (the server's in-flight count) and the window.
+    let window = std::env::var("LB_FLOW_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(crate::net::FLOW_WINDOW as usize);
+    let inflight_a = Arc::new(AtomicUsize::new(0));
+    // Pane A bytes its parser consumed (threaded and flow; inline parses what it drains).
+    let parsed_a = Arc::new(AtomicUsize::new(0));
+    if mode != Mode::Inline {
+        // Flow: as net::Acker, credit every quarter window or when the parser goes idle.
+        let inflight = inflight_a.clone();
+        let parsed = parsed_a.clone();
+        let pending = AtomicUsize::new(0);
+        let flow = mode == Mode::Flow;
+        a.term.set_ack(Box::new(move |n, idle| {
+            parsed.fetch_add(n, Ordering::Relaxed);
+            if !flow {
+                return;
+            }
+            let p = pending.fetch_add(n, Ordering::AcqRel) + n;
+            if p > 0 && (p >= window / 4 || idle) {
+                let take = pending.swap(0, Ordering::AcqRel);
+                // Acked bytes were counted in flight before they were sent: no underflow.
+                inflight.fetch_sub(take, Ordering::AcqRel);
+            }
+        }));
+    }
+    if mode != Mode::Inline {
         for v in [&mut a, &mut b] {
             let tx = ui_tx.clone();
             let id = v.id.clone();
@@ -221,6 +260,7 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
         let ui = ui_tx.clone();
         let stop = stop.clone();
         let corpus = corpus.clone();
+        let inflight_a = inflight_a.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let mut sent = 0usize;
@@ -237,7 +277,15 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
                     };
                     net.push(Pane::B, echo, &ui);
                 }
-                if net.bytes.load(Ordering::Acquire) > NET_LIMIT {
+                let limit = if mode == Mode::Flow {
+                    crate::net::FLOW_BACKPRESSURE_LIMIT
+                } else {
+                    NET_LIMIT
+                };
+                if net.bytes.load(Ordering::Acquire) > limit
+                    || (mode == Mode::Flow && inflight_a.load(Ordering::Acquire) >= window)
+                {
+                    // Flow mode: no credit for A, the server holds its output (B never waits).
                     std::thread::sleep(Duration::from_micros(200));
                     continue;
                 }
@@ -250,6 +298,9 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
                     }
                 }
                 let end = (off + SLICE).min(corpus.len());
+                if mode == Mode::Flow {
+                    inflight_a.fetch_add(end - off, Ordering::AcqRel);
+                }
                 net.push(Pane::A, corpus[off..end].to_vec(), &ui);
                 sent += end - off;
                 off = if end >= corpus.len() { 0 } else { end };
@@ -336,8 +387,11 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
         }
         if pump || !backlog.is_empty() {
             match mode {
-                Mode::Threaded => {
-                    if a.term.held_bytes() + b.term.held_bytes() <= crate::app::parse::HELD_LIMIT {
+                Mode::Threaded | Mode::Flow => {
+                    if mode == Mode::Flow
+                        || a.term.held_bytes() + b.term.held_bytes()
+                            <= crate::app::parse::HELD_LIMIT
+                    {
                         net.drain(&mut backlog);
                     }
                     while let Some((p, d)) = backlog.pop_front() {
@@ -400,7 +454,7 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
         if needs_redraw {
             let due = last_frame + FRAME_INTERVAL;
             let early =
-                mode == Mode::Threaded && now < due && parse.early_frame_ok(now, FRAME_INTERVAL);
+                mode != Mode::Inline && now < due && parse.early_frame_ok(now, FRAME_INTERVAL);
             if now >= due || early {
                 parse.urgent = false;
                 needs_redraw = false;
@@ -408,7 +462,7 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
                 let t_frame = Instant::now();
                 // B's echo count as of this build (read before building: those are in).
                 let b_done = match mode {
-                    Mode::Threaded => b.term.parsed().saturating_sub(b_echo_base),
+                    Mode::Threaded | Mode::Flow => b.term.parsed().saturating_sub(b_echo_base),
                     Mode::Inline => b_msgs_inline - 1,
                 };
                 let glyphs = &mut rig.r.glyphs;
@@ -416,7 +470,7 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
                 for (v, focused) in [(&mut a, false), (&mut b, true)] {
                     match mode {
                         // As App::frame: one bounded lock per pane, skip it if the parser holds it.
-                        Mode::Threaded => {
+                        Mode::Threaded | Mode::Flow => {
                             let h = v.term.clone_handle();
                             match h.try_lock_for(crate::app::parse::FRAME_LOCK_WAIT) {
                                 Some(mut t) => {
@@ -467,6 +521,11 @@ pub fn run(mode: Mode, corpus: Arc<Vec<u8>>, secs: f64, mbps: f64) -> Option<Rep
         lat_ms,
         input_ms,
         flood_mib: flood_bytes as f64 / (1024.0 * 1024.0),
+        parsed_mib: match mode {
+            Mode::Inline => flood_bytes,
+            _ => parsed_a.load(Ordering::Relaxed),
+        } as f64
+            / (1024.0 * 1024.0),
         secs,
         frames: frame_ms.len(),
         frame_ms_p99: crate::perfbench::percentile(&frame_ms, 99),
@@ -504,7 +563,19 @@ fn latbench_flood() {
         },
         KEY_EVERY.as_millis()
     );
-    for mode in [Mode::Inline, Mode::Threaded] {
+    let modes: Vec<Mode> = match std::env::var("LB_LAT_MODES") {
+        Ok(m) => m
+            .split(',')
+            .filter_map(|m| match m.trim() {
+                "inline" => Some(Mode::Inline),
+                "threaded" => Some(Mode::Threaded),
+                "flow" => Some(Mode::Flow),
+                _ => None,
+            })
+            .collect(),
+        Err(_) => vec![Mode::Inline, Mode::Threaded, Mode::Flow],
+    };
+    for mode in modes {
         if let Some(r) = run(mode, corpus.clone(), secs, mbps) {
             r.print("latbench");
         }
@@ -532,6 +603,30 @@ fn echo_frame_stays_fast_under_flood() {
     );
     assert!(r.flood_mib > 5.0, "flood {} MiB", r.flood_mib);
     // The median: a loaded test machine (parallel tests, niced builds) preempts threads.
+    let p50 = r.pct(50);
+    assert!(p50 < 30.0, "key->frame p50 {p50:.1} ms");
+}
+
+/// The same with per-pane flow control: the flooding pane is held to its window by credit, the
+/// echo pane is not, and the flood still moves.
+#[test]
+fn echo_frame_stays_fast_under_flood_with_flow() {
+    let line =
+        b"\x1b[32mok\x1b[0m compile 42 files \xed\x95\x9c\xea\xb8\x80 0xdeadbeef warning text\r\n";
+    let corpus = Arc::new(line.repeat(64 * 1024));
+    let Some(r) = run(Mode::Flow, corpus, 1.5, 0.0) else {
+        return;
+    };
+    r.print("echo_frame_stays_fast_under_flood_with_flow");
+    assert!(r.keys >= 10, "keys {}", r.keys);
+    assert!(
+        r.lat_ms.len() + 2 >= r.keys,
+        "echoes framed {} of {}",
+        r.lat_ms.len(),
+        r.keys
+    );
+    // Bound by parse speed here (debug builds parse a few MiB/s), not by what was queued.
+    assert!(r.flood_mib > 1.0, "flood {} MiB", r.flood_mib);
     let p50 = r.pct(50);
     assert!(p50 < 30.0, "key->frame p50 {p50:.1} ms");
 }

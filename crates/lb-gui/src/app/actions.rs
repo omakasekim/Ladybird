@@ -9,14 +9,11 @@ use winit::event::KeyEvent;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::events::Target;
-use super::{App, Hints, PaneKey, Pending};
+use super::{App, PaneKey, Pending};
 use crate::input::Outcome;
-use crate::input::hints::{HintInput, HintResult, labels};
 use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, PasteConfirm, SearchView};
-use crate::render::painter::UiPainter;
 use crate::term::SearchState;
 use crate::term::open;
-use crate::ui::{Painter, Weight};
 
 const PASTE_CHUNK: usize = 256 * 1024;
 
@@ -55,9 +52,12 @@ impl App {
         };
         let ev_text: Option<&str> = ev.text.as_deref().or(replay_text.as_deref());
         let pressed = press.action != KeyAction::Release;
-        // Hint mode eats letters.
+        // Hint mode eats letters; copy mode every key but cmd chords (app/keyboard.rs).
         if pressed && self.hints.is_some() {
             self.hint_key(&press);
+            return;
+        }
+        if pressed && self.copy.is_some() && self.copy_key(&press) {
             return;
         }
         let chrome_kb = self.chrome.wants_keyboard(&self.state);
@@ -329,18 +329,25 @@ impl App {
                 }
             }
             "search.open" => {
+                for v in self.panes.values_mut() {
+                    v.blocks.search_scope = None;
+                }
                 self.state.search = Some(SearchView {
                     case: false,
                     ..Default::default()
                 });
             }
-            "hints.open" => self.open_hints(),
-            "block.prev" | "block.next" => self.jump_block(name == "block.next"),
-            "block.copy_output" => {
-                if let Some(t) = self.last_block_output() {
-                    self.set_clipboard(&t, true);
+            "hints.open" => self.open_quick_select(true),
+            "hints.select" => self.open_quick_select(false),
+            "copy_mode.open" => {
+                if self.copy.is_some() {
+                    self.close_copy_mode();
+                } else {
+                    self.open_copy_mode();
                 }
             }
+            // Command blocks (app/blocks.rs).
+            n if n.starts_with("block.") && self.block_action(n, &args) => {}
             "context.copy" => self.state.context = Some(ContextPick::Copy),
             "context.send" => self.state.context = Some(ContextPick::Send),
             "app.quit" => {}
@@ -376,6 +383,14 @@ impl App {
                     json!({ "name": name, "args": args, "context": ctx }),
                 );
             }
+        }
+        // Copy mode belongs to one pane: an action that moved focus ends it.
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|c| Some(&c.key) != self.focused_key().as_ref())
+        {
+            self.close_copy_mode();
         }
         let _ = self.target();
         self.redraw();
@@ -578,6 +593,12 @@ impl App {
             }
             Intent::UiRespond { value } => {
                 if let Some(req) = self.state.ui_request.take() {
+                    if req.request_id.starts_with(super::blocks::REQ) {
+                        // A block surface (menu, agent picker, confirmation): ours.
+                        self.block_respond(value);
+                        self.redraw();
+                        return;
+                    }
                     self.call(
                         &req.server,
                         "ui.respond",
@@ -605,6 +626,7 @@ impl App {
                 self.search_query = None;
                 for v in self.panes.values_mut() {
                     v.search = None;
+                    v.blocks.search_scope = None;
                 }
             }
             Intent::PasteConfirm(ok) => {
@@ -731,7 +753,12 @@ impl App {
             return;
         }
         match lb_term::search::Search::new(&pattern, Some(case)) {
-            Ok(mut s) => {
+            Ok(s) => {
+                // `block.search`: only that block's lines.
+                let mut s = match v.blocks.search_scope {
+                    Some((a, b)) => s.within(a, b),
+                    None => s,
+                };
                 // First chunk now (the visible part), the rest incrementally.
                 let done = s.step(&v.term.lock(), 2000);
                 sv.total = s.count();
@@ -781,29 +808,6 @@ impl App {
     }
 
     // ----- blocks / context -----
-
-    fn jump_block(&mut self, next: bool) {
-        let Some(k) = self.focused_key() else { return };
-        let Some(v) = self.panes.get_mut(&k) else {
-            return;
-        };
-        let (top, blocks) = v.term.with(|t| (t.viewport_to_abs(0), t.blocks()));
-        let target = if next {
-            blocks.iter().map(|b| b.prompt_line).find(|&l| l > top)
-        } else {
-            blocks
-                .iter()
-                .rev()
-                .map(|b| b.prompt_line)
-                .find(|&l| l < top)
-        };
-        match target {
-            Some(l) => v.term.lock().scroll_to_abs_line(l),
-            None if next => v.term.lock().scroll_to_bottom(),
-            None => {}
-        }
-        v.invalidate();
-    }
 
     fn last_block_output(&self) -> Option<String> {
         let k = self.focused_key()?;
@@ -1058,106 +1062,19 @@ impl App {
         }
     }
 
-    fn open_hints(&mut self) {
-        let mut targets = Vec::new();
-        let keys: Vec<PaneKey> = self
-            .layout
-            .panes
-            .iter()
-            .filter_map(|p| {
-                self.state
-                    .focus
-                    .as_ref()
-                    .map(|f| (f.server.clone(), p.pane.clone()))
-            })
-            .collect();
-        for k in keys {
-            let Some(v) = self.panes.get(&k) else {
-                continue;
-            };
-            let rows = v.term.lock().rows() as usize;
-            for row in 0..rows {
-                for (a, _b, t) in Self::row_links(v, row) {
-                    targets.push((k.clone(), row, a, t));
-                }
-            }
-        }
-        if self.trace.on {
-            eprintln!("lb-trace hints {} targets", targets.len());
-        }
-        if targets.is_empty() {
-            return;
-        }
-        let labels = labels(targets.len());
-        targets.truncate(labels.len());
-        self.hints = Some(Hints {
-            targets,
-            labels,
-            input: HintInput::default(),
-        });
-    }
-
-    fn hint_key(&mut self, press: &crate::term::keys::Press) {
-        let Some(h) = &mut self.hints else { return };
-        if press.chord.as_ref().is_some_and(|c| c.key == "escape") {
-            self.hints = None;
-            self.redraw();
-            return;
-        }
-        if press.chord.as_ref().is_some_and(|c| c.key == "backspace") {
-            h.input.backspace();
-            self.redraw();
-            return;
-        }
-        let Some(c) = press.base else { return };
-        match h.input.push(c, &h.labels) {
-            HintResult::Pending => {}
-            HintResult::Chosen(i) => {
-                let (k, _, _, t) = h.targets[i].clone();
-                self.hints = None;
-                self.open_target(&k, t);
-            }
-            HintResult::NoMatch => self.hints = None,
-        }
-        self.redraw();
-    }
-
-    /// Called from `frame()`, where the renderer is taken out of `self`; hence `cell`.
-    pub(crate) fn draw_hints(
-        &self,
-        p: &mut UiPainter,
-        cell: crate::render::text::CellMetrics,
-        t: &crate::theme::Resolved,
-    ) {
-        let Some(h) = &self.hints else { return };
-        let s = self.scale();
-        let (pad_x, pad_y) = self.pads();
-        for (i, (k, row, col, _)) in h.targets.iter().enumerate() {
-            let label = &h.labels[i];
-            if !label.starts_with(&h.input.typed) {
-                continue;
-            }
-            let Some(v) = self.panes.get(k) else { continue };
-            let x = (v.rect.x + pad_x + *col as f32 * cell.w) / s;
-            let y = (v.rect.y + pad_y + *row as f32 * cell.h) / s;
-            let (_, th) = p.measure(label, crate::chrome::hints::HINT_SIZE, Weight::Bold);
-            let y = y + ((cell.h / s) - th - 2.0) / 2.0;
-            crate::chrome::hints::draw_hint_typed(
-                p,
-                x - 2.0,
-                y,
-                label,
-                h.input.typed.chars().count(),
-                t,
-            );
-        }
-    }
-
     // ----- menu -----
 
+    /// (Re)build the menu bar. Not before the first frame: startup builds it on
+    /// `UserEvent::BuildMenu` right after the first present (see `App::frame`). Until then
+    /// keymap bindings still work (the key engine sees every key when no menu claims it);
+    /// only the fixed AppKit items are missing: Cmd+Q, Cmd+H, Cmd+Opt+H, Cmd+M, Cmd+Ctrl+F,
+    /// and Cmd+, when settings.open is unbound. Later calls (locale, keymap) rebuild it.
     #[cfg(target_os = "macos")]
     pub(crate) fn install_menu(&self) {
         use super::macos::{chord_equiv, install_menu, menu_spec};
+        if self.first_frame {
+            return;
+        }
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };

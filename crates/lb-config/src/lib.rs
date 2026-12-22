@@ -19,6 +19,7 @@
 
 pub mod check;
 pub mod defaults;
+pub mod keyboard;
 pub mod keys;
 pub mod overrides;
 pub mod recipes;
@@ -69,6 +70,15 @@ pub fn default_settings() -> Map<String, Value> {
         "line_height": 1.2,
         // GUI language: "auto" follows the system preferred languages / LANG.
         "locale": "auto",
+        // Command blocks (OSC 133) in the GUI: gutter marks "failed" | "all" | "off", sticky
+        // header "auto" | "always" | "off".
+        "block_marks": "failed",
+        "block_header": "auto",
+        // Copy mode keys: "vi" (default) or "emacs".
+        "copy_mode_keys": "vi",
+        // Built-in quick-select kinds (hints.rs) and user regex patterns added to them.
+        "hint_kinds": keyboard::HINT_KINDS,
+        "hint_patterns": [],
     });
     match v {
         Value::Object(m) => m,

@@ -1,4 +1,4 @@
-# Ladybird security notes (v0.3.0)
+# Ladybird security notes (v0.3.0, red-team pass for v0.4.0)
 
 This file covers the threat model, what protects each surface, what the v0.2.0 hardening pass
 and the v0.3.0 fixes changed, and what is still open. Each fix has a regression test, named below.
@@ -58,6 +58,13 @@ the token, but the server now refuses browsers outright, as a second layer:
   do. The `Origin` check runs before the token check. `Origin: null` is never allowed. A future
   web client can be allowed explicitly with `LADYBIRD_WS_ORIGINS="https://a.example,…"` (exact
   match). Code: `net::origin_allowed`.
+  - **v0.4 (web):** the one exception is the listener's own origin, for the client served at
+    `/app`. `Origin` must be exactly `http(s)://<Host>`, with the scheme of this connection
+    (`web::same_origin`). Every other origin still gets 403 before the token check.
+    `LADYBIRD_WEB=0` or a build without the `web` feature removes the exception. The browser
+    sends its token as a subprotocol (`Sec-WebSocket-Protocol: ladybird, lb.token.<t>`), not
+    in the URL. `/app` responses carry a strict CSP. Tests: `lb-server/tests/web.rs`, and
+    docs/web.md for the whole model.
 - **Request heads** are capped at 16 KiB (`net::MAX_HEAD`) with a 10 s read timeout, and only
   `GET` is accepted. The parser is the pure function `net::parse_head`, fuzzed as `http_head`.
 - Tests: `net::tests::{host_guard, origin_guard, head_parse}` and
@@ -65,6 +72,32 @@ the token, but the server now refuses browsers outright, as a second layer:
   client gets 101; `https://evil.example`, `null` and `http://localhost:3000` origins get 403; a
   rebound Host gets 403 on `/health` and on `/ws`; a bad token gets 401; an oversized head is
   refused; the home is 0700 and `server.json` is 0600.
+
+## Sharing (share tokens, presence, `pane.feed`)
+
+Added in v0.3.0 (`lb-server/src/share.rs`, docs/sharing.md); reviewed adversarially in v0.4.0
+(see "Red team v0.4.0" below).
+- **Tokens.** `lbs_` + 256 random bits, shown once. `shares.json` (0600) keeps only the SHA-256,
+  compared in constant time. Expiry is capped at 30 days; expired or revoked tokens are refused
+  at the handshake and on every request, and the reaper closes their connections within 1 s.
+  Over the network they are accepted only with TLS, like the owner token.
+- **Scope.** A share reaches every session, one session, or one pane. Every request of a share
+  connection goes through an allowlist (`scoped_method`): `api.list`, `server.info`,
+  `state.get` (filtered to the scope), `presence.*`, `conn.binary`, `conn.flow`,
+  `events.subscribe` (events filtered by `scoped_event`: state, status, title, cwd, exit, bell and
+  notify of panes in scope only), and, for panes in scope, `pane.attach/detach/capture/blocks`,
+  `wait`, and `pane.input` (controller only). `pane.resize` answers success without resizing.
+  Everything else, including `history.*`, `search.scrollback`, `tcp.*`, `pane.tap`, `pane.feed`,
+  clipboard, config, Lua and layout methods, is refused. A label is resolved once, checked, and
+  the request is pinned to the resulting `pN`, so a label moved in between cannot redirect it.
+  "Not found" and "not yours" give the same answer. Binary input frames are checked per frame
+  (`may_input`: controller, live share, pane in scope).
+- **`pane.feed`** (owner only, used by `lb replay`): bytes go through the session-import
+  sanitizer with a per-pane carry that holds back an unfinished sequence or UTF-8 character
+  (at most 64 KiB) until the next call, so a sequence split across calls is judged whole.
+- **Presence** names are cleaned (`clean_text`, 64 chars). A guest only sees clients on panes in
+  its scope.
+- Tests: `lb-server/tests/share.rs` and `tests/redteam.rs`.
 
 ## Terminal replies (escape-sequence injection)
 
@@ -76,7 +109,10 @@ an answer that echoes attacker text is command injection (the classic title-repo
 | `CSI 21 t` / `CSI 20 t` (title / icon report) | **Never answered.** alacritty_terminal does not implement them, and we add nothing. |
 | `OSC 52 ; c ; ?` (clipboard read) | **Refused.** No reply and no event: OSC 52 is write-only. |
 | `OSC 52` write | Becomes a `clipboard` event. **New:** writes over 1 MiB of decoded text (`lb_term::MAX_CLIPBOARD_WRITE`) are dropped, so a pane cannot flood every client's clipboard. |
-| `DECRQSS` (`DCS $ q`), `XTGETTCAP` (`DCS + q`), `XTVERSION`, ENQ answerback, `OSC l/L` | Not implemented, so there is no reply. |
+| `XTVERSION` (`CSI > q`) | **New** [conformance]: the fixed text `DCS >\|Ladybird(<crate version>) ST`. |
+| `DECRQSS` (`DCS $ q`) | **New** [conformance]: numbers only (SGR, DECSTBM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
+| DEC DSRs `CSI ? 6/15/25/26/53/55/56/62/63/75/85 n` | **New** [conformance]: fixed numeric answers. |
+| `XTGETTCAP` (`DCS + q`), ENQ answerback, `OSC l/L` | Not implemented, so there is no reply. |
 | DA1/DA2, DSR 5/6, DECRQM, `CSI ? u`, `CSI > 4 m` (modifyOtherKeys), `CSI 14/16/18 t` | Fixed numeric formats only. |
 | `OSC 4/10/11/12 ; ?` (colour queries) | `rgb:` hex of the theme colours only. |
 
@@ -287,11 +323,204 @@ run anything.
   `require`, `dofile`, `loadfile`, `package`, `debug` and `string.rep`, and skips loops, so it
   never touches the machine.
 
+## Red team v0.4.0
+
+An adversarial review of the surface added in v0.3.0 (sharing, recording/replay, history,
+the journal, `lb doctor`, plans, worktrees and their MCP tools) and of the v0.4.0 web client.
+Everything was attacked locally: temp homes, servers on loopback, temp git repos, fake `gh`.
+Each finding below has a fix and a regression test. Severities follow the threat model above
+(an owner or token holder who can already run commands is not an attacker; untrusted pane
+output, repo contents, imported files, share guests and other local users are).
+
+### Findings, by severity
+
+**Medium**
+
+1. **`lb attach` passed C1 controls encoded in UTF-8.** The filter dropped raw 8-bit C1 bytes
+   but kept `c2 80`..`c2 9f`, which xterm, VTE (GNOME Terminal) and mlterm run as controls: pane
+   output `\xc2\x9d52;c;…\xc2\x9c` wrote the user's clipboard, and `\xc2\x9b…` reached every CSI
+   query the filter exists to drop. A C1 ST inside a kept OSC body (colours, OSC 133, OSC 8
+   parameters), sixel data or kitty control data ended the string early in those terminals, and
+   what followed ran as commands. DOCS (`ESC % @`) passed too; it switches the outer terminal out
+   of UTF-8, where ordinary continuation bytes become C1. Fix (`lb-cli/src/attach/filter.rs`):
+   UTF-8 C1 is dropped in text (a `c2` lead is held until its continuation byte arrives, so
+   chunking still doesn't matter); kept OSC bodies must be UTF-8 without any control; sixel
+   passthrough drops 8-bit bytes; kitty control data must be `[A-Za-z0-9=,-]`; DOCS is dropped.
+   Test: `attach::filter::tests::utf8_c1_controls_and_docs_are_dropped`.
+2. **Stale share tokens followed reused ids.** Pane and session ids restart at `p1`/`s1` when
+   the server starts without restoring (`--no-restore`, a lost or unreadable `state.json`),
+   while `shares.json` keeps every token. A `--pane p1` controller token, possibly without
+   expiry, then reached whatever new pane became `p1`: often the owner's shell. Fix
+   (`share.rs` `Shares::drop_stale`, called in `lib.rs` after restore, before any listener
+   accepts): shares bound to a pane or session that isn't in the restored model are removed and
+   logged. Within one model history ids are never reused, so a later close can't recreate the
+   problem. Test: `tests/share.rs::stale_shares_do_not_follow_reused_ids`.
+3. **`lb agent finish` trusted a pane's lineage worktree.** It took `{path, repo, branch}` from
+   server state and fell back to them when lb had no record of the worktree. Any `run
+   {lineage}` caller, and in particular an imported `.lbsession` file (untrusted by
+   docs/mcp.md), can set them, so `finish` ran git in an attacker-chosen directory (a hostile
+   `.git/config` there runs programs) and `finish --discard --force` removed another worktree or
+   deleted a real branch. Branch values also reached `git push` without `--`; a branch named
+   `--receive-pack=<cmd>` ran `<cmd>` against a local remote (blocked in lb today by an earlier
+   check). Fix (`worktree.rs`): `finish` acts only on a worktree recorded in
+   `$LADYBIRD_HOME/worktrees` with the same path and repo, and uses only the record; every git
+   call with a branch or path operand passes `--`. Test:
+   `tests/worktrees.rs::finish_ignores_forged_lineage`.
+4. **A cloned repo could redirect worktrees.** A committed `.ladybird/worktrees` (or
+   `.ladybird`) symlink made `lb agent spawn --worktree` and plan tasks with `worktree = true`
+   write a checkout to the link's target (any directory the user can write, such as a folder
+   an editor auto-loads). Fix (`worktree.rs` `check_root`): with a relative root (the default),
+   any symlink inside the repo along the root path is refused; an absolute root stays the
+   user's choice. Test: `tests/worktrees.rs::symlinked_root_inside_the_repo_is_refused`.
+5. **`lb doctor --fix` followed symlinks.** Trimming `server.log` wrote `server.log.old` with
+   create+truncate and `set_len(0)` on `server.log`, through links; chmod fixes used
+   `set_permissions`, which follows links. In a home another user can write (one they created
+   first under `/tmp`, which is exactly when the server refuses to start and the user runs
+   doctor), a planted `server.log.old -> ~/.zshrc` received 256 KiB of attacker text, and
+   `server.log -> <big file>` truncated it. A home owned by another uid was not detected. Fix
+   (`lb-cli/src/doctor.rs`): the log is opened once with `O_NOFOLLOW` and must be a regular file
+   owned by the user, only its tail is read, `.old` is unlinked and recreated with `O_EXCL`
+   0600; chmod uses `O_NOFOLLOW` + `fchmod`; symlinks are skipped by the checks; a foreign-uid
+   home is reported FAIL and nothing is changed; the plan and fix run under `ladybirdd.lock`,
+   so a server starting in between keeps its fresh files; temp files of live pids are kept.
+   Tests: `doctor::tests::fix_never_follows_symlinks_out_of_home`,
+   `doctor::tests::foreign_home_is_refused`.
+6. **History secret excludes missed common forms (privacy).** Not caught before:
+   `--client-secret x` / `--access-token x` (space-separated), fish `set -gx OPENAI_API_KEY x`,
+   `curl -u user:pass` / `--user=` / `-uuser:pass`, Stripe `sk_live_`/`rk_live_`, Hugging Face
+   `hf_`. In output, `TOKEN="a b"` was redacted only up to the space, and a PEM private key was
+   redacted only on its BEGIN line, so `cat ~/.ssh/id_ed25519` stored the key body. Fix
+   (`lb-server/src/history.rs` `DEFAULT_EXCLUDES`): quoted values redacted whole, any flag ending
+   in `-password`/`-token`/`-secret`/`-api-key`, new fish/curl/Stripe/HF patterns, PEM blocks
+   redacted BEGIN through END (or to the end of the text, plus everything before a lone END
+   line). False-positive guards (`docker run -u 1000:1000`, `curl -u admin`, `set -x`,
+   `grep -r token`, `export PATH=…`) are in the test:
+   `history::tests::default_excludes_cover_common_secret_forms`.
+
+**Low**
+
+7. **Crafted `state.json` / journal pane sizes.** A pane record with `cols`/`rows` 65535 made
+   restore build a 65535×65535 grid (about 4×10⁹ cells): the server spun allocating for over a
+   minute on every start (verified by reverting the fix). Only the owner can write the home, so
+   this is robustness, not an attack. Fix: `PaneRt::new` (pty.rs) and `restore` clamp to the
+   `pane.resize` bounds, 2..=1000 × 1..=500. Test: `tests/redteam.rs::restore_clamps_crafted_pane_sizes`.
+8. **OSC numbers with a sign in the attach filter.** `str::parse` accepts `+8` and `+110`, so
+   `ESC ] +8;;…` passed as an allowed OSC 8 while another terminal may parse the number
+   differently. Found by the new `attach_filter` fuzz target (19 inputs, one class, kept in
+   `fuzz/corpus/attach_filter/`). Fix: the OSC number must be 1–5 ASCII digits.
+9. **Casts were world-readable.** `lb record` created files with the umask (usually 0644)
+   though they hold the screen and, with `--input`, what was typed (passwords). Fix: 0600
+   (`record.rs`). Test: `tests/record.rs::record_writes_asciicast_v2_and_replays` checks the mode.
+10. **History tail clipped before redaction.** Clipping the front of an over-8 KiB output tail
+    could cut `API_KEY=` off its value, which was then stored. Now both sides are redacted
+    first, then clipped (history.rs `push_filtered`).
+11. **MCP `plan_run` had no size cap.** `path=/dev/zero` exhausted `lb mcp`'s memory; inline
+    plan text was uncapped. Both are now capped at 1 MiB like `lb plan run`. Test:
+    `plan::tests::inline_plans_are_size_capped`.
+12. **Redaction let one match swallow the next.** Patterns were applied one after another, so
+    an earlier match could eat the key of a later secret (`token= --password hunter2` stored
+    `[redacted] hunter2`), and a quote opened by one value hid the next assignment
+    (`token=" export AWS_SECRET_ACCESS_KEY="…"`). Found by the new `history_secrets` fuzz target
+    (14 inputs, 2 classes, kept in `fuzz/corpus/history_secrets/`). Fix (`history.rs`
+    `Cfg::redact`): every pattern is matched against the original text, also from inside its own
+    earlier matches, and the spans are merged before replacing (PEM patterns still go first, in
+    order). Hostile 8 KiB inputs stay fast (checked in the test). Test:
+    `history::tests::default_excludes_cover_common_secret_forms`.
+13. (Bug, no security impact.) Plan names of 61–64 characters broke the second run (the `-2`
+    suffix exceeded the id limit and left an empty state file). Test:
+    `plan::tests::long_plan_names_leave_room_for_a_suffix`.
+
+### Checked and found sound
+- **Share scope.** `tests/redteam.rs::share_guests_cannot_reach_out_of_scope_through_any_method`
+  calls every `api.list` method plus the unlisted ones (`share.*`, `pane.tap`, `pane.feed`,
+  `tcp.*`, `history.*`, `search.scrollback`, `lua.exec`, `server.stop`) as a viewer and as a
+  controller scoped to pane A, aimed at pane B by id and by label, and sends a binary input frame
+  for B. Only the allowlisted methods answer, no result names B, B receives nothing and the
+  server stays up. Label resolution is pinned (no TOCTOU), `presence.set focus` is scope-checked,
+  `pane.reveal`/history/scrollback/clipboard events never reach guests, and expiry is checked at
+  the handshake, per request, per binary frame and by the 1 s reaper.
+- **`pane.feed` / `lb replay` split sequences.** The sanitizer output is a sequence of complete
+  allowlisted tokens, so concatenating the outputs of separate calls can't form a new sequence;
+  an unterminated string more than 64 KiB long is dropped, its remainder shown as text. The
+  `feed_split` and `cast_feed` fuzz targets check exactly this (below).
+- **Journal framing.** Lengths are checked against the remaining bytes before slicing (no
+  allocation from an untrusted length); serde's recursion limit bounds nesting; replay and the
+  restore repairs never panicked under fuzzing.
+- **History store.** All user terms reach SQL through `phrase()` (FTS5 phrase, quotes doubled)
+  or `like()` (escaped); only fixed column names and an integer limit are formatted into SQL.
+  FTS syntax (`NEAR(`, `command:`, `*`, `^`, `x) OR (y`) and `'; DROP TABLE` match literally
+  (`history::tests::fts_syntax_in_queries_is_literal`). Regexes are the linear-time `regex`
+  crate with a 4 MiB size limit, results are capped, and `history.db*` is 0600.
+- **Plans.** Only `toml::from_str` with `deny_unknown_fields` (no TOML built from strings);
+  100k-deep nesting errors cleanly; the DAG check is iterative (Kahn); ids, plan names and
+  worktree names are sanitized before they become paths, branches or labels; plan ids are
+  validated before `plan_status`/`plan_cancel` build a path; `base` goes through
+  `rev-parse --verify "<base>^{commit}"`; no shell in any git/gh call; read-only MCP refuses
+  every mutating tool before parsing arguments.
+- **Web client `/app` (state at the time of review, see below).** Strict CSP
+  (`default-src 'none'`, scripts and styles from self only, `wasm-unsafe-eval`, no inline,
+  `frame-ancestors 'none'`), `nosniff`, `no-referrer`, COOP/CORP. The token lives in the URL
+  fragment and is removed with `history.replaceState`, kept in `sessionStorage`, and sent in
+  `Sec-WebSocket-Protocol`, never in a URL. `/ws` accepts a browser `Origin` only when it equals
+  `http(s)://<Host>` of the same listener; loopback listeners still refuse rebound `Host`
+  names, and network listeners need TLS. The page builds DOM with `textContent` only (no
+  `innerHTML`, `eval` or link `href` from pane data), the emulator never answers queries, and
+  bracketed paste strips every ESC. Asset paths are an exact-name table (no traversal), and
+  `Host` is filtered to hostname characters before it is echoed into CSP or `Location`.
+
+### Residual risks
+- **Non-UTF-8 outer terminals.** If the user's own terminal is not in UTF-8 mode, continuation
+  bytes 0x80–0x9f of ordinary UTF-8 text are C1 controls there. The filter can't drop them
+  without breaking text; use a UTF-8 terminal (or `lb attach` in one).
+- **Share guests can tie up resources.** A guest can queue many `wait` calls (one task each) or
+  attach repeatedly; a guest's presence name can imitate the owner's name in badges (the role is
+  server-assigned). Share only with people you trust that far.
+- **Agent prompts that start with `-`.** claude and codex take the prompt as a positional
+  argument, so a prompt (or `prompt_file` text) beginning with `--` would be read as a flag.
+  Prompts come from the owner, an MCP client or a plan, which can pass `args` anyway. Adding `--`
+  before the prompt was not done: the real CLIs could not be checked here.
+- **Plans are code**, like a Makefile: `command`, `env`, `bin`, `cwd` and `prompt_file` (any
+  path) come from the plan author. Don't run plans from untrusted repos.
+- **MCP read-only mode** is enforced inside `lb mcp` only; an agent holding `LADYBIRD_TOKEN`
+  can call the server directly. `plan_status` (read-only) returns stored plans including hook
+  commands, task env and prompts.
+- **History**: private panes still store commands (only output is skipped) and their screens
+  still go to `scrollback/pNN.bin` (0600) for restore; a pane can't be created private, so
+  commands typed before `history.private` is set are recorded (the global `history.private`
+  setting is the workaround); `mysql -psecret`, `sshpass -p`, `MYSQL_PWD=`, bare AWS secret
+  keys and Unicode lookalike names are not matched; untrusted output can forge OSC 133 blocks
+  and so fake history entries (rerunning one still needs a user action).
+- **doctor**: a narrow check-then-act window remains in the fallback chmod path for files that
+  can't be opened; crash-report `panic:` lines are printed unsanitized (our own panic hook
+  writes them).
+- **Journal / state files** are trusted for content: a crafted file with thousands of panes
+  restores thousands of processes. Only the owner can write the home.
+
+### Fuzzing results (lbfuzz, `nice -n 19`, one job, 300 s each)
+
+| Target | What it checks | Execs | Result |
+|---|---|---|---|
+| `journal` | framing + batch decode + replay + layout repair never panic; offsets in bounds; model round-trips | 44.4M | clean |
+| `feed_split` | `pane.feed` with fuzz-chosen chunk cuts, whole and byte by byte: output is UTF-8 without C1/DEL, no OSC/DCS/APC/PM/SOS/RIS/DOCS, and lb_term sees no event, reply or input-mode change | 3.2M | clean |
+| `cast_feed` | asciicast text through the replay pipeline, same oracle | 3.9M | clean |
+| `attach_filter` | chunking invariance; no C1 in any form, no DOCS, only allowlisted OSC numbers/DCS/kitty APC; lb_term sees only bell and prompt marks | 4.9M | 19 inputs, 1 class (finding 8), fixed |
+| `attach_filter` (after the fix) | same | 3.5M | clean |
+| `history_secrets` | a secret in 9 promised forms (GitHub, Anthropic, AWS key id, `*_TOKEN=`, quoted `export`, `--password`, `Authorization: Bearer`, URL credentials, PEM) planted in fuzzed text is never stored, in command or output | 2.4M | 14 inputs, 2 classes (finding 12), fixed |
+| `history_secrets` (after the fix) | same | 5.4M | clean |
+| `plan_toml` (lb-cli test) | parse + validate never panic; accepted plans are DAGs with dependencies in earlier levels; names safe as paths, branches and labels | 80.6M | clean (most mutants stop at TOML parsing) |
+
+Commands: `nice -n 19 ./target/release/lbfuzz <target> --secs 300`; plan:
+`LB_FUZZ_SECS=300 nice -n 19 cargo test -p lb_cli --release --bin lb plan_fuzz_long -- --ignored`.
+Every saved input replays in `fuzz/tests/corpus.rs` (plan: `plan_fuzz_corpus_and_smoke`).
+
 ## Fuzzing
 No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Instead, `fuzz/`
 (crate `lb_fuzz`) has:
-- **9 targets** (`fuzz/src/targets.rs`): `proto_frame`, `proto_json`, `term_feed`, `snapshot`,
-  `kitty_keys`, `links`, `lua_config`, `upload_name` and `http_head`.
+- **14 targets**: 9 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
+  `snapshot`, `kitty_keys`, `links`, `lua_config`, `upload_name`, `http_head`) and 5 from the
+  v0.4.0 red-team pass in `fuzz/src/redteam.rs` (`journal`, `feed_split`, `cast_feed`,
+  `attach_filter`, `history_secrets`; see "Red team v0.4.0"). The plan TOML/DAG target lives in
+  lb-cli (`src/fuzz_targets.rs`), which has no library target.
   - `term_feed` is **differential**. lb_term's forked vte parser, its bulk-print fast path and its
     OSC pre-scan must leave exactly the grid, cursor, pending wrap, saved cursor, modes and
     sync-update state that stock `alacritty_terminal` + upstream `vte` leave, for any size and
@@ -353,6 +582,11 @@ them are fixed in v0.3.0 (`docs/agents/fidelity-v3.md`).
   security fixes (`base64` 0.23, `fontdb` 0.24).
 
 ## Not verified
+- Red team v0.4.0: the UTF-8 C1 bypass was confirmed against the filter's output only; no real
+  xterm or GNOME Terminal was driven (no screen). Which outer terminals honour C1 inside strings
+  is from their documented behaviour. The web client was checked from its source and by HTTP
+  requests to a loopback server (CSP and headers, asset paths, rebound `Host`, same-origin,
+  cross-origin and `null` origins on `/ws`); no browser was opened.
 - The cross-uid socket refusal: it needs a second local user.
 - Share tokens from a real non-loopback peer: `share_token_over_wss` (lb-cli tests) uses a
   `--tls` server on loopback, with the fingerprint pinned, plus `ws://` on loopback. A peer on

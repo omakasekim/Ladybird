@@ -1,0 +1,22 @@
+# Dusk: a palette written for Ladybird's tests (not from any published theme).
+background = 1c1e26
+foreground = #d5d8e0
+cursor-color = #f0c674
+selection-background = 33384a
+selection-foreground = d5d8e0
+palette = 0=#2a2d3a
+palette = 1=#e2707a
+palette = 2=#9bc77f
+palette = 3=#e3c27e
+palette = 4=#67b0ec
+palette = 5=#c97fdc
+palette = 6=#5bb8c4
+palette = 7=#bfc4cf
+palette = 8=#646b7c
+palette = 9=#ff808a
+palette = 10=#b4e594
+palette = 11=#fbd58d
+palette = 12=#82aaff
+palette = 13=#d9a6ef
+palette = 14=#84d7e1
+palette = 15=#f0f2f6

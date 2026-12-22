@@ -620,6 +620,7 @@ pub fn read_only(method: &str) -> bool {
             | "share.revoke"
             | "pane.resize"
             | "conn.binary"
+            | "conn.flow"
     ) || method.ends_with(".list")
         || method.ends_with(".get")
 }

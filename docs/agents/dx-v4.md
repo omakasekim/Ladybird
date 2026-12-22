@@ -1,0 +1,4 @@
+- 01:45 gate open (v0.3.0 tag present, tree clean, no bundle-macos.sh); starting completions/man/init/theme import/homebrew
+- 02:11 completions (static + live pane/session names for zsh/bash/fish), man pages (87 pages), lb init, lb theme import/list, homebrew cask+formula, gen-man.sh, packaging hooks done; unit + tests/dx.rs green; waiting on others' lb-term breakage to run clippy/full suite
+- 02:29 rc block caches the completion script in ~/.cache/ladybird (zsh lazy autoload: +0 ms startup vs +44 ms for eval with a debug lb); starter init.lua 0600; README quickstart, packaging/homebrew (brew style clean), docs/cli.md regenerated; clippy -p lb_cli clean, lb_cli suite green
+- 02:33 done; report sent. Workspace test: lb_term snapshot (2) and lb_web oracle (2) failures are others' in-flight work; lb_fuzz prop_input does not compile (Modes.sgr_pixels), not mine

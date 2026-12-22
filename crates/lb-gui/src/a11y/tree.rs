@@ -59,6 +59,18 @@ pub struct PaneSnap {
     /// Cell size and text origin inside `rect`, physical px.
     pub cell: (f32, f32),
     pub pad: (f32, f32),
+    /// The newest command blocks (OSC 133), oldest first; empty without shell integration.
+    pub blocks: Vec<BlockSnap>,
+}
+
+/// One command block, exposed as a group named by its command.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockSnap {
+    pub id: u64,
+    pub command: String,
+    pub exit: Option<i32>,
+    pub running: bool,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +126,8 @@ pub enum Target {
     Paste(bool),
     /// An activity row: focus its pane and close the popover.
     Activity(Focus),
+    /// A command block: focus its pane and jump to the block (`block.goto`).
+    Block(Focus, u64),
 }
 
 /// Activity rows exposed to assistive tech (newest first).
@@ -367,9 +381,54 @@ impl Builder {
             nodes.extend(runs);
             group.push_child(id);
             nodes.push((id, node));
+            if !p.blocks.is_empty() {
+                let f = sv.and_then(|sv| data::focus_pane(sv, &p.id));
+                let gid = self.blocks(p, name, f, nodes);
+                group.push_child(gid);
+            }
         }
         nodes.push((PANES, group));
         focused
+    }
+
+    /// "Commands in {pane}": one group per block, named by the command, described by its exit
+    /// status and run time ("exit 1 · 2.4 s"); pressing one jumps to it.
+    fn blocks(
+        &mut self,
+        p: &PaneSnap,
+        pane_name: &str,
+        focus: Option<Focus>,
+        nodes: &mut Vec<(NodeId, Node)>,
+    ) -> NodeId {
+        let gid = id_of(&["blocks", &p.server, &p.id]);
+        let mut g = Node::new(Role::Group);
+        g.set_label(i18n::f(K::AxBlocks, &[pane_name]));
+        let n = p.blocks.len();
+        for (i, b) in p.blocks.iter().enumerate() {
+            let id = id_of(&["block", &p.server, &p.id, &b.id.to_string()]);
+            let mut node = Node::new(Role::Group);
+            node.set_label(if b.command.is_empty() {
+                i18n::t(K::BlockUntitled)
+            } else {
+                b.command.as_str()
+            });
+            node.set_description(crate::term::blocks_ui::status_text(
+                b.exit,
+                b.running,
+                b.duration_ms,
+            ));
+            node.set_position_in_set(i + 1);
+            node.set_size_of_set(n);
+            if let Some(f) = &focus {
+                node.add_action(Action::Click);
+                node.add_action(Action::Focus);
+                self.targets.insert(id, Target::Block(f.clone(), b.id));
+            }
+            g.push_child(id);
+            nodes.push((id, node));
+        }
+        nodes.push((gid, g));
+        gid
     }
 
     /// The open overlay; returns the node that has focus inside it.

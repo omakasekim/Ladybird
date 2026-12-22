@@ -18,6 +18,8 @@ pub(crate) struct ModeState {
     pub tabs: Vec<bool>,
     /// Active charset slot (G0..G3) invoked into GL.
     pub active_charset: CharsetIndex,
+    /// xterm conformance state alacritty has no place for (`xterm.rs`).
+    pub xt: crate::xterm::State,
     /// Current screen dimensions (cached so handlers need no extra borrow of `Term`).
     cols: usize,
     rows: usize,
@@ -29,6 +31,7 @@ impl ModeState {
             scroll_region: 0..rows,
             tabs: (0..cols).map(|i| i % INITIAL_TABSTOPS == 0).collect(),
             active_charset: CharsetIndex::G0,
+            xt: Default::default(),
             cols,
             rows,
         }
@@ -42,6 +45,7 @@ impl ModeState {
             *slot = i % INITIAL_TABSTOPS == 0;
         }
         self.active_charset = CharsetIndex::G0;
+        self.xt = Default::default();
     }
 
     /// Match `Term::resize`: only updates tabs when `cols` changes (new columns get default

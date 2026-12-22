@@ -1,0 +1,13 @@
+# redteam (v0.4.0)
+- 01:45 gate open (v0.3.0 tag present, tree clean, no bundle). Copied CAMPAIGN-4.md. Reading code.
+- Spawned 2 Claude sub-workers: orchestrate surface (plan/worktree/finish/MCP), history + doctor --fix.
+- F1 (medium) lb attach filter passed UTF-8-encoded C1 controls (c2 9b = CSI, c2 9d = OSC) in text and C1 ST inside passed OSC/sixel/kitty strings; DOCS (ESC % @) passed too. Fixed in attach/filter.rs, test utf8_c1_controls_and_docs_are_dropped (green).
+- F2 (medium) share tokens bound to a pane/session id survived `--no-restore`/lost state, and ids restart at p1/s1, so a stale `--pane p1` controller token reached a new, unrelated p1. Fix: Shares::drop_stale at startup (share.rs, lib.rs). Test tests/share.rs stale_shares_do_not_follow_reused_ids.
+- F3 (low, robustness) crafted state.json/journal pane cols/rows (65535x65535) made restore allocate ~4G cells (server hung >60 s; verified by reverting). Fix: clamp in PaneRt::new and in restore. Test tests/redteam.rs restore_clamps_crafted_pane_sizes.
+- Scope sweep: tests/redteam.rs share_guests_cannot_reach_out_of_scope_through_any_method (every api.list method + extras, by id and label, viewer and controller, plus a binary frame): green, no finding.
+- share.rs: pane.feed carry logic factored into pub `feed_chunk` (same behaviour) for the fuzzer.
+- Fuzz targets: fuzz/src/redteam.rs (journal, feed_split, cast_feed, attach_filter), lb-cli src/fuzz_targets.rs (plan_toml; lb-cli has no lib). Running 300 s each at nice 19.
+- F4 (low) `lb record` created casts with the umask (0644) though they hold the screen and, with --input, typed passwords. Fix: 0600 (record.rs). Test: record_writes_asciicast_v2_and_replays asserts the mode.
+- F5 (low) attach filter accepted OSC numbers with a sign (`OSC +8`, `+110`: Rust parse accepts '+'), a parser differential with outer terminals. Found by the new attach_filter fuzz target (11 repros, kept in fuzz/corpus/attach_filter). Fix: digits only. History sub-worker done (D1-D4 doctor, H1-H2 history; see report). Added history_secrets fuzz target.
+- 02:36 sub-workers done (orchestrate: worktree forged lineage + symlinked root (medium), plan_run cap, long names; history/doctor: doctor symlinks/foreign home/race, secret excludes). lb_server + lb_cli suites green, clippy clean for lb_server/lb_cli/lb_fuzz lib. Round 1 fuzz: journal 44.4M, feed_split 3.2M, cast_feed 3.9M clean; attach_filter 4.9M -> F5. Round 2 running.
+- 03:02 resumed (offline): corpus replays clean incl. history_secrets crash-66813fec; clippy --no-deps clean for lb_server/lb_cli/lb_fuzz; SECURITY.md 'Red team v0.4.0' + 'Sharing' sections written. DONE.

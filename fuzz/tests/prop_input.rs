@@ -160,6 +160,7 @@ fn arb_modes() -> impl Strategy<Value = Modes> {
                 line_wrap,
                 kitty_flags,
                 modify_other_keys,
+                sgr_pixels: false,
             },
         )
 }

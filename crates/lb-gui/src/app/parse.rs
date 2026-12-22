@@ -61,6 +61,21 @@ impl ParseState {
     }
 }
 
+/// Flow control: make sure `term` credits its consumed bytes to `server` (a no-op once set, or
+/// while offline).
+pub(crate) fn ensure_ack(
+    net: &crate::net::Net,
+    server: &str,
+    pane: u32,
+    term: &crate::term::PaneTerm,
+) {
+    if !term.has_ack()
+        && let Some(a) = net.acker(server, pane)
+    {
+        term.set_ack(Box::new(move |n, idle| a.consumed(n, idle)));
+    }
+}
+
 impl App {
     /// Start the parse thread of a freshly attached pane (after its snapshot is in).
     pub(crate) fn start_parser(&self, view: &mut PaneView) {
@@ -102,6 +117,7 @@ impl App {
                     self.trace.echoed = true;
                     eprintln!("lb-trace key->output {} us", k.elapsed().as_micros());
                 }
+                ensure_ack(&self.net, server, pane, &v.term);
                 let mut evs = Vec::new();
                 if reset {
                     v.term.push_reset(data, &mut evs);
@@ -113,9 +129,15 @@ impl App {
         }
     }
 
-    /// Output held for full parse queues, all panes.
+    /// Output held for full parse queues, all panes of servers without flow control (a
+    /// flow-controlled server holds a slow pane's output itself, so the UI keeps draining).
     pub(crate) fn parse_held(&self) -> usize {
-        self.panes.values().map(|v| v.term.held_bytes()).sum()
+        self.panes
+            .iter()
+            .filter(|(_, v)| v.term.held_bytes() > 0)
+            .filter(|(k, _)| self.net.flow_window(&k.0) == 0)
+            .map(|(_, v)| v.term.held_bytes())
+            .sum()
     }
 
     /// Take what the parse threads produced: events, damage, resets. Cheap when nothing changed

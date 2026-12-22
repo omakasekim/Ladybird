@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#141518">
+<title>Ladybird</title>
+<link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/app/manifest.json">
+<link rel="stylesheet" href="/app/app.css">
+<script type="module" src="/app/app.js"></script>
+</head>
+<body>
+<header id="bar" hidden>
+  <nav id="tabs" aria-label="Tabs"></nav>
+  <div id="right">
+    <span id="who" class="pill" hidden></span>
+    <button id="fit" class="pill" type="button" hidden title="Resize the shared pane to this screen">Fit</button>
+    <button id="copy" class="pill" type="button" title="Copy the selection, or the visible screen">Copy</button>
+    <span id="conn" class="dot" title="Connecting"></span>
+  </div>
+</header>
+<main id="work" aria-live="off"></main>
+<div id="keys" hidden>
+  <button type="button" data-k="Escape">esc</button>
+  <button type="button" data-k="Tab">tab</button>
+  <button type="button" data-k="ctrl" id="ctrlkey">ctrl</button>
+  <button type="button" data-k="ArrowLeft" aria-label="left">&#8592;</button>
+  <button type="button" data-k="ArrowDown" aria-label="down">&#8595;</button>
+  <button type="button" data-k="ArrowUp" aria-label="up">&#8593;</button>
+  <button type="button" data-k="ArrowRight" aria-label="right">&#8594;</button>
+  <button type="button" data-k="|">|</button>
+  <button type="button" data-k="~">~</button>
+  <button type="button" data-k="/">/</button>
+</div>
+<form id="login" hidden autocomplete="off">
+  <div class="mark" aria-hidden="true"></div>
+  <h1>Ladybird</h1>
+  <p id="login-msg">Paste a share link or token.</p>
+  <input id="token" type="password" placeholder="lbs_… or a link with #token=" spellcheck="false" autocapitalize="off" autocomplete="off">
+  <button type="submit">Connect</button>
+</form>
+<textarea id="ime" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+<span id="preedit" hidden></span>
+</body>
+</html>
