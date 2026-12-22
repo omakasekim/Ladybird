@@ -267,7 +267,7 @@ impl ConnQueue {
     }
 
     /// Flow control state of a pane: (in flight, held). Tests and diagnostics.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn flow_state(&self, pane: u32) -> Option<(usize, usize)> {
         let q = self.q.lock();
         let f = q.flow.as_ref()?;

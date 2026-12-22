@@ -2,6 +2,8 @@
 //! two glyph atlases (alpha + colour), persistent per-pane instance buffers.
 
 pub mod atlas;
+#[cfg(test)]
+mod bidi_tests;
 pub mod boxdraw;
 pub mod color;
 mod display;

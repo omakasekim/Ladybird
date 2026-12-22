@@ -15,6 +15,7 @@ mod net;
 #[cfg(test)]
 mod perfbench;
 mod render;
+mod review;
 mod term;
 mod theme;
 mod timing;

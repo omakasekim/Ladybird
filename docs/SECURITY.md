@@ -65,6 +65,15 @@ the token, but the server now refuses browsers outright, as a second layer:
     sends its token as a subprotocol (`Sec-WebSocket-Protocol: ladybird, lb.token.<t>`), not
     in the URL. `/app` responses carry a strict CSP. Tests: `lb-server/tests/web.rs`, and
     docs/web.md for the whole model.
+  - **v0.5 (web) [web2]:** program clipboard writes (OSC 52) reach a browser's clipboard only
+    for the owner token (guests never receive the event, and the client only subscribes as
+    owner), and only through a prompt by default, or the owner's **Allow** setting. The
+    service worker caches the ten static shell files only (never `/ws`, never any other path;
+    URLs carry no token). The CSP gains `worker-src 'self'`. Program images are decoded by the
+    browser from bytes, after lb_term's size caps were checked in WASM (PNG header, `s`/`v`),
+    with zlib inflation stopped at the image's own size. An opt-in **Remember on this
+    device** keeps a token in `localStorage` for the installed app (off by default, dropped
+    when the server refuses it). Tests: `crates/lb-web/e2e/smoke.mjs` (OSC 52 by role).
 - **Request heads** are capped at 16 KiB (`net::MAX_HEAD`) with a 10 s read timeout, and only
   `GET` is accepted. The parser is the pure function `net::parse_head`, fuzzed as `http_head`.
 - Tests: `net::tests::{host_guard, origin_guard, head_parse}` and
@@ -108,7 +117,7 @@ an answer that echoes attacker text is command injection (the classic title-repo
 |---|---|
 | `CSI 21 t` / `CSI 20 t` (title / icon report) | **Never answered.** alacritty_terminal does not implement them, and we add nothing. |
 | `OSC 52 ; c ; ?` (clipboard read) | **Refused.** No reply and no event: OSC 52 is write-only. |
-| `OSC 52` write | Becomes a `clipboard` event. **New:** writes over 1 MiB of decoded text (`lb_term::MAX_CLIPBOARD_WRITE`) are dropped, so a pane cannot flood every client's clipboard. |
+| `OSC 52` write | Becomes a `clipboard` event. **New:** writes over 1 MiB of decoded text (`lb_term::MAX_CLIPBOARD_WRITE`) are dropped, so a pane cannot flood every client's clipboard. The web client (v0.5) asks the owner before writing it, unless the owner chose Allow; guests never get it. |
 | `XTVERSION` (`CSI > q`) | **New** [conformance]: the fixed text `DCS >\|Ladybird(<crate version>) ST`. |
 | `DECRQSS` (`DCS $ q`) | **New** [conformance]: numbers only (SGR, DECSTBM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
 | DEC DSRs `CSI ? 6/15/25/26/53/55/56/62/63/75/85 n` | **New** [conformance]: fixed numeric answers. |
@@ -548,7 +557,115 @@ In short, no crashes in the parser, protocol, HTTP, keyboard, links, Lua or uplo
 title bug (fixed) and fidelity gaps after ICH and reverse-index wraps (no security impact). All of
 them are fixed in v0.3.0 (`docs/agents/fidelity-v3.md`).
 
+## Local AI (`lb ask`, `lb explain`, "Explain last failure"; v0.5)
+
+Optional help from a language model running on this machine (ollama or any
+OpenAI-compatible server). Code: `crates/lb-ai` (client), `lb-server/src/ai.rs`
+(`ai.context`), `lb-cli/src/ask.rs`, the GUI overlay.
+
+- **Off by default.** Nothing is sent unless `ai = { enabled = true }` is set
+  (`enabled` must be a literal `true`). With it off the palette entry is hidden and
+  `lb ask` / `lb explain` refuse; `--dry-run` still shows what would be sent.
+- **Loopback only.** The endpoint must be `127.0.0.0/8`, `::1` or `localhost`, and every
+  address `localhost` resolves to must be loopback (a hosts-file entry cannot redirect
+  it). Anything else needs `ai.allow_remote = true`, which sends terminal output over
+  plain HTTP to that host: use it only for a machine you trust on a network you trust.
+  Only `http://` is spoken: no TLS, no proxy variables, no redirects, no cookies or auth
+  headers; user info in the URL is refused.
+- **Who picks the endpoint.** `lb` reads `ai` from the local server's config; with
+  `--server` (a remote ladybirdd) it evaluates the local `init.lua` instead, and the GUI
+  uses the local server's settings, so a remote server can never choose where this
+  machine sends text. The remote server still supplies (and redacts) its own block.
+- **What is sent.** One command block: its command line, exit code, cwd and the last
+  `max_context_lines` (200, at most 2000) lines / 64 KiB of its output, plus the question.
+  `lb ask --no-context` sends only the question. `--dry-run` prints the exact messages
+  (system and user) and the endpoint, and sends nothing; every real request first prints
+  a one-line summary (model, host, pane, block, line count, secrets redacted) on stderr.
+- **Redaction.** The server runs the command, output and question through the history
+  secret patterns (`history.rs` `DEFAULT_EXCLUDES` plus your `history.exclude`) before
+  they leave `ai.context`. Like history, it is pattern-based: a secret in an unusual format
+  can get through, so look at `--dry-run` when in doubt.
+- **Refusals.** `ai.context` refuses panes marked `history.private` (and every pane when
+  `history.private = true`) before reading any text, and refuses commands typed with a
+  leading space (the shell convention for "keep this out of history").
+- **The answer is untrusted.** The terminal output may contain prompt-injection text, and
+  the model may be wrong or hostile. Every chunk of the answer is stripped of C0/C1
+  control characters (ESC, CSI, OSC, BEL, CR, DEL) and bidi overrides before it is
+  printed or drawn, so it cannot drive the terminal, set the clipboard (OSC 52) or spoof
+  text. Nothing is executed: the GUI's "Copy suggested command" pastes the first command
+  of the first shell code block as one line with no newline, so it waits at the prompt
+  for you to read and press Enter. The answer is capped at 64 KiB and each read gives up
+  after `ai.timeout_s` (60 s) of silence.
+- **No agent access.** There is no MCP tool for this; agents already have the terminal.
+- Not covered: the model server itself (ollama listens on 127.0.0.1 with no auth, so any
+  local process can use it, as before), and what the model server logs.
+
+## Native SSH (`lb ssh`, SSH domains; v0.5)
+
+`lb ssh HOST`, native `lb connect ssh` and the GUI's "New tab on host…" use an SSH client
+built in (russh 0.66, ring backend, pure Rust: `lb-remote/src/native.rs`), so nothing but
+sshd is needed on the host. `lb connect ssh --openssh` (or `$LADYBIRD_SSH`) keeps the old
+OpenSSH control-master path described above.
+
+- **Host keys are strict** (`lb-remote/src/known_hosts.rs`). The key is checked against the
+  host's `UserKnownHostsFile` (default `~/.ssh/known_hosts`, `known_hosts2`): plain, `[host]:port`,
+  wildcard, negated and hashed (`|1|`) entries.
+  - A recorded key of the same type with different bytes is refused with "REMOTE HOST KEY
+    CHANGED", file and line. There is no override flag and no prompt for it; the fix is
+    `ssh-keygen -R`. A `@revoked` key is refused. If any line has a different key of the same
+    type, that wins over a matching line elsewhere.
+  - An unknown key is never accepted silently. The CLI shows the algorithm and `SHA256:`
+    fingerprint on `/dev/tty` and needs the word `yes` typed (stdin and pipes are never read for
+    it). Without a terminal the connection fails with the fingerprint. The GUI shows the same
+    text in a finder confirm (`NetEvent::HostKey`, once per server and key) and retries after
+    "Trust this key". Only then is a line appended to the first known_hosts file (0600, its
+    directory 0700). `StrictHostKeyChecking no`/`accept-new` in `~/.ssh/config` are ignored.
+  - Host certificates (`@cert-authority`) are not supported: such a host is refused, not trusted.
+  - With ProxyJump, the hop and the target are each verified and authenticated on their own.
+    The target's key is looked up under its own name, and the prompt names the hop.
+- **Auth**: ssh-agent keys (`$SSH_AUTH_SOCK`; filtered by `IdentitiesOnly`), then
+  `IdentityFile`s (default `id_ed25519`, `id_ecdsa`, `id_rsa`). An encrypted key without the
+  agent is asked for on `/dev/tty` with echo off, in the CLI only; the GUI skips it and says
+  "add it to ssh-agent". No password or keyboard-interactive auth.
+- **Never requested**: agent forwarding, X11, remote port forwards. `ForwardAgent`/`ForwardX11
+  yes` in the config only print a note. Every channel the *server* tries to open towards us is
+  rejected: agent, X11, session, forwarded and direct TCP/streamlocal. The loopback test
+  `identity_file_auth_and_exec` checks that the server's attempts all fail (russh's defaults
+  would accept them).
+- **Nothing secret is logged or printed.** Errors name key files and fingerprints. Private keys
+  stay in memory only for the signature. Passphrases go straight to the decrypt call. Tokens
+  are not involved: the remote Unix socket needs none.
+- **Remote socket**: reached over a `direct-streamlocal` channel to the remote
+  `ladybird.sock` (0600, peer-uid checked by ladybirdd). Locally the stream is one end of a
+  socketpair inside the client process, so there is no forwarded socket file for other local
+  users to reach.
+- **Installing `ladybirdd` remotely** (`--install`, or the confirm in the CLI/GUI) never
+  downloads anything. It uses `ladybird-<this version>-<arch>-linux.tar.gz` from
+  `$LADYBIRD_DIST`, a `dist/` next to the binary, `./dist`, `$LADYBIRD_HOME/dist` or
+  `~/.cache/ladybird/dist`, and only with its `.sha256` file present and matching. The upload
+  is checked again on the host (`sha256sum`/`shasum`/`openssl`) before `tar` runs, then
+  `bin/ladybirdd` and `bin/lb` are copied into `~/.local/bin`. The script interpolates only the
+  hex hash and our fixed tarball name. The CLI asks first unless `--install --yes` is given.
+- **Plain mode** (`--plain`): a remote PTY shell with no Ladybird server. It is labelled as not
+  persistent (banner, GUI tab label `plain-ssh:HOST`) and ends on disconnect.
+- **Reconnect**: the CLI redials a dropped session with backoff (250 ms doubling to 8 s, 5 tries
+  per open) and attaches the same pane again. The GUI uses its connection loop's backoff (100 ms
+  to 5 s). Host key, auth and missing-server errors are never retried.
+- `ProxyCommand` is refused rather than ignored, so a connection cannot silently bypass a proxy
+  the user configured. ProxyJump with more than one hop is refused for the same reason.
+- Tests: loopback only. An in-process russh server (`lb_remote::testing`) uses keys generated
+  per run, the agent tests use russh's in-process agent, and the tests never touch the user's
+  `~/.ssh` or agent (`SSH_AUTH_SOCK` is removed for child processes, `Agent::Off` in-process).
+- Not covered: GSSAPI/Kerberos, FIDO/sk keys through files (agent-held ones work), host
+  certificates, `Match exec`, ProxyJump chains.
+
 ## Dependencies
+- (v0.5) `russh` 0.66 (with `ssh-key` 0.7, `rsa` 0.10, RustCrypto ciphers/curves) for the native
+  SSH client: `default-features = false`, `ring` backend, AES-GCM/CTR, ChaCha20-Poly1305,
+  curve25519 and NIST ECDH, Ed25519/ECDSA/RSA keys, encrypted key files. No `aws-lc-rs`, no
+  SHA-1 MACs, no DH group kex, no zlib. About 85 new crates in the lockfile, all MIT/Apache-2.0
+  (or dual). `cargo audit`/`cargo deny` were not available offline for this pass: re-run them at
+  integration.
 - `cargo audit` (advisory DB of 2026-12, re-run for v0.3.0): **0 vulnerabilities** after one fix.
   - **Fixed in v0.3.0:** RUSTSEC-2026-0459 (CVE-2026-119375). The bundled SQLite before 3.54.0
     could return uninitialised page-cache memory for a crafted database plus `-wal` pair. It

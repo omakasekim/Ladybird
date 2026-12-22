@@ -1,180 +1,21 @@
-//! Local crash reports. A panic hook writes `$LADYBIRD_HOME/crashes/<program>-<unix>-<pid>-<n>.txt`
-//! (0600): program, version, OS/arch, thread, a scrubbed panic message, location and backtrace.
-//! Never environment variables, never terminal contents, and nothing is ever sent anywhere.
-//! `lb doctor` lists them.
+//! Local crash reports (format, scrubbing and pruning live in `lb_common::crash`, shared with
+//! the GUI). The server's hook also logs the report path to the server log.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-pub const DIR: &str = "crashes";
-/// Oldest reports beyond this many are deleted.
-pub const KEEP: usize = 50;
-const MAX_MESSAGE: usize = 512;
+pub use lb_common::crash::{DIR, KEEP, report, scrub, write_report};
 
-/// Panic messages may quote data (`str` slicing quotes the string in backticks, which could be
-/// terminal text): drop every backtick span, control characters, and cap the length.
-pub fn scrub(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len().min(MAX_MESSAGE));
-    let mut in_tick = false;
-    for c in msg.chars() {
-        if c == '`' {
-            if !in_tick {
-                out.push_str("`<redacted>`");
-            }
-            in_tick = !in_tick;
-            continue;
-        }
-        if in_tick {
-            continue;
-        }
-        out.push(if c.is_control() { ' ' } else { c });
-        if out.len() >= MAX_MESSAGE {
-            out.push_str("...");
-            break;
-        }
-    }
-    out
-}
-
-/// The report text.
-pub fn report(
-    program: &str,
-    thread: &str,
-    message: &str,
-    location: &str,
-    backtrace: &str,
-) -> String {
-    format!(
-        "Ladybird crash report (local only, never sent)\n\
-         program: {program}\n\
-         version: {}\n\
-         time: {}\n\
-         pid: {}\n\
-         os: {} {}\n\
-         thread: {}\n\
-         panic: {}\n\
-         location: {location}\n\
-         \n\
-         backtrace:\n{backtrace}\n",
-        lb_proto::VERSION,
-        crate::logfile::timestamp(std::time::SystemTime::now()),
-        std::process::id(),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        scrub(thread),
-        scrub(message),
-    )
-}
-
-/// Write a report; returns its path. Keeps at most [`KEEP`] reports.
-pub fn write_report(home: &Path, program: &str, text: &str) -> std::io::Result<PathBuf> {
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    static N: AtomicU64 = AtomicU64::new(0);
-    let dir = home.join(DIR);
-    crate::make_private_dir(&dir)?;
-    let p = dir.join(format!(
-        "{program}-{}-{}-{}.txt",
-        crate::server::now_s(),
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    o.mode(0o600);
-    let mut f = o.open(&p)?;
-    f.write_all(text.as_bytes())?;
-    let _ = f.sync_all();
-    prune(&dir);
-    Ok(p)
-}
-
-fn prune(dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "txt"))
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-        .collect();
-    if files.len() <= KEEP {
-        return;
-    }
-    files.sort();
-    for (_, p) in &files[..files.len() - KEEP] {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-/// Install the panic hook (after the default one, which still prints to stderr).
+/// Install the panic hook (the default one still prints to stderr afterwards).
 pub fn install(home: &Path, program: &'static str) {
-    let home = home.to_path_buf();
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(non-string panic payload)".into());
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_default();
-        let t = std::thread::current();
-        let thread = t.name().unwrap_or("<unnamed>");
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let text = report(program, thread, &message, &location, &bt);
-        match write_report(&home, program, &text) {
-            Ok(p) => crate::logfile::write(
-                "error",
-                &format!(
-                    "panic in thread {} at {location}; crash report {}",
-                    scrub(thread),
-                    p.display()
-                ),
+    lb_common::crash::install(home, program, |thread, location, written| match written {
+        Ok(p) => crate::logfile::write(
+            "error",
+            &format!(
+                "panic in thread {} at {location}; crash report {}",
+                scrub(thread),
+                p.display()
             ),
-            Err(e) => crate::logfile::write("error", &format!("panic; crash report failed: {e}")),
-        }
-        prev(info);
-    }));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrub_redacts_quoted_data() {
-        let m = "byte index 3 is not a char boundary; it is inside 'é' (bytes 2..4) of `secret terminal text`";
-        let s = scrub(m);
-        assert!(!s.contains("secret"));
-        assert!(s.contains("`<redacted>`"));
-        assert!(scrub(&"x".repeat(5000)).len() < 600);
-        assert_eq!(scrub("a\x1b[31mb"), "a [31mb");
-    }
-
-    #[test]
-    fn report_has_no_environment() {
-        let r = report("ladybirdd", "main", "boom", "src/x.rs:1:1", "0: frame");
-        assert!(r.contains("version: "));
-        assert!(r.contains("panic: boom"));
-        assert!(r.contains("backtrace:\n0: frame"));
-        assert!(!r.contains(&std::env::var("HOME").unwrap_or_else(|_| "\u{0}".into())));
-    }
-
-    #[test]
-    fn writes_and_prunes() {
-        let home = std::env::temp_dir().join(format!("lb-crash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        for i in 0..(KEEP + 5) {
-            write_report(&home, "t", &format!("r{i}")).unwrap();
-        }
-        let n = std::fs::read_dir(home.join(DIR)).unwrap().count();
-        assert_eq!(n, KEEP);
-        let _ = std::fs::remove_dir_all(&home);
-    }
+        ),
+        Err(e) => crate::logfile::write("error", &format!("panic; crash report failed: {e}")),
+    });
 }

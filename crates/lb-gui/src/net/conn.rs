@@ -111,6 +111,12 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                 home,
                 fingerprint,
             } => connect_ws(url, token, home, fingerprint.as_deref()).await,
+            #[cfg(unix)]
+            Endpoint::Ssh { spec, .. } if spec.native => {
+                super::ssh::connect(&shared, &server, spec)
+                    .await
+                    .map(Transport::Unix)
+            }
             Endpoint::Ssh { socket, spec } => connect_ssh(&shared, socket, spec).await,
         };
         let reason = match attempt {

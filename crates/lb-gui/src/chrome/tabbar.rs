@@ -7,9 +7,11 @@ use super::style::*;
 use super::widgets::{self, Edit, TextInput, hit, state_fill};
 use super::{ChromeLayout, Ctx};
 use crate::i18n::{self, K};
+use crate::model::ServerView;
 use crate::model::{Intent, Overlay};
 use crate::theme::{mix, with_alpha};
-use crate::ui::{Icon, Painter, Rect, Rgba, Weight};
+use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
+use lb_proto::model::Session;
 use lb_proto::model::StatusState;
 use serde_json::json;
 
@@ -94,6 +96,26 @@ fn edge_scroll_dir(mx: f32, strip: Rect) -> f32 {
     } else {
         0.0
     }
+}
+
+/// What the strip shares with each tab while drawing it.
+struct TabRow<'a> {
+    sv: &'a ServerView,
+    session: &'a Session,
+    strip: Rect,
+    tw: f32,
+    /// Index (into the session's tabs) of the tab being dragged.
+    dragged: Option<usize>,
+    active: Option<&'a str>,
+}
+
+/// Collected across the tabs of one frame.
+#[derive(Default)]
+struct TabAcc {
+    any_working: bool,
+    hovered_now: Option<usize>,
+    /// (tab id, new title); an empty tab id means cancelled.
+    finish_rename: Option<(String, String)>,
 }
 
 /// Approximates a horizontal edge fade from `bg` to transparent using 6 strips of 4 px.
@@ -187,6 +209,102 @@ impl TabBar {
         };
         let max_scroll = (content_w - avail).max(0.0);
 
+        let active = cx.state.focus.as_ref().map(|f| f.tab.as_str());
+        self.arrange(input, session, strip, tw, max_scroll, active);
+
+        let mut dragged = None;
+        if let Some(d) = self.drag.as_ref().filter(|d| d.active)
+            && let Some(from) = session.tabs.iter().position(|t| t.id == d.tab)
+        {
+            dragged = Some(from);
+            let slot = slot_at(input.mouse.0 - d.grab_dx + self.scroll, left, tw, n);
+            self.order.clear();
+            self.order.extend((0..n).filter(|&i| i != from));
+            self.order.insert(slot.min(self.order.len()), from);
+        }
+
+        let content_left = (left - self.scroll).round();
+        let tab_y = bar.y + ((bar.h - TAB_H) * 0.5).floor();
+        self.rects.clear();
+        for i in 0..n {
+            self.rects.push(Rect::new(
+                content_left + i as f32 * (tw + GAP),
+                tab_y,
+                tw,
+                TAB_H,
+            ));
+        }
+
+        let mut acc = TabAcc::default();
+        let row = TabRow {
+            sv,
+            session,
+            strip,
+            tw,
+            dragged,
+            active,
+        };
+        cx.p.push_clip(strip);
+        for pos in 0..self.order.len() {
+            self.draw_tab(cx, &row, pos, &mut acc);
+        }
+
+        let fade_h = (bar.h - HAIRLINE).max(0.0);
+        if self.scroll > 0.0 {
+            draw_edge_fade(cx.p, strip.x, bar.y, fade_h, t.chrome_bg, true);
+        }
+        if self.scroll < max_scroll {
+            draw_edge_fade(
+                cx.p,
+                strip.right() - FADE_W,
+                bar.y,
+                fade_h,
+                t.chrome_bg,
+                false,
+            );
+        }
+        cx.p.pop_clip();
+
+        self.finish_press(cx, session, strip, left, tw, acc.finish_rename);
+        if self.drag.as_ref().is_some_and(|d| d.active) {
+            cx.want_redraw_in(0.0);
+        }
+
+        // "+" right after the last tab (pinned at the strip's right edge when overflowing).
+        let after = if n == 0 {
+            left
+        } else {
+            (left + content_w + GAP).min(strip.right() + GAP)
+        };
+        let plus = Rect::new(after, cy - 14.0, plus_w, 28.0);
+        self.hot.push(plus);
+        if widgets::icon_button(cx.p, input, plus, Icon::Plus, t.text_muted, t) {
+            cx.out.push(Intent::Action {
+                name: "tab.new".into(),
+                args: json!({}),
+            });
+        }
+
+        if acc.any_working {
+            cx.want_redraw_in(0.1);
+        }
+
+        self.draw_hover_tooltip(cx, sv, session, strip, acc.hovered_now);
+    }
+
+    /// Display order (an in-flight move), scroll (session switch, wheel, edge auto-scroll while
+    /// dragging, the active tab into view) and its clamp, before anything is drawn.
+    fn arrange(
+        &mut self,
+        input: &Input,
+        session: &Session,
+        strip: Rect,
+        tw: f32,
+        max_scroll: f32,
+        active: Option<&str>,
+    ) {
+        let n = session.tabs.len();
+        let avail = strip.w;
         // Display order: the server's order, adjusted by an in-flight move or an active drag.
         self.order.clear();
         self.order.extend(0..n);
@@ -239,7 +357,6 @@ impl TabBar {
         }
 
         // Scroll the newly active tab fully into view when focus changes.
-        let active = cx.state.focus.as_ref().map(|f| f.tab.as_str());
         if let Some(active_id) = active {
             if self.last_active != active_id {
                 if let Some(pos) = session
@@ -268,196 +385,169 @@ impl TabBar {
             self.scroll = clamped;
             self.scroll_acc = 0.0;
         }
+    }
 
-        let mut dragged = None;
-        if let Some(d) = self.drag.as_ref().filter(|d| d.active)
-            && let Some(from) = session.tabs.iter().position(|t| t.id == d.tab)
-        {
-            dragged = Some(from);
-            let slot = slot_at(input.mouse.0 - d.grab_dx + self.scroll, left, tw, n);
-            self.order.clear();
-            self.order.extend((0..n).filter(|&i| i != from));
-            self.order.insert(slot.min(self.order.len()), from);
+    /// One tab of the strip (index `pos` in display order).
+    fn draw_tab(&mut self, cx: &mut Ctx, row: &TabRow, pos: usize, acc: &mut TabAcc) {
+        let t = cx.t;
+        let input = cx.input;
+        let ti = self.order[pos];
+        let tab = &row.session.tabs[ti];
+        let mut r = self.rects[pos];
+        let is_dragged = row.dragged == Some(ti);
+        if is_dragged && let Some(d) = &self.drag {
+            r.x = (input.mouse.0 - d.grab_dx)
+                .clamp(row.strip.x, (row.strip.right() - row.tw).max(row.strip.x));
         }
-
-        let content_left = (left - self.scroll).round();
-        let tab_y = bar.y + ((bar.h - TAB_H) * 0.5).floor();
-        self.rects.clear();
-        for i in 0..n {
-            self.rects.push(Rect::new(
-                content_left + i as f32 * (tw + GAP),
-                tab_y,
-                tw,
-                TAB_H,
-            ));
-        }
-
-        let mut any_working = false;
-        let mut hovered_now = None;
-        // (tab id, new title); an empty tab id means cancelled.
-        let mut finish_rename: Option<(String, String)> = None;
-
-        cx.p.push_clip(strip);
-        for pos in 0..self.order.len() {
-            let ti = self.order[pos];
-            let tab = &session.tabs[ti];
-            let mut r = self.rects[pos];
-            let is_dragged = dragged == Some(ti);
-            if is_dragged && let Some(d) = &self.drag {
-                r.x = (input.mouse.0 - d.grab_dx).clamp(strip.x, (strip.right() - tw).max(strip.x));
+        let editing_this = self
+            .rename
+            .as_ref()
+            .is_some_and(|e| e.tab == tab.id && e.server == row.sv.id);
+        let Some(vis_r) = clip_x(r, row.strip) else {
+            // Keep rename keyboard handling alive even if the renamed tab is scrolled out.
+            if editing_this
+                && cx.keys
+                && let Some(e) = &mut self.rename
+            {
+                match e.field.handle(input) {
+                    Edit::Submit => {
+                        acc.finish_rename = Some((tab.id.clone(), e.field.text.clone()))
+                    }
+                    Edit::Cancel => acc.finish_rename = Some((String::new(), String::new())),
+                    _ => {}
+                }
             }
-            let editing_this = self
-                .rename
-                .as_ref()
-                .is_some_and(|e| e.tab == tab.id && e.server == sv.id);
-            let Some(vis_r) = clip_x(r, strip) else {
-                // Keep rename keyboard handling alive even if the renamed tab is scrolled out.
-                if editing_this
-                    && cx.keys
-                    && let Some(e) = &mut self.rename
-                {
+            return;
+        };
+        self.hot.push(vis_r);
+        let is_active = row.active == Some(tab.id.as_str());
+        let h = hit(input, vis_r);
+        let free = self.drag.as_ref().is_none_or(|d| !d.active);
+        if h.hover && free {
+            acc.hovered_now = Some(ti);
+        }
+
+        if is_active || is_dragged {
+            cx.p.rect(r, RADIUS_SM, t.bg);
+            cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
+        } else if free && let Some(f) = state_fill(t, h) {
+            cx.p.rect(r, RADIUS_SM, f);
+        }
+
+        let st = data::tab_status(tab, row.sv);
+        let mut x = r.x + 12.0;
+        if st != StatusState::Idle {
+            let pv = (st == StatusState::Working).then(|| pulse(input.time));
+            acc.any_working |= st == StatusState::Working;
+            widgets::dot(cx.p, x + DOT * 0.5, r.y + r.h * 0.5, DOT, t.status(st), pv);
+            x += DOT + 8.0;
+        }
+
+        let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
+
+        if editing_this {
+            let field_r = Rect::new(x - 4.0, r.y + 4.0, r.right() - x, r.h - 8.0);
+            cx.p.rect(field_r, 4.0, t.surface2);
+            cx.p.border(field_r, 4.0, HAIRLINE, t.focus_ring);
+            if let Some(e) = &mut self.rename {
+                if cx.keys {
                     match e.field.handle(input) {
                         Edit::Submit => {
-                            finish_rename = Some((tab.id.clone(), e.field.text.clone()))
+                            acc.finish_rename = Some((tab.id.clone(), e.field.text.clone()))
                         }
-                        Edit::Cancel => finish_rename = Some((String::new(), String::new())),
+                        Edit::Cancel => acc.finish_rename = Some((String::new(), String::new())),
                         _ => {}
                     }
                 }
-                continue;
-            };
-            self.hot.push(vis_r);
-            let is_active = active == Some(tab.id.as_str());
-            let h = hit(input, vis_r);
-            let free = self.drag.as_ref().is_none_or(|d| !d.active);
-            if h.hover && free {
-                hovered_now = Some(ti);
-            }
-
-            if is_active || is_dragged {
-                cx.p.rect(r, RADIUS_SM, t.bg);
-                cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
-            } else if free && let Some(f) = state_fill(t, h) {
-                cx.p.rect(r, RADIUS_SM, f);
-            }
-
-            let st = data::tab_status(tab, sv);
-            let mut x = r.x + 12.0;
-            if st != StatusState::Idle {
-                let pv = (st == StatusState::Working).then(|| pulse(input.time));
-                any_working |= st == StatusState::Working;
-                widgets::dot(cx.p, x + DOT * 0.5, r.y + r.h * 0.5, DOT, t.status(st), pv);
-                x += DOT + 8.0;
-            }
-
-            let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
-
-            if editing_this {
-                let field_r = Rect::new(x - 4.0, r.y + 4.0, r.right() - x, r.h - 8.0);
-                cx.p.rect(field_r, 4.0, t.surface2);
-                cx.p.border(field_r, 4.0, HAIRLINE, t.focus_ring);
-                if let Some(e) = &mut self.rename {
-                    if cx.keys {
-                        match e.field.handle(input) {
-                            Edit::Submit => {
-                                finish_rename = Some((tab.id.clone(), e.field.text.clone()))
-                            }
-                            Edit::Cancel => finish_rename = Some((String::new(), String::new())),
-                            _ => {}
-                        }
-                    }
-                    e.field.draw(
-                        cx.p,
-                        cx.m,
-                        input,
-                        field_r.inset(4.0, 0.0),
-                        t,
-                        i18n::t(K::TabName),
-                        true,
-                        FONT_SM,
-                    );
-                }
-            } else {
-                let title = data::tab_title(tab, sv);
-                let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Medium);
-                let (color, weight) = if is_active {
-                    (t.text, Weight::Medium)
-                } else {
-                    (t.text_muted, Weight::Regular)
-                };
-                cx.m.draw_fit(
+                e.field.draw(
                     cx.p,
-                    x,
-                    r.center_v(lh),
-                    title,
+                    cx.m,
+                    input,
+                    field_r.inset(4.0, 0.0),
+                    t,
+                    i18n::t(K::TabName),
+                    true,
                     FONT_SM,
-                    weight,
-                    color,
-                    close_r.x - x - 2.0,
                 );
-                if h.hover
-                    && free
-                    && widgets::icon_button_sized(
-                        cx.p,
-                        input,
-                        close_r,
-                        Icon::Close,
-                        t.text_muted,
-                        10.0,
-                        t,
-                    )
-                {
-                    cx.out.push(Intent::Call {
-                        server: sv.id.clone(),
-                        method: "tab.close".into(),
-                        params: json!({ "tab": tab.id }),
-                    });
-                    continue;
-                }
             }
-
-            // Press: focus and arm a drag. Double press: rename inline.
-            if h.clicked && !editing_this && !close_r.contains(input.mouse) {
-                if input.double {
-                    self.rename = Some(Rename {
-                        server: sv.id.clone(),
-                        tab: tab.id.clone(),
-                        field: TextInput::with_text(data::tab_title(tab, sv)),
-                    });
-                    self.drag = None;
-                } else {
-                    if !is_active && let Some(f) = data::focus_tab(sv, session, tab) {
-                        cx.out.push(Intent::Focus(f));
-                    }
-                    self.drag = Some(Drag {
-                        server: sv.id.clone(),
-                        tab: tab.id.clone(),
-                        from: ti,
-                        press_x: input.mouse.0,
-                        grab_dx: input.mouse.0 - r.x,
-                        last_time: input.time,
-                        active: false,
-                    });
-                }
-            }
-        }
-
-        let fade_h = (bar.h - HAIRLINE).max(0.0);
-        if self.scroll > 0.0 {
-            draw_edge_fade(cx.p, strip.x, bar.y, fade_h, t.chrome_bg, true);
-        }
-        if self.scroll < max_scroll {
-            draw_edge_fade(
+        } else {
+            let title = data::tab_title(tab, row.sv);
+            let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Medium);
+            let (color, weight) = if is_active {
+                (t.text, Weight::Medium)
+            } else {
+                (t.text_muted, Weight::Regular)
+            };
+            cx.m.draw_fit(
                 cx.p,
-                strip.right() - FADE_W,
-                bar.y,
-                fade_h,
-                t.chrome_bg,
-                false,
+                x,
+                r.center_v(lh),
+                title,
+                FONT_SM,
+                weight,
+                color,
+                close_r.x - x - 2.0,
             );
+            if h.hover
+                && free
+                && widgets::icon_button_sized(
+                    cx.p,
+                    input,
+                    close_r,
+                    Icon::Close,
+                    t.text_muted,
+                    10.0,
+                    t,
+                )
+            {
+                cx.out.push(Intent::Call {
+                    server: row.sv.id.clone(),
+                    method: "tab.close".into(),
+                    params: json!({ "tab": tab.id }),
+                });
+                return;
+            }
         }
-        cx.p.pop_clip();
 
+        // Press: focus and arm a drag. Double press: rename inline.
+        if h.clicked && !editing_this && !close_r.contains(input.mouse) {
+            if input.double {
+                self.rename = Some(Rename {
+                    server: row.sv.id.clone(),
+                    tab: tab.id.clone(),
+                    field: TextInput::with_text(data::tab_title(tab, row.sv)),
+                });
+                self.drag = None;
+            } else {
+                if !is_active && let Some(f) = data::focus_tab(row.sv, row.session, tab) {
+                    cx.out.push(Intent::Focus(f));
+                }
+                self.drag = Some(Drag {
+                    server: row.sv.id.clone(),
+                    tab: tab.id.clone(),
+                    from: ti,
+                    press_x: input.mouse.0,
+                    grab_dx: input.mouse.0 - r.x,
+                    last_time: input.time,
+                    active: false,
+                });
+            }
+        }
+    }
+
+    /// End of frame: commit the inline rename on a press elsewhere (or its Enter/Escape), and
+    /// drop a drag (`tab.move`).
+    fn finish_press(
+        &mut self,
+        cx: &mut Ctx,
+        session: &Session,
+        strip: Rect,
+        left: f32,
+        tw: f32,
+        mut finish_rename: Option<(String, String)>,
+    ) {
+        let input = cx.input;
+        let n = session.tabs.len();
         // A press anywhere else commits the inline rename.
         if finish_rename.is_none()
             && input.clicked
@@ -509,30 +599,18 @@ impl TabBar {
                 self.pending = Some((d.tab, to, input.time));
             }
         }
-        if self.drag.as_ref().is_some_and(|d| d.active) {
-            cx.want_redraw_in(0.0);
-        }
+    }
 
-        // "+" right after the last tab (pinned at the strip's right edge when overflowing).
-        let after = if n == 0 {
-            left
-        } else {
-            (left + content_w + GAP).min(strip.right() + GAP)
-        };
-        let plus = Rect::new(after, cy - 14.0, plus_w, 28.0);
-        self.hot.push(plus);
-        if widgets::icon_button(cx.p, input, plus, Icon::Plus, t.text_muted, t) {
-            cx.out.push(Intent::Action {
-                name: "tab.new".into(),
-                args: json!({}),
-            });
-        }
-
-        if any_working {
-            cx.want_redraw_in(0.1);
-        }
-
-        // Tooltip with `repo · branch` (+ dirty dot) after a short hover.
+    /// Tooltip with `repo · branch` (+ dirty dot) after a short hover.
+    fn draw_hover_tooltip(
+        &mut self,
+        cx: &mut Ctx,
+        sv: &ServerView,
+        session: &Session,
+        strip: Rect,
+        hovered_now: Option<usize>,
+    ) {
+        let input = cx.input;
         match (hovered_now, self.hover) {
             (Some(i), Some((j, _))) if i == j => {}
             (Some(i), _) => self.hover = Some((i, input.time)),
@@ -670,641 +748,5 @@ fn draw_tooltip(cx: &mut Ctx, anchor: Rect, text: &str, dirty: bool) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chrome::testing::*;
-    use crate::chrome::text::Measurer;
-    use crate::chrome::{self, Ctx};
-    use crate::model::AppState;
-    use crate::theme::Resolved;
-    use crate::ui::{Input, Key};
-
-    struct H {
-        bar: TabBar,
-        m: Measurer,
-        t: Resolved,
-        l: ChromeLayout,
-        window: Rect,
-    }
-
-    impl H {
-        fn new(st: &AppState) -> H {
-            Self::new_sized(st, 1000.0, 700.0)
-        }
-        fn new_sized(st: &AppState, w: f32, h: f32) -> H {
-            let window = Rect::new(0.0, 0.0, w, h);
-            H {
-                bar: TabBar::default(),
-                m: Measurer::default(),
-                t: Resolved::default(),
-                l: chrome::layout(window, st),
-                window,
-            }
-        }
-        fn frame(&mut self, st: &AppState, input: &Input) -> (Recorder, Vec<Intent>) {
-            let mut p = Recorder::default();
-            let mut out = Vec::new();
-            let mut cx = Ctx {
-                p: &mut p,
-                m: &mut self.m,
-                input,
-                state: st,
-                t: &self.t,
-                out: &mut out,
-                keys: true,
-                window: self.window,
-                redraw_in: None,
-            };
-            self.bar.draw(&mut cx, &self.l);
-            if let Some(s) = cx.redraw_in {
-                out.push(Intent::RedrawIn(s));
-            }
-            (p, out)
-        }
-        fn tab_center(&self, i: usize) -> (f32, f32) {
-            let r = self.bar.rects[i];
-            (r.x + r.w * 0.5 - 20.0, r.y + r.h * 0.5)
-        }
-    }
-
-    fn press(at: (f32, f32)) -> Input {
-        Input {
-            mouse: at,
-            clicked: true,
-            down: true,
-            ..Default::default()
-        }
-    }
-    fn at(mouse: (f32, f32)) -> Input {
-        Input {
-            mouse,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn draws_tabs_dots_and_badge() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        let (p, out) = h.frame(&st, &Input::default());
-        assert_eq!(
-            p.texts()[0],
-            "2",
-            "needs-you count (p1 waiting + p4 failed)"
-        );
-        for t in ["agents", "server", "tests"] {
-            assert!(p.has_text(t), "{t}");
-        }
-        assert!(p.icons().contains(&Icon::Plus));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::RedrawIn(s) if *s >= 0.1)),
-            "working tab: slow pulse frames, not a busy loop"
-        );
-        assert!(h.bar.rects[0].x >= h.l.titlebar_inset);
-        assert_eq!(p.count_shadows(), 0);
-        assert_eq!(p.clip_depth, 0);
-    }
-
-    #[test]
-    fn click_focuses_tab_and_plus_creates() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        let (_, out) = h.frame(&st, &press(h.tab_center(1)));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Focus(f) if f.tab == "t2" && f.pane == "p3"))
-        );
-        h.frame(
-            &st,
-            &Input {
-                released: true,
-                ..at(h.tab_center(1))
-            },
-        );
-        let plus = h.bar.hot[h.bar.hot.len() - 1];
-        let (_, out) = h.frame(&st, &press((plus.x + 10.0, plus.y + 10.0)));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Action { name, .. } if name == "tab.new"))
-        );
-    }
-
-    #[test]
-    fn close_on_hover_only() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        let r = h.bar.rects[2];
-        let (p, _) = h.frame(&st, &at((r.x + 20.0, r.y + 10.0)));
-        assert!(p.icons().contains(&Icon::Close));
-        let (_, out) = h.frame(&st, &press((r.right() - 14.0, r.y + 14.0)));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Call { method, params, .. }
-            if method == "tab.close" && params["tab"] == "t3"))
-        );
-        assert!(
-            !out.iter().any(|i| matches!(i, Intent::Focus(_))),
-            "close does not focus"
-        );
-        let (p, _) = h.frame(&st, &at((5.0, 600.0)));
-        assert!(!p.icons().contains(&Icon::Close));
-    }
-
-    #[test]
-    fn drag_reorders_with_tab_move() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        h.frame(&st, &press(h.tab_center(0)));
-        let target = h.tab_center(2);
-        let (_, out) = h.frame(
-            &st,
-            &Input {
-                down: true,
-                ..at(target)
-            },
-        );
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::RedrawIn(s) if *s == 0.0))
-        );
-        let (_, out) = h.frame(
-            &st,
-            &Input {
-                released: true,
-                ..at(target)
-            },
-        );
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Call { method, params, .. }
-                if method == "tab.move" && params["tab"] == "t1" && params["index"] == 2)),
-            "{out:?}"
-        );
-        let (p, _) = h.frame(&st, &Input::default());
-        let tx = |s: &str| p.text_pos(s).unwrap().0;
-        assert!(
-            tx("agents") > tx("tests"),
-            "pending order holds until the server catches up"
-        );
-    }
-
-    #[test]
-    fn small_jitter_is_not_a_drag() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        let c = h.tab_center(1);
-        h.frame(&st, &press(c));
-        let (_, out) = h.frame(
-            &st,
-            &Input {
-                released: true,
-                ..at((c.0 + 2.0, c.1))
-            },
-        );
-        assert!(
-            !out.iter()
-                .any(|i| matches!(i, Intent::Call { method, .. } if method == "tab.move"))
-        );
-    }
-
-    #[test]
-    fn double_click_renames_inline() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        let c = h.tab_center(1);
-        h.frame(
-            &st,
-            &Input {
-                double: true,
-                ..press(c)
-            },
-        );
-        assert!(h.bar.editing());
-        h.frame(
-            &st,
-            &Input {
-                text: "api".into(),
-                ..Default::default()
-            },
-        );
-        let (p, _) = h.frame(&st, &Input::default());
-        assert!(p.has_text("api"));
-        let (_, out) = h.frame(
-            &st,
-            &Input {
-                keys: vec![Key::Enter],
-                ..Default::default()
-            },
-        );
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Call { method, params, .. }
-            if method == "tab.rename" && params["tab"] == "t2" && params["title"] == "api"))
-        );
-        assert!(!h.bar.editing());
-    }
-
-    #[test]
-    fn rename_escape_cancels_and_click_away_commits() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        h.frame(
-            &st,
-            &Input {
-                double: true,
-                ..press(h.tab_center(0))
-            },
-        );
-        h.frame(
-            &st,
-            &Input {
-                text: "zzz".into(),
-                ..Default::default()
-            },
-        );
-        let (_, out) = h.frame(
-            &st,
-            &Input {
-                keys: vec![Key::Escape],
-                ..Default::default()
-            },
-        );
-        assert!(!out.iter().any(|i| matches!(i, Intent::Call { .. })));
-        assert!(!h.bar.editing());
-
-        h.frame(
-            &st,
-            &Input {
-                double: true,
-                ..press(h.tab_center(0))
-            },
-        );
-        h.frame(
-            &st,
-            &Input {
-                text: "agents2".into(),
-                ..Default::default()
-            },
-        );
-        let (_, out) = h.frame(&st, &press((500.0, 400.0)));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Call { method, params, .. }
-            if method == "tab.rename" && params["title"] == "agents2"))
-        );
-    }
-
-    #[test]
-    fn badge_opens_activity_and_mode_pill() {
-        let mut st = fixture();
-        st.mode = Some("resize".into());
-        let mut h = H::new(&st);
-        let (p, _) = h.frame(&st, &Input::default());
-        assert!(p.has_text("resize"));
-        let badge = h.bar.hot[0];
-        let (_, out) = h.frame(&st, &press((badge.x + 5.0, badge.y + 5.0)));
-        assert!(out.iter().any(|i| matches!(
-            i,
-            Intent::SetOverlay {
-                which: Overlay::Activity,
-                open: true
-            }
-        )));
-        st.status_bar = true;
-        let (p, _) = h.frame(&st, &Input::default());
-        assert!(
-            !p.has_text("resize"),
-            "the status bar shows the mode instead"
-        );
-    }
-
-    #[test]
-    fn tooltip_after_delay_shows_git() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        let c = h.tab_center(1);
-        let (p, out) = h.frame(&st, &Input { time: 1.0, ..at(c) });
-        assert!(!p.has_text("ladybird · main"));
-        assert!(out.iter().any(|i| matches!(i, Intent::RedrawIn(_))));
-        let (p, _) = h.frame(&st, &Input { time: 1.7, ..at(c) });
-        assert!(p.has_text("ladybird · main"));
-        assert!(p.has_text("server"), "the tab title itself stays clean");
-    }
-
-    #[test]
-    fn drag_region_excludes_tabs_and_traffic_lights() {
-        let st = fixture();
-        let mut h = H::new(&st);
-        h.frame(&st, &Input::default());
-        assert!(!h.bar.is_drag_region(&h.l, h.tab_center(0)));
-        assert!(h.bar.is_drag_region(&h.l, (800.0, 18.0)));
-        if h.l.titlebar_inset > 0.0 {
-            assert!(!h.bar.is_drag_region(&h.l, (20.0, 18.0)));
-        }
-    }
-
-    #[test]
-    fn many_tabs_shrink_to_a_minimum() {
-        let mut st = fixture();
-        if let Some(sv) = st.servers.get_mut("local") {
-            for i in 0..30 {
-                sv.sessions[0]
-                    .tabs
-                    .push(tab(&format!("x{i}"), "a long tab title here", &["p5"]));
-            }
-        }
-        let mut h = H::new(&st);
-        let (p, _) = h.frame(&st, &Input::default());
-        assert!(h.bar.rects.iter().all(|r| r.w >= 56.0));
-        assert_eq!(p.clip_depth, 0);
-    }
-
-    fn many_tabs_state(count: usize, active_idx: usize) -> AppState {
-        let mut st = fixture();
-        let sv = st.servers.get_mut("local").unwrap();
-        sv.sessions[0].tabs.clear();
-        for i in 0..count {
-            let id = format!("t{i}");
-            let title = format!("tab-{i:02}");
-            sv.sessions[0].tabs.push(tab(&id, &title, &["p5"]));
-        }
-        let active_id = format!("t{active_idx}");
-        sv.sessions[0].active_tab = Some(active_id.clone());
-        st.focus.as_mut().unwrap().tab = active_id;
-        st
-    }
-
-    fn strip_clip(p: &Recorder) -> Rect {
-        p.ops
-            .iter()
-            .find_map(|o| match o {
-                Op::PushClip(r) => Some(*r),
-                _ => None,
-            })
-            .expect("tab strip push_clip")
-    }
-
-    fn fade_rects(p: &Recorder, bg: Rgba, x_start: f32, x_end: f32) -> Vec<(Rect, f32)> {
-        p.ops
-            .iter()
-            .filter_map(|o| match o {
-                Op::Rect(r, rad, c)
-                    if *rad == 0.0
-                        && (r.w - FADE_STRIP_W).abs() < 0.01
-                        && r.x >= x_start - 0.01
-                        && r.right() <= x_end + 0.01
-                        && (c.0[0] - bg.0[0]).abs() < 1e-4
-                        && (c.0[1] - bg.0[1]).abs() < 1e-4
-                        && (c.0[2] - bg.0[2]).abs() < 1e-4 =>
-                {
-                    Some((*r, c.0[3]))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn overflow_clips_scrolls_active_into_view_and_fades_left() {
-        let st = many_tabs_state(30, 25);
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p, _) = h.frame(&st, &Input::default());
-        assert_eq!(p.clip_depth, 0);
-        assert!(h.bar.rects.iter().all(|r| r.w >= TAB_MIN_W));
-        assert!(h.bar.scroll > 0.0);
-
-        let strip = strip_clip(&p);
-        assert!(strip.x >= h.l.titlebar_inset);
-
-        // Active tab 25 is fully inside the visible strip.
-        let r25 = h.bar.rects[25];
-        assert!(
-            r25.x >= strip.x && r25.right() <= strip.right(),
-            "active tab {r25:?} must fit inside strip {strip:?}"
-        );
-
-        // Every tab text drawn is strictly inside the PushClip(strip)..PopClip scope,
-        // and no completely off-screen tab emits text.
-        let mut in_clip = false;
-        for op in &p.ops {
-            match op {
-                Op::PushClip(r) if *r == strip => in_clip = true,
-                Op::PopClip => in_clip = false,
-                Op::Text(_, _, s, ..) if s.starts_with("tab-") => {
-                    assert!(in_clip, "tab text {s:?} drawn outside strip clip");
-                    let idx: usize = s.trim_start_matches("tab-").parse().unwrap();
-                    let tr = h.bar.rects[idx];
-                    assert!(
-                        tr.right() > strip.x && tr.x < strip.right(),
-                        "off-screen tab {s:?} ({tr:?}) should not be drawn outside {strip:?}"
-                    );
-                }
-                _ => {}
-            }
-        }
-        assert!(p.has_text("tab-25"));
-        assert!(!p.has_text("tab-00"));
-
-        // Left edge fade appears with 6 strips of 4 px and decreasing alpha.
-        let left_fade = fade_rects(&p, h.t.chrome_bg, strip.x, strip.x + FADE_W);
-        assert_eq!(left_fade.len(), FADE_STEPS, "{left_fade:?}");
-        for w in left_fade.windows(2) {
-            assert!(w[0].1 > w[1].1, "left fade alpha must decrease inward");
-        }
-        // Tabs 26..29 are still to the right, so right fade also appears.
-        let right_fade = fade_rects(&p, h.t.chrome_bg, strip.right() - FADE_W, strip.right());
-        assert_eq!(right_fade.len(), FADE_STEPS, "{right_fade:?}");
-        for w in right_fade.windows(2) {
-            assert!(w[0].1 < w[1].1, "right fade alpha must increase outward");
-        }
-
-        // "+" button stays visible pinned right after the strip.
-        let plus = *h.bar.hot.last().unwrap();
-        assert_eq!(plus.x, strip.right() + GAP);
-        assert!(plus.right() <= 900.0);
-        assert!(p.icons().contains(&Icon::Plus));
-    }
-
-    #[test]
-    fn three_tabs_have_no_fade_and_no_scroll() {
-        let st = fixture();
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p, _) = h.frame(&st, &Input::default());
-        assert_eq!(h.bar.scroll, 0.0);
-        let strip = strip_clip(&p);
-        assert!(fade_rects(&p, h.t.chrome_bg, strip.x, strip.x + FADE_W).is_empty());
-        assert!(fade_rects(&p, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).is_empty());
-    }
-
-    #[test]
-    fn wheel_scroll_shifts_visible_tabs_on_grid_and_click_focuses_right_tab() {
-        let st = many_tabs_state(30, 0);
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p0, _) = h.frame(&st, &Input::default());
-        let strip = strip_clip(&p0);
-        assert!(p0.has_text("tab-00"));
-        assert!(!p0.has_text("tab-12"));
-        assert!(fade_rects(&p0, h.t.chrome_bg, strip.x, strip.x + FADE_W).is_empty());
-        assert_eq!(
-            fade_rects(&p0, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).len(),
-            FADE_STEPS
-        );
-
-        // Scroll right by 1002 px -> snapped to 1000 px (multiple of GRID = 4).
-        let (p1, _) = h.frame(
-            &st,
-            &Input {
-                mouse: (strip.x + 100.0, strip.y + 16.0),
-                scroll: -1002.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(h.bar.scroll, 1000.0);
-        assert_eq!(h.bar.scroll % GRID, 0.0);
-        assert!(!p1.has_text("tab-00"));
-        assert!(p1.has_text("tab-12"));
-
-        // Click a visible tab after scrolling -> emits Focus for tab 12.
-        let r12 = h.bar.rects[12];
-        assert!(r12.x >= strip.x && r12.right() <= strip.right());
-        let (_, out) = h.frame(&st, &press((r12.x + 20.0, r12.y + 14.0)));
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Focus(f) if f.tab == "t12")),
-            "{out:?}"
-        );
-        h.frame(
-            &st,
-            &Input {
-                released: true,
-                ..at((r12.x + 20.0, r12.y + 14.0))
-            },
-        );
-
-        // Active tab didn't change from t0 while scrolling, so scroll persists across frames.
-        let _ = h.frame(&st, &Input::default());
-        assert_eq!(h.bar.scroll, 1000.0);
-
-        // Overscrolling clamps to [0, max_scroll].
-        let _ = h.frame(
-            &st,
-            &Input {
-                mouse: (strip.x + 100.0, strip.y + 16.0),
-                scroll: -99999.0,
-                ..Default::default()
-            },
-        );
-        let max_scroll = h.bar.scroll;
-        assert!(max_scroll > 1000.0);
-        let (pend, _) = h.frame(&st, &Input::default());
-        assert!(fade_rects(&pend, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).is_empty());
-        assert_eq!(
-            fade_rects(&pend, h.t.chrome_bg, strip.x, strip.x + FADE_W).len(),
-            FADE_STEPS
-        );
-
-        let _ = h.frame(
-            &st,
-            &Input {
-                mouse: (strip.x + 100.0, strip.y + 16.0),
-                scroll: 99999.0,
-                ..Default::default()
-            },
-        );
-        assert_eq!(h.bar.scroll, 0.0);
-    }
-
-    #[test]
-    fn active_tab_change_scrolls_into_view() {
-        let mut st = many_tabs_state(30, 0);
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p0, _) = h.frame(&st, &Input::default());
-        let strip = strip_clip(&p0);
-        assert_eq!(h.bar.scroll, 0.0);
-
-        st.focus.as_mut().unwrap().tab = "t28".into();
-        let _ = h.frame(&st, &Input::default());
-        let r28 = h.bar.rects[28];
-        assert!(r28.x >= strip.x && r28.right() <= strip.right());
-
-        st.focus.as_mut().unwrap().tab = "t2".into();
-        let _ = h.frame(&st, &Input::default());
-        let r2 = h.bar.rects[2];
-        assert!(r2.x >= strip.x && r2.right() <= strip.right());
-    }
-
-    #[test]
-    fn drag_near_edge_auto_scrolls() {
-        let st = many_tabs_state(30, 0);
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p0, _) = h.frame(&st, &Input::default());
-        let strip = strip_clip(&p0);
-        let start = h.tab_center(1);
-        h.frame(
-            &st,
-            &Input {
-                time: 1.0,
-                ..press(start)
-            },
-        );
-
-        // Drag to the right edge zone over multiple frames.
-        let edge_x = strip.right() - 4.0;
-        let mut saw_redraw = false;
-        for step in 1..=6 {
-            let (_, out) = h.frame(
-                &st,
-                &Input {
-                    down: true,
-                    time: 1.0 + step as f64 * 0.05,
-                    ..at((edge_x, start.1))
-                },
-            );
-            saw_redraw |= out
-                .iter()
-                .any(|i| matches!(i, Intent::RedrawIn(s) if *s == 0.0));
-        }
-        assert!(saw_redraw, "active drag requests immediate redraw");
-        assert!(h.bar.scroll > 0.0, "dragging near right edge auto-scrolls");
-    }
-
-    #[test]
-    fn clipped_tab_outside_strip_ignores_clicks() {
-        let st = many_tabs_state(30, 25);
-        let mut h = H::new_sized(&st, 900.0, 600.0);
-        let (p, _) = h.frame(&st, &Input::default());
-        let mut strip = strip_clip(&p);
-        // Scroll until a tab is partially clipped off the left edge (r.x < strip.x < r.right()).
-        let mut found = None;
-        for _ in 0..40 {
-            found = h
-                .bar
-                .rects
-                .iter()
-                .position(|r| r.x < strip.x && r.right() > strip.x + 4.0);
-            if found.is_some() {
-                break;
-            }
-            h.bar.scroll -= 12.0;
-            let (p, _) = h.frame(&st, &Input::default());
-            strip = strip_clip(&p);
-        }
-        let clipped_idx = found.expect("expected a partially clipped tab on left edge");
-        let r = h.bar.rects[clipped_idx];
-        let outside_x = r.x.max(0.0) + 1.0;
-        assert!(outside_x < strip.x);
-        let (_, out) = h.frame(&st, &press((outside_x, r.y + r.h * 0.5)));
-        assert!(
-            !out.iter().any(|i| matches!(i, Intent::Focus(_))),
-            "click outside strip over clipped tab must not focus"
-        );
-    }
-}
+#[path = "tabbar_tests.rs"]
+mod tests;

@@ -29,6 +29,11 @@ const CRC_TABLE: [u32; 256] = {
 };
 
 /// CRC-32 (IEEE 802.3, reflected), as zlib.
+///
+/// ```
+/// assert_eq!(lb_proto::wal::crc32(b"123456789"), 0xCBF4_3926); // the standard check value
+/// assert_eq!(lb_proto::wal::crc32(b""), 0);
+/// ```
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in data {
@@ -38,6 +43,14 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// The 16-byte header for `generation`.
+///
+/// ```
+/// use lb_proto::wal::{header, parse_header};
+/// let h = header(42);
+/// assert_eq!(&h[..8], b"LBJRNL01");
+/// assert_eq!(parse_header(&h), Some(42));
+/// assert_eq!(parse_header(b"LBJRNL0"), None);
+/// ```
 pub fn header(generation: u64) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[..8].copy_from_slice(MAGIC);
@@ -75,6 +88,19 @@ pub enum Stop {
 
 /// Payloads of a journal body (after the header), up to the first torn or bad record, and the
 /// byte offset where the scan stopped.
+///
+/// ```
+/// use lb_proto::wal::{Stop, encode_record, split_records};
+/// let mut body = Vec::new();
+/// encode_record(b"one", &mut body);
+/// encode_record(b"two", &mut body);
+/// let good = body.len();
+/// assert_eq!(split_records(&body), (vec![&b"one"[..], &b"two"[..]], Stop::End, good));
+/// // A crash mid-write leaves a torn tail: the complete records still read back.
+/// encode_record(b"three", &mut body);
+/// let (recs, stop, at) = split_records(&body[..body.len() - 2]);
+/// assert_eq!((recs.len(), stop, at), (2, Stop::Torn, good));
+/// ```
 pub fn split_records(body: &[u8]) -> (Vec<&[u8]>, Stop, usize) {
     let mut out = Vec::new();
     let mut off = 0usize;

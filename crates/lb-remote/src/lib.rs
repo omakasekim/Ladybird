@@ -4,16 +4,26 @@
 //! - [`registry`]: `$LADYBIRD_HOME/servers.json`, the servers `lb connect` registered for the GUI.
 //! - [`ssh`]: the ssh command lines that start or find `ladybirdd` remotely and forward its socket.
 //! - [`url`]: ws:// and wss:// endpoint parsing, and the "never send a token in clear text" rule.
+//! - [`native`] (feature `ssh`): the native russh client behind `lb ssh` and SSH domains, with
+//!   [`ssh_config`], [`known_hosts`] (strict) and [`release`] (local tarballs for remote installs).
 //!
-//! No keys are handled here: ssh does its own auth, and the TLS key stays on the server.
+//! The OpenSSH path ([`ssh`]) leaves auth to ssh. The native path reads identity files and talks
+//! to ssh-agent, and never logs or prints key material.
 
 #[cfg(feature = "tokio")]
 pub mod client;
 #[cfg(feature = "tokio")]
 pub mod forward;
+pub mod known_hosts;
+#[cfg(feature = "ssh")]
+pub mod native;
 pub mod pin;
 pub mod registry;
+pub mod release;
 pub mod ssh;
+pub mod ssh_config;
+#[cfg(all(feature = "ssh", any(test, feature = "test-server")))]
+pub mod testing;
 pub mod url;
 
 use std::io::Write;

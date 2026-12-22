@@ -316,10 +316,22 @@ const FALLBACK_FILES: &[&str] = &[
     "/System/Library/Fonts/Apple Color Emoji.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+    // Arabic, Hebrew, Devanagari and Thai with their shaping tables (bidi agent): Arial
+    // Unicode covers the letters but not the joining and conjunct forms.
+    "/System/Library/Fonts/SFArabic.ttf",
+    "/System/Library/Fonts/GeezaPro.ttc",
+    "/System/Library/Fonts/ArialHB.ttc",
+    "/System/Library/Fonts/Kohinoor.ttc",
+    // Thonburi UI, not Supplemental/Thonburi.ttc: that one is morx-only, and swash leaves its
+    // Thai marks unattached (drawn with a dotted circle).
+    "/System/Library/Fonts/ThonburiUI.ttc",
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/System/Library/Fonts/Apple Symbols.ttf",
     "/System/Library/Fonts/SFNS.ttf",
 ];
+/// Run shaping of complex scripts across cells (Arabic joining, Indic, Thai).
+mod complex;
+pub use complex::{Fit, ShapedCluster, script_is_rtl, shaping_script};
 #[cfg(all(unix, not(target_os = "macos")))]
 mod linux;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -373,6 +385,8 @@ pub struct Fonts {
     ctx: ScaleContext,
     shape_ctx: ShapeContext,
     lig_cache: HashMap<(u64, Style), Vec<Ligature>>,
+    /// Shaped complex-script runs (complex.rs), by run text hash, face and style.
+    run_cache: HashMap<(u64, Style), Vec<ShapedCluster>>,
     /// User OpenType features (`font.features`), applied when shaping the mono face.
     features: Vec<(swash::Tag, u16)>,
     /// True when `features` holds something other than liga/calt/clig/dlig/kern: then single
@@ -417,6 +431,7 @@ impl Fonts {
             ctx: ScaleContext::new(),
             shape_ctx: ShapeContext::new(),
             lig_cache: HashMap::new(),
+            run_cache: HashMap::new(),
             features: Vec::new(),
             single_subst: false,
             weight: None,
@@ -1084,6 +1099,7 @@ impl Fonts {
         self.features = tags;
         self.char_face.clear();
         self.lig_cache.clear();
+        self.run_cache.clear();
     }
 
     /// Whether the configured features turn on run shaping (`calt`, `liga`, `dlig`, `clig`):
@@ -1124,6 +1140,7 @@ impl Fonts {
         }
         self.char_face.clear();
         self.lig_cache.clear();
+        self.run_cache.clear();
         self.compute_metrics();
     }
 

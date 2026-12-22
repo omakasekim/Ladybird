@@ -76,6 +76,7 @@ dispatch additions in the vte fork. Each one has cases in the suite.
 | `CSI 22;1 t` / `23;1 t` | pushed/popped the window title | no-op (there is no icon title) |
 | XTVERSION, DECRQSS, DECXCPR, DEC DSRs | no reply | fixed replies (SECURITY.md "Terminal replies") |
 | SGR-pixels mouse 1016 | unknown | mode tracked, `input::encode_mouse_px` encodes it |
+| BDSM `CSI 8 h/l`, SCP `CSI Ps SP k`, DECSET 2500/2501 (bidi) | unknown / ignored | tracked with DECRQM, reset by RIS, kept in snapshots; display reordering per docs/bidi.md (xterm has none: Policy cases) |
 
 The differential fuzz tests (`fast_tests.rs` and `fuzz/` target `term_feed`) compare the fork
 against upstream vte driving the same handler. Inputs that use one of the fork-only dispatch
@@ -124,19 +125,19 @@ compared.
 | Tabs | 43 | 0 | 2 | 0 | 45 |
 | Character sets | 32 | 0 | 0 | 7 | 39 |
 | SGR (incl. underline styles, 58/59) | 35 | 0 | 0 | 3 | 38 |
-| DECSET / SM modes | 47 | 0 | 1 | 3 | 51 |
-| DECRQM | 33 | 2 | 0 | 31 | 66 |
+| DECSET / SM modes | 47 | 3 | 1 | 3 | 54 |
+| DECRQM | 33 | 4 | 0 | 31 | 68 |
 | Device reports (DA, DSR, CPR, XTVERSION, DECRQSS) | 50 | 1 | 1 | 3 | 55 |
 | OSC colour queries and sets | 49 | 3 | 4 | 8 | 64 |
 | XTWINOPS policy | 21 | 17 | 3 | 3 | 44 |
 | Paste, focus, mouse encodings | 20 | 1 | 0 | 2 | 23 |
 | Kitty keyboard flags | 18 | 0 | 0 | 0 | 18 |
 | Synchronized output (2026) | 9 | 1 | 0 | 0 | 10 |
-| Character width and graphemes | 26 | 0 | 0 | 1 | 27 |
+| Character width and graphemes | 30 | 0 | 0 | 1 | 31 |
 | RIS / DECSTR | 46 | 0 | 1 | 2 | 49 |
 | vttest-style screens | 16 | 0 | 0 | 0 | 16 |
 | Real PTY round trips | 11 | 1 | 0 | 0 | 12 |
-| **Total** | **704** | **28** | **15** | **81** | **828** |
+| **Total** | **708** | **33** | **15** | **81** | **837** |
 
 **Known failures**
 
@@ -244,8 +245,13 @@ compared.
 
 - Cursor movement `c1_controls_in_utf8_are_ignored`: C1 controls encoded as UTF-8 (U+0080..U+009F) are ignored, not executed: U+009B would otherwise be a CSI that filters stripping ESC miss
 - Erase / insert / delete `ed_2_saves_screen_to_scrollback`: ED 2 on the primary screen pushes the erased screen into scrollback (as VTE and kitty do) so output cleared by `clear` stays reachable; xterm only erases
+- DECSET / SM modes `bidi_bdsm_reset_is_explicit_mode`: Terminal WG BiDi recommendation; xterm has no bidi modes
+- DECSET / SM modes `bidi_scp_keeps_the_grid_logical`: Terminal WG BiDi recommendation; xterm has no bidi modes
+- DECSET / SM modes `bidi_ris_resets_bidi_modes`: Terminal WG BiDi recommendation; xterm has no bidi modes
 - DECRQM `decrqm_initial_alternate_scroll_on`: alternate scroll (?1007) starts on (alacritty_terminal TermMode::default) so the wheel scrolls full-screen programs that do not ask for the mouse; xterm starts with it off
 - DECRQM `decrqm_initial_urgency_on`: urgency on BEL (?1042) starts on (alacritty_terminal TermMode::default) so a bell marks the pane; xterm starts with it off
+- DECRQM `bidi_bdsm_defaults_to_implicit`: Terminal WG BiDi recommendation; xterm has no bidi modes
+- DECRQM `bidi_decset_2500_2501_report`: Terminal WG BiDi recommendation; xterm has no bidi modes
 - Device reports (DA, DSR, CPR, XTVERSION, DECRQSS) `reports_mirror_terminal_never_replies`: GUI mirror terminals (set_replies(false)) never answer, so only the server's terminal types replies into the pane (docs/SECURITY.md)
 - OSC colour queries and sets `change_color_special_indices_ignored`: OSC 4 indices 256..260 (xterm's special colours bold/underline/blink/reverse/italic) are not modelled: no reply, no change
 - OSC colour queries and sets `change_color_mirror_never_replies`: GUI mirror terminals (set_replies(false)) never answer, but still apply colour sets

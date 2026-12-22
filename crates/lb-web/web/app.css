@@ -7,11 +7,15 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+html { overflow: hidden; }
+/* Sized to the visual viewport (app.js fitViewport): the soft keyboard shrinks it. */
 body {
   font: 12px/1.3 var(--ui); display: flex; flex-direction: column; overflow: hidden;
   -webkit-text-size-adjust: 100%; touch-action: manipulation;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  position: fixed; inset: 0 0 auto 0; height: var(--vvh, 100%); transform: translateY(var(--vvt, 0));
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
+body:has(#keys:not([hidden])), body.kb { padding-bottom: 0; }
 [hidden] { display: none !important; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
 
@@ -46,6 +50,35 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 }
 button.pill:hover { color: var(--fg); }
 #fit.on { color: var(--fg); border-color: var(--accent); }
+.pill.warn { color: var(--waiting); border-color: var(--waiting); }
+#more { padding: 0 7px; font-size: 14px; }
+
+#menu, #clip {
+  position: fixed; z-index: 10; background: var(--bar); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 12px; box-shadow: 0 8px 24px rgb(0 0 0 / .35);
+}
+#menu {
+  top: calc(36px + env(safe-area-inset-top)); right: calc(8px + env(safe-area-inset-right));
+  width: min(300px, calc(100vw - 16px)); display: flex; flex-direction: column; gap: 10px;
+}
+#menu label, #menu .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#menu select, #menu .row button, #m-install, #clip button {
+  font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border);
+  border-radius: 6px; height: 28px; padding: 0 8px;
+}
+#menu .row span { display: flex; gap: 4px; }
+#menu p { margin: 0; color: var(--muted); }
+#clip {
+  left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom));
+  width: min(440px, calc(100vw - 16px));
+}
+#clip p { margin: 0 0 6px; }
+#clip code {
+  display: block; max-height: 4.5em; overflow: hidden; color: var(--muted); white-space: pre-wrap;
+  word-break: break-all; font: 11px ui-monospace, Menlo, monospace; margin-bottom: 8px;
+}
+#clip div { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+#clip-ok { border-color: var(--accent) !important; }
 
 #work { flex: 1; position: relative; overflow: hidden; }
 .pane {
@@ -70,13 +103,15 @@ button.pill:hover { color: var(--fg); }
 .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
 
 #keys {
-  flex: none; display: flex; gap: 4px; padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+  flex: none; display: flex; gap: 3px; padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
   background: var(--bar); border-top: 1px solid var(--border); overflow-x: auto; user-select: none;
-  -webkit-user-select: none;
+  -webkit-user-select: none; scrollbar-width: none;
 }
+body.kb #keys { padding-bottom: 4px; }
+#keys::-webkit-scrollbar { display: none; }
 #keys button {
-  flex: 1 0 auto; min-width: 40px; height: 34px; border-radius: 7px; border: 1px solid var(--border);
-  color: var(--fg); font-family: ui-monospace, Menlo, monospace;
+  flex: 1 0 auto; min-width: 34px; height: 32px; padding: 0 4px; border-radius: 6px;
+  border: 1px solid var(--border); color: var(--fg); font: 13px ui-monospace, Menlo, monospace;
 }
 #keys button.on { border-color: var(--accent); color: var(--accent); }
 
@@ -91,6 +126,7 @@ button.pill:hover { color: var(--fg); }
   background: var(--bar); color: var(--fg); font: 13px ui-monospace, Menlo, monospace; outline: 0;
 }
 #login input:focus { border-color: var(--accent); }
+#login .remember { color: var(--muted); display: flex; gap: 6px; align-items: center; justify-content: center; }
 #login button { height: 36px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
 .mark { width: 40px; height: 40px; margin: 0 auto 6px; border-radius: 50%; background: var(--accent); }
 

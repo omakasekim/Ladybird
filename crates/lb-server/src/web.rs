@@ -50,6 +50,22 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         "application/manifest+json",
         include_bytes!("../../lb-web/dist/manifest.json.gz"),
     ),
+    // The offline app shell: caches the files above, never terminal data (docs/web.md).
+    (
+        "sw.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../lb-web/dist/sw.js.gz"),
+    ),
+    (
+        "icon-192.png",
+        "image/png",
+        include_bytes!("../../lb-web/dist/icon-192.png.gz"),
+    ),
+    (
+        "icon-512.png",
+        "image/png",
+        include_bytes!("../../lb-web/dist/icon-512.png.gz"),
+    ),
 ];
 
 #[cfg(not(feature = "web"))]
@@ -99,7 +115,8 @@ pub fn csp(host: Option<&str>, secure: bool) -> String {
     };
     format!(
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
-         img-src 'self'; manifest-src 'self'; connect-src 'self'{ws}; base-uri 'none'; \
+         img-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'{ws}; \
+         base-uri 'none'; \
          form-action 'none'; frame-ancestors 'none'"
     )
 }

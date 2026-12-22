@@ -4,7 +4,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use lb_web::emu::{INDEXED, RGB, flags, modes};
-use lb_web::{WebTerm, ctrl_byte, encode_key, paste_bytes};
+use lb_web::{WebTerm, alt_scroll, ctrl_byte, encode_key, mouse_report, paste_bytes};
 use wasm_bindgen_test::*;
 
 fn text(t: &WebTerm, row: u16) -> String {
@@ -147,4 +147,48 @@ fn osc_palette_overrides() {
     assert_ne!(t.palette_gen(), g);
     assert_eq!(t.palette_override(1), 0xff0080);
     assert_eq!(t.palette_override(2), -1);
+}
+
+#[wasm_bindgen_test]
+fn mouse_reports_follow_the_programs_modes() {
+    let mut t = WebTerm::new(80, 24, 10);
+    assert!(mouse_report(0, 0, 3, 4, 0, 0, 0, t.modes()).is_empty());
+    t.feed(b"\x1b[?1002h\x1b[?1006h");
+    assert_eq!(
+        mouse_report(0, 0, 3, 4, 0, 0, 4, t.modes()),
+        b"\x1b[<16;4;5M"
+    );
+    assert_eq!(
+        mouse_report(0, 2, 5, 4, 0, 0, 0, t.modes()),
+        b"\x1b[<32;6;5M"
+    );
+    assert_eq!(
+        mouse_report(4, 0, 0, 0, 0, 0, 0, t.modes()),
+        b"\x1b[<64;1;1M"
+    );
+    t.feed(b"\x1b[?1016h");
+    assert_eq!(t.modes() & modes::SGR_PIXELS, modes::SGR_PIXELS);
+    assert_eq!(
+        mouse_report(0, 1, 3, 4, 27, 70, 0, t.modes()),
+        b"\x1b[<0;28;71m"
+    );
+    t.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1049h");
+    assert_eq!(alt_scroll(-2, t.modes()), b"\x1b[B\x1b[B");
+}
+
+#[wasm_bindgen_test]
+fn kitty_images_reach_javascript_as_bytes_and_placements() {
+    let mut t = WebTerm::new(20, 6, 10);
+    t.set_cell_px(10, 20);
+    // 2x2 RGBA, base64 of 16 bytes of 0xff.
+    t.feed(b"ab\x1b_Ga=T,f=32,s=2,v=2,i=5,c=3,r=2;/////////////////////w==\x1b\\cd");
+    assert_eq!(t.gfx_pending(), vec![5, 1, 32, 2, 2, 0]);
+    assert_eq!(t.gfx_take(5), vec![0xff; 16]);
+    let v = t.gfx_visible();
+    assert_eq!(v[..6], [5, 1, 0, 2, 3, 2]);
+    // The cursor moved past the image: right by 3 columns, down rows - 1.
+    assert_eq!(t.cursor()[..2], [1, 7]);
+    assert!(!t.gfx_resync());
+    t.feed(b"\x1bPq#0~\x1b\\");
+    assert!(t.gfx_resync());
 }

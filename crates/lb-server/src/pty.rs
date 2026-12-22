@@ -15,6 +15,8 @@ mod ioloop;
 #[cfg(windows)]
 #[path = "pty/windows.rs"]
 mod ioloop;
+// Kitty graphics file reads off the I/O loop thread, in output order.
+mod gfxread;
 
 use crate::conn::ConnQueue;
 use crate::server::Server;
@@ -117,6 +119,9 @@ pub struct PaneRt {
     /// Turns kitty graphics file transmissions into direct ones before anything sees the
     /// output, so no terminal (and no remote GUI) reads files (graphics agent; docs/graphics.md).
     gfx_files: Mutex<lb_term::graphics::FileRewriter>,
+    /// Output waiting for those file reads, which run on a worker (`gfxread`), not on the
+    /// I/O loop. Lock order: `feed` before `gfx_q`.
+    gfx_q: Mutex<gfxread::GfxQ>,
     /// Real cell size in pixels from the GUI (`pane.resize` `cell_w`/`cell_h`); `None` until
     /// a client sends one. Fills the PTY winsize pixel fields and the terminal's image sizing.
     cell_px: Mutex<Option<(u16, u16)>>,
@@ -148,6 +153,7 @@ impl PaneRt {
             dirty: AtomicBool::new(false),
             flush: Mutex::new((None, Duration::ZERO)),
             gfx_files: Mutex::new(lb_term::graphics::FileRewriter::default()),
+            gfx_q: Mutex::new(gfxread::GfxQ::default()),
             cell_px: Mutex::new(None),
         })
     }
@@ -183,17 +189,24 @@ impl PaneRt {
     }
 
     fn push_pty(self: &Arc<Self>, b: Bytes, token: u64) -> bool {
-        // Borrowed (no copy) unless the chunk holds a kitty file transmission.
-        let rewritten = match self.gfx_files.lock().rewrite(&b) {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(v) => Some(Bytes::from(v)),
+        use lb_term::graphics::files::Scan;
+        use std::borrow::Cow;
+        // Only the cheap scan runs here (borrowed, no copy, unless the chunk holds a kitty file
+        // transmission); file reads run on a `gfxread` worker, in order.
+        let data = match self.gfx_files.lock().scan(&b) {
+            Scan::Done(Cow::Borrowed(_)) => None,
+            Scan::Done(Cow::Owned(v)) => Some(gfxread::Data::Bytes(Bytes::from(v))),
+            Scan::Deferred(segs) => Some(gfxread::Data::Segs(segs)),
         };
-        self.push_output(rewritten.unwrap_or(b), Some(token))
+        gfxread::push_pty(self, data.unwrap_or(gfxread::Data::Bytes(b)), token)
     }
 
-    /// Bytes that did not come from the PTY (hint lines, separators): parsed and forwarded in order.
+    /// Bytes that did not come from the PTY (hint lines, separators): parsed and forwarded in
+    /// order (behind output still waiting for file reads).
     pub fn inject(self: &Arc<Self>, bytes: &[u8]) {
-        self.push_output(Bytes::copy_from_slice(bytes), None);
+        if let Some(b) = gfxread::inject(self, Bytes::copy_from_slice(bytes)) {
+            self.push_output(b, None);
+        }
     }
 
     /// Drop queued input (the process is gone) and wake writers.
@@ -271,11 +284,12 @@ impl PaneRt {
         subs
     }
 
-    /// Wait until everything read so far has been parsed (bounded).
+    /// Wait until everything read so far has been parsed (bounded), including output waiting
+    /// for kitty file reads.
     pub fn drain(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut f = self.feed.lock();
-        while (!f.pending.is_empty() || f.parsing) && !f.closed {
+        while (!f.pending.is_empty() || f.parsing || self.gfx_q.lock().busy()) && !f.closed {
             if self.feed_cv.wait_until(&mut f, deadline).timed_out() {
                 break;
             }

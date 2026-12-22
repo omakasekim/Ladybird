@@ -8,6 +8,7 @@ pub mod hints;
 pub mod keys;
 pub mod open;
 pub mod pane_term;
+pub mod shape_row;
 
 use std::time::Instant;
 
@@ -54,7 +55,6 @@ pub struct SearchState {
 pub struct PaneView {
     #[allow(dead_code)] // identity, handy in traces and debugging
     pub server: String,
-    #[allow(dead_code)]
     pub id: String,
     pub num: u32,
     /// The terminal, shared with this pane's parse thread when one runs (see pane_term.rs).
@@ -90,6 +90,14 @@ pub struct PaneView {
     ligs: Vec<(usize, crate::render::text::Ligature)>,
     /// Draw programming ligatures (setting `font.ligatures`, off by default).
     ligatures: bool,
+    /// Reorder right-to-left text for display (setting `text.bidi`, "implicit" by default).
+    bidi: bool,
+    /// The bidi setting and the program's bidi modes the rows were built with.
+    last_bidi: (bool, lb_term::bidi::BidiMode),
+    /// Display order of each viewport row as last built (None = logical order).
+    layouts: Vec<Option<lb_term::bidi::RowLayout>>,
+    /// Complex-script spans scratch (shape_row.rs).
+    spans: Vec<shape_row::Span>,
     /// Smooth cursor glide (setting `cursor_smooth`); `None` when off.
     cursor_anim: Option<cursor_anim::CursorAnim>,
     pub has_snapshot: bool,
@@ -97,6 +105,10 @@ pub struct PaneView {
     pub palette_dirty: bool,
     /// Command-block UI state: keyboard pick, folds, decorations (term/blocks_ui.rs).
     pub blocks: blocks_ui::PaneBlocks,
+    /// Image quads: where they start in `batch.insts`, and the image atlas generation their
+    /// texel rects belong to (`None`: no image quads). See [`images_stale`](Self::images_stale).
+    img_start: usize,
+    img_atlas_gen: Option<u64>,
 }
 
 impl PaneView {
@@ -113,6 +125,8 @@ impl PaneView {
             row_dirty: Vec::new(),
             all_dirty: true,
             overlay_start: 0,
+            img_start: 0,
+            img_atlas_gen: None,
             rect: Rect::default(),
             base_palette: palette.clone(),
             palette,
@@ -134,6 +148,10 @@ impl PaneView {
             lig_chars: Vec::new(),
             ligs: Vec::new(),
             ligatures: false,
+            bidi: true,
+            last_bidi: (true, lb_term::bidi::BidiMode::default()),
+            layouts: Vec::new(),
+            spans: Vec::new(),
             cursor_anim: None,
             has_snapshot: false,
             palette_dirty: false,
@@ -147,6 +165,16 @@ impl PaneView {
             self.ligatures = on;
             self.all_dirty = true;
         }
+    }
+
+    /// Turn bidi reordering on or off (setting `text.bidi`; rebuilds every row on change).
+    pub fn set_bidi(&mut self, on: bool) {
+        self.bidi = on;
+    }
+
+    /// Display order of viewport row `row` as last drawn (None = logical order).
+    pub fn row_layout(&self, row: usize) -> Option<&lb_term::bidi::RowLayout> {
+        self.layouts.get(row).and_then(Option::as_ref)
     }
 
     /// Turn the smooth cursor on or off.
@@ -209,9 +237,21 @@ impl PaneView {
         let x = (p.0 - self.rect.x - st.pad_x).max(0.0);
         let y = (p.1 - self.rect.y - st.pad_y).max(0.0);
         let (cols, rows) = self.grid_size();
-        let col = ((x / cell.w) as usize).min(cols.saturating_sub(1) as usize);
+        let vis = ((x / cell.w) as usize).min(cols.saturating_sub(1) as usize);
         let row = ((y / cell.h) as usize).min(rows.saturating_sub(1) as usize);
-        let right = (x / cell.w).fract() >= 0.5;
+        let mut right = (x / cell.w).fract() >= 0.5;
+        // Bidi: the point is over a visual column; selection and mouse reports use the
+        // logical cell drawn there. In a right-to-left cell the visual right half is the
+        // logical start of the cell.
+        let col = match self.row_layout(row) {
+            Some(l) => {
+                if l.is_rtl(l.logical(vis)) {
+                    right = !right;
+                }
+                l.logical(vis)
+            }
+            None => vis,
+        };
         (row, col, right)
     }
 
@@ -308,6 +348,36 @@ impl PaneView {
         self.build_locked(t, glyphs, st, focused, cursor_on, failed_lines);
     }
 
+    /// Whether this pane's image quads point into an image atlas that was cleared since they
+    /// were built (another pane filled it later in the frame, or this pane was skipped this
+    /// frame): drawing them would show other images' texels. Rebuild with
+    /// [`rebuild_images_with`](Self::rebuild_images_with) or drop them with
+    /// [`drop_images`](Self::drop_images).
+    pub fn images_stale(&self, atlas_generation: u64) -> bool {
+        self.img_atlas_gen.is_some_and(|g| g != atlas_generation)
+    }
+
+    /// Replace this pane's image quads (the rest of the batch stays).
+    pub fn rebuild_images_with(
+        &mut self,
+        t: &Terminal,
+        atlas: &mut crate::render::image::ImageAtlas,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+    ) {
+        self.drop_images();
+        self.build_images_locked(t, atlas, cell, st);
+    }
+
+    /// Remove this pane's image quads (better no image than a wrong one).
+    pub fn drop_images(&mut self) {
+        if self.img_atlas_gen.take().is_some() {
+            let start = self.img_start.min(self.batch.insts.len());
+            self.batch.insts.truncate(start);
+            self.batch.mark(start);
+        }
+    }
+
     /// [`build_images`](Self::build_images) with the terminal locked by the caller.
     pub fn build_images_with(
         &mut self,
@@ -346,6 +416,12 @@ impl PaneView {
         }
         if self.rows.len() != nrows {
             self.rows.resize_with(nrows, Vec::new);
+            self.all_dirty = true;
+        }
+        self.layouts.resize(nrows, None);
+        let bidi = (self.bidi, t.bidi_mode());
+        if bidi != self.last_bidi {
+            self.last_bidi = bidi;
             self.all_dirty = true;
         }
         self.row_dirty.resize(nrows, false);
@@ -470,13 +546,20 @@ impl PaneView {
         let hover = self.hover.filter(|h| h.0 == r);
         let ncols = t.cols() as usize;
         let mut last_bg: Option<[f32; 4]> = None;
+        // Bidi (lb_term::bidi): cells are visited in visual order; `c_col` stays logical.
+        let raw = t.row_cells(r);
+        let layout = if self.bidi { t.row_layout(r) } else { None };
         let mut ligs = std::mem::take(&mut self.ligs);
         ligs.clear();
-        if self.ligatures {
+        if self.ligatures && layout.is_none() {
             self.find_ligatures(t, r, ncols, glyphs, &mut ligs);
         }
         let mut lig_i = 0;
         let mut lig_skip_to = 0;
+        let mut spans = std::mem::take(&mut self.spans);
+        shape_row::complex_spans(raw, layout.as_ref(), &self.palette, glyphs, &mut spans);
+        let mut span_i = 0;
+        let mut span_skip_to = 0;
         // Selected glyphs keep their colour unless it would not read on the selection.
         let mut sel_text = sel.map(|_| {
             crate::theme::contrast::SelText::new(
@@ -485,7 +568,9 @@ impl PaneView {
                 rgb(default_bg),
             )
         });
-        for (c_col, cv) in t.row(r).enumerate().take(ncols) {
+        for v_col in 0..raw.len().min(ncols) {
+            let c_col = layout.as_ref().map_or(v_col, |l| l.logical(v_col));
+            let cv = lb_term::CellView::from_cell(&raw[c_col]);
             let mut bg;
             let mut fgf;
             if cv.is_spacer() {
@@ -525,9 +610,9 @@ impl PaneView {
             match (run, bg) {
                 (Some((_, rc)), Some(b)) if rc == b => {}
                 (_, b) => {
-                    flush(&mut run, c_col, out);
+                    flush(&mut run, v_col, out);
                     if let Some(b) = b {
-                        run = Some((c_col, b));
+                        run = Some((v_col, b));
                     }
                 }
             }
@@ -535,7 +620,7 @@ impl PaneView {
                 continue;
             }
             let wide = cv.flags.contains(CellFlags::WIDE_CHAR);
-            let x = x0 + c_col as f32 * cell.w;
+            let x = x0 + v_col as f32 * cell.w;
             let style = Style {
                 bold: cv.flags.contains(CellFlags::BOLD),
                 italic: cv.flags.contains(CellFlags::ITALIC),
@@ -553,7 +638,20 @@ impl PaneView {
                     lig_skip_to = c_col + lg.cells;
                 }
             }
-            let covered = c_col < lig_skip_to;
+            // A shaped complex-script cluster starting here covers its cells (shape_row.rs).
+            while span_i < spans.len() && spans[span_i].vis < v_col {
+                span_i += 1;
+            }
+            if span_i < spans.len() && spans[span_i].vis == v_col {
+                let sp = spans[span_i];
+                fg_insts.push(Inst::glyph(x, y + cell.baseline, &sp.entry, fgf));
+                span_skip_to = v_col + sp.cells;
+            }
+            let covered = c_col < lig_skip_to || v_col < span_skip_to;
+            // Mirrored glyphs ("(" for ")") in right-to-left runs.
+            let ch = layout
+                .as_ref()
+                .map_or(cv.c, |l| l.display_char(c_col, cv.c));
             // U+10EEEE: a kitty unicode placeholder; the image is drawn there instead.
             if !covered
                 && cv.c != ' '
@@ -565,13 +663,13 @@ impl PaneView {
                     if let Some(extra) = t.cell_extra(r, c_col)
                         && !extra.zerowidth.is_empty()
                     {
-                        if let Some(e) = glyphs.cluster(cv.c, &extra.zerowidth, style, wide) {
+                        if let Some(e) = glyphs.cluster(ch, &extra.zerowidth, style, wide) {
                             fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                         }
-                    } else if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                    } else if let Some(e) = glyphs.cell(ch, style, wide) {
                         fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                     }
-                } else if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                } else if let Some(e) = glyphs.cell(ch, style, wide) {
                     fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                 }
             }
@@ -627,6 +725,10 @@ impl PaneView {
         out.extend_from_slice(&fg_insts);
         self.scratch = fg_insts;
         self.ligs = ligs;
+        self.spans = spans;
+        if let Some(slot) = self.layouts.get_mut(r) {
+            *slot = layout;
+        }
     }
 
     /// Ligatures on row `r`: shapes maximal runs of plain ASCII cells that share a style and
@@ -714,6 +816,8 @@ impl PaneView {
         st: &ViewStyle,
     ) {
         use crate::render::image::{CellSpace, Layer, push_images};
+        self.img_start = self.batch.insts.len();
+        self.img_atlas_gen = None;
         if t.graphics().is_empty() {
             return;
         }
@@ -761,6 +865,9 @@ impl PaneView {
                 &mut self.batch.insts,
             );
             if atlas.generation == gen_before {
+                if self.batch.insts.len() > self.img_start {
+                    self.img_atlas_gen = Some(atlas.generation);
+                }
                 return;
             }
             // The atlas was reset while placing: every entry is new, place again.
@@ -779,6 +886,12 @@ impl PaneView {
         cursor_on: bool,
         failed_lines: &[i64],
     ) {
+        // Bidi: the cursor stays on its logical cell, drawn where that cell is shown.
+        let cur = t.cursor();
+        let vis_col = cur
+            .row
+            .and_then(|row| self.row_layout(row))
+            .map_or(cur.col, |l| l.visual(cur.col));
         let out = &mut self.batch.insts;
         // Failed command blocks: a thin mark in the left padding.
         if !failed_lines.is_empty() {
@@ -798,9 +911,8 @@ impl PaneView {
                 }
             }
         }
-        let cur = t.cursor();
         let Some(row) = cur.row else { return };
-        let mut cx = self.rect.x + st.pad_x + cur.col as f32 * cell.w;
+        let mut cx = self.rect.x + st.pad_x + vis_col as f32 * cell.w;
         let mut cy = self.rect.y + st.pad_y + row as f32 * cell.h;
         // IME preedit: drawn at the cursor, underlined, caret after it.
         if !self.preedit.is_empty() {
@@ -853,7 +965,7 @@ impl PaneView {
         // Smooth cursor: draw at the glide position (its own text only once it lands).
         let mut gliding = false;
         if let Some(a) = &mut self.cursor_anim {
-            let (c, r) = a.update((cur.col, row), Instant::now());
+            let (c, r) = a.update((vis_col, row), Instant::now());
             cx = self.rect.x + st.pad_x + c * cell.w;
             cy = self.rect.y + st.pad_y + r * cell.h;
             gliding = a.animating();

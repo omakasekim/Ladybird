@@ -262,6 +262,56 @@ fn install_api(
                             ));
                         }
                     }
+                    // text = { bidi = "implicit" | "off" } (bidi agent; docs/bidi.md).
+                    "text" => {
+                        let LV::Table(tt) = v else {
+                            return Err(lua_err("text must be a table { bidi = ... }"));
+                        };
+                        let bidi = opt_str(&tt, "bidi")?;
+                        if let Some(b) = &bidi
+                            && !matches!(b.as_str(), "implicit" | "off")
+                        {
+                            return Err(lua_err(format!(
+                                "text.bidi \"{b}\" is not one of \"implicit\", \"off\""
+                            )));
+                        }
+                        if let Some(b) = bidi {
+                            sh.with_builder(|bl| bl.settings.insert("text_bidi".into(), json!(b)));
+                        }
+                    }
+                    // graphics = { max_mb = 512, animation = "focused" | "always" | "off" }
+                    // (graphics2; docs/graphics.md).
+                    "graphics" => {
+                        let LV::Table(gt) = v else {
+                            return Err(lua_err(
+                                "graphics must be a table { max_mb = ..., animation = ... }",
+                            ));
+                        };
+                        let max_mb: Option<f64> = gt.get("max_mb")?;
+                        if let Some(m) = max_mb
+                            && !(0.0..=65536.0).contains(&m)
+                        {
+                            return Err(lua_err(format!(
+                                "graphics.max_mb {m} out of range (0..65536)"
+                            )));
+                        }
+                        let anim = opt_str(&gt, "animation")?;
+                        if let Some(a) = &anim
+                            && !matches!(a.as_str(), "focused" | "always" | "off")
+                        {
+                            return Err(lua_err(format!(
+                                "graphics.animation \"{a}\" is not one of \"focused\", \"always\", \"off\""
+                            )));
+                        }
+                        sh.with_builder(|bl| {
+                            if let Some(m) = max_mb {
+                                bl.settings.insert("graphics_max_mb".into(), json!(m));
+                            }
+                            if let Some(a) = anim {
+                                bl.settings.insert("graphics_animation".into(), json!(a));
+                            }
+                        });
+                    }
                     _ => {
                         let jv = to_json(lua, v)?;
                         sh.with_builder(|b| b.settings.insert(k, jv));

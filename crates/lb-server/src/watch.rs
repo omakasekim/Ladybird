@@ -110,6 +110,8 @@ pub async fn reload(srv: &Arc<Server>) -> Result<Option<String>, String> {
         .await
         .map_err(|e| e.to_string())?;
     let err = cfg.error.clone();
+    // Image memory across panes (graphics2; docs/graphics.md).
+    lb_term::graphics::Budget::global().set_cap_setting(cfg.result.settings.get("graphics_max_mb"));
     *srv.config.write() = cfg;
     note_loaded(&srv.home);
     match &err {

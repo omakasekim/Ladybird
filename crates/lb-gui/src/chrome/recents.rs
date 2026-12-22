@@ -77,19 +77,19 @@ pub fn frecency_bonus(score: f32) -> i32 {
 
 impl Recents {
     /// Creates an empty store.
-    #[allow(dead_code)] // public Recents API
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Number of stored entries.
-    #[allow(dead_code)] // public Recents API
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns `true` if no entries are stored.
-    #[allow(dead_code)] // public Recents API
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

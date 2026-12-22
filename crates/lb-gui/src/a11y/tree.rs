@@ -107,6 +107,10 @@ pub struct Snapshot<'a> {
     pub tab_rects: Vec<Option<Rect>>,
     pub panes: Vec<PaneSnap>,
     pub finder: Option<FinderSnap>,
+    /// The review overlay, when it is the top surface (review/a11y.rs).
+    pub review: Option<crate::review::a11y::ReviewSnap>,
+    /// The runbook side panel, when open (chrome/runbook.rs).
+    pub runbook: Option<crate::chrome::runbook::RunbookSnap>,
 }
 
 /// What an accessibility action on a node does.
@@ -124,10 +128,14 @@ pub enum Target {
     Locale(&'static str),
     /// Answer the big-paste confirmation.
     Paste(bool),
+    /// "Explain last failure": close (None) or paste the suggested command (chrome/ai.rs).
+    Ai(Option<String>),
     /// An activity row: focus its pane and close the popover.
     Activity(Focus),
     /// A command block: focus its pane and jump to the block (`block.goto`).
     Block(Focus, u64),
+    /// Review overlay: a file, a hunk or a button (review/a11y.rs).
+    Review(crate::review::a11y::Act),
 }
 
 /// Activity rows exposed to assistive tech (newest first).
@@ -248,6 +256,13 @@ impl Builder {
             focus = f;
         }
         root.push_child(PANES);
+        if let Some(rb) = &snap.runbook {
+            let (id, f) = crate::chrome::runbook::a11y_nodes(rb, snap.scale, &mut nodes);
+            root.push_child(id);
+            if let Some(f) = f {
+                focus = f;
+            }
+        }
         if let Some(f) = self.overlay(snap, &mut nodes) {
             root.push_child(OVERLAY);
             focus = f;
@@ -432,6 +447,46 @@ impl Builder {
     }
 
     /// The open overlay; returns the node that has focus inside it.
+    /// [localai] "Explain last failure" (chrome/ai.rs): the answer as the dialog's
+    /// description, the error as a label, Close and Copy buttons. Focus lands on Close.
+    fn ai_overlay(&mut self, ai: &crate::model::AiView, nodes: &mut Vec<(NodeId, Node)>) -> NodeId {
+        let mut dialog = Node::new(Role::Dialog);
+        dialog.set_modal();
+        dialog.set_label(i18n::t(K::ActAiExplain));
+        if ai.text.is_empty() && ai.busy {
+            dialog.set_description(i18n::t(K::AiThinking));
+        } else if !ai.text.is_empty() {
+            dialog.set_description(ai.text.as_str());
+        }
+        if let Some(e) = &ai.error {
+            let id = id_of(&["ai", "error"]);
+            let mut n = Node::new(Role::Label);
+            n.set_value(crate::chrome::ai::one_line(e));
+            dialog.push_child(id);
+            nodes.push((id, n));
+        }
+        let close = id_of(&["ai", "close"]);
+        let mut b = Node::new(Role::Button);
+        b.set_label(i18n::t(K::AiClose));
+        b.add_action(Action::Click);
+        self.targets.insert(close, Target::Ai(None));
+        dialog.push_child(close);
+        nodes.push((close, b));
+        if let Some(s) = &ai.suggested {
+            let id = id_of(&["ai", "copy"]);
+            let mut b = Node::new(Role::Button);
+            b.set_label(i18n::t(K::AiCopyCommand));
+            b.set_description(crate::chrome::ai::paste_text(s));
+            b.add_action(Action::Click);
+            self.targets
+                .insert(id, Target::Ai(Some(crate::chrome::ai::paste_text(s))));
+            dialog.push_child(id);
+            nodes.push((id, b));
+        }
+        nodes.push((OVERLAY, dialog));
+        close
+    }
+
     fn overlay(&mut self, snap: &Snapshot, nodes: &mut Vec<(NodeId, Node)>) -> Option<NodeId> {
         let st = snap.state;
         if let Some(pc) = &st.paste_confirm {
@@ -457,6 +512,19 @@ impl Builder {
             }
             nodes.push((OVERLAY, dialog));
             return focus;
+        }
+        if let Some(ai) = &st.ai
+            && st.ui_request.is_none()
+        {
+            return Some(self.ai_overlay(ai, nodes));
+        }
+        if let Some(r) = &snap.review
+            && snap.finder.is_none()
+        {
+            let (dialog, focus) =
+                crate::review::a11y::nodes(r, snap.scale, nodes, &mut self.targets);
+            nodes.push((OVERLAY, dialog));
+            return Some(focus);
         }
         if let Some(f) = &snap.finder {
             let mut dialog = Node::new(Role::Dialog);

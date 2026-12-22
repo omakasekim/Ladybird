@@ -15,6 +15,16 @@ pub(super) const FALLBACK_FILES: &[&str] = &[
     "/usr/share/fonts/google-noto-color-emoji-fonts/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    // Complex scripts with their shaping tables (bidi agent; docs/bidi.md).
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wght].ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansThai[wght].ttf",
     "/usr/local/share/fonts/dejavu/DejaVuSansMono.ttf",
 ];
 

@@ -65,6 +65,7 @@ impl App {
                 self.calls.insert(id, Pending::Config);
                 let id = self.net.call(&server, "themes.list", json!({}));
                 self.calls.insert(id, Pending::Themes);
+                self.domain_connected(&server);
                 self.redraw();
             }
             NetEvent::Disconnected {
@@ -105,7 +106,9 @@ impl App {
                         if let Pending::Attach(k) = &pending {
                             self.attaching.remove(k);
                         }
-                        if let Pending::History(generation) = pending {
+                        if let Pending::AiContext(generation) = pending {
+                            self.ai_context(generation, Err(e));
+                        } else if let Pending::History(generation) = pending {
                             if generation == self.state.history.generation {
                                 history_failed(&mut self.state.history, &e.message);
                                 self.redraw();
@@ -143,7 +146,12 @@ impl App {
                 server,
                 event,
                 data,
-            } => self.server_event(&server, &event, data),
+            } => {
+                self.server_event(&server, &event, data);
+                self.domain_tick();
+            }
+            NetEvent::HostKey { server, question } => self.domain_host_key(server, question),
+            NetEvent::ServerMissing { server, os, arch } => self.domain_missing(server, os, arch),
             NetEvent::Output { server, pane, data } => {
                 self.trace.out_bytes += data.len() as u64;
                 self.trace.out_events += 1;
@@ -372,6 +380,8 @@ impl App {
                     self.redraw();
                 }
             }
+            Pending::AiContext(generation) => self.ai_context(generation, Ok(v)),
+            Pending::Domain => self.domain_ran(server, &v),
             Pending::Ignore => {}
         }
     }
@@ -421,6 +431,8 @@ impl App {
             return;
         }
         self.config_from_server = true;
+        // Image memory across this GUI's mirror terminals (graphics2; docs/graphics.md).
+        lb_term::graphics::Budget::global().set_cap_setting(c.settings.get("graphics_max_mb"));
         let mut c = c;
         self.keys.load(Some(&c));
         // The chrome shows key hints from the effective (defaults + user) keymap.

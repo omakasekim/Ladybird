@@ -116,20 +116,11 @@ pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
 
 /// Relative luminance (WCAG), 0..1.
 pub fn luminance(c: Rgba) -> f32 {
-    let lin = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(c.0[0]) + 0.7152 * lin(c.0[1]) + 0.0722 * lin(c.0[2])
+    contrast::luminance(c.0)
 }
 
 pub fn contrast(a: Rgba, b: Rgba) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    contrast::ratio_lum(luminance(a), luminance(b))
 }
 
 const BLACK: Rgba = Rgba([0.0, 0.0, 0.0, 1.0]);

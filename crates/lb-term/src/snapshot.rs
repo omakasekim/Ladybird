@@ -1417,6 +1417,24 @@ pub(crate) fn snapshot_with_cold(
         let _ = write!(e.out, "\x1b[{n} q");
     }
     emit_modes(&mut e.out, *term.mode(), mok);
+    // SGR-pixel mouse (DEC 1016, xterm.rs): not a TermMode bit, so emit_modes can't see it.
+    if mode.xt.sgr_pixels {
+        e.out.extend_from_slice(b"\x1b[?1016h");
+    }
+    // Bidi modes (bidi.rs): BDSM, SCP, DECSET 2500/2501.
+    let bidi = mode.xt.bidi;
+    if bidi.explicit {
+        e.out.extend_from_slice(b"\x1b[8l");
+    }
+    if bidi.rtl {
+        e.out.extend_from_slice(b"\x1b[2 k");
+    }
+    if bidi.box_mirror {
+        e.out.extend_from_slice(b"\x1b[?2500h");
+    }
+    if bidi.autodetect {
+        e.out.extend_from_slice(b"\x1b[?2501h");
+    }
     if in_sync {
         e.out.extend_from_slice(b"\x1b[?2026h");
     }

@@ -184,6 +184,12 @@ pub struct Block {
 }
 
 /// "p17" -> 17
+///
+/// ```
+/// assert_eq!(lb_proto::model::pane_number("p17"), Some(17));
+/// assert_eq!(lb_proto::model::pane_number("17"), None);
+/// assert_eq!(lb_proto::model::pane_number("t1"), None);
+/// ```
 pub fn pane_number(id: &str) -> Option<u32> {
     id.strip_prefix('p')?.parse().ok()
 }

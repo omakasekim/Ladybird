@@ -131,6 +131,9 @@ fn schema_key_for_setting(key: &str) -> &str {
         "font_ligatures" => "font.ligatures",
         "font_features" => "font.features",
         "font_weight" => "font.weight",
+        "text_bidi" => "text.bidi",
+        "graphics_max_mb" => "graphics.max_mb",
+        "graphics_animation" => "graphics.animation",
         other => other,
     }
 }
@@ -235,6 +238,13 @@ fn validate_type(key: &str, val: &Value, kind: &str) -> Option<String> {
                 ));
             }
         },
+        // [localai] `ai = { ... }`.
+        "table" if !val.is_object() => {
+            return Some(format!(
+                "setting {key}: expected table, got {}",
+                json_type_name(val)
+            ));
+        }
         _ => {}
     }
     None
@@ -265,6 +275,9 @@ fn format_unknown_key(key: &str) -> String {
         "font_ligatures",
         "font_features",
         "font_weight",
+        "text_bidi",
+        "graphics_max_mb",
+        "graphics_animation",
     ]);
     let mut best: Option<(usize, &str)> = None;
     for cand in candidates {

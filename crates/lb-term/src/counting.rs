@@ -434,15 +434,24 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_mode(&mut self, a0: Mode) {
+        if crate::xterm::ansi_mode(self, &a0, true) {
+            return;
+        }
         self.term.set_mode(a0)
     }
     #[inline(always)]
     fn unset_mode(&mut self, a0: Mode) {
+        if crate::xterm::ansi_mode(self, &a0, false) {
+            return;
+        }
         self.term.unset_mode(a0)
     }
     #[inline(always)]
     fn report_mode(&mut self, a0: Mode) {
-        self.term.report_mode(a0)
+        match crate::xterm::report_ansi_mode(self, &a0) {
+            Some(ps) => self.gfx.reply(format!("\x1b[{};{ps}$y", a0.raw())),
+            None => self.term.report_mode(a0),
+        }
     }
     #[inline(always)]
     fn set_private_mode(&mut self, a0: PrivateMode) {
@@ -557,6 +566,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_scp(&mut self, a0: ScpCharPath, a1: ScpUpdateMode) {
+        crate::xterm::set_scp(self, a0);
         self.term.set_scp(a0, a1)
     }
 }

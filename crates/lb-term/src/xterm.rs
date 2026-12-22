@@ -11,7 +11,9 @@
 //! - modes 47, 1047 (alternate screen without cursor save), 1048 (save/restore cursor) and
 //!   1016 (SGR-pixel mouse) are implemented, and DECRQM reports them;
 //! - DECSTR soft reset, XTVERSION, DECRQSS, DECXCPR and the fixed-answer DEC DSRs;
-//! - SS2/SS3 single shifts.
+//! - SS2/SS3 single shifts;
+//! - bidi modes (bidi agent): BDSM `CSI 8 h/l`, SCP `CSI Ps SP k`, DECSET 2500/2501, with
+//!   DECRQM.
 //!
 //! Every reply here is fixed text or numbers (docs/SECURITY.md "Terminal replies").
 
@@ -47,6 +49,8 @@ pub(crate) struct State {
     pub saved_gl: [CharsetIndex; 2],
     /// Inside `insert_input` (IRM printing), to call the plain `input` once.
     pub irm_busy: bool,
+    /// BDSM (ANSI mode 8), SCP, DECSET 2500/2501 (bidi.rs; bidi agent).
+    pub bidi: crate::bidi::BidiMode,
 }
 
 #[inline]
@@ -198,6 +202,11 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
             alt_screen_no_save(h, on);
             true
         }
+        // DECSDM: sixel display mode (graphics2; docs/graphics.md).
+        PrivateMode::Unknown(80) => {
+            h.gfx.sixel_display = on;
+            true
+        }
         // DECOM reset homes the cursor as set does (alacritty only cleared the flag).
         PrivateMode::Named(NamedPrivateMode::Origin) if !on => {
             h.term.unset_private_mode(*mode);
@@ -224,6 +233,15 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
                     .unset_private_mode(PrivateMode::Named(NamedPrivateMode::Utf8Mouse));
             }
             h.mode.xt.sgr_pixels = on;
+            true
+        }
+        // Bidi (bidi.rs): box-drawing mirroring and paragraph direction autodetection.
+        PrivateMode::Unknown(2500) => {
+            h.mode.xt.bidi.box_mirror = on;
+            true
+        }
+        PrivateMode::Unknown(2501) => {
+            h.mode.xt.bidi.autodetect = on;
             true
         }
         PrivateMode::Named(NamedPrivateMode::SgrMouse | NamedPrivateMode::Utf8Mouse) => {
@@ -284,11 +302,48 @@ pub(crate) fn report_private_mode(h: &Counting<'_>, mode: &PrivateMode) -> Optio
     Some(match mode {
         PrivateMode::Unknown(47 | 1047) => set(screen(h) == 1),
         PrivateMode::Unknown(1048) => 2,
+        PrivateMode::Unknown(80) => set(h.gfx.sixel_display),
         PrivateMode::Unknown(1016) => set(h.mode.xt.sgr_pixels),
+        PrivateMode::Unknown(2500) => set(h.mode.xt.bidi.box_mirror),
+        PrivateMode::Unknown(2501) => set(h.mode.xt.bidi.autodetect),
         // 132-column mode is not offered: the pane size belongs to the window.
         PrivateMode::Named(NamedPrivateMode::ColumnMode) => 4,
         _ => return None,
     })
+}
+
+/// ANSI modes handled here: BDSM (mode 8; set = implicit bidi, the default; reset = explicit).
+/// Returns true when handled.
+pub(crate) fn ansi_mode(
+    h: &mut Counting<'_>,
+    mode: &alacritty_terminal::vte::ansi::Mode,
+    on: bool,
+) -> bool {
+    match mode {
+        alacritty_terminal::vte::ansi::Mode::Unknown(8) => {
+            h.mode.xt.bidi.explicit = !on;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// DECRQM for ANSI modes handled here (`CSI Ps $ p`): the `Ps` value, or `None`.
+pub(crate) fn report_ansi_mode(
+    h: &Counting<'_>,
+    mode: &alacritty_terminal::vte::ansi::Mode,
+) -> Option<u8> {
+    match mode {
+        alacritty_terminal::vte::ansi::Mode::Unknown(8) => {
+            Some(if h.mode.xt.bidi.explicit { 2 } else { 1 })
+        }
+        _ => None,
+    }
+}
+
+/// SCP (`CSI Ps SP k`): paragraph direction for bidi (bidi.rs). 0 and 1 are left-to-right.
+pub(crate) fn set_scp(h: &mut Counting<'_>, path: alacritty_terminal::vte::ansi::ScpCharPath) {
+    h.mode.xt.bidi.rtl = matches!(path, alacritty_terminal::vte::ansi::ScpCharPath::RTL);
 }
 
 /// DECSTR (`CSI ! p`), xterm's soft reset. The screen and the cursor position stay.

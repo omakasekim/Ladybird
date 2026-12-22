@@ -19,6 +19,7 @@ mod conn;
 #[cfg(test)]
 mod mock;
 pub mod servers;
+mod ssh;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -57,9 +58,10 @@ pub enum Endpoint {
         home: std::path::PathBuf,
         fingerprint: Option<String>,
     },
-    /// A remote server's Unix socket forwarded to `socket` by an ssh control master (`lb connect ssh`).
-    /// When the socket does not answer, the tunnel is re-established without prompting (BatchMode), at
-    /// most once per 5 s.
+    /// A remote server's Unix socket forwarded to `socket` by an ssh control master (`lb connect ssh
+    /// --openssh`). When the socket does not answer, the tunnel is re-established without prompting
+    /// (BatchMode), at most once per 5 s. With `spec.native` (v0.5) the GUI opens its own russh
+    /// session instead (net/ssh.rs) and `socket` is unused.
     Ssh {
         socket: std::path::PathBuf,
         spec: Box<lb_remote::ssh::SshSpec>,
@@ -98,6 +100,19 @@ pub enum NetEvent {
         server: ServerId,
         pane: u32,
         data: Vec<u8>,
+    },
+    /// (v0.5) A native SSH server sent a host key that is not in known_hosts. Sent once per server
+    /// and key; the connection keeps retrying, and succeeds once `question.accept()` recorded it.
+    HostKey {
+        server: ServerId,
+        question: Box<lb_remote::native::HostKeyQuestion>,
+    },
+    /// (v0.5) A native SSH server has no `ladybirdd`. Sent once per server; after
+    /// `Net::ssh_allow_install` the next retry uploads a verified local tarball.
+    ServerMissing {
+        server: ServerId,
+        os: String,
+        arch: String,
     },
     /// Progress of `Net::upload` (at most ~10 per second), then once with `result` set: the server-side
     /// path, or an error message.
@@ -220,6 +235,8 @@ pub(crate) struct Shared {
     next_id: AtomicU64,
     /// `conn.flow` window asked for on connect (0 = flow control off).
     pub(crate) flow_req: AtomicU32,
+    /// Native SSH servers (net/ssh.rs).
+    ssh: ssh::SshState,
     #[cfg(test)]
     peak_bytes: AtomicUsize,
 }
@@ -480,6 +497,7 @@ impl Net {
             spawns: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             flow_req: AtomicU32::new(flow_request().unwrap_or(0)),
+            ssh: ssh::SshState::default(),
             #[cfg(test)]
             peak_bytes: AtomicUsize::new(0),
         });
@@ -630,7 +648,7 @@ impl Net {
     }
 
     /// The `conn.flow` window to ask for on the next connects (None = flow control off).
-    #[allow(dead_code)] // tests and benches; the GUI uses LB_FLOW / LB_FLOW_WINDOW
+    #[cfg(test)] // the GUI uses LB_FLOW / LB_FLOW_WINDOW
     pub fn set_flow_request(&self, window: Option<u32>) {
         self.shared
             .flow_req
@@ -661,13 +679,13 @@ impl Net {
     }
 
     /// Output bytes queued but not yet drained.
-    #[allow(dead_code)] // optional API (tests, status UI)
+    #[cfg(test)]
     pub fn queued_output_bytes(&self) -> usize {
         self.shared.queued_bytes.load(Ordering::Acquire)
     }
 
     /// Whether `server` currently has a live connection.
-    #[allow(dead_code)] // optional API (tests, status UI)
+    #[cfg(test)]
     pub fn is_connected(&self, server: &str) -> bool {
         lock(&self.shared.registry).live.contains_key(server)
     }

@@ -1,0 +1,11 @@
+[package]
+name = "lb_ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ladybird opt-in local model client (Ollama / OpenAI-compatible, loopback only by default)"
+
+# std-only HTTP/1.1 on purpose: no SDK, no TLS, no proxy support (docs/SECURITY.md "Local AI").
+[dependencies]
+serde_json.workspace = true

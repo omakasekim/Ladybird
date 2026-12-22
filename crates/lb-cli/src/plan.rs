@@ -105,7 +105,7 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "plan".into());
             let file = parse(&text)?;
-            let plan = resolve(file, &base, &stem)?;
+            let mut plan = resolve(file, &base, &stem)?;
             if a.dry_run {
                 let order = levels(&plan.tasks)?;
                 let v = json!({ "name": plan.name, "levels": order });
@@ -119,6 +119,7 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
                 })?;
                 return Ok(0);
             }
+            prepare_runbooks(ctx, &mut plan, true)?;
             let hooks = Hooks {
                 on_task: a.on_task,
                 on_done: a.on_done,
@@ -326,6 +327,11 @@ pub struct TaskFile {
     #[serde(default)]
     pub retries: u32,
     pub success: Option<SuccessFile>,
+    /// A Markdown runbook (relative to the plan file) run inline in the task pane.
+    pub runbook: Option<String>,
+    /// `{{var}}` values for the runbook.
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
 }
 
 pub fn parse(text: &str) -> Result<PlanFile> {
@@ -377,6 +383,11 @@ pub struct TaskSpec {
     #[serde(default)]
     pub retries: u32,
     pub success: Success,
+    /// The runbook (absolute) of a runbook task; `command` is filled in by [`prepare_runbooks`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
 }
 
 pub struct Plan {
@@ -440,9 +451,16 @@ pub fn resolve(f: PlanFile, base: &Path, stem: &str) -> Result<Plan> {
         if !seen.insert(id.clone()) {
             bail!("duplicate task id {id:?}");
         }
+        if t.runbook.is_some() && (t.command.is_some() || t.agent.is_some()) {
+            bail!("task {id}: give one of command, agent or runbook");
+        }
+        if t.runbook.is_none() && !t.vars.is_empty() {
+            bail!("task {id}: vars are for runbook tasks");
+        }
         let command = match (&t.command, &t.agent) {
             (Some(_), Some(_)) => bail!("task {id}: give command or agent, not both"),
-            (None, None) => bail!("task {id}: needs command or agent"),
+            (None, None) if t.runbook.is_some() => None,
+            (None, None) => bail!("task {id}: needs command or agent (or runbook)"),
             (Some(CommandSpec::Line(l)), None) if l.trim().is_empty() => {
                 bail!("task {id}: empty command")
             }
@@ -534,6 +552,11 @@ pub fn resolve(f: PlanFile, base: &Path, stem: &str) -> Result<Plan> {
             timeout: t.timeout,
             retries: t.retries,
             success,
+            runbook: t
+                .runbook
+                .as_deref()
+                .map(|r| join_dir(base, Some(r)).to_string_lossy().into_owned()),
+            vars: t.vars,
         });
     }
     for t in &tasks {
@@ -555,6 +578,21 @@ pub fn resolve(f: PlanFile, base: &Path, stem: &str) -> Result<Plan> {
         close_on_success: f.close_on_success,
         tasks,
     })
+}
+
+/// Turn each runbook task into the command that runs it (`lb runbook --inline`, pinned to the
+/// bytes the user approved). An untrusted runbook is shown and confirmed at a terminal when
+/// `interactive`, else refused.
+pub fn prepare_runbooks(ctx: &Ctx, plan: &mut Plan, interactive: bool) -> Result<()> {
+    let home = ctx.home()?;
+    for t in &mut plan.tasks {
+        if let Some(rb) = &t.runbook {
+            let cmd = crate::runbook::plan_command(&home, Path::new(rb), &t.vars, interactive)
+                .with_context(|| format!("task {}", t.id))?;
+            t.command = Some(json!(cmd));
+        }
+    }
+    Ok(())
 }
 
 /// Topological levels (Kahn); an error names the tasks on a cycle.
@@ -1695,7 +1733,8 @@ pub fn render(st: &PlanState, now: f64) -> String {
 /// Start a plan in the background from TOML text (MCP `plan_run`); returns its id.
 pub fn start_detached(ctx: &Ctx, text: &str, base: &Path, stem: &str) -> Result<String> {
     check_plan_size(text)?;
-    let plan = resolve(parse(text)?, base, stem)?;
+    let mut plan = resolve(parse(text)?, base, stem)?;
+    prepare_runbooks(ctx, &mut plan, false)?;
     let st = create_state(ctx, plan, Hooks::default(), None)?;
     detach(ctx, &st.id)?;
     Ok(st.id)

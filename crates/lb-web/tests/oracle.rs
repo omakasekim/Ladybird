@@ -258,6 +258,17 @@ fn fuzz_against_lb_term() {
         "\x1b[4d",
         "\x1b[Z",
         "\x1b[I",
+        // Kitty images move the cursor (rows - 1 down, cols right), and images scroll.
+        // 2x2 RGBA (16 bytes) at 8x16 cells: 1 x 1 cells unless c/r say otherwise.
+        "\x1b_Ga=T,f=32,s=2,v=2,q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\",
+        "\x1b_Ga=T,f=32,s=2,v=2,i=3,c=4,r=3,q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\",
+        "\x1b_Ga=p,i=3,c=2,r=5\x1b\\",
+        "\x1b_Ga=p,i=3,C=1,c=9,r=9\x1b\\",
+        "\x1b_Ga=d,d=A\x1b\\",
+        "\x1b_Ga=t,f=32,s=2,v=2,i=3,m=1;AAAAAAAA\x1b\\",
+        "\x1b_Gm=0;AAAAAAAAAAAAAA==\x1b\\",
+        "\x1b[?1016h",
+        "\x1b[?1000h",
         "\x1b[2b",
         "\x1b(0q",
         "\x1b(B",

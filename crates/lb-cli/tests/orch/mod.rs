@@ -84,7 +84,59 @@ pub fn lb_in(srv: &Server, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> O
     for (k, v) in env {
         c.env(k, v);
     }
-    c.args(args).output().unwrap()
+    output_within(c.args(args), LB_DEADLINE, args)
+}
+
+/// No single `lb` call in these tests needs more than this; past it the test fails with what
+/// the call printed instead of hanging the whole run.
+pub const LB_DEADLINE: Duration = Duration::from_secs(120);
+
+/// `Command::output` with a deadline: kills the child (and fails the test) when it is exceeded.
+pub fn output_within(c: &mut Command, limit: Duration, what: &[&str]) -> Output {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Readers report over channels so a process that inherited the pipes (a daemon started by
+    // `lb`) cannot block the test after `lb` itself has exited.
+    let read = |mut r: Box<dyn Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            let _ = tx.send(b);
+        });
+        rx
+    };
+    let ot = read(Box::new(child.stdout.take().unwrap()));
+    let et = read(Box::new(child.stderr.take().unwrap()));
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("lb {what:?} still running after {limit:?}; killed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        rx.recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                panic!("lb {what:?} exited but something it started kept its output open")
+            })
+    };
+    Output {
+        status,
+        stdout: collect(ot),
+        stderr: collect(et),
+    }
 }
 
 pub fn ok_json(out: &Output, what: &str) -> Value {

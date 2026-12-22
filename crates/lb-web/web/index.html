@@ -8,6 +8,10 @@
 <meta name="theme-color" content="#141518">
 <title>Ladybird</title>
 <link rel="icon" href="/app/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/app/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/app/manifest.json">
 <link rel="stylesheet" href="/app/app.css">
 <script type="module" src="/app/app.js"></script>
@@ -16,17 +20,36 @@
 <header id="bar" hidden>
   <nav id="tabs" aria-label="Tabs"></nav>
   <div id="right">
+    <button id="reconn" class="pill warn" type="button" hidden title="Retry now">Reconnecting…</button>
     <span id="who" class="pill" hidden></span>
     <button id="fit" class="pill" type="button" hidden title="Resize the shared pane to this screen">Fit</button>
     <button id="copy" class="pill" type="button" title="Copy the selection, or the visible screen">Copy</button>
+    <button id="more" class="pill" type="button" aria-haspopup="true" aria-expanded="false" title="Settings">&#8943;</button>
     <span id="conn" class="dot" title="Connecting"></span>
   </div>
 </header>
+<div id="menu" hidden>
+  <label id="m-clip-row">Clipboard from programs
+    <select id="m-clip"><option value="ask">Ask</option><option value="allow">Allow</option><option value="block">Block</option></select>
+  </label>
+  <div class="row">Text size
+    <span><button type="button" data-z="-1" aria-label="Smaller">A&#8722;</button><button type="button" data-z="0">Reset</button><button type="button" data-z="1" aria-label="Larger">A+</button></span>
+  </div>
+  <label class="row">Remember this link on this device <input id="m-remember" type="checkbox"></label>
+  <button id="m-install" type="button" hidden>Install app</button>
+  <p id="m-ios" hidden>To install: Share, then Add to Home Screen.</p>
+</div>
+<div id="clip" role="alertdialog" aria-labelledby="clip-msg" hidden>
+  <p id="clip-msg"></p>
+  <code id="clip-text"></code>
+  <div><button id="clip-ok" type="button">Copy</button><button id="clip-always" type="button">Always this session</button><button id="clip-no" type="button">Ignore</button></div>
+</div>
 <main id="work" aria-live="off"></main>
 <div id="keys" hidden>
   <button type="button" data-k="Escape">esc</button>
   <button type="button" data-k="Tab">tab</button>
   <button type="button" data-k="ctrl" id="ctrlkey">ctrl</button>
+  <button type="button" data-k="alt" id="altkey">alt</button>
   <button type="button" data-k="ArrowLeft" aria-label="left">&#8592;</button>
   <button type="button" data-k="ArrowDown" aria-label="down">&#8595;</button>
   <button type="button" data-k="ArrowUp" aria-label="up">&#8593;</button>
@@ -40,6 +63,7 @@
   <h1>Ladybird</h1>
   <p id="login-msg">Paste a share link or token.</p>
   <input id="token" type="password" placeholder="lbs_… or a link with #token=" spellcheck="false" autocapitalize="off" autocomplete="off">
+  <label class="remember"><input id="remember" type="checkbox"> Remember on this device</label>
   <button type="submit">Connect</button>
 </form>
 <textarea id="ime" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>

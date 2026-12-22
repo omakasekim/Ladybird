@@ -18,6 +18,24 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 
 use crate::Terminal;
 
+/// Escape `s` so [`Search::new`] matches it literally (the GUI's plain-text search fallback).
+///
+/// ```
+/// use lb_term::search::escape;
+/// assert_eq!(escape("a.b*c"), "a\\.b\\*c");
+/// assert_eq!(escape("[x] #1 ~ok"), "\\[x\\] \\#1 \\~ok");
+/// ```
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// One match: inclusive start and end cells, `(absolute line, column)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SearchMatch {

@@ -372,6 +372,130 @@ fn decode_gif(bytes: &[u8], caps: &Caps) -> Result<Rgba, DecodeError> {
     })
 }
 
+/// One composited GIF frame: the full logical screen, RGBA.
+pub(crate) struct GifFrame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+pub(crate) fn is_gif(bytes: &[u8]) -> bool {
+    bytes.starts_with(GIF87A_MAGIC) || bytes.starts_with(GIF89A_MAGIC)
+}
+
+/// Every frame of a GIF, composited on its logical screen (disposal methods applied), at most
+/// `max_frames` frames and `max_total` bytes of frames (later frames are dropped, as on a
+/// deadline). Returns the frames and the loop count as kitty's `v` (1 = forever; `None` = play
+/// once). Delays under 20 ms become 100 ms, as browsers do.
+pub(crate) fn decode_gif_frames(
+    bytes: &[u8],
+    caps: &Caps,
+    max_frames: usize,
+    max_total: usize,
+) -> Result<(Vec<GifFrame>, Option<u32>), DecodeError> {
+    check_deadline(caps)?;
+    if bytes.len() < 10 {
+        return Err(DecodeError::Bad("truncated gif"));
+    }
+    let ls_w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let ls_h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let canvas_len = check_caps(ls_w, ls_h, caps)?;
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::RGBA);
+    opts.check_frame_consistency(true);
+    let mem_limit = NonZeroU64::new(caps.max_bytes as u64).ok_or(DecodeError::TooBig)?;
+    opts.set_memory_limit(gif::MemoryLimit::Bytes(mem_limit));
+    let mut decoder = opts
+        .read_info(Cursor::new(bytes))
+        .map_err(|_| DecodeError::Bad("bad gif header"))?;
+    check_caps(
+        u32::from(decoder.width()),
+        u32::from(decoder.height()),
+        caps,
+    )?;
+    let mut canvas = alloc_zeroed(canvas_len)?;
+    let mut frames: Vec<GifFrame> = Vec::new();
+    let mut total = 0usize;
+    let stride = ls_w as usize * 4;
+    while frames.len() < max_frames.max(1) {
+        if check_deadline(caps).is_err() {
+            if frames.is_empty() {
+                return Err(DecodeError::Timeout);
+            }
+            break;
+        }
+        if total + canvas_len > max_total.max(canvas_len) {
+            break;
+        }
+        let frame = match decoder.read_next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(_) if !frames.is_empty() => break,
+            Err(_) => return Err(DecodeError::Bad("bad gif frame")),
+        };
+        let (fl, ft) = (usize::from(frame.left), usize::from(frame.top));
+        let (fw, fh) = (usize::from(frame.width), usize::from(frame.height));
+        if fl + fw > ls_w as usize || ft + fh > ls_h as usize || frame.buffer.len() != fw * fh * 4 {
+            if frames.is_empty() {
+                return Err(DecodeError::Bad("gif frame out of bounds"));
+            }
+            break;
+        }
+        let saved = (frame.dispose == gif::DisposalMethod::Previous).then(|| canvas.clone());
+        for y in 0..fh {
+            let src = &frame.buffer[y * fw * 4..(y + 1) * fw * 4];
+            let d0 = (ft + y) * stride + fl * 4;
+            for (d, sp) in canvas[d0..d0 + fw * 4]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                // GIF transparency is on/off: transparent pixels keep what is below.
+                if sp[3] != 0 {
+                    d.copy_from_slice(sp);
+                }
+            }
+        }
+        let delay = u32::from(frame.delay) * 10;
+        let mut out = Vec::new();
+        out.try_reserve_exact(canvas_len)
+            .map_err(|_| DecodeError::TooBig)?;
+        out.extend_from_slice(&canvas);
+        total += canvas_len;
+        frames.push(GifFrame {
+            width: ls_w,
+            height: ls_h,
+            data: out,
+            delay_ms: if delay < 20 { 100 } else { delay },
+        });
+        match frame.dispose {
+            gif::DisposalMethod::Background => {
+                for y in 0..fh {
+                    let d0 = (ft + y) * stride + fl * 4;
+                    canvas[d0..d0 + fw * 4].fill(0);
+                }
+            }
+            gif::DisposalMethod::Previous => {
+                if let Some(s) = saved {
+                    canvas = s;
+                }
+            }
+            _ => {}
+        }
+    }
+    if frames.is_empty() {
+        return Err(DecodeError::Bad("empty gif"));
+    }
+    let loops = match decoder.repeat() {
+        gif::Repeat::Infinite => Some(1),
+        gif::Repeat::Finite(0) => None,
+        gif::Repeat::Finite(n) => Some(u32::from(n) + 1),
+    };
+    Ok((frames, loops))
+}
+
 /// PNG, JPEG or GIF (first frame), by magic bytes.
 pub(crate) fn decode_any(bytes: &[u8], caps: &Caps) -> Result<Rgba, DecodeError> {
     if bytes.starts_with(PNG_MAGIC) {

@@ -1,0 +1,396 @@
+//! "Explain last failure" (`ai.explain`): a small overlay with a local model's streamed answer
+//! about the focused pane's last failed command (docs/SECURITY.md "Local AI").
+//!
+//! - Shown only when the LOCAL server's config has `ai.enabled = true` (the palette row is
+//!   hidden otherwise; `state.config` only ever holds the local server's config).
+//! - The answer is untrusted text: it arrives cleaned of control characters (lb_ai::clean) and
+//!   is drawn as plain wrapped lines, no markup.
+//! - "Copy suggested command" pastes one line into the focused pane and never runs it: no CR or
+//!   LF, no control characters ([`paste_text`]).
+//! - Esc closes the overlay and cancels the request.
+
+use super::Ctx;
+use super::style::*;
+use super::text::Measurer;
+use super::widgets::{self, ButtonKind};
+use crate::i18n::{self, K};
+use crate::model::{AiView, AppState, Intent, sanitize_command};
+use crate::ui::{Key, Painter, Rect, Weight};
+
+/// The action name (lb-config `BUILTIN_ACTIONS`, palette-only).
+pub const ACTION: &str = "ai.explain";
+
+const W: f32 = SETTINGS_W;
+const WIN_MARGIN_X: f32 = 48.0;
+const MIN_TOP: f32 = 64.0;
+const PAD: f32 = 20.0;
+const GAP: f32 = 8.0;
+const BOX_PAD: f32 = 12.0;
+const MIN_LINES: usize = 3;
+const MAX_LINES: usize = 16;
+const BTN_H: f32 = 32.0;
+const BTN_MIN_W: f32 = 88.0;
+const BTN_TEXT_PAD: f32 = 16.0;
+/// Tabs in the answer are drawn as this many spaces.
+const TAB: &str = "    ";
+
+/// Whether `ai.explain` is offered: the local config's `ai.enabled` is literally true.
+pub fn enabled(st: &AppState) -> bool {
+    st.config
+        .as_ref()
+        .is_some_and(|c| lb_ai::AiConfig::from_settings(&c.settings).enabled)
+}
+
+/// What "Copy suggested command" types: one line, no CR/LF, no control characters, no bidi
+/// overrides, tabs as spaces (a tab would trigger shell completion). Never ends in a newline,
+/// so pasting can never run it.
+pub fn paste_text(cmd: &str) -> String {
+    let s = sanitize_command(&lb_ai::clean(cmd));
+    let s: String = s
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    s.trim().to_owned()
+}
+
+/// An error made one line (newlines and tabs to spaces, controls removed).
+pub fn one_line(s: &str) -> String {
+    let s = lb_ai::clean(s);
+    let mut out = String::with_capacity(s.len());
+    for w in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    out
+}
+
+/// Persistent widget state of the overlay.
+#[derive(Default)]
+pub struct AiPanel {
+    /// Px from the top of the wrapped answer.
+    scroll: f32,
+    /// Keep the newest line in view while the answer streams in.
+    follow: bool,
+    generation: Option<u64>,
+    /// (generation, text length, width bits) the wrap below was computed for.
+    wrap_key: (u64, usize, u32),
+    /// The answer with tabs expanded.
+    display: String,
+    /// Byte ranges of `display`, one per drawn line.
+    lines: Vec<(usize, usize)>,
+}
+
+impl AiPanel {
+    /// The wrapped lines (tests).
+    #[cfg(test)]
+    pub fn lines(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .map(|&(a, b)| &self.display[a..b])
+            .collect()
+    }
+
+    fn rewrap(&mut self, p: &mut dyn Painter, m: &mut Measurer, v: &AiView, max_w: f32) {
+        let key = (v.generation, v.text.len(), max_w.to_bits());
+        if key == self.wrap_key && !self.lines.is_empty() {
+            return;
+        }
+        self.wrap_key = key;
+        self.display = v.text.replace('\t', TAB);
+        self.lines = wrap(p, m, &self.display, FONT, Weight::Regular, max_w);
+    }
+
+    pub fn draw(&mut self, cx: &mut Ctx, v: &AiView) {
+        if self.generation != Some(v.generation) {
+            self.generation = Some(v.generation);
+            self.scroll = 0.0;
+            self.follow = true;
+            self.lines.clear();
+        }
+        if cx.escape() {
+            cx.out.push(Intent::AiClose);
+        }
+
+        let w = W.min(cx.window.w - WIN_MARGIN_X).max(0.0);
+        let inner_w = (w - PAD * 2.0).max(0.0);
+        let text_w = (inner_w - BOX_PAD * 2.0).max(0.0);
+        self.rewrap(cx.p, cx.m, v, text_w);
+
+        let title_lh = cx.m.line_h(cx.p, FONT_LG, Weight::Medium);
+        let sm_lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
+        let lh = cx.m.line_h(cx.p, FONT, Weight::Regular).ceil();
+        let title_h = ceil_grid(title_lh);
+        let sm_h = ceil_grid(sm_lh);
+
+        let waiting = v.text.is_empty() && v.busy;
+        let n_lines = if waiting { 1 } else { self.lines.len() };
+        // Short windows get fewer lines; the rest scrolls.
+        let fixed = PAD * 2.0 + title_h + GAP * 4.0 + sm_h * 3.0 + BTN_H + BOX_PAD * 2.0;
+        let room = ((cx.window.h - MIN_TOP - fixed) / lh).floor().max(1.0) as usize;
+        let visible = n_lines.clamp(MIN_LINES, MAX_LINES).min(room.max(1));
+        let box_h = BOX_PAD * 2.0 + visible as f32 * lh;
+        let has_cmd = v.command.is_some();
+        let has_err = v.error.is_some();
+        let has_sugg = v.suggested.is_some();
+        let mut h = PAD + title_h + GAP + box_h + PAD;
+        if has_cmd {
+            h += sm_h;
+        }
+        if has_err {
+            h += GAP + sm_h;
+        }
+        if has_sugg {
+            h += GAP + sm_h;
+        }
+        h += GAP * 2.0 + BTN_H;
+
+        let x = cx.window.x + (cx.window.w - w) * 0.5;
+        let y = cx.window.y + ((cx.window.h - h) / 3.0).max(MIN_TOP.min(cx.window.h * 0.1));
+        let panel = Rect::new(x, y, w, h).snap();
+        widgets::panel(cx.p, panel, cx.t);
+        let inner = panel.inset(PAD, PAD);
+        let mut cy = inner.y;
+
+        // Title.
+        let ty = cy + ((title_h - title_lh) * 0.5).round();
+        cx.m.draw_fit(
+            cx.p,
+            inner.x,
+            ty,
+            i18n::t(K::ActAiExplain),
+            FONT_LG,
+            Weight::Medium,
+            cx.t.text,
+            inner.w,
+        );
+        cy += title_h;
+        // The failed command, as the server reported it.
+        if let Some(c) = &v.command {
+            let line = format!("$ {}", one_line(c));
+            let ty = cy + ((sm_h - sm_lh) * 0.5).round();
+            cx.m.draw_fit(
+                cx.p,
+                inner.x,
+                ty,
+                &line,
+                FONT_SM,
+                Weight::Regular,
+                cx.t.text_muted,
+                inner.w,
+            );
+            cy += sm_h;
+        }
+        cy += GAP;
+
+        // The answer: plain text, wrapped, scrollable.
+        let body = Rect::new(inner.x, cy, inner.w, box_h);
+        cx.p.rect(body, RADIUS_SM, cx.t.surface2);
+        cx.p.border(body, RADIUS_SM, HAIRLINE, cx.t.hairline);
+        let text_r = body.inset(BOX_PAD, BOX_PAD);
+        let content_h = self.lines.len() as f32 * lh;
+        let max_scroll = (content_h - text_r.h).max(0.0);
+        let mut delta = 0.0;
+        if body.contains(cx.input.mouse) && cx.input.scroll != 0.0 {
+            delta += wheel_px(cx.input.scroll);
+        }
+        if cx.keys {
+            for k in &cx.input.keys {
+                delta += match k {
+                    Key::Up => -lh,
+                    Key::Down => lh,
+                    Key::PageUp => -(text_r.h - lh).max(lh),
+                    Key::PageDown => (text_r.h - lh).max(lh),
+                    Key::Home => -1e9,
+                    Key::End => 1e9,
+                    _ => 0.0,
+                };
+            }
+        }
+        if delta != 0.0 {
+            self.scroll = (self.scroll + delta).clamp(0.0, max_scroll);
+            self.follow = self.scroll >= max_scroll - 0.5;
+        } else if self.follow {
+            self.scroll = max_scroll;
+        }
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        cx.p.push_clip(text_r);
+        if waiting {
+            cx.p.text(
+                text_r.x,
+                text_r.y,
+                i18n::t(K::AiThinking),
+                FONT,
+                Weight::Regular,
+                cx.t.text_muted,
+            );
+        } else {
+            let first = (self.scroll / lh).floor() as usize;
+            let off = self.scroll - first as f32 * lh;
+            for (i, &(a, b)) in self.lines.iter().enumerate().skip(first) {
+                let ly = text_r.y - off + (i - first) as f32 * lh;
+                if ly > text_r.bottom() {
+                    break;
+                }
+                let line = &self.display[a..b];
+                if !line.is_empty() {
+                    cx.p.text(text_r.x, ly.round(), line, FONT, Weight::Regular, cx.t.text);
+                }
+            }
+        }
+        cx.p.pop_clip();
+        cy += box_h;
+
+        if let Some(e) = &v.error {
+            cy += GAP;
+            let ty = cy + ((sm_h - sm_lh) * 0.5).round();
+            cx.m.draw_fit(
+                cx.p,
+                inner.x,
+                ty,
+                &one_line(e),
+                FONT_SM,
+                Weight::Regular,
+                cx.t.failed,
+                inner.w,
+            );
+            cy += sm_h;
+        }
+        if let Some(s) = &v.suggested {
+            cy += GAP;
+            let ty = cy + ((sm_h - sm_lh) * 0.5).round();
+            let line = format!("$ {}", paste_text(s));
+            cx.m.draw_fit(
+                cx.p,
+                inner.x,
+                ty,
+                &line,
+                FONT_SM,
+                Weight::Medium,
+                cx.t.text,
+                inner.w,
+            );
+            cy += sm_h;
+        }
+        cy += GAP * 2.0;
+
+        // Buttons, right-aligned: [Close] [Copy suggested command].
+        let row = Rect::new(inner.x, cy, inner.w, BTN_H);
+        let bw = |cx: &mut Ctx, label: &str| {
+            ceil_grid(cx.m.width(cx.p, label, FONT, Weight::Medium) + BTN_TEXT_PAD * 2.0)
+                .max(BTN_MIN_W)
+        };
+        let mut rest = row;
+        if let Some(s) = &v.suggested {
+            let label = i18n::t(K::AiCopyCommand);
+            let (r, rr) = rest.take_right(bw(cx, label));
+            rest = rr.take_right(GAP).1;
+            if widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Primary, cx.t) {
+                let text = paste_text(s);
+                if !text.is_empty() {
+                    cx.out.push(Intent::AiPasteCommand { text });
+                }
+            }
+        }
+        let label = i18n::t(K::AiClose);
+        let (r, rr) = rest.take_right(bw(cx, label));
+        rest = rr.take_right(GAP).1;
+        let kind = if v.suggested.is_some() {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Primary
+        };
+        if widgets::button(cx.p, cx.m, cx.input, r, label, kind, cx.t) {
+            cx.out.push(Intent::AiClose);
+        }
+        if v.suggested.is_some() {
+            let xs_lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
+            cx.m.draw_fit(
+                cx.p,
+                rest.x,
+                rest.center_v(xs_lh),
+                i18n::t(K::AiPasteHint),
+                FONT_XS,
+                Weight::Regular,
+                cx.t.text_muted,
+                rest.w,
+            );
+        }
+    }
+}
+
+fn ceil_grid(v: f32) -> f32 {
+    (v / GRID).ceil() * GRID
+}
+
+/// Word-wraps `text` to `max_w`: byte ranges, one per line. Newlines always break; leading
+/// indentation is kept; a word wider than a line is split between characters. The spaces at a
+/// wrap point stay out of the ranges.
+pub fn wrap(
+    p: &mut dyn Painter,
+    m: &mut Measurer,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    max_w: f32,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let space = m.width(p, " ", size, weight);
+    let mut buf = [0u8; 4];
+    let mut base = 0;
+    for para in text.split('\n') {
+        let bytes = para.as_bytes();
+        let lead = para.len() - para.trim_start_matches(' ').len();
+        let mut start = base;
+        let mut end = base + lead;
+        let mut w = lead as f32 * space;
+        let mut has = false;
+        let mut i = lead;
+        while i < para.len() {
+            let ws = i;
+            while i < para.len() && bytes[i] != b' ' {
+                i += para[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            let we = i;
+            while i < para.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            let word = &para[ws..we];
+            let ww = m.width(p, word, size, weight);
+            let mut gap = (base + ws - end) as f32 * space;
+            if has && w + gap + ww > max_w {
+                out.push((start, end));
+                start = base + ws;
+                w = 0.0;
+                gap = 0.0;
+            }
+            if w + gap + ww > max_w {
+                // Too wide even on its own line: split between characters.
+                let mut seg_w = w + gap;
+                for (ci, c) in word.char_indices() {
+                    let at = base + ws + ci;
+                    let cw = m.width(p, c.encode_utf8(&mut buf), size, weight);
+                    if seg_w + cw > max_w && at > start {
+                        out.push((start, at));
+                        start = at;
+                        seg_w = 0.0;
+                    }
+                    seg_w += cw;
+                }
+                w = seg_w;
+            } else {
+                w += gap + ww;
+            }
+            end = base + we;
+            has = true;
+        }
+        out.push((start, end.max(start)));
+        base += para.len() + 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

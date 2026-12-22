@@ -2,6 +2,7 @@
 //! Fully synchronous: one connect, one request, one response for most commands.
 
 mod agent;
+mod ask;
 mod attach;
 mod completions;
 mod config;
@@ -19,7 +20,10 @@ mod mcp;
 mod open;
 mod plan;
 mod record;
+mod review;
+mod runbook;
 mod share;
+mod ssh;
 mod text;
 mod theme;
 mod tree;
@@ -342,8 +346,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: plan::PlanCmd,
     },
+    /// Run a Markdown runbook's sh/bash/zsh/console blocks as a checklist (status, trust, ls).
+    Runbook(runbook::RunbookArgs),
     /// Connect to a remote ladybirdd over SSH or ws:// / wss:// and save it in servers.json.
     Connect(connect::ConnectArgs),
+    /// Open a pane on an SSH host in one step (native SSH; installs nothing unless asked).
+    Ssh(ssh::SshArgs),
     /// Disconnect a remote server (SSH tears down the control master; --forget removes it).
     Disconnect {
         /// Server name from servers.json.
@@ -374,6 +382,12 @@ enum Cmd {
     History(history::HistoryArgs),
     /// Regex search over the live scrollback of every pane on every connected server.
     Search(history::SearchArgs),
+    /// Ask a local model (ai.enabled, loopback only) about a command block; streams the answer.
+    Ask(ask::AskArgs),
+    /// Ask the local model why the last failed command failed (`lb ask --last-failed`).
+    Explain(ask::ExplainArgs),
+    /// Review an agent's worktree: list worktrees with stats, or show one's diff in a pager pane.
+    Review(review::ReviewArgs),
     /// Completion candidates for the shell scripts (never starts a server, silent on errors).
     #[command(name = "__complete", hide = true)]
     Complete {
@@ -550,7 +564,7 @@ fn target_or_env(t: Option<String>) -> Result<String> {
     })
 }
 
-fn command_value(cmd: &[String]) -> Option<Value> {
+pub(crate) fn command_value(cmd: &[String]) -> Option<Value> {
     match cmd.len() {
         0 => None,
         1 => Some(Value::String(cmd[0].clone())),
@@ -640,13 +654,18 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Mcp(a) => return mcp::run(&ctx, a),
         Cmd::History(a) => return history::history(&ctx, a),
         Cmd::Search(a) => return history::search(&ctx, a),
+        Cmd::Ask(a) => return ask::ask(&ctx, a),
+        Cmd::Explain(a) => return ask::explain(&ctx, a),
+        Cmd::Review(a) => return review::run(&ctx, a),
         Cmd::Config { cmd } => return config::run(&ctx, cmd),
         Cmd::Tree(a) => return tree::tree(&ctx, a),
         Cmd::Branch(a) => return tree::branch(&ctx, a),
         Cmd::Session { cmd } => return tree::session(&ctx, cmd),
         Cmd::Agent { cmd } => return agent::run(&ctx, cmd),
         Cmd::Plan { cmd } => return plan::run(&ctx, cmd),
+        Cmd::Runbook(a) => return runbook::run(&ctx, a),
         Cmd::Connect(a) => return connect::connect(&ctx, a),
+        Cmd::Ssh(a) => return ssh::run(&ctx, a),
         Cmd::Disconnect { name, forget } => return connect::disconnect(&ctx, &name, forget),
         Cmd::Servers => return connect::servers(&ctx),
         Cmd::Known { cmd } => return connect::known(&ctx, cmd),

@@ -4,9 +4,12 @@
 // tokens, and checks rendering, typing, Korean IME composition, paste, tabs/splits, viewer
 // read-only, owner fit-resize and that the CSP raised no violations. See docs/web.md.
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import puppeteer from 'puppeteer-core';
+import { createServer } from 'node:net';
+import { deflateSync } from 'node:zlib';
+// PUPPETEER: path to puppeteer-core's ESM entry when it is not installed next to this file.
+const puppeteer = (await import(process.env.PUPPETEER || 'puppeteer-core')).default;
 
 const [chrome, root, out] = process.argv.slice(2);
 const bin = (n) => join(root, 'target', 'debug', n);
@@ -22,6 +25,35 @@ const ok = (name, cond, detail = '') => {
 
 const server = spawn(bin('ladybirdd'), ['--home', home, '--port', '0', '--no-restore'], { env, stdio: 'ignore' });
 let browser;
+const extra = []; // more servers (the reconnect check)
+
+// ---- v0.5 helpers ----------------------------------------------------------------------------
+
+// A pane in raw mode (after `setup`, mode sequences) appending every byte it receives to a file.
+const dumps = mkdtempSync('/tmp/lbw-dump-');
+function dumper(label, setup = '') {
+  writeFileSync(join(dumps, label), '');
+  lb('run', '--split', 'tab', '--label', label, '--', '/bin/sh', '-c',
+    `stty raw -echo; printf '${setup}'; exec cat >> ${join(dumps, label)}`);
+}
+const at = (label) => readFileSync(join(dumps, label)).length;
+const received = (label, from = 0) => readFileSync(join(dumps, label)).subarray(from).toString('utf8');
+async function freePort() {
+  return new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+}
+function png(w, h, rgba) {
+  const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const chunk = (t, d) => { const len = Buffer.alloc(4); len.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const c = Buffer.alloc(4); c.writeUInt32BE(crc(td)); return Buffer.concat([len, td, c]); };
+  const raw = Buffer.alloc((w * 4 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) Buffer.from(rgba).copy(raw, y * (w * 4 + 1) + 1 + x * 4);
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([Buffer.from([0x89, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+const red = (px) => px && px[0] > 180 && px[1] < 80 && px[2] < 80;
+const blue = (px) => px && px[2] > 180 && px[0] < 80 && px[1] < 80;
+const green = (px) => px && px[1] > 160 && px[0] < 80 && px[2] < 80;
+
 try {
   for (let i = 0; i < 200 && !existsSync(join(home, 'server.json')); i++) await sleep(25);
   const sf = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8'));
@@ -168,6 +200,8 @@ try {
     await c.close();
   }
 
+  await v5(base, sf, open);
+
   // ---- TLS: https page, wss socket, same-origin check on the secure scheme ---------------
   {
     const th = mkdtempSync('/tmp/lbt-');
@@ -202,6 +236,8 @@ try {
 } catch (e) {
   ok('e2e ran to the end', false, String(e && e.stack || e));
 } finally {
+  for (const p of extra) p.kill('SIGTERM');
+  rmSync(dumps, { recursive: true, force: true });
   await browser?.close().catch(() => {});
   server.kill('SIGTERM');
   await sleep(300);
@@ -209,4 +245,218 @@ try {
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
   process.exit(failed ? 1 : 0);
+}
+
+// ---- v0.5: mouse, images, OSC 52, mobile, reconnect ---------------------------------------
+async function v5(base, sf, open) {
+  const owner = `${base}/app#token=${sf.token}`;
+  async function ownerOn(label, w = 1000, h = 600) {
+    const pg = await open(owner, w, h);
+    await pg.evaluate((l) => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes(l))?.click(), label);
+    await pg.waitForFunction(() => window.__lb.ready() && window.__lb.panes().length > 0, { timeout: 5000 }).catch(() => {});
+    await sleep(300);
+    return pg;
+  }
+  // ---- mouse reporting (desktop) ----
+  try {
+    dumper('mouse', '\\033[?1002h\\033[?1006h');
+    await sleep(400);
+    const pg = await ownerOn('mouse');
+    const box = await pg.$eval('.pane.focus canvas', (c) => { const r = c.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; });
+    const modes = await pg.evaluate(() => window.__lb.modes(window.__lb.panes()[0]));
+    ok('mouse: the client tracks DEC 1002 + 1006 from the program', (modes & 2048) && (modes & 8192), String(modes));
+    const n0 = at('mouse');
+    const pane = JSON.parse(lb('ls', '--json'));
+    const pinfo = Object.values(pane.panes).find((x) => x.label === 'mouse');
+    const cx = (c) => box.x + ((c + 0.5) * box.w) / pinfo.cols, cy = (r) => box.y + ((r + 0.5) * box.h) / pinfo.rows;
+    await pg.mouse.move(cx(4), cy(2));
+    await pg.mouse.down();
+    await pg.mouse.move(cx(7), cy(2), { steps: 3 });
+    await pg.mouse.up();
+    await sleep(600);
+    const got = received('mouse', n0);
+    ok('mouse: press, drag and release go out as SGR reports', got.includes('\x1b[<0;5;3M') && got.includes('\x1b[<32;8;3M') && got.includes('\x1b[<0;8;3m'), JSON.stringify(got));
+    const n1 = at('mouse');
+    await pg.mouse.wheel({ deltaY: -120 });
+    await sleep(500);
+    ok('mouse: wheel goes to the program as button 64', received('mouse', n1).includes('\x1b[<64;'), JSON.stringify(received('mouse', n1)));
+    const n2 = at('mouse');
+    await pg.keyboard.down('Shift');
+    await pg.mouse.click(cx(1), cy(1));
+    await pg.keyboard.up('Shift');
+    await sleep(400);
+    ok('mouse: shift+click stays local (selection)', !received('mouse', n2).includes('\x1b[<'), JSON.stringify(received('mouse', n2)));
+    // X10 encoding and SGR-pixels.
+    await pg.close();
+    dumper('mousex', '\\033[?1000h');
+    dumper('mousep', '\\033[?1000h\\033[?1016h');
+    await sleep(400);
+    for (const [label, check] of [['mousex', (g) => g.includes('\x1b[M !!') || /\x1b\[M .{2}/.test(g)], ['mousep', (g) => /\x1b\[<0;\d+;\d+M/.test(g)]]) {
+      const q = await ownerOn(label);
+      const b = await q.$eval('.pane.focus canvas', (c) => { const r = c.getBoundingClientRect(); return { x: r.left, y: r.top }; });
+      const m0 = at(label);
+      await q.mouse.click(b.x + 2, b.y + 2);
+      await sleep(500);
+      ok(`mouse: ${label === 'mousex' ? 'X10 (1000)' : 'SGR-pixels (1016)'} encoding`, check(received(label, m0)), JSON.stringify(received(label, m0)));
+      await q.close();
+    }
+  } catch (e) { ok('mouse section ran', false, String(e.stack || e)); }
+
+  // ---- images: kitty PNG, raw zlib RGBA, sixel (server snapshot) ----
+  try {
+    const dir = mkdtempSync('/tmp/lbimg-');
+    const b64 = (b) => Buffer.from(b).toString('base64');
+    const kpng = `\x1b_Ga=T,f=100,i=1,q=2;${b64(png(16, 32, [230, 20, 20, 255]))}\x1b\\`;
+    const rgba = Buffer.alloc(16 * 32 * 4);
+    for (let i = 0; i < 16 * 32; i++) rgba.set([20, 20, 230, 255], i * 4);
+    const kz = `\x1b_Ga=T,f=32,o=z,s=16,v=32,i=2,q=2;${b64(deflateSync(rgba))}\x1b\\`;
+    // A 16x36 green sixel (six 6-pixel bands).
+    let six = '\x1bP0;1;0q"1;1;16;32#1;2;0;90;0#1';
+    for (let band = 0; band < 6; band++) six += '!16~-';
+    six += '\x1b\\';
+    writeFileSync(join(dir, 'img'), `A ${kpng}B\r\nC ${kz}D\r\nE ${six}F\r\n`);
+    lb('run', '--split', 'tab', '--label', 'images', '--', '/bin/sh', '-c', `cat ${join(dir, 'img')}; sleep 600`);
+    await sleep(600);
+    const pg = await ownerOn('images');
+    await pg.waitForFunction(() => window.__lb.images().filter((i) => i.state === 'ok').length >= 3, { timeout: 8000 }).catch(() => {});
+    const imgs = await pg.evaluate(() => window.__lb.images());
+    ok('images: kitty PNG, zlib RGBA and sixel all decode', imgs.filter((i) => i.state === 'ok').length >= 3, JSON.stringify(imgs));
+    // Server cell 8x16: the 16x32 images cover 2x2 cells, the 16x36 sixel 2x3, at column 2.
+    const pl = await pg.evaluate(() => window.__lb.placements());
+    ok('images: three placements (2x2, 2x2, 2x3 cells)', pl.length === 3 && pl.map((p) => `${p.col}:${p.cols}x${p.rows}`).join() === '2:2x2,2:2x2,2:2x3', JSON.stringify(pl));
+    const at = (p) => pg.evaluate((r, c) => window.__lb.cellPixel(null, r, c), p.row, p.col);
+    const byRow = [...pl].sort((a, b) => a.row - b.row);
+    const px = await Promise.all(byRow.map(at));
+    ok('images: canvas readback shows red (PNG), blue (zlib RGBA), green (sixel)', red(px[0]) && blue(px[1]) && green(px[2]), JSON.stringify(px));
+    ok('images: text after the image lands where lb_term puts it', /A\n {4}B\nC\n {4}D\nE\n\n\n {2}F/.test((await pg.evaluate(() => window.__lb.text())) || ''), JSON.stringify((await pg.evaluate(() => window.__lb.text())).slice(0, 200)));
+    ok('images: no console errors or CSP violations', pg.errors.length === 0 && (await pg.evaluate(() => window.__csp)).length === 0, pg.errors.join(' | '));
+    await pg.screenshot({ path: join(out, 'images.png') });
+    await pg.close();
+    rmSync(dir, { recursive: true, force: true });
+  } catch (e) { ok('images section ran', false, String(e.stack || e)); }
+
+  // ---- OSC 52: owner prompt, guests never ----
+  try {
+    const ctx = browser.defaultBrowserContext();
+    await ctx.overridePermissions(base, ['clipboard-read', 'clipboard-write', 'clipboard-sanitized-write']);
+    lb('run', '--split', 'tab', '--label', 'clip', '--', '/usr/bin/env', 'PS1=$ ', '/bin/sh', '-i');
+    await sleep(400);
+    const g = lb('share', 'create', '--pane', 'clip', '--web').match(/browser: (\S+)/)?.[1];
+    const vw = lb('share', 'create', '--pane', 'clip', '--read-only', '--web').match(/browser: (\S+)/)?.[1];
+    const pg = await ownerOn('clip');
+    const guest = await open(g, 600, 400);
+    const viewer = await open(vw, 600, 400);
+    lb('send', '--raw', 'clip', "printf '\\033]52;c;aGVsbG8gY2xpcA==\\007'\r");
+    await pg.waitForFunction(() => !document.getElementById('clip').hidden, { timeout: 5000 }).catch(() => {});
+    ok('OSC 52: the owner is asked first', await pg.$eval('#clip', (e) => !e.hidden && e.textContent.includes('10 characters')));
+    await pg.click('#clip-ok');
+    await sleep(300);
+    ok('OSC 52: Copy writes the clipboard', (await pg.evaluate(() => navigator.clipboard.readText())) === 'hello clip');
+    ok('OSC 52: a controller never gets it', await guest.$eval('#clip', (e) => e.hidden));
+    ok('OSC 52: a viewer never gets it', await viewer.$eval('#clip', (e) => e.hidden));
+    await pg.evaluate(() => localStorage.setItem('lb.osc52', 'block'));
+    lb('send', '--raw', 'clip', "printf '\\033]52;c;YmxvY2tlZA==\\007'\r");
+    await sleep(800);
+    ok('OSC 52: "Block" setting drops writes', await pg.$eval('#clip', (e) => e.hidden));
+    await pg.evaluate(() => localStorage.removeItem('lb.osc52'));
+    for (const x of [pg, guest, viewer]) await x.close();
+  } catch (e) { ok('OSC 52 section ran', false, String(e.stack || e)); }
+
+  // ---- mobile: touch viewport, key toolbar, tap-to-click, pinch ----
+  try {
+    dumper('phone', '\\033[?1000h\\033[?1006h');
+    await sleep(400);
+    const pg = await browser.newPage();
+    await pg.setViewport({ width: 390, height: 760, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+    pg.errors = [];
+    pg.on('pageerror', (e) => pg.errors.push(String(e)));
+    await pg.goto(owner, { waitUntil: 'load' });
+    await pg.waitForFunction(() => window.__lb && window.__lb.ready(), { timeout: 10000 });
+    await pg.evaluate(() => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes('phone'))?.click());
+    await pg.waitForFunction(() => window.__lb.ready(), { timeout: 5000 }).catch(() => {});
+    await sleep(300);
+    ok('mobile: the key toolbar shows on a touch screen', await pg.$eval('#keys', (e) => !e.hidden && [...e.querySelectorAll('button')].map((b) => b.dataset.k).join(',') === 'Escape,Tab,ctrl,alt,ArrowLeft,ArrowDown,ArrowUp,ArrowRight,|,~,/'));
+    const tapKey = (k) => pg.$eval(`#keys button[data-k="${k}"]`, (b) => {
+      const r = b.getBoundingClientRect();
+      b.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch', clientX: r.left + 2, clientY: r.top + 2 }));
+    });
+    const n0 = at('phone');
+    await tapKey('Escape'); await tapKey('alt'); await tapKey('|'); await tapKey('ctrl'); await tapKey('ArrowUp');
+    await sleep(600);
+    ok('mobile: esc, alt+|, ctrl+up from the toolbar', received('phone', n0) === '\x1b\x1b|\x1b[1;5A', JSON.stringify(received('phone', n0)));
+    const box = await pg.$eval('.pane canvas', (c) => { const r = c.getBoundingClientRect(); return { x: r.left, y: r.top }; });
+    const n1 = at('phone');
+    await pg.touchscreen.tap(box.x + 3, box.y + 3);
+    await sleep(600);
+    ok('mobile: a tap is a click for a mouse-mode program', /\x1b\[<0;1;1M\x1b\[<0;1;1m/.test(received('phone', n1)), JSON.stringify(received('phone', n1)));
+    const z0 = await pg.evaluate(() => window.__lb.zoom());
+    const cdp = await pg.target().createCDPSession();
+    const pts = (d) => [{ x: box.x + 150 - d, y: box.y + 100 }, { x: box.x + 150 + d, y: box.y + 100 }];
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pts(20) });
+    for (let d = 30; d <= 90; d += 10) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: pts(d) });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(300);
+    const z1 = await pg.evaluate(() => window.__lb.zoom());
+    ok('mobile: pinch zooms the font', z1 > z0 * 1.5, `${z0} -> ${z1}`);
+    // Hangul IME on the phone: composition still goes through the preedit and commits once.
+    await pg.focus('#ime');
+    const n2 = at('phone');
+    for (const st of ['ㅎ', '하', '한']) await cdp.send('Input.imeSetComposition', { text: st, selectionStart: st.length, selectionEnd: st.length });
+    await cdp.send('Input.insertText', { text: '한' });
+    await sleep(500);
+    ok('mobile: Hangul composition sends the syllable once', received('phone', n2) === '한', JSON.stringify(received('phone', n2)));
+    // Latin composition (Gboard-style) is sent live, corrections as DEL.
+    const n3 = at('phone');
+    for (const st of ['h', 'he', 'hel', 'help', 'hello']) await cdp.send('Input.imeSetComposition', { text: st, selectionStart: st.length, selectionEnd: st.length });
+    await cdp.send('Input.insertText', { text: 'hello' });
+    await sleep(500);
+    ok('mobile: Latin composition streams with DEL for corrections', received('phone', n3) === 'help\x7flo', JSON.stringify(received('phone', n3)));
+    ok('mobile: safe-area padding and viewport sizing are in place', await pg.evaluate(() => getComputedStyle(document.body).position === 'fixed'));
+    ok('mobile: no page errors', pg.errors.length === 0, pg.errors.join(' | '));
+    await pg.screenshot({ path: join(out, 'phone.png') });
+    await pg.close();
+  } catch (e) { ok('mobile section ran', false, String(e.stack || e)); }
+
+  // ---- PWA + reconnect: its own server on a fixed port, stopped and started again ----
+  try {
+    const rh = mkdtempSync('/tmp/lbr-');
+    const renv = { ...env, LADYBIRD_HOME: rh };
+    const port = await freePort();
+    const start = () => { const s = spawn(bin('ladybirdd'), ['--home', rh, '--port', String(port)], { env: renv, stdio: 'ignore' }); extra.push(s); return s; };
+    let rs = start();
+    for (let i = 0; i < 400 && !existsSync(join(rh, 'server.json')); i++) await sleep(25);
+    await sleep(200);
+    const rlb = (...a) => execFileSync(bin('lb'), a, { env: renv, encoding: 'utf8' }).trim();
+    rlb('run', '--label', 'keep', '--', '/bin/sh', '-c', 'echo survives-restart; sleep 600');
+    await sleep(300);
+    // A share link: shares.json survives the restart (the owner token is new every start).
+    const link = rlb('share', 'create', '--pane', 'keep', '--web').match(/browser: (\S+)/)?.[1];
+    const pg = await open(link, 800, 500);
+    await pg.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller !== undefined, { timeout: 3000 }).catch(() => {});
+    const swState = await pg.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/app/'); return r ? (r.active || r.waiting || r.installing)?.state || 'registered' : null; });
+    ok('PWA: the service worker registers', !!swState, String(swState));
+    const manifest = await pg.evaluate(async () => (await fetch('/app/manifest.json')).json());
+    ok('PWA: manifest with 192/512 PNG icons and standalone display', manifest.display === 'standalone' && manifest.icons.some((i) => i.sizes === '512x512'));
+    await pg.evaluate(() => navigator.serviceWorker.ready);
+    await sleep(500);
+    const cached = await pg.evaluate(async () => (await caches.keys()).length && (await (await caches.open((await caches.keys())[0])).keys()).map((r) => new URL(r.url).pathname));
+    ok('PWA: the cache holds the static shell only', Array.isArray(cached) && cached.includes('/app/app.js') && cached.every((u) => u.startsWith('/app/') && !u.includes('ws')), JSON.stringify(cached));
+    rs.kill('SIGTERM');
+    await pg.waitForFunction(() => !document.getElementById('reconn').hidden, { timeout: 8000 }).catch(() => {});
+    ok('reconnect: the "reconnecting" pill shows', await pg.$eval('#reconn', (e) => !e.hidden && /Reconnecting/.test(e.textContent)));
+    await sleep(3000);
+    ok('reconnect: an unreachable server never ends at the token form', await pg.$eval('#login', (e) => e.hidden));
+    // Offline reload: the app shell comes from the cache.
+    await pg.reload({ waitUntil: 'load' }).catch(() => {});
+    ok('PWA: offline reload still shows the app (cached shell)', await pg.evaluate(() => !!document.getElementById('bar')).catch(() => false));
+    rs = start();
+    await pg.waitForFunction(() => window.__lb && window.__lb.ready() && document.getElementById('reconn').hidden, { timeout: 25000 }).catch(() => {});
+    ok('reconnect: back with backoff, pill gone', await pg.evaluate(() => window.__lb.ready() && document.getElementById('reconn').hidden));
+    await pg.waitForFunction(() => (window.__lb.text() || '').includes('survives-restart'), { timeout: 5000 }).catch(() => {});
+    ok('reconnect: panes resume from a fresh snapshot', ((await pg.evaluate(() => window.__lb.text())) || '').includes('survives-restart'));
+    await pg.close();
+    rs.kill('SIGTERM');
+    await sleep(200);
+    rmSync(rh, { recursive: true, force: true });
+  } catch (e) { ok('reconnect section ran', false, String(e.stack || e)); }
 }

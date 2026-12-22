@@ -288,6 +288,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "ai.context",
+        "One command block, secret-redacted, for a local model (refuses private panes)",
+        r#"{"target?":"pane","block?":"\"last\"|\"last_failed\"|int","lines?":"int","question?":"string"}"#,
+    ),
+    (
         "history.private",
         "Mark a pane private: its commands' output is never stored (toggle when `on` is absent)",
         r#"{"target":"pane","on?":"bool"}"#,
@@ -522,6 +527,9 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
             "blocks": blocks,
             "blocks_first_line": term.first_abs_line(),
             "blocks_bottom_line": term.viewport_to_abs(usize::from(term.rows()).saturating_sub(1)),
+            // The cell size images are measured in (docs/graphics.md "Sizing"); the web
+            // client places kitty images with it.
+            "cell_px": [term.cell_pixels().0, term.cell_pixels().1],
         } });
         conn.push_json(msg.to_string().into());
     });
@@ -1408,6 +1416,12 @@ pub async fn call(
             })
             .await
             .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        "ai.context" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::ai::context(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
         }
         "history.private" => {
             let num = srv.resolve(s(&p, "target")?)?;

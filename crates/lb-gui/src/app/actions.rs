@@ -17,16 +17,7 @@ use crate::term::open;
 
 const PASTE_CHUNK: usize = 256 * 1024;
 
-fn regex_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
+use lb_term::search::escape as regex_escape;
 
 impl App {
     pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
@@ -285,6 +276,15 @@ impl App {
             "activity.toggle" => self.toggle_overlay(Overlay::Activity),
             "settings.open" => self.toggle_overlay(Overlay::Settings),
             "history.open" => self.toggle_overlay(Overlay::History),
+            "ai.explain" => self.ai_explain(),
+            "review.open" => self.open_review(&args),
+            "review.ax" => {
+                if let Some(a) = crate::review::a11y::act_from(&args) {
+                    for i in self.chrome.review.a11y_act(a, &self.state) {
+                        self.intent(i);
+                    }
+                }
+            }
             "sidebar.toggle" => self.state.sidebar_open = !self.state.sidebar_open,
             "mode.enter" => {
                 self.state.mode = args
@@ -348,6 +348,10 @@ impl App {
             }
             // Command blocks (app/blocks.rs).
             n if n.starts_with("block.") && self.block_action(n, &args) => {}
+            // Runbooks (app/runbook.rs).
+            n if n.starts_with("runbook.") && self.runbook_action(n, &args) => {}
+            // SSH domains (app/domains.rs).
+            n if n.starts_with("domain.") && self.domain_action(n, &args) => {}
             "context.copy" => self.state.context = Some(ContextPick::Copy),
             "context.send" => self.state.context = Some(ContextPick::Send),
             "app.quit" => {}
@@ -404,6 +408,7 @@ impl App {
             Overlay::Activity => &mut o.activity,
             Overlay::Settings => &mut o.settings,
             Overlay::History => &mut o.history,
+            Overlay::Review => &mut o.review,
         };
         *slot = !*slot;
         if matches!(which, Overlay::History) && self.state.overlays.history {
@@ -412,6 +417,37 @@ impl App {
         if matches!(which, Overlay::Picker) && self.state.overlays.picker {
             self.refresh_previews();
         }
+    }
+
+    /// `review.open` (palette, sidebar agents row): toggles the review overlay. Preselects
+    /// `args.target` (worktree name, label, pane id) or the focused pane's worktree.
+    fn open_review(&mut self, args: &Value) {
+        if self.state.overlays.review {
+            self.state.overlays.review = false;
+            return;
+        }
+        self.state.overlays.review = true;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| {
+                let f = self.state.focus.as_ref()?;
+                let p = self.state.servers.get(&f.server)?.panes.get(&f.pane)?;
+                p.lineage
+                    .as_ref()?
+                    .worktree
+                    .as_ref()
+                    .map(|w| w.path.clone())
+            });
+        let proxy = self.proxy.clone();
+        self.chrome.review.set_runner(
+            crate::review::lb_runner(),
+            std::sync::Arc::new(move || {
+                let _ = proxy.send_event(super::UserEvent::Review);
+            }),
+        );
+        self.chrome.review.open(target);
     }
 
     /// Ask the focused pane's server for recent unique commands (history finder).
@@ -546,6 +582,7 @@ impl App {
                     Overlay::Activity => o.activity = open,
                     Overlay::Settings => o.settings = open,
                     Overlay::History => o.history = open,
+                    Overlay::Review => o.review = open,
                 }
                 if !was_history && self.state.overlays.history {
                     self.load_history();
@@ -593,6 +630,18 @@ impl App {
             }
             Intent::UiRespond { value } => {
                 if let Some(req) = self.state.ui_request.take() {
+                    if req.request_id.starts_with(crate::chrome::runbook::REQ) {
+                        // The runbook picker: ours.
+                        self.runbook_respond(value);
+                        self.redraw();
+                        return;
+                    }
+                    if req.request_id.starts_with(super::domains::REQ) {
+                        // The domain picker and native SSH questions: ours.
+                        self.domain_respond(&req.request_id, value);
+                        self.redraw();
+                        return;
+                    }
                     if req.request_id.starts_with(super::blocks::REQ) {
                         // A block surface (menu, agent picker, confirmation): ours.
                         self.block_respond(value);
@@ -646,6 +695,8 @@ impl App {
                 self.state.overlays.history = false;
                 self.paste_command(&text);
             }
+            Intent::AiClose => self.ai_close(),
+            Intent::AiPasteCommand { text } => self.ai_paste(&text),
         }
         self.redraw();
     }

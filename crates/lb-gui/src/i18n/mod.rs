@@ -65,7 +65,7 @@ macro_rules! keys {
         impl K {
             pub const ALL: &'static [K] = &[$(K::$k),*];
             pub const COUNT: usize = Self::ALL.len();
-            #[allow(dead_code)] // test diagnostics
+            #[cfg(test)] // diagnostics
             pub fn name(self) -> &'static str {
                 match self { $(K::$k => stringify!($k)),* }
             }
@@ -123,6 +123,22 @@ keys! {
     BlockUnfold, SendToAgent, NoAgents, SendConfirm, Send, BlockNone, BlockCantFold, BlockExit,
     BlockRunning, BlockDone, DurS, DurMinS, DurHMin, BlockHidden, BlockHiddenOne, AxBlocks,
     FindInBlock,
+    // Agent worktree review (review/).
+    ActReview, RvTitle, RvLoading, RvNone, RvNoChanges, RvFiles, RvHunks, RvApprove, RvRequest,
+    RvDiscard, RvUnified, RvSplit, RvConfirm, RvConfirmMerge, RvConfirmMergeBody, RvConfirmCommit,
+    RvConfirmDiscard, RvConfirmDiscardBody, RvConfirmSend, RvComposeTitle, RvComposePlaceholder,
+    RvComposeHint, RvNoPane, RvBinary, RvNoText, RvMoreLines, RvCutLines, RvTruncated, RvMerged,
+    RvDiscarded, RvSent, RvFailed, RvKeys, RvUnsafePath, RvStats, RvAhead, RvDirty, RvWorking,
+    RvAdded, RvDeleted, RvModified, RvRenamed, RvCopied, RvAxTitle, RvAxFile, RvAxHunk,
+    // Runbooks (chrome/runbook.rs, app/runbook.rs).
+    ActRunbook, RbPick, RbNone, RbRemote, RbPending, RbOk, RbFailed, RbSkipped, RbHint,
+    RbFinished, AxRunbook,
+    // Local model help (chrome/ai.rs, `ai.explain`).
+    ActAiExplain, AiThinking, AiCopyCommand, AiClose, AiPasteHint, AiNoPane, AiPrivatePane,
+    AiNoFailure, AiNoAnswer,
+    // SSH domains (app/domains.rs).
+    ActDomainTab, DmPick, DmNewHost, DmPlain, DmOther, DmOtherHint, DmBadHost, DmTrust, DmTrusted,
+    DmMissing, DmInstall, DmInstalling,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that
@@ -249,6 +265,7 @@ pub fn action(name: &str) -> Option<&'static str> {
         "mode.exit" => ActExitMode,
         "config.reload" => ActReloadConfig,
         "history.open" => ActHistory,
+        "review.open" => ActReview,
         "copy_mode.open" => ActCopyMode,
         "hints.select" => ActQuickSelect,
         "block.menu" => ActBlockMenu,
@@ -262,6 +279,9 @@ pub fn action(name: &str) -> Option<&'static str> {
         "block.fold" => ActFoldBlock,
         "block.unfold_all" => ActUnfoldAll,
         "block.send" => ActSendBlock,
+        "runbook.open" => ActRunbook,
+        "domain.pick" => ActDomainTab,
+        "ai.explain" => ActAiExplain,
         _ => return None,
     };
     Some(t(k))

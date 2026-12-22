@@ -21,6 +21,7 @@ pub use tree::{Builder, FinderKind, FinderSnap, PaneSnap, Snapshot, Target};
 
 use crate::chrome::settings::config_server;
 use crate::model::{AppState, Intent};
+use crate::review::a11y::Act;
 use accesskit::{Action, ActionData, ActionRequest};
 use std::time::Instant;
 
@@ -75,6 +76,10 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
                 .extend(set_setting(st, "font.size", serde_json::json!(v)));
         }
         (Target::Paste(yes), Action::Click) => e.intents.push(Intent::PasteConfirm(*yes)),
+        (Target::Ai(None), Action::Click) => e.intents.push(Intent::AiClose),
+        (Target::Ai(Some(text)), Action::Click) => e
+            .intents
+            .push(Intent::AiPasteCommand { text: text.clone() }),
         (Target::Activity(f), Action::Click) => {
             e.intents.push(Intent::Focus(f.clone()));
             e.intents.push(Intent::SetOverlay {
@@ -87,6 +92,15 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
             e.intents.push(Intent::Action {
                 name: "block.goto".into(),
                 args: serde_json::json!({ "id": id }),
+            });
+        }
+        // Selecting a file or hunk may follow focus; buttons act only on a press (and then
+        // only open the confirmation: review/mod.rs).
+        (Target::Review(a @ (Act::File(_) | Act::Hunk(_))), Action::Click | Action::Focus)
+        | (Target::Review(a), Action::Click) => {
+            e.intents.push(Intent::Action {
+                name: "review.ax".into(),
+                args: a.args(),
             });
         }
         (Target::Locale(code), Action::Click) => {

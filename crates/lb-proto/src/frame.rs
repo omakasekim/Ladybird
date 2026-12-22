@@ -20,6 +20,17 @@ pub const FLOW_WINDOW_MAX: u32 = 16 * 1024 * 1024;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 /// Encode a socket frame: type, u32 LE length, payload.
+///
+/// ```
+/// use lb_proto::frame::{FRAME_JSON, decode_frame, encode_frame};
+/// let mut buf = Vec::new();
+/// encode_frame(FRAME_JSON, br#"{"id":1}"#, &mut buf);
+/// assert_eq!(&buf[..5], &[b'J', 8, 0, 0, 0]);
+/// let (kind, payload, used) = decode_frame(&buf).unwrap().unwrap();
+/// assert_eq!((kind, payload, used), (FRAME_JSON, &br#"{"id":1}"#[..], buf.len()));
+/// assert_eq!(decode_frame(&buf[..7]), Ok(None)); // need more bytes
+/// assert!(decode_frame(b"X\0\0\0\0").is_err()); // unknown frame type
+/// ```
 pub fn encode_frame(kind: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.reserve(5 + payload.len());
     out.push(kind);
@@ -27,11 +38,11 @@ pub fn encode_frame(kind: u8, payload: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(payload);
 }
 
-/// Try to decode one frame from the front of `buf`. Returns (type, payload range end) consumed length.
-/// `Ok(None)` = need more bytes. `Err` = protocol violation.
 /// (frame type, payload, bytes consumed)
 pub type Frame<'a> = (u8, &'a [u8], usize);
 
+/// Try to decode one frame from the front of `buf` (see [`encode_frame`]).
+/// `Ok(None)` = need more bytes. `Err` = protocol violation (unknown type, over [`MAX_FRAME`]).
 pub fn decode_frame(buf: &[u8]) -> Result<Option<Frame<'_>>, &'static str> {
     if buf.len() < 5 {
         return Ok(None);
@@ -51,6 +62,14 @@ pub fn decode_frame(buf: &[u8]) -> Result<Option<Frame<'_>>, &'static str> {
 }
 
 /// Binary terminal payload: kind, u32 LE pane number, bytes.
+///
+/// ```
+/// use lb_proto::frame::{KIND_OUTPUT, decode_data, encode_data};
+/// let mut p = Vec::new();
+/// encode_data(KIND_OUTPUT, 17, b"hi", &mut p);
+/// assert_eq!(decode_data(&p), Some((KIND_OUTPUT, 17, &b"hi"[..])));
+/// assert_eq!(decode_data(&p[..4]), None);
+/// ```
 pub fn encode_data(kind: u8, pane: u32, data: &[u8], out: &mut Vec<u8>) {
     out.reserve(5 + data.len());
     out.push(kind);
@@ -58,6 +77,7 @@ pub fn encode_data(kind: u8, pane: u32, data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
+/// The inverse of [`encode_data`]: (kind, pane, bytes); None if shorter than the header.
 pub fn decode_data(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
     if payload.len() < 5 {
         return None;
@@ -67,6 +87,15 @@ pub fn decode_data(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
 }
 
 /// A complete KIND_ACK data payload (wrap it in a binary frame / WebSocket binary message).
+///
+/// ```
+/// use lb_proto::frame::{decode_ack, encode_ack};
+/// let mut p = Vec::new();
+/// encode_ack(3, 65536, &mut p);
+/// assert_eq!(p.len(), 9);
+/// assert_eq!(decode_ack(&p), Some((3, 65536)));
+/// assert_eq!(decode_ack(&p[..8]), None);
+/// ```
 pub fn encode_ack(pane: u32, bytes: u32, out: &mut Vec<u8>) {
     out.reserve(9);
     out.push(KIND_ACK);

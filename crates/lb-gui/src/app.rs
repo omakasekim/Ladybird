@@ -2,7 +2,9 @@
 //! input. Redraws only on damage, input or a timed animation (`ControlFlow::Wait`).
 
 mod actions;
+pub(crate) mod ai;
 pub(crate) mod blocks;
+mod domains;
 mod events;
 mod ime;
 mod keyboard;
@@ -12,6 +14,7 @@ pub mod linux;
 pub mod macos;
 mod mouse;
 pub(crate) mod parse;
+mod runbook;
 mod sched;
 #[cfg(windows)]
 pub mod windows;
@@ -70,6 +73,10 @@ pub enum UserEvent {
     BuildMenu,
     /// Assistive tech asked for the tree, ran an action, or went away (a11y/).
     A11y(accesskit_winit::Event),
+    /// A local model's answer streaming in for `ai.explain` request N (app/ai.rs).
+    Ai(u64, ai::AiMsg),
+    /// A review job (`lb review`, `lb agent finish`) finished (review/).
+    Review,
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -94,6 +101,10 @@ pub(crate) enum Pending {
     History(u64),
     /// `presence.set`: the result carries our connection id.
     Presence,
+    /// `ai.context` for "Explain last failure" request N (app/ai.rs).
+    AiContext(u64),
+    /// `run` for a tab opened by the domain picker (app/domains.rs): focus the new pane.
+    Domain,
     Ignore,
 }
 
@@ -198,6 +209,8 @@ pub struct App {
     pub(crate) a11y: crate::a11y::A11y,
     /// Command-block surfaces in flight (menu, send to agent) and settings (app/blocks.rs).
     pub(crate) blocks: blocks::State,
+    /// SSH domain picker and native SSH questions (app/domains.rs).
+    pub(crate) domains: domains::State,
 }
 
 pub fn ladybird_home() -> PathBuf {
@@ -238,6 +251,7 @@ fn default_state() -> AppState {
         presence: Default::default(),
         history: Default::default(),
         block_info: None,
+        ai: None,
     }
 }
 
@@ -396,6 +410,7 @@ impl App {
             pump_again: false,
             a11y: Default::default(),
             blocks: Default::default(),
+            domains: Default::default(),
             parse: parse::ParseState::new(),
         }
     }
@@ -805,6 +820,14 @@ impl App {
             .and_then(|c| c.settings.get("font_ligatures"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // text.bidi: "implicit" (default) reorders right-to-left text for display, "off" never.
+        let bidi = self
+            .state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("text_bidi"))
+            .and_then(|v| v.as_str())
+            != Some("off");
         let resolved = self.chrome.theme(&self.state).clone();
         let focus_key = self.focused_key();
         let now = Instant::now();
@@ -826,6 +849,15 @@ impl App {
         let now_ms = lb_term::unix_ms();
         let mut block_info = None;
         let mut block_tick = false;
+        // Animated images (graphics2): only on-screen ones move; none = no wakeups.
+        let anim_mode = crate::render::image::AnimMode::from_setting(
+            self.state
+                .config
+                .as_ref()
+                .and_then(|c| c.settings.get("graphics_animation")),
+        );
+        let anim_now = self.t0.elapsed().as_millis() as u64;
+        let mut anim_next: Option<u64> = None;
         let order = self.visible_panes();
         for key in &order {
             if let Some(v) = self.panes.get_mut(key) {
@@ -851,11 +883,50 @@ impl App {
                 block_tick |= v.blocks.deco.ticking;
                 v.set_ligatures(ligatures || r.glyphs.fonts.features_shape_runs());
                 v.set_cursor_smooth(smooth);
+                v.set_bidi(bidi);
                 v.build_with(&mut t, &mut r.glyphs, &st, focused, cursor_on, &[]);
                 gliding |= v.cursor_animating();
                 let cell = r.glyphs.fonts.cell;
+                if let Some(due) =
+                    crate::render::image::animate(&mut t, anim_mode, self.focused_window, anim_now)
+                {
+                    anim_next = Some(anim_next.map_or(due, |n| n.min(due)));
+                }
                 v.build_images_with(&t, &mut r.images, &cell, &st);
             }
+        }
+        // The image atlas filled up and was cleared while building a later pane: the quads of
+        // earlier (or skipped) panes point at stale texels. Rebuild them; drop what still
+        // cannot be (better no image than another image's pixels).
+        {
+            let cell = r.glyphs.fonts.cell;
+            for pass in 0..3 {
+                let atlas_gen = r.images.generation;
+                let mut again = false;
+                for key in &order {
+                    let Some(v) = self.panes.get_mut(key) else {
+                        continue;
+                    };
+                    if !v.images_stale(atlas_gen) {
+                        continue;
+                    }
+                    let handle = v.term.clone_handle();
+                    match handle.try_lock_for(parse::FRAME_LOCK_WAIT) {
+                        Some(t) if pass < 2 => {
+                            v.rebuild_images_with(&t, &mut r.images, &cell, &st);
+                            again |= r.images.generation != atlas_gen;
+                        }
+                        _ => v.drop_images(),
+                    }
+                }
+                if !again {
+                    break;
+                }
+            }
+        }
+        if let Some(due) = anim_next {
+            let t = self.t0 + Duration::from_millis(due);
+            self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
         }
         if let Some(bi) = block_info {
             self.state.block_info = bi;
@@ -1367,6 +1438,11 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::Wake => self.pump(),
+            UserEvent::Review => {
+                if self.state.overlays.review {
+                    self.redraw();
+                }
+            }
             UserEvent::FontDb(db) => {
                 self.db = Some(db.clone());
                 let family = self.state.config.as_ref().map(|c| c.font.family.clone());
@@ -1399,6 +1475,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.menu_action(&action);
             }
             UserEvent::A11y(e) => self.a11y_event(e),
+            UserEvent::Ai(generation, m) => self.ai_event(generation, m),
             UserEvent::BuildMenu => {
                 #[cfg(target_os = "macos")]
                 {

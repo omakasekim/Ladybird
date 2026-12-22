@@ -20,9 +20,11 @@ default = ["probe"]
 probe = ["dep:wgpu", "dep:pollster", "dep:fontdb"]
 
 [dependencies]
+lb_common = { path = "../lb-common" }
 lb_proto = { path = "../lb-proto" }
 lb_config = { path = "../lb-config" }
-lb_remote = { path = "../lb-remote", features = ["tokio"] }
+lb_ai = { path = "../lb-ai" }
+lb_remote = { path = "../lb-remote", features = ["tokio", "ssh"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -59,4 +61,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 # Integration tests run a real ladybirdd in-process-tree (see tests/common).
 lb_server = { path = "../lb-server" }
+# The in-process russh server for `lb ssh` loopback tests.
+lb_remote = { path = "../lb-remote", features = ["tokio", "ssh", "test-server"] }
 base64.workspace = true

@@ -410,6 +410,11 @@ impl History {
         self.private.lock().contains(pane)
     }
 
+    /// [localai] The pane is marked private, or `history.private` is on for every pane.
+    pub fn private_for(&self, srv: &Server, pane: &str) -> bool {
+        self.quick(srv).1.private || self.is_private(pane)
+    }
+
     pub fn set_private(&self, pane: &str, on: bool) {
         let list: Vec<String> = {
             let mut p = self.private.lock();
@@ -768,6 +773,14 @@ fn clip(s: &mut String, max: usize) {
         }
         s.truncate(i);
     }
+}
+
+/// [localai] Redact `text` with the history exclude patterns of `settings` (the whole settings
+/// object), the same ones the history store applies. Returns how many secrets were replaced.
+pub fn redact_with(settings: &Value, text: &mut String) -> usize {
+    let before = text.matches("[redacted]").count();
+    Cfg::from(&settings_of(settings)).redact(text);
+    text.matches("[redacted]").count().saturating_sub(before)
 }
 
 /// Exclusions and redaction (writer thread, off the PTY path).

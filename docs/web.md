@@ -34,9 +34,35 @@ form `/app` shows when the link has none.
     end the bracket early.
   - Copy is cmd+c on macOS or ctrl+shift+c elsewhere, or the Copy button. With no selection it
     copies the visible screen.
-  - On touch screens a key row adds esc, tab, a sticky ctrl, arrows, `|`, `~` and `/`.
-- **Scrolling.** The wheel or a touch drag scrolls 5,000 lines of local history. On the
-  alternate screen (vim, less) it sends arrow keys instead, as terminals do.
+- **Mouse.** Programs that turn on mouse reporting (htop, vim with `mouse=a`, tmux) get clicks,
+  drags, motion and the wheel, encoded exactly as `lb_term::input` does it: X10/normal
+  (1000/1002/1003), SGR (1006) and SGR-pixels (1016, pixel positions in the server's cell
+  size). Shift+click and shift+drag stay local (selection), as in xterm. Right-click goes to
+  the program while it tracks the mouse. On a touch screen a tap is a click and a drag sends
+  wheel events.
+- **Scrolling.** The wheel or a touch drag scrolls 5,000 lines of local history. A program that
+  tracks the mouse gets wheel events (buttons 64/65, 66/67 for horizontal) instead. On the
+  alternate screen without mouse reporting (vim, less) it sends arrow keys, as terminals do
+  (DEC 1007).
+- **Images.** Kitty graphics, sixel and iTerm2 inline images are drawn on the canvas, scaled to
+  the cells the server's terminal gave them, under the text for `z < 0`. See "Images" below.
+- **Phones and tablets.**
+  - A compact key row above the soft keyboard: esc, tab, sticky ctrl and alt, arrows, `|`,
+    `~` and `/`. Sticky alt sends ESC first (xterm's metaSendsEscape); ctrl and alt combine.
+  - IME: Hangul, kana and Han compose in an overlay at the cursor and are sent once committed
+    (a Korean IME's Enter commits the syllable and is sent too). Latin words that a touch
+    keyboard composes (Gboard, SwiftKey) are sent as they are typed: when the keyboard corrects
+    a word, the changed tail is erased with DEL and typed again.
+  - Pinch to zoom the font (also ctrl+wheel, which is a trackpad pinch, and A-/A+ in the ⋯
+    menu). The zoom is remembered on the device. When the owner has Fit on, the zoom sets
+    how many columns fit.
+  - The page follows the visual viewport, so the key row sits right on top of the keyboard on
+    iOS too, and keeps clear of the notch and the home indicator (safe-area insets).
+- **Install (PWA).** The client is an installable app: a manifest (PNG and SVG icons,
+  standalone display) and a service worker that keeps an offline app shell. Chrome and Edge
+  offer Install (also in the ⋯ menu); on iOS use Share, Add to Home Screen. A home-screen app
+  starts without a link, so the token form and the ⋯ menu offer **Remember on this device**
+  (off by default; see Security).
 - **Size.** A pane is drawn at the server's columns and rows, in a font scaled to fit (8–13 px).
   Below 8 px the pane scrolls. Guests never resize: the owner's layout wins. The owner gets a
   **Fit** button that resizes the visible panes to the browser window. The desktop app resizes
@@ -45,9 +71,14 @@ form `/app` shows when the link has none.
   Ladybird Night or Day, following the browser's light or dark setting.
 - **Presence.** The client reports the name `web` (`localStorage["lb.name"]` overrides it).
   The desktop app shows it like any other client.
-- **Reconnecting.** A dropped connection retries with backoff (0.5 s to 10 s) and re-attaches
-  from fresh snapshots. Three failed connects in a row show the token form: the token is
-  wrong, expired or revoked.
+- **Reconnecting.** A dropped connection retries with exponential backoff (0.5 s doubling to
+  15 s, with jitter) and shows a **Reconnecting in N s** pill; a click on it, the browser coming
+  back online, or the tab becoming visible again retries at once. Every pane re-attaches from
+  a fresh snapshot. The client tells an unreachable server (it keeps retrying for good) from a
+  refused token: after a failed connect it requests `/app/ping`; only when the server answers
+  do three failures in a row show the token form (wrong, expired or revoked token).
+- **Program clipboard writes (OSC 52).** Owner only, and only by the user's choice: see
+  Security.
 
 ## Roles
 
@@ -68,6 +99,26 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   `history.replaceState`. A browser can't set headers on a WebSocket, so the token goes in
   the `Sec-WebSocket-Protocol` header: `ladybird, lb.token.<token>`. The server answers
   `Sec-WebSocket-Protocol: ladybird` and never echoes the token. Nothing logs request heads.
+- **Program clipboard writes (OSC 52).** A program in a pane can ask to set the clipboard. The
+  server sends that `clipboard` event to owner connections only; share guests (controllers
+  and viewers) never receive it (`share::scoped_event`), and the client does not even
+  subscribe to it unless it is the owner. In the owner's browser it reaches the system
+  clipboard only:
+  - after a prompt ("A program wants to copy N characters", a text-only preview, **Copy**,
+    **Always this session**, **Ignore**), which is the default; or
+  - without a prompt when the owner chose **Allow** in the ⋯ menu (stored on that device) or
+    **Always this session** (that tab only, `sessionStorage`).
+  **Block** drops them. Writes over 1 MiB were already dropped by the server.
+- **Remembered tokens.** **Remember on this device** stores the token in `localStorage` for the
+  installed app. It is off by default, can be turned off in the ⋯ menu, and is forgotten
+  when the server refuses the token. A share token still expires and can be revoked as usual;
+  anyone with the device's browser profile can use it until then.
+- **Service worker.** It caches exactly the static shell files (`index.html`, `app.js`,
+  `app.css`, `lb_web.js`, the wasm, the icons and the manifest), network first, so a new
+  `ladybirdd` is picked up at once. Terminal data never touches it: the WebSocket is not a
+  fetch, and every other request passes through uncached. Request URLs never carry the token
+  (it lives in the fragment), so nothing secret is stored. It needs a secure context (https, or
+  localhost/127.0.0.1).
 - **Same origin only.** `/ws` still refuses every `Origin` except one: the listener's own,
   built as exactly `http(s)://<Host>`, with the scheme matching the connection (TLS or
   not). A page on another site sends its own origin and gets 403 before the token is
@@ -76,8 +127,9 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   unchanged). `LADYBIRD_WS_ORIGINS` still adds exact extra origins.
 - **CSP.** Every `/app` response sends:
   `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self';
-  manifest-src 'self'; connect-src 'self' ws(s)://<host>; base-uri 'none'; form-action 'none';
-  frame-ancestors 'none'`.
+  manifest-src 'self'; worker-src 'self'; connect-src 'self' ws(s)://<host>; base-uri 'none';
+  form-action 'none'; frame-ancestors 'none'`. Images from programs are decoded from bytes
+  (`createImageBitmap` on a Blob), never loaded from a URL.
   - It also sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
     `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`,
     `Cross-Origin-Resource-Policy: same-origin` and a restrictive `Permissions-Policy`.
@@ -88,7 +140,7 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   `https://`, and only for the fixed asset paths. The server's certificate is self-signed, so
   the browser warns once. Before you accept, compare its SHA-256 fingerprint with
   `lb server status`. Browsers can't pin a fingerprint the way `lb --fingerprint` does.
-- **Served files.** The server serves a fixed list of seven embedded files. It never opens a
+- **Served files.** The server serves a fixed list of ten embedded files. It never opens a
   file from disk for `/app`, so no path can traverse anywhere.
 - **Turning it off.** `LADYBIRD_WEB=0` makes `/app` a 404 and drops the same-origin exception.
   Building with `--no-default-features` (no `web` feature) leaves the client out entirely.
@@ -114,8 +166,35 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   - The oracle test (below) keeps the two from drifting: change lb_term's grid and it fails
     with a minimal reproducer. The kitty keyboard stack (`CSI = u`, `>u`, `<u`) changes how
     keys are encoded, not the grid, and the browser sends legacy xterm keys (see Limits).
-- `crates/lb-web/web/` holds the client by hand: `app.js` (about 1,050 lines, no framework),
-  `app.css` and `index.html`. It draws each pane on a Canvas2D through a monospace **glyph
+- **Images** (`src/gfx.rs`). The WASM grid runs the kitty graphics protocol itself, mirrored
+  from `lb-term/src/graphics/{mod,kitty}.rs`: transmit, place, delete (every `d=` kind),
+  placement ids, image numbers, chunking, `C=1`, the cursor after a placement, scrolling into
+  history, ED 2, the alternate screen and RIS, relative placements (`P=`/`Q=`/`H=`/`V=`: depth
+  and cycle checks, children moving with a replaced parent and going with a deleted one). So
+  an image lands where lb_term puts it, and the text after it too. `vte` ignores APC strings, so a small tap in `WebTerm::feed` finds them
+  and runs each command when the parser has caught up to its end.
+  - Images are measured in the server terminal's cell size (`cell_px` in the `pane.attach`
+    result; 8x16 until a desktop app has set its own).
+  - The pixels are never decoded in WASM (its memory only grows). The transmitted bytes go to
+    JavaScript once: PNG through `createImageBitmap`, raw RGB/RGBA through `ImageData`, zlib
+    (`o=z`) through `DecompressionStream`, stopped at the image's own size (no deflate bomb).
+    Only the PNG header is read in Rust, for the size and the caps.
+  - Animations (kitty `a=f`/`a=a`) are not played in the browser: it shows the frame lb_term
+    says is current. Whole replacing frames (`a=f,X=1` at full size, or opaque RGB), which is
+    how lb_term's snapshot sends every frame, are kept in WASM, and `a=a,c=` switches between
+    them. Any other frame edit (partial, blended, `r=` edits, `a=c` composition), or a frame
+    that comes after the root frame's bytes already went to the browser, asks for a snapshot.
+  - Sixel and iTerm2 images are not decoded in the browser. The tap flags them (and the kitty
+    frame edits above and zlib'd PNG), and the client re-attaches the pane at most every 0.6 s. lb_term's snapshot carries every
+    image as a kitty transmission (PNG, or the server's decoded RGBA zlib'd) with `C=1`
+    placements at their rows. So the server decodes, and the browser only ever sees kitty.
+  - The caps are lb_term's (10,000 px a side, 64 MiB decoded per image, 160 MiB per pane,
+    1,000 images, 4,096 placements, 96 MiB transmitted, 64 MiB per APC). Decoded bitmaps are
+    shared across panes by content hash and capped at 96 MiB on touch devices and 256 MiB
+    elsewhere, least recently drawn first; an evicted one is decoded again when it comes back
+    into view.
+- `crates/lb-web/web/` holds the client by hand: `app.js` (about 1,570 lines, no framework),
+  `app.css`, `index.html`, `sw.js` (the service worker) and the manifest and icons. It draws each pane on a Canvas2D through a monospace **glyph
   atlas**:
   - One 2048² atlas per font size and DPR, keyed by text, style and colour.
   - **Damage-only redraws**: each animation frame redraws only the rows the WASM grid marks
@@ -133,23 +212,27 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
 
 ### Size
 
-Measured from `build.sh`, gzip -9 (total budget 1.5 MB):
+Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for every file
+`/app` serves; `build.sh` fails above it.
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 164,071 B | 54,489 B |
-| lb_web.js (wasm-bindgen glue) | 16,399 B | 3,993 B |
-| app.js | 40,824 B | 13,723 B |
-| app.css + index.html + icon.svg + manifest.json | 8,008 B | 2,866 B |
-| **total** | 229,302 B | **75,071 B** |
+| lb_web_bg.wasm | 235,264 B | 75,521 B |
+| lb_web.js (wasm-bindgen glue) | 19,975 B | 4,805 B |
+| app.js | 63,522 B | 21,245 B |
+| app.css + index.html | 10,961 B | 3,488 B |
+| sw.js + manifest.json + icon.svg | 2,704 B | 1,372 B |
+| icon-192.png + icon-512.png | 7,389 B | 6,196 B |
+| **total** | 339,815 B | **112,627 B** |
 
-That is about 5 % of the budget. wasm-opt was not available, so it was not run; `build.sh`
-runs it when it is installed.
+That is 44 % of the budget (v0.4.0: 75,071 B). The wasm grew by the kitty mirror and the mouse
+encoder. wasm-opt was not available, so it was not run; `build.sh` runs it when it is
+installed.
 
 ## Tests
 
 ```sh
-cargo test -p lb_web                                  # native: unit + oracle vs lb_term
+cargo test -p lb_web                                  # native: unit + oracles vs lb_term
 LB_WEB_FUZZ=20000 cargo test --release -p lb_web --test oracle fuzz   # longer fuzz
 
 # WASM under Node (wasm-bindgen-test):
@@ -163,28 +246,60 @@ cargo test -p lb_server --lib web::                   # web.rs unit tests
 cd some/scratch/dir && npm i puppeteer-core @puppeteer/browsers
 npx @puppeteer/browsers install chrome-headless-shell@stable --path ./browsers
 cp <repo>/crates/lb-web/e2e/e2e.mjs . && node e2e.mjs ./browsers/.../chrome-headless-shell <repo> .
+
+# Browserless smoke test: the real client on jsdom in Node against a private ladybirdd.
+JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <repo>
 ```
 
 - `tests/oracle.rs` feeds the same bytes to lb_term and to lb-web's grid and compares every
   viewport cell (character, colours, flags), the cursor and all of history. It also replays
   lb_term's `snapshot()` (what `pane.attach` sends) into a fresh grid. Its fuzz test runs 300
   random cases by default. Its token set includes every sequence the xterm fixes touch;
-  200,000 cases passed.
+  200,000 cases passed. v0.5 adds kitty placements (cursor moves, scrolling, deletes) and
+  mouse modes to the token set; 100,000 cases passed.
+- `tests/oracle_gfx.rs` compares, against lb_term: every mouse report (10 buttons, 3 actions,
+  8 modifier sets, 5 positions) after 20 mode-setting sequences, directly and after a snapshot
+  (which now carries DEC 1016); the alternate-scroll arrows; and kitty placements (position,
+  size, source rectangle, offset, z), the cursor and the text, in many cases (PNG, raw RGB and
+  RGBA, chunked, placement ids, numbers, every delete, ED 2/3, alternate screen, RIS, the
+  right edge, history and eviction, relative placements and their chains, animation frames),
+  directly and through a snapshot. Each image's shown frame is decoded as the browser would
+  (zlib, RGB) and compared with lb_term's pixels. Sixel and iTerm2 output
+  asks for a resync, and the snapshot then shows what lb_term shows.
+- `e2e/smoke.mjs` needs no browser: it runs the served `app.js`, glue and wasm on jsdom in
+  Node (one child process per page), with a recording canvas stub, against a private
+  `ladybirdd`. 39 checks: attach, mouse (SGR drag, wheel, shift stays local, SGR-pixels any
+  motion, X10), images (PNG, zlib RGBA and sixel decoded, placement sizes, draw rectangles,
+  the cursor after them, a relative placement, an animation's current frame), OSC 52 (prompt, Copy, Allow, Block, never for a controller or a
+  viewer), the touch key row (esc, alt+|, ctrl+up, ctrl+alt+tab, sticky ctrl from the soft
+  keyboard), tap-to-click, Hangul and live Latin composition, pinch zoom, and reconnect across
+  a server restart (pill, no token form while unreachable, panes back from snapshots).
 - `e2e.mjs` starts a private `ladybirdd` in a temp `LADYBIRD_HOME` and drives
   `chrome-headless-shell`, the headless-only build, with `--mute-audio`. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;
   - viewer read-only, tabs and splits, owner Fit plus re-attach;
-  - https/wss with `--tls`, no CSP violations, and the token form for a bad token.
+  - https/wss with `--tls`, no CSP violations, and the token form for a bad token;
+  - v0.5: mouse modes, images with canvas pixel readback (red PNG, blue zlib RGBA, green
+    sixel), OSC 52 by role with the real clipboard, a 390x760 touch viewport (key row,
+    tap-to-click, pinch through CDP touch events, Hangul and Latin IME), the service worker
+    and its cache contents, an offline reload from the cached shell, and reconnect across a
+    server restart.
 
 ## Limits
 
-- Mouse reporting to programs (clicks in htop or vim) is not sent. The wheel scrolls instead.
-- Sixel, kitty and iTerm2 images are not drawn. Hyperlinks (OSC 8) are not clickable.
+- Hyperlinks (OSC 8) are not clickable.
+- Kitty unicode placeholders (`U=1` virtual placements shown by U+10EEEE cells) are not
+  drawn; the cells show as blanks. Animations do not play: the browser shows the current frame
+  as of the last frame command or snapshot (lb_term's own clock advancing frames sends no
+  bytes).
+- Sixel and iTerm2 images appear after a re-attach (about 0.2 to 0.6 s), and until then the
+  cursor is where it was before the image. The same holds for a kitty image when the desktop
+  app changed the cell size after this client attached.
+- Focus reports (DEC 1004) are not sent: several clients share a pane.
 - DECSTR (`CSI ! p`), LNM (`CSI 20 h`) and single shifts (SS2/SS3) differ from lb_term until
   the next snapshot. lb_term uses a forked parser for these; lb-web uses upstream `vte`.
 - The kitty keyboard protocol is not encoded. Keys use the legacy xterm encoding.
-- OSC 52 clipboard writes from programs are ignored in the browser, on purpose.
 - A self-signed certificate means a browser warning. A reverse proxy with a real certificate
   (`tailscale serve`) is not supported yet: the loopback Host check refuses the proxied
   name.

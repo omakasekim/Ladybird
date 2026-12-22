@@ -14,6 +14,7 @@
 //! Only the server should send [`TermEvent::Reply`] bytes back to the PTY. A GUI-side mirror
 //! terminal calls `set_replies(false)` (or ignores them), or the program sees every answer twice.
 
+pub mod bidi;
 mod cold;
 mod counting;
 mod fast;
@@ -481,6 +482,14 @@ pub const MAX_CLIPBOARD_WRITE: usize = 1 << 20;
 
 impl Terminal {
     /// New terminal of `cols` x `rows` with up to `scrollback_lines` of history.
+    ///
+    /// ```
+    /// let mut t = lb_term::Terminal::new(20, 3, 100);
+    /// t.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    /// assert_eq!(t.text(false, None), "two\nthree\nfour"); // the screen
+    /// assert_eq!(t.text(true, None), "one\ntwo\nthree\nfour"); // with scrollback
+    /// assert_eq!(t.text(true, Some(1)), "four");
+    /// ```
     pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Terminal {
         Terminal::with_cold(cols, rows, scrollback_lines, cold::enabled())
     }
@@ -557,6 +566,14 @@ impl Terminal {
     }
 
     /// Parse PTY output. Returns the events it produced (usually none; no allocation then).
+    ///
+    /// ```
+    /// use lb_term::{TermEvent, Terminal};
+    /// let mut t = Terminal::new(80, 24, 0);
+    /// assert!(t.feed(b"plain output").is_empty());
+    /// let ev = t.feed(b"\x1b]2;build\x07\x07");
+    /// assert_eq!(ev, vec![TermEvent::Title("build".into()), TermEvent::Bell]);
+    /// ```
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
         let mut out = Vec::new();
         self.feed_into(bytes, &mut out);
@@ -598,6 +615,9 @@ impl Terminal {
     /// Graphics pruning after a parse. Free when no image was ever sent.
     #[inline]
     fn after_graphics(&mut self) {
+        if !self.gfx.is_empty() {
+            self.gfx.drain_mail();
+        }
         if !self.gfx.placements().is_empty() {
             let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
             // Images live in the hot rows only (cold rows are text).
@@ -609,6 +629,50 @@ impl Terminal {
     /// Images and placements (kitty graphics, sixel, iTerm2).
     pub fn graphics(&self) -> &graphics::Graphics {
         &self.gfx
+    }
+
+    /// Advance image animations to `now_ms` (the caller's monotonic clock, in ms). With
+    /// `visible_only`, only images shown in the viewport (placements and unicode placeholders)
+    /// move; hidden ones resume from where they were when shown again. Returns when the next
+    /// frame is due, or `None` when nothing animates (no wakeup needed). Free without
+    /// animated images.
+    pub fn animate(&mut self, now_ms: u64, visible_only: bool) -> Option<u64> {
+        if !self.gfx.is_empty() {
+            self.gfx.drain_mail();
+        }
+        if !self.gfx.any_animating() {
+            return None;
+        }
+        if !visible_only {
+            return self.gfx.animate(None, now_ms);
+        }
+        let mut ids: Vec<u32> = self.visible_images().iter().map(|v| v.image.id).collect();
+        let virt_anim = self
+            .gfx
+            .placements()
+            .iter()
+            .any(|p| p.virtual_ && self.gfx.image(p.image_id).is_some_and(|i| i.animating()));
+        if virt_anim {
+            for r in 0..self.rows() as usize {
+                ids.extend(self.placeholder_cells(r).iter().map(|c| c.image_id));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.gfx.animate(Some(&ids), now_ms)
+    }
+
+    /// Hold every animation where it is (window unfocused, animations off): they resume from
+    /// the frame shown, without catching up, on the next [`animate`](Self::animate).
+    pub fn pause_animations(&mut self) {
+        if self.gfx.any_animating() {
+            self.gfx.animate(Some(&[]), 0);
+        }
+    }
+
+    /// Use another image budget than the process-wide one (tests, embedders).
+    pub fn set_graphics_budget(&mut self, b: graphics::Budget) {
+        self.gfx.set_budget(b);
     }
 
     /// Image placements visible in the viewport, lowest z first.
@@ -901,6 +965,17 @@ impl Terminal {
             sgr_pixels: self.mode_state.xt.sgr_pixels,
             ..Modes::from_mode(*self.term.mode(), self.extra.modify_other_keys)
         }
+    }
+
+    /// Bidi state set by the application: BDSM, SCP, DECSET 2500/2501 ([`bidi`]).
+    pub fn bidi_mode(&self) -> bidi::BidiMode {
+        self.mode_state.xt.bidi
+    }
+
+    /// Display order of viewport row `row` under the application's bidi modes, or `None` when
+    /// it displays in logical order (explicit mode, or no right-to-left text; see [`bidi`]).
+    pub fn row_layout(&self, row: usize) -> Option<bidi::RowLayout> {
+        bidi::layout_row(self.row_cells(row), &self.mode_state.xt.bidi)
     }
 
     /// Raw alacritty mode flags.
@@ -1259,6 +1334,14 @@ impl Terminal {
     }
 
     /// Command blocks, oldest first (OSC 133). Includes the open block, if any.
+    ///
+    /// ```
+    /// let mut t = lb_term::Terminal::new(40, 10, 100);
+    /// t.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07");
+    /// let b = t.blocks();
+    /// assert_eq!(b.len(), 1);
+    /// assert_eq!(b[0].exit_code, Some(1));
+    /// ```
     pub fn blocks(&self) -> Vec<Block> {
         let first = self.first_abs_line();
         let mut v: Vec<Block> = self
@@ -1763,6 +1846,15 @@ impl Terminal {
     /// Bytes that rebuild scrollback, screen, cursor, pen, title and modes when fed to a fresh
     /// `Terminal::new(cols, rows, scrollback)` of the same size. Needs `&mut` only to peek at
     /// the primary screen while the alternate screen is active; visible state is unchanged.
+    ///
+    /// ```
+    /// use lb_term::Terminal;
+    /// let mut a = Terminal::new(20, 3, 100);
+    /// a.feed(b"one\r\ntwo\r\nthree\r\n\x1b[31mfour");
+    /// let mut b = Terminal::new(20, 3, 100);
+    /// b.feed(&a.snapshot());
+    /// assert_eq!(b.text(true, None), a.text(true, None));
+    /// ```
     pub fn snapshot(&mut self) -> Vec<u8> {
         let sync = self.in_sync_update();
         // Images: transmitted first, placements re-created at their lines, virtual ones last.
@@ -1787,6 +1879,7 @@ impl Terminal {
                     .collect(),
             )
         };
+        self.gfx.snapshot_modes(&mut prelude);
         let gfx = &self.gfx;
         let at_line = move |line: i32, alt: bool, out: &mut Vec<u8>| {
             let l = if alt {
@@ -1816,6 +1909,8 @@ impl Terminal {
     }
 }
 
+#[cfg(test)]
+mod bidi_tests;
 #[cfg(test)]
 mod cold_tests;
 #[cfg(test)]

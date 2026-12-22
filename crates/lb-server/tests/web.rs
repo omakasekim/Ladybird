@@ -74,6 +74,7 @@ fn serves_assets_with_a_strict_csp() {
             "frame-ancestors 'none'",
             "base-uri 'none'",
             "form-action 'none'",
+            "worker-src 'self'",
         ] {
             assert!(csp.contains(part), "CSP lacks {part}: {csp}");
         }
@@ -91,6 +92,19 @@ fn serves_assets_with_a_strict_csp() {
         assert!(!html.contains("<script>") && !html.contains("style="));
     }
 
+    // The PWA icons are real PNGs; the service worker caches the shell only, never /ws.
+    for path in ["/app/icon-192.png", "/app/icon-512.png"] {
+        let (head, body) = get(port, path, &host);
+        assert_eq!(header(&head, "content-type"), Some("image/png"), "{path}");
+        assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n", "{path}");
+    }
+    let (_, sw) = get(port, "/app/sw.js", &host);
+    let sw = String::from_utf8(sw).unwrap();
+    assert!(
+        sw.contains("const SHELL = [") && !sw.contains("/ws"),
+        "{sw}"
+    );
+
     // No gzip: the server inflates. The wasm is real wasm, served as application/wasm.
     let (head, body) = get(port, "/app/lb_web_bg.wasm", &host);
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
@@ -105,6 +119,7 @@ fn serves_assets_with_a_strict_csp() {
         ("/app/app.js", "text/javascript; charset=utf-8"),
         ("/app/lb_web.js", "text/javascript; charset=utf-8"),
         ("/app/app.css", "text/css; charset=utf-8"),
+        ("/app/sw.js", "text/javascript; charset=utf-8"),
     ] {
         let (head, body) = get(port, path, &host);
         assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");

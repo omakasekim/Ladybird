@@ -6,6 +6,7 @@
 //! state (carets, list selection, drags, inline rename) lives in `Chrome`.
 
 pub mod activity;
+pub mod ai;
 pub mod data;
 pub mod dialogs;
 pub mod finder;
@@ -13,6 +14,7 @@ pub mod fuzzy;
 pub mod hints;
 pub mod presence;
 pub mod recents;
+pub mod runbook;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
@@ -106,12 +108,16 @@ pub fn layout(window: Rect, state: &AppState) -> ChromeLayout {
 enum Modal {
     Paste,
     UiRequest,
+    /// "Explain last failure" (ai.rs).
+    Ai,
     Context(crate::model::ContextPick),
     Settings,
     Palette,
     History,
     Picker,
     Activity,
+    /// Agent worktree review (review/): a full-workspace overlay.
+    Review,
 }
 
 fn top_modal(state: &AppState) -> Option<Modal> {
@@ -120,10 +126,14 @@ fn top_modal(state: &AppState) -> Option<Modal> {
         Some(Modal::Paste)
     } else if state.ui_request.is_some() {
         Some(Modal::UiRequest)
+    } else if state.ai.is_some() {
+        Some(Modal::Ai)
     } else if let Some(c) = state.context {
         Some(Modal::Context(c))
     } else if o.settings {
         Some(Modal::Settings)
+    } else if o.review && !o.palette {
+        Some(Modal::Review)
     } else if o.palette {
         Some(Modal::Palette)
     } else if o.history {
@@ -153,12 +163,19 @@ pub struct Chrome {
     pub settings: settings::SettingsView,
     pub search: search::SearchField,
     pub toast: toast::Toast,
+    /// "Explain last failure" overlay state (ai.rs).
+    pub ai: ai::AiPanel,
+    /// Runbook side panel (docked right while open).
+    pub runbook: runbook::RunbookPanel,
+    pub review: crate::review::ReviewView,
 }
 
 impl Chrome {
     pub fn layout(&mut self, window: Rect, state: &AppState) -> ChromeLayout {
         self.last_window = window;
-        layout(window, state)
+        let mut l = layout(window, state);
+        self.runbook.carve(&mut l.workspace);
+        l
     }
 
     /// The resolved theme (cached; re-resolved when `state.theme` changes).
@@ -173,6 +190,7 @@ impl Chrome {
     pub fn wants_keyboard(&self, state: &AppState) -> bool {
         top_modal(state).is_some()
             || self.tabbar.editing()
+            || self.runbook.focused()
             || (state.search.is_some() && self.search.focused())
     }
 
@@ -198,6 +216,7 @@ impl Chrome {
             || l.tabbar.contains(pos)
             || l.sidebar.is_some_and(|r| r.contains(pos))
             || l.statusbar.is_some_and(|r| r.contains(pos))
+            || self.runbook.rect().is_some_and(|r| r.contains(pos))
     }
 
     pub fn draw(
@@ -258,6 +277,7 @@ impl Chrome {
             self.search.draw(&mut cx, sv, pane, opened);
         }
         self.search_was_open = state.search.is_some();
+        self.runbook.draw(&mut cx);
 
         if let Some(m) = modal {
             cx.input = input;
@@ -275,11 +295,17 @@ impl Chrome {
                 }
                 Modal::Context(c) => self.finder.draw_context(&mut cx, c, opened),
                 Modal::UiRequest => self.finder.draw_request(&mut cx, opened),
+                Modal::Ai => {
+                    if let Some(v) = &state.ai {
+                        self.ai.draw(&mut cx, v);
+                    }
+                }
                 Modal::Palette => self.finder.draw_palette(&mut cx, opened),
                 Modal::Picker => self.finder.draw_picker(&mut cx, opened),
                 Modal::History => self.finder.draw_history(&mut cx, opened),
                 Modal::Settings => self.settings.draw(&mut cx, opened),
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
+                Modal::Review => self.review.draw(&mut cx, l.workspace, opened),
             }
         }
 

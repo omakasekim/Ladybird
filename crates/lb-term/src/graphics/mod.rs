@@ -10,6 +10,8 @@
 //! [`files::FileRewriter`] before the bytes reach any terminal, so the server's terminal, every
 //! GUI mirror and the raw scrollback log all see the same bytes.
 
+pub mod anim;
+pub mod budget;
 mod decode;
 pub mod files;
 mod iterm;
@@ -19,6 +21,7 @@ mod sixel;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions;
@@ -27,6 +30,8 @@ use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 
 use crate::counting::Counting;
 
+pub use anim::{Anim, AnimState};
+pub use budget::Budget;
 pub use files::{FileRewriter, FileRules};
 
 /// Size and time caps. Defaults are documented in docs/graphics.md.
@@ -46,6 +51,8 @@ pub struct Limits {
     pub decode_time: Duration,
     /// Max encoded image bytes put into one snapshot.
     pub snapshot_bytes: usize,
+    /// Max animation frames of one image (kitty `a=f`, GIF).
+    pub max_frames: usize,
 }
 
 impl Default for Limits {
@@ -59,6 +66,7 @@ impl Default for Limits {
             max_payload_bytes: 96 << 20,
             decode_time: Duration::from_secs(2),
             snapshot_bytes: 64 << 20,
+            max_frames: 1000,
         }
     }
 }
@@ -78,16 +86,32 @@ pub struct Image {
     /// Kitty image number (`I=`), 0 = none.
     pub number: u32,
     pub data: ImageData,
-    /// Changes whenever the pixels change (renderers key textures on (id, generation)).
+    /// Changes whenever the shown pixels change, also on every animation frame (renderers
+    /// key textures on (id, generation)).
     pub generation: u64,
-    /// The PNG it was sent as, kept for snapshots (cheaper than re-encoding).
+    /// Animation frames and playback (kitty `a=f`/`a=a`/`a=c`, GIF). `data` is the current
+    /// frame. `None` for still images.
+    pub anim: Option<Box<Anim>>,
+    /// The PNG it was sent as, kept for snapshots (cheaper than re-encoding). Dropped when the
+    /// root frame is edited.
     png: Option<Arc<[u8]>>,
     last_used: u64,
+    /// Store order (newest image with a number wins).
+    seq: u64,
 }
 
 impl Image {
     fn bytes(&self) -> usize {
-        self.data.rgba.len() + self.png.as_ref().map_or(0, |p| p.len())
+        let px = match &self.anim {
+            Some(a) => a.bytes(),
+            None => self.data.rgba.len(),
+        };
+        px + self.png.as_ref().map_or(0, |p| p.len())
+    }
+
+    /// Whether advancing the clock could change this image.
+    pub fn animating(&self) -> bool {
+        self.anim.as_ref().is_some_and(|a| a.playing())
     }
 }
 
@@ -111,6 +135,10 @@ pub struct Placement {
     pub z: i32,
     /// Unicode-placeholder (virtual) placement: no position of its own; shown by U+10EEEE cells.
     pub virtual_: bool,
+    /// Relative placement (kitty `P=`/`Q=`): parent (image id, placement id) and the offset
+    /// from its top-left in cells (`H=`, `V=`). It moves and goes with its parent.
+    pub parent: Option<(u32, u32)>,
+    pub rel: (i32, i32),
 }
 
 /// A placement as seen in the current viewport (for renderers).
@@ -165,6 +193,27 @@ pub struct Graphics {
     pub(crate) cell_px: (u16, u16),
     /// Bumped on every change, so renderers can skip unchanged frames.
     revision: u64,
+    /// Process-wide image budget (`graphics.max_mb`) and this terminal's ledger entry.
+    budget: Budget,
+    owner: Option<OwnerReg>,
+    /// DECSDM (`CSI ? 80 h`): sixels are drawn at the top-left of the screen and do not scroll
+    /// or move the cursor.
+    pub(crate) sixel_display: bool,
+    /// Placements with a parent exist (relative placements are rare: skip their bookkeeping).
+    has_children: bool,
+}
+
+/// This terminal's entry in a [`Budget`], removed when the terminal goes.
+struct OwnerReg {
+    budget: Budget,
+    id: u64,
+    mail: Arc<AtomicBool>,
+}
+
+impl Drop for OwnerReg {
+    fn drop(&mut self) {
+        self.budget.unregister(self.id);
+    }
 }
 
 impl Default for Graphics {
@@ -183,6 +232,10 @@ impl Default for Graphics {
             limits: Limits::default(),
             cell_px: (8, 16),
             revision: 0,
+            budget: Budget::global().clone(),
+            owner: None,
+            sixel_display: false,
+            has_children: false,
         }
     }
 }
@@ -243,7 +296,9 @@ impl Graphics {
         let cell_px = self.cell_px;
         let revision = self.revision + 1;
         let generation = self.generation;
+        let budget = self.budget.clone();
         *self = Graphics::default();
+        self.budget = budget;
         self.listener = listener;
         self.limits = limits;
         self.cell_px = cell_px;
@@ -275,8 +330,200 @@ impl Graphics {
         self.images
             .values()
             .filter(|i| i.number == n)
-            .max_by_key(|i| i.generation)
+            .max_by_key(|i| i.seq)
             .map(|i| i.id)
+    }
+
+    /// Use another image budget (tests; the default is [`Budget::global`]).
+    pub fn set_budget(&mut self, b: Budget) {
+        self.owner = None;
+        self.budget = b;
+        let ids: Vec<u32> = self.images.keys().copied().collect();
+        for id in ids {
+            self.ledger_put(id);
+        }
+    }
+
+    /// Report image `id`'s current size to the budget, freeing what it evicts here.
+    fn ledger_put(&mut self, id: u32) {
+        let Some(bytes) = self.images.get(&id).map(Image::bytes) else {
+            return;
+        };
+        let owner = match &self.owner {
+            Some(r) => r.id,
+            None => {
+                let (id, mail) = self.budget.register();
+                self.owner = Some(OwnerReg {
+                    budget: self.budget.clone(),
+                    id,
+                    mail,
+                });
+                id
+            }
+        };
+        for victim in self.budget.put(owner, id, bytes) {
+            self.remove_image(victim);
+        }
+    }
+
+    /// Free images other terminals chose for eviction under the global cap. Cheap when there
+    /// is none (one atomic load).
+    pub(crate) fn drain_mail(&mut self) {
+        let Some(r) = &self.owner else {
+            return;
+        };
+        if !r.mail.load(Ordering::Acquire) {
+            return;
+        }
+        let o = r.id;
+        for id in self.budget.take_mail(o) {
+            if let Some(old) = self.images.remove(&id) {
+                self.total_bytes -= old.bytes();
+                self.placements.retain(|p| p.image_id != id);
+                self.touch();
+            }
+        }
+        self.drop_orphans();
+    }
+
+    fn touch_image(&mut self, id: u32) {
+        self.clock += 1;
+        let now = self.clock;
+        if let Some(img) = self.images.get_mut(&id) {
+            img.last_used = now;
+            if let Some(r) = &self.owner {
+                self.budget.touch(r.id, id);
+            }
+        }
+    }
+
+    /// Placements whose parent is gone go too (kitty: a group is deleted together). Returns
+    /// their image ids.
+    fn drop_orphans(&mut self) -> Vec<u32> {
+        let mut gone = Vec::new();
+        if !self.has_children {
+            return gone;
+        }
+        loop {
+            let keys: std::collections::HashSet<(u32, u32)> =
+                self.placements.iter().map(|p| (p.image_id, p.id)).collect();
+            let before = self.placements.len();
+            self.placements.retain(|p| match p.parent {
+                Some(pp) if !keys.contains(&pp) => {
+                    gone.push(p.image_id);
+                    false
+                }
+                _ => true,
+            });
+            if self.placements.len() == before {
+                break;
+            }
+            self.touch();
+        }
+        self.has_children = self.placements.iter().any(|p| p.parent.is_some());
+        gone
+    }
+
+    /// Move the children of (`image`, `pid`) after their parent moved.
+    fn reflow_children(&mut self, image: u32, pid: u32) {
+        if !self.has_children {
+            return;
+        }
+        let mut stack = vec![(image, pid)];
+        let mut guard = 0;
+        while let Some(key) = stack.pop() {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let Some(par) = self
+                .placements
+                .iter()
+                .find(|p| (p.image_id, p.id) == key && !p.virtual_)
+                .map(|p| (p.line, p.col, p.alt))
+            else {
+                continue;
+            };
+            for c in self.placements.iter_mut().filter(|c| c.parent == Some(key)) {
+                c.line = par.0 + i64::from(c.rel.1);
+                c.col =
+                    (i64::from(par.1) + i64::from(c.rel.0)).clamp(0, i64::from(u16::MAX)) as u16;
+                c.alt = par.2;
+                stack.push((c.image_id, c.id));
+            }
+        }
+    }
+
+    /// Advance the animations of `ids` (all when `None`) to `now` (ms, any monotonic clock).
+    /// Images not in `ids` are rescheduled so they resume without racing when shown again.
+    /// Returns the next time anything needs a new frame, or `None` (no wakeup needed).
+    pub fn animate(&mut self, ids: Option<&[u32]>, now: u64) -> Option<u64> {
+        self.drain_mail();
+        let mut next: Option<u64> = None;
+        let mut changed = false;
+        for img in self.images.values_mut() {
+            let Some(a) = img.anim.as_mut() else {
+                continue;
+            };
+            if !a.playing() {
+                continue;
+            }
+            if ids.is_some_and(|v| !v.contains(&img.id)) {
+                a.reschedule();
+                continue;
+            }
+            let (ch, due) = a.advance(now);
+            if ch {
+                img.data.rgba = a.frames[a.current].rgba.clone();
+                self.generation += 1;
+                img.generation = self.generation;
+                changed = true;
+            }
+            if let Some(d) = due {
+                next = Some(next.map_or(d, |n: u64| n.min(d)));
+            }
+        }
+        if changed {
+            self.touch();
+        }
+        next
+    }
+
+    /// Turn a just-stored still image into a playing GIF (frames composited by the decoder).
+    /// `loops`: kitty `v` (1 = forever), `None` = play once.
+    fn set_gif_frames(&mut self, id: u32, frames: Vec<decode::GifFrame>, loops: Option<u32>) {
+        let Some(old) = self.images.get(&id).map(Image::bytes) else {
+            return;
+        };
+        let extra: usize = frames.iter().skip(1).map(|f| f.data.len()).sum();
+        if !self.reserve_for(id, extra) {
+            return;
+        }
+        let Some(img) = self.images.get_mut(&id) else {
+            return;
+        };
+        let mut a = Anim::new(img.data.rgba.clone());
+        a.frames[0].gap = frames[0].delay_ms as i32;
+        for f in frames.into_iter().skip(1) {
+            a.frames.push(anim::Frame {
+                rgba: f.data.into(),
+                gap: f.delay_ms as i32,
+            });
+        }
+        // A GIF without a loop count plays once (and waits at its last frame).
+        let (state, loops) = match loops {
+            Some(n) => (AnimState::Running, n),
+            None => (AnimState::Loading, 0),
+        };
+        a.state = state;
+        a.loops = loops;
+        img.anim = Some(Box::new(a));
+        self.resized(id, old);
+    }
+
+    /// Whether any image could change with time.
+    pub fn any_animating(&self) -> bool {
+        self.images.values().any(Image::animating)
     }
 
     /// Store an image (replacing one with the same id and its placements), evicting old ones
@@ -288,8 +535,10 @@ impl Graphics {
             number,
             data,
             generation: 0,
+            anim: None,
             png,
             last_used: 0,
+            seq: 0,
         };
         let need = img.bytes();
         if need > self.limits.max_total_bytes {
@@ -311,18 +560,54 @@ impl Graphics {
         }
         self.generation += 1;
         img.generation = self.generation;
+        img.seq = self.generation;
         img.last_used = self.tick();
         self.total_bytes += need;
         self.images.insert(id, img);
         self.touch();
+        self.ledger_put(id);
         true
+    }
+
+    /// Make room for `extra` more bytes of image `id` (a new frame), evicting other images.
+    /// False when it cannot fit.
+    fn reserve_for(&mut self, id: u32, extra: usize) -> bool {
+        if extra > self.limits.max_total_bytes {
+            return false;
+        }
+        while self.total_bytes + extra > self.limits.max_total_bytes {
+            let Some(old) = self
+                .images
+                .values()
+                .filter(|i| i.id != id)
+                .min_by_key(|i| i.last_used)
+                .map(|i| i.id)
+            else {
+                return false;
+            };
+            self.remove_image(old);
+        }
+        true
+    }
+
+    /// Re-count image `id` after its frames changed size; `old` is its previous byte count.
+    fn resized(&mut self, id: u32, old: usize) {
+        let Some(now) = self.images.get(&id).map(Image::bytes) else {
+            return;
+        };
+        self.total_bytes = (self.total_bytes + now).saturating_sub(old);
+        self.ledger_put(id);
     }
 
     fn remove_image(&mut self, id: u32) {
         if let Some(old) = self.images.remove(&id) {
             self.total_bytes -= old.bytes();
             self.placements.retain(|p| p.image_id != id);
+            if let Some(r) = &self.owner {
+                self.budget.remove(r.id, id);
+            }
             self.touch();
+            self.drop_orphans();
         }
     }
 
@@ -334,12 +619,13 @@ impl Graphics {
         if self.placements.len() >= self.limits.max_placements {
             self.placements.remove(0);
         }
-        if let Some(img) = self.images.get_mut(&p.image_id) {
-            self.clock += 1;
-            img.last_used = self.clock;
-        }
+        self.touch_image(p.image_id);
+        let key = (p.image_id, p.id);
+        self.has_children |= p.parent.is_some();
         self.placements.push(p);
         self.touch();
+        self.reflow_children(key.0, key.1);
+        self.drop_orphans();
     }
 
     /// Images no placement uses any more are freed (uppercase kitty deletes).
@@ -372,6 +658,7 @@ impl Graphics {
         });
         if self.placements.len() != before {
             self.touch();
+            self.drop_orphans();
         }
     }
 
@@ -417,24 +704,72 @@ impl Graphics {
         let mut budget = self.limits.snapshot_bytes;
         let mut chosen = Vec::new();
         for img in imgs {
+            // The root frame (frame 1) is the image; `data` may be another frame.
+            let root = img
+                .anim
+                .as_ref()
+                .map_or(&img.data.rgba, |a| &a.frames[0].rgba);
             let (fmt, payload): (u32, Vec<u8>) = match &img.png {
                 Some(p) => (100, p.to_vec()),
-                None => (32, decode::deflate_zlib(&img.data.rgba)),
+                None => (32, decode::deflate_zlib(root)),
             };
-            if payload.len() > budget {
+            let mut frames = Vec::new();
+            let mut size = payload.len();
+            if let Some(a) = &img.anim {
+                for f in &a.frames[1..] {
+                    let z = decode::deflate_zlib(&f.rgba);
+                    size += z.len();
+                    frames.push((f.gap, z));
+                }
+            }
+            if size > budget {
                 continue;
             }
-            budget -= payload.len();
-            chosen.push((img, fmt, payload));
+            budget -= size;
+            chosen.push((img, fmt, payload, frames));
         }
         // Oldest first, so LRU order survives the round trip.
-        for (img, fmt, payload) in chosen.into_iter().rev() {
+        for (img, fmt, payload, frames) in chosen.into_iter().rev() {
             // Image numbers (`I=`) are not kept: `I` together with `i` is an error in kitty.
+            let (w, h) = (img.data.width, img.data.height);
             let mut keys = format!("a=t,q=2,i={},f={fmt}", img.id);
             if fmt == 32 {
-                keys.push_str(&format!(",o=z,s={},v={}", img.data.width, img.data.height));
+                keys.push_str(&format!(",o=z,s={w},v={h}"));
             }
             kitty::write_chunked(out, &keys, &payload);
+            let Some(a) = &img.anim else {
+                continue;
+            };
+            for (gap, z) in frames {
+                // Full frames over a transparent canvas, copied as they are.
+                let keys = format!("a=f,q=2,i={},f=32,o=z,s={w},v={h},X=1,z={gap}", img.id);
+                kitty::write_chunked(out, &keys, &z);
+            }
+            let id = img.id;
+            if a.frames[0].gap != 0 {
+                out.extend_from_slice(
+                    format!("\x1b_Ga=a,q=2,i={id},r=1,z={}\x1b\\", a.frames[0].gap).as_bytes(),
+                );
+            }
+            let mut ctl = format!("\x1b_Ga=a,q=2,i={id},c={}", a.current + 1);
+            if a.loops > 0 {
+                ctl.push_str(&format!(",v={}", a.loops));
+            }
+            // A spent loop count stays spent: it comes back stopped at its frame.
+            let state = if a.parked && a.state == AnimState::Running {
+                AnimState::Stopped
+            } else {
+                a.state
+            };
+            ctl.push_str(&format!(",s={}\x1b\\", state.code()));
+            out.extend_from_slice(ctl.as_bytes());
+        }
+    }
+
+    /// Modes of the graphics state (DECSDM), for the snapshot prelude.
+    pub(crate) fn snapshot_modes(&self, out: &mut Vec<u8>) {
+        if self.sixel_display {
+            out.extend_from_slice(b"\x1b[?80h");
         }
     }
 
@@ -445,7 +780,7 @@ impl Graphics {
         for p in self
             .placements
             .iter()
-            .filter(|p| !p.virtual_ && p.alt == alt && p.line == line)
+            .filter(|p| !p.virtual_ && p.parent.is_none() && p.alt == alt && p.line == line)
         {
             if p.col > 0 {
                 out.extend_from_slice(format!("\x1b[{}C", p.col).as_bytes());
@@ -455,9 +790,39 @@ impl Graphics {
         }
     }
 
-    /// Virtual placements (no position), emitted once anywhere.
+    /// Virtual placements (no position), emitted once anywhere, then relative placements,
+    /// parents before children (they need no cursor).
     pub(crate) fn snapshot_virtual(&self, out: &mut Vec<u8>) {
         for p in self.placements.iter().filter(|p| p.virtual_) {
+            out.extend_from_slice(kitty::placement_cmd(p).as_bytes());
+        }
+        if !self.has_children {
+            return;
+        }
+        let depth = |p: &Placement| {
+            let mut d = 0;
+            let mut cur = p.parent;
+            while let Some(k) = cur {
+                d += 1;
+                if d > 16 {
+                    break;
+                }
+                cur = self
+                    .placements
+                    .iter()
+                    .find(|q| (q.image_id, q.id) == k)
+                    .and_then(|q| q.parent);
+            }
+            d
+        };
+        let mut kids: Vec<(usize, &Placement)> = self
+            .placements
+            .iter()
+            .filter(|p| p.parent.is_some())
+            .map(|p| (depth(p), p))
+            .collect();
+        kids.sort_by_key(|k| k.0);
+        for (_, p) in kids {
             out.extend_from_slice(kitty::placement_cmd(p).as_bytes());
         }
     }
@@ -467,7 +832,7 @@ impl Graphics {
         let mut v: Vec<i64> = self
             .placements
             .iter()
-            .filter(|p| !p.virtual_ && p.alt == alt)
+            .filter(|p| !p.virtual_ && p.parent.is_none() && p.alt == alt)
             .map(|p| p.line)
             .collect();
         v.sort_unstable();
@@ -544,6 +909,7 @@ pub(crate) fn on_clear_screen(h: &mut Counting<'_>, mode: &ClearMode) {
     });
     if h.gfx.placements.len() != before {
         h.gfx.touch();
+        h.gfx.drop_orphans();
     }
 }
 
@@ -577,7 +943,14 @@ pub(crate) fn dcs_unhook(h: &mut Counting<'_>) {
     if img.rgba.len() > h.gfx.limits.max_image_bytes {
         return;
     }
-    let (line, col, alt) = cursor_anchor(h);
+    let display = h.gfx.sixel_display;
+    let (line, col, alt) = if display {
+        // DECSDM: the image starts at the top-left of the screen.
+        let alt = h.term.mode().contains(TermMode::ALT_SCREEN);
+        (screen_top(h), 0, alt)
+    } else {
+        cursor_anchor(h)
+    };
     let (cols, rows) = cells_for(h.gfx.cell_px, img.width, img.height, (0, 0));
     let id = h.gfx.alloc_id();
     let data = ImageData {
@@ -600,7 +973,13 @@ pub(crate) fn dcs_unhook(h: &mut Counting<'_>) {
         offset: (0, 0),
         z: 0,
         virtual_: false,
+        parent: None,
+        rel: (0, 0),
     });
+    if display {
+        // Display mode: no scrolling, the cursor stays.
+        return;
+    }
     // Sixel scrolling mode (xterm): the cursor ends on the line below the image, at the
     // column the image started.
     for _ in 0..rows {
@@ -677,8 +1056,24 @@ fn iterm_show(h: &mut Counting<'_>, f: iterm::ItermFile) {
         return; // downloads are not supported
     }
     let caps = h.gfx.caps();
-    let Ok(img) = decode::decode_any(&f.data, &caps) else {
-        return;
+    let (frames, loops) = if decode::is_gif(&f.data) {
+        let lim = h.gfx.limits;
+        decode::decode_gif_frames(&f.data, &caps, lim.max_frames, lim.max_image_bytes)
+            .unwrap_or_default()
+    } else {
+        (Vec::new(), None)
+    };
+    let img = if let Some(first) = frames.first() {
+        decode::Rgba {
+            width: first.width,
+            height: first.height,
+            data: first.data.clone(),
+        }
+    } else {
+        let Ok(img) = decode::decode_any(&f.data, &caps) else {
+            return;
+        };
+        img
     };
     let cols_now = h.term.columns() as u16;
     let rows_now = h.term.screen_lines() as u16;
@@ -694,6 +1089,9 @@ fn iterm_show(h: &mut Counting<'_>, f: iterm::ItermFile) {
     if !h.gfx.store(id, 0, data, None) {
         return;
     }
+    if frames.len() > 1 {
+        h.gfx.set_gif_frames(id, frames, loops);
+    }
     h.gfx.add_placement(Placement {
         image_id: id,
         id: 0,
@@ -706,9 +1104,13 @@ fn iterm_show(h: &mut Counting<'_>, f: iterm::ItermFile) {
         offset: (0, 0),
         z: 0,
         virtual_: false,
+        parent: None,
+        rel: (0, 0),
     });
     move_after_image(h, col, cols.max(1), rows.max(1));
 }
 
+#[cfg(test)]
+mod anim_tests;
 #[cfg(test)]
 mod tests;

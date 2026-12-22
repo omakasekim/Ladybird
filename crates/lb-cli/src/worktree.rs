@@ -325,7 +325,7 @@ pub fn records(ctx: &Ctx) -> Vec<Worktree> {
 }
 
 /// Find a worktree by pane id/label (via the server's lineage), record label, or name.
-fn resolve(ctx: &Ctx, target: &str) -> Result<(Worktree, Option<String>)> {
+pub(crate) fn resolve(ctx: &Ctx, target: &str) -> Result<(Worktree, Option<String>)> {
     let mut pane_id = None;
     let mut from_pane = None;
     if let Ok(Some(mut c)) = ctx.connect_existing()

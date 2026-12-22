@@ -14,6 +14,13 @@ pub const DEFAULT_PORT: u16 = 7711;
 /// `\\.\pipe\ladybird-<16 hex>`, where the hex is FNV-1a 64 of the home path
 /// (ASCII-lowercased, `/` → `\\`, trailing separators dropped) so every client derives the
 /// same name. The server also writes it to `server.json` `socket`.
+///
+/// ```
+/// let a = lb_proto::local_pipe_name(r"C:\Users\Me\.ladybird");
+/// assert!(a.starts_with(r"\\.\pipe\ladybird-") && a.len() == r"\\.\pipe\ladybird-".len() + 16);
+/// // Case, slash direction and trailing separators do not change the name.
+/// assert_eq!(a, lb_proto::local_pipe_name("c:/users/me/.ladybird/"));
+/// ```
 pub fn local_pipe_name(home: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let norm = home.trim_end_matches(['/', '\\']);

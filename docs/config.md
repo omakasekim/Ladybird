@@ -45,6 +45,9 @@ All functions live on the global `ladybird` table:
 | `font.ligatures` | bool | `false` | Enable programming ligatures (stored in settings.font_ligatures). |
 | `font.features` | list of strings | `{}` | OpenType features for the terminal font: "calt", "ss01", "-liga" (off), "cv05=2" (stored in settings.font_features). |
 | `font.weight` | number\|null | `nil` | Weight (wght axis, 100..1000) of a variable terminal font; bold is 300 heavier (stored in settings.font_weight). |
+| `text.bidi` | string | `"implicit"` | Right-to-left text (Hebrew, Arabic): "implicit" reorders each row for display with the Unicode Bidirectional Algorithm (the grid, cursor and selection stay logical; programs can switch to explicit mode with CSI 8 l), "off" never reorders. Set with ladybird.set { text = { bidi = ... } } (stored in settings.text_bidi). See docs/bidi.md. |
+| `graphics.max_mb` | number | `512` | Image memory (kitty, sixel, iTerm2) of all panes together in MiB, in the server and in the GUI; the least recently used images are freed first. 0 keeps only the per-pane caps. Set with ladybird.set { graphics = { max_mb = ... } } (stored in settings.graphics_max_mb). See docs/graphics.md. |
+| `graphics.animation` | string | `"focused"` | When animated images (kitty frames, GIFs) play: "focused" (only while the window has focus), "always", or "off" (first frame). Only images on screen animate. Stored in settings.graphics_animation. |
 | `locale` | string | `"auto"` | GUI language: "auto" (system preferred languages, then LANG), "en" or "ko". |
 | `padding` | number | `8` | Inner terminal pane padding in logical px (range 0..=64). |
 | `line_height` | number | `1.2` | Line height multiplier relative to font size (range 0.8..=3.0). |
@@ -66,6 +69,23 @@ All functions live on the global `ladybird` table:
 | `copy_mode_keys` | string | `"vi"` | Copy mode key set: "vi" or "emacs" (see Copy mode below). |
 | `hint_kinds` | list of strings | `{ "url", "path", "uuid", "ip", "hash", "number" }` | Built-in quick-select kinds labelled by hints.select / hints.open (see Quick select below). |
 | `hint_patterns` | list of tables | `{}` | Extra quick-select patterns: { name, regex, open? }; open is an http(s)/mailto URL template where {0} is the match. |
+| `ai` | table | `{ enabled = false, endpoint = "http://127.0.0.1:11434", model = "qwen2.5:1.5b", max_context_lines = 200, allow_remote = false }` | Opt-in local model help (lb ask, lb explain, palette "Explain last failure"). Off by default; the endpoint must be loopback unless allow_remote = true. Also: api = "auto"\|"ollama"\|"openai", timeout_s = 60. See SECURITY.md "Local AI". |
+
+## Command history
+
+`ladybird.set { history = { ... } }` (or flat `history.<key>` settings) configures the server-side command history behind `lb history` and the history picker:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | Record finished commands (OSC 133 blocks). |
+| `private` | bool | `false` | Never store output for any pane (per pane: the `history.private { target, on }` method). |
+| `output_lines` | number | `20` | Output lines kept from the head and the tail of each command (max 500). |
+| `default_excludes` | bool | `true` | Redact well-known secrets (tokens, keys, passwords in URLs) before storing. |
+| `exclude` | list of strings | `{}` | Extra regexes: matching commands are not recorded, matching output is redacted. |
+| `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). |
+| `max_mb` | number | `256` | Size cap of `history.db` in MiB (at least 1). |
+
+A command typed with a leading space is never recorded.
 
 ## Built-in actions
 
@@ -108,6 +128,7 @@ All functions live on the global `ladybird` table:
 | `clear` | Clear screen and scrollback |
 | `search.open` | Search scrollback |
 | `history.open` | Command history |
+| `review.open` | Review agent worktrees (diffs, approve, request changes) |
 | `block.prev` | Jump to previous command |
 | `block.next` | Jump to next command |
 | `block.copy_output` | Copy command output |
@@ -129,6 +150,9 @@ All functions live on the global `ladybird` table:
 | `context.copy` | Copy context (output, cwd, selection) |
 | `context.send` | Send context to another pane |
 | `config.reload` | Reload config |
+| `runbook.open` | Run a Markdown runbook near the focused pane, step by step, with a side panel |
+| `ai.explain` | Explain the last failed command with a local model (only when ai.enabled; the suggested command is pasted, never run) |
+| `domain.pick` | New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell |
 
 ## Default keymap
 

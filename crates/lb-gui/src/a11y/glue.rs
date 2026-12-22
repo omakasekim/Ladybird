@@ -94,6 +94,9 @@ impl App {
                 tab_rects,
                 panes: snaps,
                 finder: chrome.finder.a11y_view(state),
+                runbook: chrome.runbook.a11y_view(),
+                review: (state.overlays.review && !state.overlays.palette)
+                    .then(|| chrome.review.a11y_snap()),
             }
         });
         if ran && let Some(due) = self.a11y.builder.next_due(now) {

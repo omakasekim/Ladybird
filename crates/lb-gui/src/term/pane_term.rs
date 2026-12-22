@@ -118,7 +118,6 @@ pub struct TermHandle {
 }
 
 impl TermHandle {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn lock(&self) -> TermGuard<'_> {
         lock_shared(&self.sh)
     }
@@ -347,24 +346,25 @@ impl PaneTerm {
     }
 
     /// Bytes waiting for the parse thread.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
         self.sh.queued.load(Ordering::Acquire)
     }
 
     /// Messages pushed so far.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn sent(&self) -> u64 {
         self.sent
     }
 
     /// Messages fully parsed so far (equal to [`sent`](Self::sent) once the parser is idle).
+    #[cfg(test)]
     pub fn parsed(&self) -> u64 {
         self.sh.parsed.load(Ordering::Acquire)
     }
 
     /// Block until everything pushed so far is parsed (tests and benches), up to `timeout`.
-    #[allow(dead_code)] // tests and benches
+    #[cfg(test)]
     pub fn wait_idle(&mut self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         let mut evs = Vec::new();

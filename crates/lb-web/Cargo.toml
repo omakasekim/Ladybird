@@ -23,3 +23,5 @@ wasm-bindgen-test = "0.3"
 # The oracle test replays lb_term snapshots (native only: alacritty_terminal is not wasm-ready).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 lb_term = { path = "../lb-term" }
+# Inflates the frames lb-web hands to the browser, to compare them with lb_term's pixels.
+miniz_oxide = "0.8"

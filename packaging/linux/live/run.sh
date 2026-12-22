@@ -5,7 +5,7 @@
 #
 #   packaging/linux/live/run.sh [SCENARIO] [--skip-build] [--rebuild-image] [--target TRIPLE]
 #
-# SCENARIO: all (default), smoke, backends, text, chrome, korean, clipboard, ime.
+# SCENARIO: all (default), smoke, backends, text, chrome, korean, clipboard, ime, images.
 # Frames and logs: .scratch/linux-live/<SCENARIO>/ (results.txt has PASS/FAIL lines).
 # Needs a running Docker daemon (it never starts Docker Desktop; exits 77 without one).
 # The image build needs the network once; the run itself uses --network none.

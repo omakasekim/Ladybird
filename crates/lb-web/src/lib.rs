@@ -6,8 +6,10 @@
 //! See docs/web.md.
 
 pub mod emu;
+pub mod gfx;
 mod grapheme;
 pub mod keys;
+pub mod mouse;
 
 use emu::Emu;
 use vte::ansi::{Processor, Timeout};
@@ -35,6 +37,7 @@ impl Timeout for SyncFlag {
 pub struct WebTerm {
     emu: Emu,
     parser: Processor<SyncFlag>,
+    tap: gfx::Tap,
 }
 
 impl WebTerm {
@@ -50,13 +53,28 @@ impl WebTerm {
         WebTerm {
             emu: Emu::new(cols.into(), rows.into(), scrollback as usize),
             parser: Processor::new(),
+            tap: gfx::Tap::default(),
         }
     }
 
     /// Feed PTY output.
     pub fn feed(&mut self, bytes: &[u8]) {
         let follow = self.emu.display_offset() == 0;
-        self.parser.advance(&mut self.emu, bytes);
+        // vte ignores APC strings; the tap finds kitty graphics commands in them, and the
+        // command runs once the parser has caught up to the string's end (the cursor is then
+        // where lb_term's is when it runs the same command).
+        let mut rest = bytes;
+        while let Some(at) = self.tap.scan(rest, &mut self.emu.gfx.resync) {
+            self.parser.advance(&mut self.emu, &rest[..=at]);
+            let apc = self.tap.take_apc();
+            gfx::apc(&mut self.emu, &apc);
+            rest = &rest[at + 1..];
+        }
+        self.parser.advance(&mut self.emu, rest);
+        if !self.emu.gfx.placements.is_empty() {
+            let (first, alt) = (self.emu.first_abs_line(), self.emu.alt_active());
+            self.emu.gfx.prune(first, alt);
+        }
         if follow {
             self.emu.scroll_to_bottom();
         }
@@ -66,6 +84,98 @@ impl WebTerm {
     pub fn reset(&mut self) {
         self.emu.hard_reset();
         self.parser = Processor::new();
+        self.tap = gfx::Tap::default();
+    }
+
+    /// The server terminal's cell size in pixels (`pane.attach` → `cell_px`); images are
+    /// measured in these cells.
+    pub fn set_cell_px(&mut self, w: u16, h: u16) {
+        self.emu.gfx.cell_px = (w.max(1), h.max(1));
+    }
+
+    /// Changes whenever images or placements change.
+    pub fn gfx_rev(&self) -> u32 {
+        self.emu.gfx.revision
+    }
+
+    /// True once after a sequence only the server can resolve (sixel, iTerm2, kitty animation
+    /// or relative placements): re-attach the pane for a fresh snapshot.
+    pub fn gfx_resync(&mut self) -> bool {
+        std::mem::take(&mut self.emu.gfx.resync)
+    }
+
+    /// Images whose bytes have not been taken yet: 6 u32 each, id, generation, format (24,
+    /// 32, 100), width, height, compressed (zlib).
+    pub fn gfx_pending(&self) -> Vec<u32> {
+        let mut v = Vec::new();
+        for i in self.emu.gfx.images.values().filter(|i| i.data.is_some()) {
+            v.extend_from_slice(&[
+                i.id,
+                i.generation,
+                i.format,
+                i.width,
+                i.height,
+                u32::from(i.compressed),
+            ]);
+        }
+        v
+    }
+
+    /// Ids of every stored image (the client forgets decoded images no pane has any more).
+    pub fn gfx_ids(&self) -> Vec<u32> {
+        self.emu.gfx.images.keys().copied().collect()
+    }
+
+    /// Take an image's transmitted bytes (they leave WASM memory).
+    pub fn gfx_take(&mut self, id: u32) -> Vec<u8> {
+        self.emu
+            .gfx
+            .images
+            .get_mut(&id)
+            .and_then(|i| i.data.take())
+            .unwrap_or_default()
+    }
+
+    /// Placements in the viewport, lowest z first: 13 i32 each: image id, generation, viewport
+    /// row (negative when the top scrolled out), col, cols, rows, source x, y, w, h (w/h
+    /// resolved against the image), offset x, y (pixels of a server cell), z.
+    pub fn gfx_visible(&self) -> Vec<i32> {
+        let e = &self.emu;
+        let alt = e.alt_active();
+        let top = e.screen_top() - e.display_offset() as i64;
+        let mut v = Vec::new();
+        for (p, row) in e.gfx.visible(top, e.rows() as u16, alt) {
+            let Some(img) = e.gfx.images.get(&p.image_id) else {
+                continue;
+            };
+            let [sx, sy, sw, sh] = p.src;
+            let sw = if sw == 0 {
+                img.width.saturating_sub(sx)
+            } else {
+                sw
+            };
+            let sh = if sh == 0 {
+                img.height.saturating_sub(sy)
+            } else {
+                sh
+            };
+            v.extend_from_slice(&[
+                p.image_id as i32,
+                img.generation as i32,
+                row.clamp(-65535, 65535) as i32,
+                i32::from(p.col),
+                i32::from(p.cols),
+                i32::from(p.rows),
+                sx as i32,
+                sy as i32,
+                sw as i32,
+                sh as i32,
+                i32::from(p.offset.0),
+                i32::from(p.offset.1),
+                p.z,
+            ]);
+        }
+        v
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -197,6 +307,43 @@ impl WebTerm {
 #[wasm_bindgen]
 pub fn encode_key(key: &str, mods: u8, app_cursor: bool) -> Vec<u8> {
     keys::encode(key, mods, app_cursor).unwrap_or_default()
+}
+
+/// A mouse report for the program, or an empty array when its mouse mode does not want this
+/// event (see `mouse.rs`; `modes` from [`WebTerm::modes`], `px` the position in the server's
+/// cell pixels, used by SGR-pixels).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn mouse_report(
+    button: u8,
+    action: u8,
+    col: u32,
+    row: u32,
+    px_x: u32,
+    px_y: u32,
+    mods: u8,
+    modes: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    mouse::encode(
+        button,
+        action,
+        col,
+        row,
+        (px_x, px_y),
+        mods,
+        modes,
+        &mut out,
+    );
+    out
+}
+
+/// Wheel lines on the alternate screen without mouse reporting: arrow keys, or empty.
+#[wasm_bindgen]
+pub fn alt_scroll(lines: i32, modes: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    mouse::alternate_scroll(lines, modes, &mut out);
+    out
 }
 
 /// Ctrl+char (the touch toolbar's sticky ctrl): the C0 byte, or -1.

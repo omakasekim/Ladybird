@@ -83,6 +83,24 @@ pub static SETTINGS: &[SettingDoc] = &[
         doc: "Weight (wght axis, 100..1000) of a variable terminal font; bold is 300 heavier (stored in settings.font_weight).",
     },
     SettingDoc {
+        key: "text.bidi",
+        kind: "string",
+        default: "\"implicit\"",
+        doc: "Right-to-left text (Hebrew, Arabic): \"implicit\" reorders each row for display with the Unicode Bidirectional Algorithm (the grid, cursor and selection stay logical; programs can switch to explicit mode with CSI 8 l), \"off\" never reorders. Set with ladybird.set { text = { bidi = ... } } (stored in settings.text_bidi). See docs/bidi.md.",
+    },
+    SettingDoc {
+        key: "graphics.max_mb",
+        kind: "number",
+        default: "512",
+        doc: "Image memory (kitty, sixel, iTerm2) of all panes together in MiB, in the server and in the GUI; the least recently used images are freed first. 0 keeps only the per-pane caps. Set with ladybird.set { graphics = { max_mb = ... } } (stored in settings.graphics_max_mb). See docs/graphics.md.",
+    },
+    SettingDoc {
+        key: "graphics.animation",
+        kind: "string",
+        default: "\"focused\"",
+        doc: "When animated images (kitty frames, GIFs) play: \"focused\" (only while the window has focus), \"always\", or \"off\" (first frame). Only images on screen animate. Stored in settings.graphics_animation.",
+    },
+    SettingDoc {
         key: "locale",
         kind: "string",
         default: "\"auto\"",
@@ -208,6 +226,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         default: "{}",
         doc: "Extra quick-select patterns: { name, regex, open? }; open is an http(s)/mailto URL template where {0} is the match.",
     },
+    SettingDoc {
+        key: "ai",
+        kind: "table",
+        default: "{ enabled = false, endpoint = \"http://127.0.0.1:11434\", model = \"qwen2.5:1.5b\", max_context_lines = 200, allow_remote = false }",
+        doc: "Opt-in local model help (lb ask, lb explain, palette \"Explain last failure\"). Off by default; the endpoint must be loopback unless allow_remote = true. Also: api = \"auto\"|\"ollama\"|\"openai\", timeout_s = 60. See SECURITY.md \"Local AI\".",
+    },
 ];
 
 /// Generate the full `docs/config.md` reference document.
@@ -302,6 +326,22 @@ pub fn markdown() -> String {
         let doc = escape_md_cell(d.doc);
         let _ = writeln!(s, "| `{}` | {kind} | `{}` | {doc} |", d.key, d.default);
     }
+
+    s.push_str(
+        "\n## Command history\n\n\
+         `ladybird.set { history = { ... } }` (or flat `history.<key>` settings) configures the \
+         server-side command history behind `lb history` and the history picker:\n\n\
+         | Key | Type | Default | Description |\n\
+         |---|---|---|---|\n\
+         | `enabled` | bool | `true` | Record finished commands (OSC 133 blocks). |\n\
+         | `private` | bool | `false` | Never store output for any pane (per pane: the `history.private { target, on }` method). |\n\
+         | `output_lines` | number | `20` | Output lines kept from the head and the tail of each command (max 500). |\n\
+         | `default_excludes` | bool | `true` | Redact well-known secrets (tokens, keys, passwords in URLs) before storing. |\n\
+         | `exclude` | list of strings | `{}` | Extra regexes: matching commands are not recorded, matching output is redacted. |\n\
+         | `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). |\n\
+         | `max_mb` | number | `256` | Size cap of `history.db` in MiB (at least 1). |\n\n\
+         A command typed with a leading space is never recorded.\n",
+    );
 
     s.push_str("\n## Built-in actions\n\n");
     s.push_str("| Action | Description |\n");
@@ -403,6 +443,9 @@ mod tests {
             "font.ligatures" => Some("font_ligatures"),
             "font.features" => Some("font_features"),
             "font.weight" => Some("font_weight"),
+            "text.bidi" => Some("text_bidi"),
+            "graphics.max_mb" => Some("graphics_max_mb"),
+            "graphics.animation" => Some("graphics_animation"),
             other => Some(other),
         }
     }

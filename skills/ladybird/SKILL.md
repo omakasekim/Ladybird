@@ -156,6 +156,8 @@ lb agent finish fix-a --merge      # merge into the main checkout's branch (neve
 lb agent finish fix-b --pr         # push (never forced) + gh pr create; needs gh
 lb agent finish fix-b --discard    # refuses unmerged work unless --force
 lb agent worktrees                 # what lb created
+lb review fix-a                    # its diff vs the merge base (commits + uncommitted + untracked); no target: stats of all; --json for agents
+# GUI: palette "Review agent worktrees" (or the sidebar Agents row's Review chip): files, diff, approve/request changes/discard, each confirmed
 ```
 
 `--commit [MSG]` commits leftover changes before `--merge`/`--pr`. `--into BRANCH` picks the target branch.

@@ -353,7 +353,7 @@ pub fn chord_string(c: &Chord) -> String {
 }
 
 /// Human label for a chord sequence, macOS style ("⌘⇧D").
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn label(seq: &[Chord]) -> String {
     let mut out = String::new();
     for (i, c) in seq.iter().enumerate() {

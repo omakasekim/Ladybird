@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::atlas::{Alloc, Packer, Slot};
 use super::boxdraw;
-use super::text::{Fonts, Raster, Style, UiWeight};
+use super::text::{Fit, Fonts, Raster, ShapedCluster, Style, UiWeight};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphEntry {
@@ -40,6 +40,8 @@ pub struct Upload {
     pub data: Vec<u8>,
 }
 
+type ShapedKey = (usize, Style, u32, Fit, Vec<(u16, i32, i32)>);
+
 pub struct GlyphCache {
     pub fonts: Fonts,
     mask: Packer,
@@ -48,6 +50,9 @@ pub struct GlyphCache {
     clusters: HashMap<String, Vec<(Style, bool, Option<GlyphEntry>)>>,
     cluster_key: String,
     ligatures: HashMap<(usize, u16, Style, u32), Option<GlyphEntry>>,
+    /// Shaped complex-script clusters (text/complex.rs): face, style, cells, fit, then the
+    /// glyph ids with their positions in quarter pixels.
+    shaped: HashMap<ShapedKey, Option<GlyphEntry>>,
     ui: HashMap<(u32, u16, u32, u8), Option<GlyphEntry>>,
     uploads: Vec<Upload>,
     mask_grow: Option<u32>,
@@ -66,6 +71,7 @@ impl GlyphCache {
             clusters: HashMap::new(),
             cluster_key: String::new(),
             ligatures: HashMap::new(),
+            shaped: HashMap::new(),
             ui: HashMap::new(),
             uploads: Vec::new(),
             mask_grow: None,
@@ -95,6 +101,7 @@ impl GlyphCache {
         self.cells.clear();
         self.clusters.clear();
         self.ligatures.clear();
+        self.shaped.clear();
         self.ui.clear();
         self.mask.clear();
         self.color.clear();
@@ -253,6 +260,39 @@ impl GlyphCache {
             .raster_ligature(face, glyph, style, cells)
             .and_then(|r| self.place(r));
         self.ligatures.insert(key, e);
+        e
+    }
+
+    /// Glyph for one shaped complex-script cluster (Arabic letter in its joining form, a
+    /// Devanagari conjunct, a Thai syllable) fitted into `cells` cells, keyed by its glyphs.
+    pub fn shaped(
+        &mut self,
+        face: usize,
+        cl: &ShapedCluster,
+        style: Style,
+        cells: u32,
+        fit: Fit,
+    ) -> Option<GlyphEntry> {
+        let q = |v: f32| (v * 4.0).round() as i32;
+        let glyphs: Vec<(u16, i32, i32)> = cl
+            .glyphs
+            .iter()
+            .map(|&(id, x, y)| (id, q(x), q(y)))
+            .chain(std::iter::once((
+                0,
+                q(cl.advance),
+                i32::from(cl.join_left) | i32::from(cl.join_right) << 1,
+            )))
+            .collect();
+        let key = (face, style, cells, fit, glyphs);
+        if let Some(e) = self.shaped.get(&key) {
+            return *e;
+        }
+        let e = self
+            .fonts
+            .raster_shaped(face, cl, style, cells, fit)
+            .and_then(|r| self.place(r));
+        self.shaped.insert(key, e);
         e
     }
 

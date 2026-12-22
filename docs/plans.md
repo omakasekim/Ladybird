@@ -62,6 +62,66 @@ Uncommitted changes block `--merge` and `--pr` unless you pass `--commit [MSG]`,
 
 All checks run before anything changes, so a refused finish leaves the repository as it was.
 
+## Review
+
+Look at what an agent changed before you finish its worktree:
+
+```bash
+lb review                          # worktrees of this repo: +ins -del, files, commits ahead, dirty
+lb review --all                    # every worktree lb recorded
+lb review fix-parser               # the diff, in a pager pane to the right (inside Ladybird)
+lb review fix-parser --print       # the diff on stdout (also the default outside Ladybird)
+lb --json review fix-parser        # {"worktree":{...},"diff":"...","truncated":false,"bytes":N}
+```
+
+The target is a pane id or label, or a worktree name, as for `finish`. The diff is taken against
+`merge-base(INTO, lb/NAME)`, where INTO is `--into`, else the main checkout's branch, else the
+worktree's base. It covers the commits, uncommitted changes to tracked files, and untracked files
+that are not ignored (each shown as a new file). The pager is `--pager CMD`, else `delta` when it is
+installed, else `less -R`. The diff stops at `--max-bytes` (8 MiB by default), cut at a line, with a
+final `# lb review: diff truncated at N bytes (TOTAL bytes in all)` line.
+
+`lb review` refuses some worktrees and changes nothing in any of them:
+
+- It only reviews worktrees lb recorded (same rule as `finish`).
+- The recorded directory must be a real directory at its canonical path, with no symlink at it or
+  between the repository and it. It must be a top level of a linked worktree of the recorded repository.
+- It refuses a repository whose config sets filters, fsmonitor, textconv, external diff, includes
+  or similar, because these can run programs during `git diff`.
+- git runs with hooks, fsmonitor, pagers and external diff turned off, and without optional locks.
+- Untracked files with absolute or `..` names are skipped with a notice line. So are untracked
+  files that are not regular files. lb never reads file contents itself.
+- The printed diff shows control characters from files as `^[`, `^M` and so on, or U+FFFD,
+  so a file cannot send escapes to your terminal. `--raw` turns this off for `git apply`.
+  The JSON `diff` is the raw text: clients must escape it themselves.
+
+### In the GUI
+
+`review.open` (palette "Review agent worktrees", or the **Review** chip on the sidebar's Agents
+row) opens a full-workspace overlay: the agent worktrees across the top, the changed files on the
+left (status letter, path, `+ins −del`), the diff on the right, unified or split, with syntax
+colouring from a small built-in lexer (Rust, C-family, Go, JS/TS, Python, shell, TOML/YAML/INI,
+JSON, Lua, SQL, Ruby). It runs `lb --json review` off the UI thread; it never runs git itself.
+
+| Key | Does |
+|---|---|
+| `j` / `k`, ↓ / ↑ | next / previous file |
+| `n` / `p` | next / previous change (hunk), on into the neighbouring file |
+| Enter | expand a long file (the first 400 lines show until then) |
+| `s` | unified / split |
+| `[` / `]`, Tab | previous / next worktree |
+| `a` | approve: `lb agent finish NAME --merge` (`--commit` when the worktree is dirty) |
+| `r` | request changes: type a message, it is typed into the agent's pane with Enter |
+| `d` | discard: `lb agent finish NAME --discard --force` |
+| `R`, Esc | reload, close |
+
+Approve, request changes and discard always open a confirmation that says what will happen
+(commits, files, uncommitted files lost); only Enter, `y` or its button runs it, Esc or `n`
+cancels. The message has control characters removed and is one line. Very large diffs are capped
+(5000 lines per file, 50 000 in all, 1000 characters per line) with a notice; the counts still
+cover everything. Paths that are absolute or leave the worktree are flagged. Screen readers get
+the file list, the changes of the selected file and the buttons (English and Korean).
+
 ## Plans
 
 ```bash
@@ -102,6 +162,11 @@ command = "cargo test --workspace 2>&1 | tail -3"
 depends_on = ["build"]
 success = { regex = 'test result: ok\. \d+ passed' }   # or { exit_code = [0, 3] }, { status = "done" }
 ```
+
+**Runbook tasks.** `runbook = "docs/release.md"` (with optional `vars = { version = "1.4" }`)
+runs a Markdown runbook in the task pane with `lb runbook --inline`, pinned to the bytes that
+were approved. An untrusted runbook is shown and confirmed when the plan starts, and refused
+without a terminal. See docs/runbooks.md.
 
 **Running.**
 - A task starts when all of its `depends_on` have succeeded. If one fails, is skipped or is

@@ -21,9 +21,26 @@
 //!    `tty-graphics-protocol`; the file is deleted after reading.
 //! 7. Temp dirs are `/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/folders/*/*/T` (macOS
 //!    per-user temp), `$TMPDIR`, `/dev/shm`, plus `rules.temp_dirs` (all canonicalized).
-//! 8. For `t=s`, only Linux is supported: `/dev/shm/<name>` (an optional leading `/` is
-//!    stripped; names with `/` inside are rejected) is read and then unlinked. Other platforms
-//!    always refuse `t=s`.
+//! 8. `t=s` (shared memory, the program's own memory, so raw `f=24` / `f=32` are allowed):
+//!    - Linux: `/dev/shm/<name>` (an optional leading `/` is stripped; names with `/` inside
+//!      are rejected) is checked with rules 1-3 and read, then unlinked.
+//!    - macOS and other non-Linux unix: POSIX shared memory ([`read_posix_shm`]). The name must
+//!      be non-empty, have at most one leading `/` and no other `/`, no NUL, not be `.` / `..`,
+//!      and be at most 31 bytes (macOS `PSHMNAMLEN`). The object is opened read-only and
+//!      `fstat`ed: it must belong to the server's user (`st_uid == getuid()`) and its size must
+//!      be `> 0` and `<= rules.max_file_bytes`. `O=` must be below the real size and `O=`+`S=`
+//!      must not exceed it (checked arithmetic; the size in the escape code is never trusted
+//!      over `fstat`). The needed range is mapped read-only, copied, unmapped, and the object is
+//!      `shm_unlink`ed after a successful read (kitty semantics). For `f=24` / `f=32` with `s=`
+//!      and `v=`, `s*v*bpp` must not exceed the bytes read. A refused object is not unlinked.
+//!    - Elsewhere (Windows) `t=s` is refused.
+//!
+//! # Off-thread reads
+//!
+//! [`FileRewriter::scan`] does only the cheap byte scan and returns either the (usually
+//! borrowed) output or a list of [`Segment`]s: verbatim bytes and [`FileJob`]s. A job does the
+//! file I/O when [`FileJob::run_into`] is called, so the server can run it on another thread
+//! and keep the output order. [`FileRewriter::rewrite`] runs the jobs inline.
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
@@ -178,7 +195,8 @@ fn open_regular(path: &Path) -> Result<std::fs::File, &'static str> {
 ///    `tty-graphics-protocol`.
 /// 7. Temp dirs are `/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/folders/*/*/T`, `$TMPDIR`,
 ///    `/dev/shm`, and `rules.temp_dirs` (all canonicalized).
-/// 8. `t=s` is only allowed on Linux and only directly under `/dev/shm`.
+/// 8. `t=s` paths are only allowed on Linux and only directly under `/dev/shm` (other unix
+///    systems read POSIX shared memory by name instead, see the module docs).
 pub fn check_path(path: &Path, medium: u8, rules: &FileRules) -> Result<PathBuf, &'static str> {
     if !rules.enabled {
         return Err("file transmissions are disabled");
@@ -294,8 +312,42 @@ impl FileRewriter {
         }
     }
 
-    /// Rewritten output for `input` (borrowed when nothing changed).
+    /// Rewritten output for `input` (borrowed when nothing changed). File reads run inline;
+    /// see [`FileRewriter::scan`] to run them elsewhere.
     pub fn rewrite<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
+        match self.scan(input) {
+            Scan::Done(out) => out,
+            Scan::Deferred(segs) => {
+                let mut out = Vec::with_capacity(input.len());
+                for seg in &segs {
+                    match seg {
+                        Segment::Bytes(b) => out.extend_from_slice(b),
+                        Segment::Job(job) => job.run_into(&mut out),
+                    }
+                }
+                Cow::Owned(out)
+            }
+        }
+    }
+
+    /// The cheap part of [`FileRewriter::rewrite`]: scans `input` (keeping the stream state)
+    /// without touching any file. Allocation-free and borrowed when `input` holds no complete
+    /// or partial `ESC _ G` file transmission.
+    pub fn scan<'a>(&mut self, input: &'a [u8]) -> Scan<'a> {
+        let mut segs = Vec::new();
+        let tail = self.scan_into(input, &mut segs);
+        if segs.is_empty() {
+            return Scan::Done(tail);
+        }
+        if !tail.is_empty() {
+            segs.push(Segment::Bytes(tail.into_owned()));
+        }
+        Scan::Deferred(segs)
+    }
+
+    /// Scan `input`; completed file transmissions become jobs in `segs` (after the bytes that
+    /// precede them). Returns the output after the last job (all of it when there is none).
+    fn scan_into<'a>(&mut self, input: &'a [u8], segs: &mut Vec<Segment>) -> Cow<'a, [u8]> {
         if input.is_empty() {
             return Cow::Borrowed(input);
         }
@@ -469,8 +521,8 @@ impl FileRewriter {
                     if payload.last() == Some(&b'\x1b') {
                         if input[pos] == b'\\' {
                             payload.pop();
-                            let v = out.get_or_insert_with(|| Vec::with_capacity(input.len() + 4));
-                            emit_candidate(v, esc_emitted, &ctrl, &payload, &self.rules);
+                            let job = FileJob::new(esc_emitted, ctrl, payload, &self.rules);
+                            defer(&mut out, segs, job);
                             pos += 1;
                             emitted = pos;
                             self.state = State::Normal;
@@ -500,9 +552,8 @@ impl FileRewriter {
                             if rel + 1 < rem.len() {
                                 if rem[rel + 1] == b'\\' {
                                     payload.extend_from_slice(&rem[..rel]);
-                                    let v = out
-                                        .get_or_insert_with(|| Vec::with_capacity(input.len() + 4));
-                                    emit_candidate(v, esc_emitted, &ctrl, &payload, &self.rules);
+                                    let job = FileJob::new(esc_emitted, ctrl, payload, &self.rules);
+                                    defer(&mut out, segs, job);
                                     pos += rel + 2;
                                     emitted = pos;
                                     self.state = State::Normal;
@@ -596,17 +647,16 @@ impl FileRewriter {
                                         if prel + 1 < after_semi.len() {
                                             if after_semi[prel + 1] == b'\\' {
                                                 let payload = &after_semi[..prel];
-                                                if let Some(rewritten) =
-                                                    rewrite_candidate(ctrl, payload, &self.rules)
-                                                {
-                                                    flush_verbatim(&mut out, &mut emitted, start);
-                                                    let v = out.get_or_insert_with(Vec::new);
-                                                    v.extend_from_slice(&rewritten);
-                                                    pos = pstart + prel + 2;
-                                                    emitted = pos;
-                                                } else {
-                                                    pos = pstart + prel + 2;
-                                                }
+                                                flush_verbatim(&mut out, &mut emitted, start);
+                                                let job = FileJob::new(
+                                                    false,
+                                                    ctrl.to_vec(),
+                                                    payload.to_vec(),
+                                                    &self.rules,
+                                                );
+                                                defer(&mut out, segs, job);
+                                                pos = pstart + prel + 2;
+                                                emitted = pos;
                                                 self.state = State::Normal;
                                             } else {
                                                 // Unexpected ESC in payload: pass through.
@@ -719,22 +769,62 @@ fn emit_original(out: &mut Vec<u8>, esc_emitted: bool, ctrl: &[u8], payload: &[u
     out.extend_from_slice(payload);
 }
 
-fn emit_candidate(
-    out: &mut Vec<u8>,
+/// Move the bytes collected so far into `segs` and queue `job` after them.
+fn defer(out: &mut Option<Vec<u8>>, segs: &mut Vec<Segment>, job: FileJob) {
+    match out {
+        Some(v) if !v.is_empty() => segs.push(Segment::Bytes(std::mem::take(v))),
+        Some(_) => {}
+        None => *out = Some(Vec::new()),
+    }
+    segs.push(Segment::Job(job));
+}
+
+/// Result of [`FileRewriter::scan`].
+pub enum Scan<'a> {
+    /// No file transmission completed in this chunk: the output (borrowed when unchanged).
+    Done(Cow<'a, [u8]>),
+    /// Output in order: verbatim bytes and file reads still to run.
+    Deferred(Vec<Segment>),
+}
+
+/// One piece of [`Scan::Deferred`] output.
+pub enum Segment {
+    Bytes(Vec<u8>),
+    Job(FileJob),
+}
+
+/// A complete `t=f` / `t=t` / `t=s` transmission whose file has not been read yet.
+pub struct FileJob {
+    /// The leading ESC was already emitted with an earlier chunk.
     esc_emitted: bool,
-    ctrl: &[u8],
-    payload: &[u8],
-    rules: &FileRules,
-) {
-    if let Some(rewritten) = rewrite_candidate(ctrl, payload, rules) {
-        if esc_emitted {
-            out.extend_from_slice(&rewritten[1..]);
-        } else {
-            out.extend_from_slice(&rewritten);
+    ctrl: Vec<u8>,
+    payload: Vec<u8>,
+    rules: FileRules,
+}
+
+impl FileJob {
+    fn new(esc_emitted: bool, ctrl: Vec<u8>, payload: Vec<u8>, rules: &FileRules) -> Self {
+        FileJob {
+            esc_emitted,
+            ctrl,
+            payload,
+            rules: rules.clone(),
         }
-    } else {
-        emit_original(out, esc_emitted, ctrl, payload);
-        out.extend_from_slice(b"\x1b\\");
+    }
+
+    /// Read the file and append the direct transmission to `out`, or the original command
+    /// unchanged when any rule refuses it (the terminal then refuses it too).
+    pub fn run_into(&self, out: &mut Vec<u8>) {
+        if let Some(rewritten) = rewrite_candidate(&self.ctrl, &self.payload, &self.rules) {
+            if self.esc_emitted {
+                out.extend_from_slice(&rewritten[1..]);
+            } else {
+                out.extend_from_slice(&rewritten);
+            }
+        } else {
+            emit_original(out, self.esc_emitted, &self.ctrl, &self.payload);
+            out.extend_from_slice(b"\x1b\\");
+        }
     }
 }
 
@@ -743,6 +833,9 @@ struct CtrlInfo {
     format: u32,
     size: Option<u64>,
     offset: Option<u64>,
+    /// `s=` / `v=` (image width / height in pixels), when valid numbers.
+    width: Option<u64>,
+    height: Option<u64>,
     quiet: Option<Vec<u8>>,
     bad_num: bool,
 }
@@ -753,6 +846,8 @@ fn parse_ctrl(ctrl: &[u8]) -> CtrlInfo {
         format: 32,
         size: None,
         offset: None,
+        width: None,
+        height: None,
         quiet: None,
         bad_num: false,
     };
@@ -777,6 +872,8 @@ fn parse_ctrl(ctrl: &[u8]) -> CtrlInfo {
                 Some(n) => info.offset = Some(n),
                 None => info.bad_num = true,
             },
+            b's' => info.width = std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()),
+            b'v' => info.height = std::str::from_utf8(val).ok().and_then(|s| s.parse().ok()),
             b'q' => info.quiet = Some(val.to_vec()),
             _ => {}
         }
@@ -816,7 +913,17 @@ fn rewrite_candidate(ctrl: &[u8], payload: &[u8], rules: &FileRules) -> Option<V
                 }
                 PathBuf::from("/dev/shm").join(name)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                let data =
+                    read_posix_shm(raw_str, info.offset, info.size, rules.max_file_bytes).ok()?;
+                if !raw_dims_fit(&info, data.len()) {
+                    return None;
+                }
+                unlink_posix_shm(raw_str);
+                return Some(encode_direct(ctrl, &info, &data));
+            }
+            #[cfg(not(unix))]
             {
                 return None;
             }
@@ -835,6 +942,9 @@ fn rewrite_candidate(ctrl: &[u8], payload: &[u8], rules: &FileRules) -> Option<V
     }
 
     let data = read_slice(&canon, info.offset, info.size, rules.max_file_bytes)?;
+    if info.medium == b's' && !raw_dims_fit(&info, data.len()) {
+        return None;
+    }
 
     // For t=f outside temp dirs, also ensure the transmitted slice itself starts with an image
     // signature (protects against O= slicing past the image header into arbitrary trailing data).
@@ -848,6 +958,131 @@ fn rewrite_candidate(ctrl: &[u8], payload: &[u8], rules: &FileRules) -> Option<V
     }
 
     Some(encode_direct(ctrl, &info, &data))
+}
+
+/// For raw formats with `s=` and `v=`, `s * v * bytes-per-pixel` must fit in `len` bytes.
+fn raw_dims_fit(info: &CtrlInfo, len: usize) -> bool {
+    let bpp = match info.format {
+        24 => 3u64,
+        32 => 4,
+        _ => return true,
+    };
+    match (info.width, info.height) {
+        (Some(w), Some(h)) => w
+            .checked_mul(h)
+            .and_then(|p| p.checked_mul(bpp))
+            .is_some_and(|need| need <= len as u64),
+        _ => true,
+    }
+}
+
+/// macOS `PSHMNAMLEN`: the longest POSIX shared memory name, leading `/` included.
+#[cfg(all(unix, not(target_os = "linux")))]
+const SHM_NAME_MAX: usize = 31;
+
+/// Rule 8: a POSIX shm name is non-empty, has at most one leading `/` and no other `/`, no NUL,
+/// is not `.` / `..`, and is at most [`SHM_NAME_MAX`] bytes.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn valid_shm_name(name: &str) -> bool {
+    let bare = name.strip_prefix('/').unwrap_or(name);
+    name.len() <= SHM_NAME_MAX
+        && !bare.is_empty()
+        && !bare.contains('/')
+        && !bare.contains('\0')
+        && bare != "."
+        && bare != ".."
+}
+
+/// Read `[offset, offset + size)` of the POSIX shared memory object `name` (rule 8). Sizes come
+/// from `fstat`, never from the escape code. The caller unlinks it once the data is accepted.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_posix_shm(
+    name: &str,
+    offset: Option<u64>,
+    size: Option<u64>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, &'static str> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    if !valid_shm_name(name) {
+        return Err("invalid shared memory name");
+    }
+    let cname = CString::new(name).map_err(|_| "invalid shared memory name")?;
+    // SAFETY: `cname` is a valid NUL-terminated string that outlives the call; O_RDONLY without
+    // O_CREAT takes no mode argument.
+    let raw = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY) };
+    if raw < 0 {
+        return Err("cannot open shared memory object");
+    }
+    // SAFETY: shm_open just returned this fd and nothing else owns it; OwnedFd closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is open and `st` points to writable storage for one `stat`.
+    if unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err("cannot stat shared memory object");
+    }
+    // SAFETY: fstat returned 0, so it filled `st`.
+    let st = unsafe { st.assume_init() };
+    // SAFETY: getuid has no preconditions and cannot fail.
+    if st.st_uid != unsafe { libc::getuid() } {
+        return Err("shared memory object belongs to another user");
+    }
+    let total = u64::try_from(st.st_size).map_err(|_| "bad shared memory size")?;
+    if total == 0 {
+        return Err("shared memory object is empty");
+    }
+    if total > max_bytes {
+        return Err("shared memory object exceeds max_file_bytes");
+    }
+    let off = offset.unwrap_or(0);
+    if off >= total {
+        return Err("offset beyond shared memory object");
+    }
+    let len = match size {
+        Some(s) if s > 0 => {
+            let end = off.checked_add(s).ok_or("size overflow")?;
+            if end > total {
+                return Err("size beyond shared memory object");
+            }
+            s
+        }
+        _ => total - off,
+    };
+    let end = usize::try_from(off + len).map_err(|_| "size overflow")?;
+    let start = usize::try_from(off).map_err(|_| "size overflow")?;
+    // Map from 0 (mmap offsets must be page-aligned; shm objects do not support read()).
+    // SAFETY: a fresh read-only shared mapping of `end` bytes (> 0, <= the object's fstat size)
+    // of an fd we own; the kernel picks the address.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            end,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return Err("cannot map shared memory object");
+    }
+    // SAFETY: `map` is a live readable mapping of `end` bytes until the munmap below. macOS
+    // shm objects cannot be shrunk once sized (a second ftruncate fails), so no page of it can
+    // go away under us; the bytes may change concurrently, which only changes the image.
+    let data = unsafe { std::slice::from_raw_parts(map.cast::<u8>(), end) }[start..].to_vec();
+    // SAFETY: unmaps exactly the mapping created above; `data` is an owned copy.
+    unsafe { libc::munmap(map, end) };
+    Ok(data)
+}
+
+/// Kitty semantics: the terminal unlinks a shared memory object after reading it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unlink_posix_shm(name: &str) {
+    if let Ok(cname) = std::ffi::CString::new(name) {
+        // SAFETY: `cname` is a valid NUL-terminated string that outlives the call.
+        unsafe { libc::shm_unlink(cname.as_ptr()) };
+    }
 }
 
 fn read_slice(
@@ -1367,13 +1602,233 @@ mod tests {
         assert_eq!(&*out2, long_payload.as_bytes());
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn ts_refused_outside_linux() {
-        let rules = FileRules::default();
-        assert!(check_path(Path::new("/dev/shm/test"), b's', &rules).is_err());
-        let cmd = format!("\x1b_Ga=T,f=100,t=s;{}\x1b\\", b64_std(b"/test"));
-        let mut rw = FileRewriter::new(rules);
-        assert_eq!(&*rw.rewrite(cmd.as_bytes()), cmd.as_bytes());
+    fn scan_plain_is_borrowed_and_jobs_keep_order() {
+        let mut rw = FileRewriter::new(FileRules::default());
+        let text = b"plain \x1b[1mtext\x1b_Ga=T,t=d;AAAA\x1b\\";
+        assert!(matches!(rw.scan(text), Scan::Done(Cow::Borrowed(_))));
+
+        let dir = TestDir::in_temp("lb-scan");
+        let file = dir.path().join("img.png");
+        let png = tiny_png();
+        std::fs::write(&file, &png).unwrap();
+        let cmd = format!(
+            "\x1b_Ga=T,f=100,t=f;{}\x1b\\",
+            b64_std(file.to_str().unwrap().as_bytes())
+        );
+        let input = format!("before{cmd}middle{cmd}after");
+        let Scan::Deferred(segs) = rw.scan(input.as_bytes()) else {
+            panic!("expected deferred jobs");
+        };
+        let kinds: Vec<&str> = segs
+            .iter()
+            .map(|s| match s {
+                Segment::Bytes(b) => std::str::from_utf8(b).unwrap(),
+                Segment::Job(_) => "<job>",
+            })
+            .collect();
+        assert_eq!(kinds, ["before", "<job>", "middle", "<job>", "after"]);
+        // Nothing was read during the scan: deleting the file now makes the job refuse it.
+        std::fs::remove_file(&file).unwrap();
+        let mut out = Vec::new();
+        if let Segment::Job(j) = &segs[1] {
+            j.run_into(&mut out);
+        }
+        assert_eq!(out, cmd.as_bytes());
+    }
+
+    #[test]
+    fn raw_dims_checked() {
+        let mut info = parse_ctrl(b"f=32,s=2,v=2");
+        assert!(raw_dims_fit(&info, 16));
+        assert!(!raw_dims_fit(&info, 15));
+        info = parse_ctrl(b"f=24,s=2,v=2");
+        assert!(raw_dims_fit(&info, 12));
+        assert!(!raw_dims_fit(&info, 11));
+        info = parse_ctrl(b"f=32,s=18446744073709551615,v=2");
+        assert!(!raw_dims_fit(&info, usize::MAX));
+        info = parse_ctrl(b"f=100,s=9999,v=9999");
+        assert!(raw_dims_fit(&info, 1));
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    mod posix_shm {
+        use super::*;
+
+        /// A test shm object, unlinked on drop if the code under test did not unlink it.
+        struct Shm(std::ffi::CString);
+
+        impl Shm {
+            fn name() -> String {
+                let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("/lbt{}-{id}", std::process::id() % 100_000)
+            }
+
+            /// Create `name` with `data` written at `at`, sized `size` (no ftruncate if 0).
+            fn create(name: &str, size: usize, at: usize, data: &[u8]) -> Shm {
+                let c = std::ffi::CString::new(name).unwrap();
+                // SAFETY: valid C string; mode passed as the variadic argument for O_CREAT.
+                let fd = unsafe {
+                    libc::shm_open(
+                        c.as_ptr(),
+                        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                assert!(fd >= 0, "shm_open: {}", std::io::Error::last_os_error());
+                if size > 0 {
+                    // SAFETY: fd is the object just created.
+                    assert_eq!(unsafe { libc::ftruncate(fd, size as libc::off_t) }, 0);
+                    // SAFETY: fresh RW shared mapping of `size` bytes of our object.
+                    let p = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            size,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_SHARED,
+                            fd,
+                            0,
+                        )
+                    };
+                    assert_ne!(p, libc::MAP_FAILED);
+                    assert!(at + data.len() <= size);
+                    // SAFETY: `at + data.len() <= size`, inside the mapping; then unmapped.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            p.cast::<u8>().add(at),
+                            data.len(),
+                        );
+                        libc::munmap(p, size);
+                    }
+                }
+                // SAFETY: closing the fd we opened.
+                unsafe { libc::close(fd) };
+                Shm(c)
+            }
+
+            fn exists(&self) -> bool {
+                // SAFETY: valid C string; the fd is closed right away.
+                let fd = unsafe { libc::shm_open(self.0.as_ptr(), libc::O_RDONLY) };
+                if fd >= 0 {
+                    // SAFETY: closing the fd we opened.
+                    unsafe { libc::close(fd) };
+                }
+                fd >= 0
+            }
+        }
+
+        impl Drop for Shm {
+            fn drop(&mut self) {
+                // SAFETY: valid C string; ENOENT is fine.
+                unsafe { libc::shm_unlink(self.0.as_ptr()) };
+            }
+        }
+
+        fn cmd(ctrl: &str, name: &str) -> String {
+            format!("\x1b_G{ctrl};{}\x1b\\", b64_std(name.as_bytes()))
+        }
+
+        #[test]
+        fn ts_png_rewritten_and_unlinked() {
+            let name = Shm::name();
+            let png = tiny_png();
+            let shm = Shm::create(&name, png.len(), 0, &png);
+            let c = cmd(&format!("a=T,t=s,f=100,i=4,S={}", png.len()), &name);
+            let mut rw = FileRewriter::new(FileRules::default());
+            let out = rw.rewrite(format!("x{c}y").as_bytes()).into_owned();
+            assert!(out.starts_with(b"x\x1b_G") && out.ends_with(b"\x1b\\y"));
+            let cmds = parse_apc_commands(&out);
+            assert_eq!(cmds.len(), 1);
+            assert_eq!(cmds[0].0, "a=T,t=d,f=100,i=4");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&cmds[0].1)
+                .unwrap();
+            assert_eq!(decoded, png);
+            assert!(!shm.exists(), "t=s object must be unlinked after reading");
+        }
+
+        #[test]
+        fn ts_offset_and_raw_pixels() {
+            let name = Shm::name();
+            let px: Vec<u8> = (0..16u8).collect();
+            let shm = Shm::create(&name, 4096, 100, &px);
+            let c = cmd("a=T,t=s,f=32,s=2,v=2,O=100,S=16", &name);
+            let out = FileRewriter::new(FileRules::default())
+                .rewrite(c.as_bytes())
+                .into_owned();
+            let cmds = parse_apc_commands(&out);
+            assert_eq!(cmds[0].0, "a=T,t=d,f=32,s=2,v=2");
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&cmds[0].1)
+                .unwrap();
+            assert_eq!(decoded, px);
+            assert!(!shm.exists());
+
+            // s*v*4 larger than the bytes read: refused, and the object is left in place.
+            let name = Shm::name();
+            let shm = Shm::create(&name, 4096, 0, &px);
+            let c = cmd("a=T,t=s,f=32,s=3,v=2,S=16", &name);
+            let out = FileRewriter::new(FileRules::default()).rewrite(c.as_bytes());
+            assert_eq!(&*out, c.as_bytes());
+            assert!(shm.exists());
+        }
+
+        #[test]
+        fn ts_refusals() {
+            let rules = FileRules::default();
+            let refused = |c: &str| {
+                let out = FileRewriter::new(rules.clone()).rewrite(c.as_bytes());
+                assert_eq!(&*out, c.as_bytes(), "expected refusal: {c:?}");
+            };
+            // Bad names.
+            for bad in [
+                "",
+                "/",
+                "//x",
+                "/a/b",
+                "a/b",
+                "/.",
+                "..",
+                "/a\0b",
+                "/0123456789012345678901234567890",
+            ] {
+                refused(&cmd("a=T,t=s,f=100", bad));
+            }
+            assert!(valid_shm_name("/012345678901234567890123456789"));
+            assert!(valid_shm_name("plain"));
+            // Nonexistent.
+            refused(&cmd("a=T,t=s,f=100", &Shm::name()));
+            // Size 0 (never ftruncated).
+            let name = Shm::name();
+            let shm = Shm::create(&name, 0, 0, &[]);
+            refused(&cmd("a=T,t=s,f=100", &name));
+            assert!(shm.exists(), "refused object must not be unlinked");
+            // O and S beyond the real size (fstat size, at most a few pages).
+            let name = Shm::name();
+            let shm = Shm::create(&name, 64, 0, &tiny_png());
+            refused(&cmd("a=T,t=s,f=100,O=1048576", &name));
+            refused(&cmd("a=T,t=s,f=100,S=1048576", &name));
+            refused(&cmd("a=T,t=s,f=100,O=1048000,S=1000", &name));
+            refused(&cmd("a=T,t=s,f=100,O=1,S=18446744073709551615", &name));
+            assert!(shm.exists());
+            // Oversized object.
+            let small = FileRules {
+                max_file_bytes: 32,
+                ..FileRules::default()
+            };
+            let c = cmd("a=T,t=s,f=100,S=16", &name);
+            let out = FileRewriter::new(small).rewrite(c.as_bytes());
+            assert_eq!(&*out, c.as_bytes());
+            assert!(shm.exists());
+            // Disabled rules.
+            let off = FileRules {
+                enabled: false,
+                ..FileRules::default()
+            };
+            let out = FileRewriter::new(off).rewrite(c.as_bytes());
+            assert_eq!(&*out, c.as_bytes());
+            assert!(shm.exists());
+        }
     }
 }

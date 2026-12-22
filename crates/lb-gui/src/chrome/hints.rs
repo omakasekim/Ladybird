@@ -9,7 +9,7 @@ pub const HINT_SIZE: f32 = 11.0;
 /// Draws a small accent pill with `label` (1–2 letters) whose top-left is at (x, y).
 /// `typed` is how many leading letters the user already typed; they are dimmed.
 /// Returns the pill rect.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn draw_hint(p: &mut dyn Painter, x: f32, y: f32, label: &str, t: &Resolved) -> Rect {
     draw_hint_typed(p, x, y, label, 0, t)
 }

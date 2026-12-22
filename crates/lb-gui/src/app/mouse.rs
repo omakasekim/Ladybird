@@ -299,6 +299,8 @@ impl App {
             return;
         }
         let Some(k) = self.pane_under() else { return };
+        // A click in a pane takes the keyboard back from the runbook panel.
+        self.chrome.runbook.blur();
         // Focus follows click.
         if self.focused_key().as_ref() != Some(&k)
             && let Some(f) = self.state.focus.clone()

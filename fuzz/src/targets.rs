@@ -475,3 +475,147 @@ pub fn http_head(data: &[u8]) {
         let _ = token_ok(&h.query, "0123456789abcdef");
     }
 }
+
+// ---------- graphics (graphics2) ----------
+
+fn b64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for k in 0..4 {
+            if k <= c.len() {
+                s.push(A[((n >> (18 - 6 * k)) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// Kitty animation (`a=f`/`a=a`/`a=c`), relative placements (`P`/`Q`/`H`/`V`), deletes, DECSDM
+/// and sixels from structured choices, with the animation clock advanced in between. Oracles:
+/// no panic; memory within the caps; animation state consistent (current frame in range, the
+/// shown pixels are that frame); the snapshot replays to the same images, frame counts, current
+/// frames and placements.
+pub fn graphics(data: &[u8]) {
+    let mut r = Bytes::new(data);
+    let cols = 4 + u16::from(r.u8() % 40);
+    let rows = 2 + u16::from(r.u8() % 10);
+    let mut t = lb_term::Terminal::new(cols, rows, 20);
+    let mut lim = lb_term::graphics::Limits {
+        max_total_bytes: 1 << 16,
+        max_frames: 1 + usize::from(r.u8() % 16),
+        ..Default::default()
+    };
+    lim.max_image_bytes = lim.max_total_bytes;
+    t.set_graphics_limits(lim);
+    let mut now = 0u64;
+    let keys = [
+        "s", "v", "x", "y", "w", "h", "c", "r", "z", "X", "Y", "C", "P", "Q", "H", "V", "i", "p",
+        "I", "U", "q",
+    ];
+    for _ in 0..(r.u8() % 48) {
+        let op = r.u8();
+        match op % 10 {
+            0..=6 => {
+                let action = b"tTfacpd"[usize::from(op % 7)] as char;
+                let mut cmd = format!(
+                    "\x1b_Ga={action},f={}",
+                    [24, 32, 100][usize::from(r.u8() % 3)]
+                );
+                for _ in 0..(r.u8() % 8) {
+                    let k = keys[usize::from(r.u8()) % keys.len()];
+                    let v: i64 = match r.u8() % 4 {
+                        0 => i64::from(r.u8() % 8),
+                        1 => i64::from(r.u8()),
+                        2 => -i64::from(r.u8()),
+                        _ => i64::from(r.u32()),
+                    };
+                    cmd.push_str(&format!(",{k}={v}"));
+                }
+                if r.bool() {
+                    cmd.push_str(",m=1");
+                }
+                let n = usize::from(r.u8() % 64);
+                let payload: Vec<u8> = (0..n).map(|_| r.u8()).collect();
+                cmd.push(';');
+                cmd.push_str(&b64(&payload));
+                cmd.push_str("\x1b\\");
+                t.feed(cmd.as_bytes());
+            }
+            7 => {
+                now += u64::from(r.u16());
+                let _ = t.animate(now, r.bool());
+            }
+            8 => {
+                let seq: &[u8] = [
+                    &b"\x1b[?80h"[..],
+                    b"\x1b[?80l",
+                    b"\r\n",
+                    b"\x1b[2J",
+                    b"\x1bPq#1~-~\x1b\\",
+                ][usize::from(r.u8() % 5)];
+                t.feed(seq);
+            }
+            _ => {
+                t.feed(format!("\x1b[{};{}H", r.u8() % 12, r.u8() % 40).as_bytes());
+            }
+        }
+        let g = t.graphics();
+        assert!(
+            g.total_bytes() <= lim.max_total_bytes,
+            "over the memory cap"
+        );
+        for img in g.images() {
+            if let Some(a) = &img.anim {
+                assert!(a.current < a.frames.len());
+                assert!(a.frames.len() <= lim.max_frames.max(1));
+                assert!(a.frames[a.current].rgba == img.data.rgba, "shown frame");
+                let len = img.data.width as usize * img.data.height as usize * 4;
+                assert!(a.frames.iter().all(|f| f.rgba.len() == len));
+            }
+        }
+    }
+    // End any chunked transmission so the snapshot sees settled state.
+    t.feed(b"\x1b_Gm=0;\x1b\\");
+    let snap = t.snapshot();
+
+    let mut u = lb_term::Terminal::new(cols, rows, 20);
+    u.set_graphics_limits(lim);
+    u.feed(&snap);
+    let state = |t: &lb_term::Terminal| {
+        let mut v: Vec<(u32, usize, usize)> = t
+            .graphics()
+            .images()
+            .map(|i| {
+                (
+                    i.id,
+                    i.anim.as_ref().map_or(1, |a| a.frames.len()),
+                    i.anim.as_ref().map_or(0, |a| a.current),
+                )
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(state(&t), state(&u), "images after replay");
+    // A placement whose top line already left the scrollback (its bottom still shows) has no
+    // line to be re-created at: snapshots drop it (docs/graphics.md, known gap).
+    let pl = |t: &lb_term::Terminal| {
+        let first = t.first_abs_line();
+        let mut v: Vec<_> = t
+            .graphics()
+            .placements()
+            .iter()
+            .filter(|p| p.alt || p.virtual_ || p.line >= first || p.parent.is_some())
+            .map(|p| (p.image_id, p.id, p.parent, p.rel, p.virtual_))
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(pl(&t), pl(&u), "placements after replay");
+}

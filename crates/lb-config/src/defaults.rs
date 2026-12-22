@@ -61,6 +61,10 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("clear", "Clear screen and scrollback"),
     ("search.open", "Search scrollback"),
     ("history.open", "Command history"),
+    (
+        "review.open",
+        "Review agent worktrees (diffs, approve, request changes)",
+    ),
     ("block.prev", "Jump to previous command"),
     ("block.next", "Jump to next command"),
     ("block.copy_output", "Copy command output"),
@@ -97,6 +101,18 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("context.copy", "Copy context (output, cwd, selection)"),
     ("context.send", "Send context to another pane"),
     ("config.reload", "Reload config"),
+    (
+        "runbook.open",
+        "Run a Markdown runbook near the focused pane, step by step, with a side panel",
+    ),
+    (
+        "ai.explain",
+        "Explain the last failed command with a local model (only when ai.enabled; the suggested command is pasted, never run)",
+    ),
+    (
+        "domain.pick",
+        "New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell",
+    ),
 ];
 
 /// Built-in actions with no default key: reached from the palette and the block menu
@@ -111,6 +127,10 @@ pub const PALETTE_ONLY: &[&str] = &[
     "block.pager",
     "block.send",
     "block.goto",
+    "runbook.open",
+    "ai.explain",
+    "review.open",
+    "domain.pick",
 ];
 
 pub fn is_builtin(name: &str) -> bool {

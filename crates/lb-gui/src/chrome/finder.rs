@@ -41,8 +41,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("tab.prev", "Previous tab"),
     ("session.new", "New session"),
     ("session.picker", "Go to session"),
+    ("domain.pick", "New tab on host…"),
     ("search.open", "Find in scrollback"),
     ("history.open", "Command history"),
+    ("review.open", "Review agent worktrees"),
     ("block.prev", "Previous command"),
     ("block.next", "Next command"),
     ("block.copy_output", "Copy command output"),
@@ -57,6 +59,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("block.unfold_all", "Unfold all output"),
     ("block.pager", "Open output in pager"),
     ("block.send", "Send command to an agent…"),
+    ("runbook.open", "Run runbook…"),
     ("hints.open", "Open link or file"),
     ("hints.select", "Quick select"),
     ("copy_mode.open", "Copy mode"),
@@ -407,6 +410,18 @@ impl Finder {
             }
             self.items.push(it);
         }
+        // [localai] "Explain last failure": only when the local config enables ai.
+        if super::ai::enabled(st) {
+            let name = super::ai::ACTION;
+            let shown = i18n::t(K::ActAiExplain);
+            let mut it = Item::new(shown, name, Act::Action(name.into(), json!({})));
+            it.hay.push_str(" Explain last failure");
+            it.key = entry_key(&it.act);
+            if let Some(k) = data::binding_for(st, name, &null) {
+                data::format_keys(k, &mut it.hint);
+            }
+            self.items.push(it);
+        }
         if let Some(cfg) = &st.config {
             for name in cfg.modes.keys() {
                 let args = json!({ "name": name });
@@ -423,7 +438,10 @@ impl Finder {
             }
             for a in &cfg.actions {
                 // The server lists built-ins too; ours have curated titles.
-                if HIDDEN.contains(&a.name.as_str()) || BUILTINS.iter().any(|(n, _)| *n == a.name) {
+                if HIDDEN.contains(&a.name.as_str())
+                    || BUILTINS.iter().any(|(n, _)| *n == a.name)
+                    || a.name == super::ai::ACTION
+                {
                     continue;
                 }
                 let title = if a.description.is_empty() {

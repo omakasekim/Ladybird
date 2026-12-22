@@ -130,6 +130,8 @@ fn binary_output_frames() {
     c.call("conn.binary", json!({}));
     let a = c.call("pane.attach", json!({ "target": id }));
     assert!(a["snapshot_b64"].is_string());
+    // The cell size images are measured in (the web client places kitty images with it).
+    assert_eq!(a["cell_px"], json!([8, 16]));
     c.send_input(n, b"echo bin-$((6*7))\n");
     let t = Instant::now();
     let mut got = Vec::new();

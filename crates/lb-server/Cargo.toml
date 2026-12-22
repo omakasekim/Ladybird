@@ -14,6 +14,7 @@ name = "ladybirdd"
 path = "src/main.rs"
 
 [dependencies]
+lb_common = { path = "../lb-common" }
 lb_proto = { path = "../lb-proto" }
 lb_term = { path = "../lb-term" }
 lb_config = { path = "../lb-config" }

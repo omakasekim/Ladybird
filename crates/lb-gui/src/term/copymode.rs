@@ -1108,7 +1108,8 @@ impl CopyMode {
         let fresh = !matches!(&self.search, Some((p, s, _)) if p == pattern && *s == stamp);
         if fresh {
             // A regex first; text that is not one is searched for literally.
-            let s = Search::new(pattern, None).or_else(|_| Search::new(&escape(pattern), None));
+            let s = Search::new(pattern, None)
+                .or_else(|_| Search::new(&lb_term::search::escape(pattern), None));
             let Ok(mut s) = s else {
                 self.note = Some(Note::BadPattern);
                 return false;
@@ -1274,17 +1275,6 @@ impl CopyMode {
         }
         View { cursor, pill }
     }
-}
-
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// One frame's copy-mode overlay.

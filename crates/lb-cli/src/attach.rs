@@ -30,13 +30,13 @@ use crate::windows::RawMode;
 const DETACH: u8 = 0x1c;
 
 #[cfg(unix)]
-struct RawMode {
+pub(crate) struct RawMode {
     orig: Termios,
 }
 
 #[cfg(unix)]
 impl RawMode {
-    fn enter() -> Result<RawMode> {
+    pub(crate) fn enter() -> Result<RawMode> {
         let stdin = std::io::stdin();
         let orig =
             termios::tcgetattr(stdin.as_fd()).context("lb attach needs a terminal on stdin")?;
@@ -55,7 +55,7 @@ impl Drop for RawMode {
 }
 
 #[cfg(unix)]
-fn is_tty() -> bool {
+pub(crate) fn is_tty() -> bool {
     termios::isatty(std::io::stdin().as_fd())
 }
 
@@ -65,7 +65,7 @@ fn is_tty() -> bool {
 }
 
 #[cfg(unix)]
-fn term_size() -> Option<(u16, u16)> {
+pub(crate) fn term_size() -> Option<(u16, u16)> {
     let ws = termios::tcgetwinsize(std::io::stdout().as_fd()).ok()?;
     (ws.ws_col > 0 && ws.ws_row > 0).then_some((ws.ws_col, ws.ws_row))
 }
@@ -75,7 +75,7 @@ fn term_size() -> Option<(u16, u16)> {
     crate::windows::term_size()
 }
 
-enum End {
+pub(crate) enum End {
     Detached,
     Exited(Option<i64>),
     Closed,
@@ -114,11 +114,44 @@ impl<W: Write> Sink<'_, W> {
 }
 
 pub fn run(
-    mut conn: Conn,
+    conn: Conn,
     target: &str,
     home_flag: Option<&std::path::Path>,
     raw_output: bool,
 ) -> Result<i32> {
+    let (pane_id, end) = session(conn, target, home_flag, raw_output)?;
+    Ok(report(&pane_id, end))
+}
+
+/// The exit code for how an attach ended (and the line printed after it).
+pub(crate) fn report(pane_id: &str, end: End) -> i32 {
+    match end {
+        End::Detached => {
+            eprintln!("[detached from {pane_id}]");
+            0
+        }
+        End::Exited(code) => {
+            eprintln!(
+                "[{pane_id} exited{}]",
+                code.map(|c| format!(" with {c}")).unwrap_or_default()
+            );
+            code.unwrap_or(0) as i32
+        }
+        End::Closed => {
+            eprintln!("[server closed the connection]");
+            1
+        }
+    }
+}
+
+/// Attach until detach, exit or a closed connection (`lb ssh` reconnects on the last).
+/// Returns the pane id and how it ended.
+pub(crate) fn session(
+    mut conn: Conn,
+    target: &str,
+    home_flag: Option<&std::path::Path>,
+    raw_output: bool,
+) -> Result<(String, End)> {
     if !is_tty() {
         bail!("lb attach needs an interactive terminal");
     }
@@ -176,24 +209,7 @@ pub fn run(
     };
     sink.finish();
     drop(raw);
-    let end = end?;
-    match end {
-        End::Detached => {
-            eprintln!("[detached from {pane_id}]");
-            Ok(0)
-        }
-        End::Exited(code) => {
-            eprintln!(
-                "[{pane_id} exited{}]",
-                code.map(|c| format!(" with {c}")).unwrap_or_default()
-            );
-            Ok(code.unwrap_or(0) as i32)
-        }
-        End::Closed => {
-            eprintln!("[server closed the connection]");
-            Ok(1)
-        }
-    }
+    Ok((pane_id, end?))
 }
 
 /// The bytes to forward, and whether the detach key was seen.

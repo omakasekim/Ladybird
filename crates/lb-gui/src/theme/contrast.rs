@@ -6,27 +6,16 @@ pub const MIN_TEXT: f32 = 4.5;
 /// ANSI-coloured text on the selection must reach at least this (WCAG AA, large / UI).
 pub const MIN_ANSI: f32 = 3.0;
 
-fn linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Relative luminance of an sRGB colour (channels 0..1, alpha ignored).
 pub fn luminance(c: [f32; 4]) -> f32 {
-    0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+    lb_common::contrast::luminance(c[0], c[1], c[2])
 }
 
 /// Contrast ratio from two luminances, 1..=21.
-pub fn ratio_lum(a: f32, b: f32) -> f32 {
-    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
-    (hi + 0.05) / (lo + 0.05)
-}
+pub use lb_common::contrast::ratio as ratio_lum;
 
 /// WCAG contrast ratio of two opaque colours, 1..=21.
-#[cfg_attr(not(test), allow(dead_code))] // the GUI compares luminances directly
+#[cfg(test)]
 pub fn ratio(a: [f32; 4], b: [f32; 4]) -> f32 {
     ratio_lum(luminance(a), luminance(b))
 }
@@ -137,7 +126,10 @@ mod tests {
         assert!((luminance(hex("#00ff00")) - 0.7152).abs() < 1e-4);
         assert!((luminance(hex("#0000ff")) - 0.0722).abs() < 1e-4);
         // Below the linear-segment knee (10/255 ≈ 0.0392 < 0.04045).
-        assert!((linear(10.0 / 255.0) - (10.0 / 255.0) / 12.92).abs() < 1e-7);
+        assert!(
+            (lb_common::contrast::srgb_to_linear(10.0 / 255.0) - (10.0 / 255.0) / 12.92).abs()
+                < 1e-7
+        );
     }
 
     #[test]

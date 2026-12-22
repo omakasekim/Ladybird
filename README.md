@@ -100,9 +100,9 @@ protocol, Sixel and iTerm2 inline images ([`docs/graphics.md`](docs/graphics.md)
 <td valign="top">
 
 **Remote**<br>
-Opt-in `--listen` with a token, over TLS with pinned certificates or an SSH tunnel
-(`lb connect`); the GUI shows
-sessions from several servers side by side, with clipboard sync and file drops.
+`lb ssh host` opens a tab on any SSH host with a built-in client and strict host keys
+([`docs/ssh.md`](docs/ssh.md)). Also TLS with pinned certificates; the GUI shows several
+servers side by side, with clipboard sync and file drops.
 
 </td>
 <td valign="top">
@@ -193,8 +193,9 @@ Display P3 output on P3 screens.
 <td valign="top">
 
 **Web client**<br>
-`ladybirdd` serves a small browser client at `/app`, phones included. A share link opens one
-session or pane, read-only or with typing ([`docs/web.md`](docs/web.md)).
+`ladybirdd` serves a small browser client at `/app`, phones included, with mouse, images and
+reconnect. A share link opens one session or pane, read-only or with typing
+([`docs/web.md`](docs/web.md)).
 
 </td>
 <td valign="top">
@@ -216,7 +217,7 @@ numbers on screen; type a label to copy or open it.
 <td valign="top">
 
 **Tested against xterm**<br>
-A headless suite of 828 escape-sequence cases scores the emulator against xterm and the DEC
+A headless suite of 837 escape-sequence cases scores the emulator against xterm and the DEC
 standards ([`docs/conformance.md`](docs/conformance.md)).
 
 </td>
@@ -232,6 +233,54 @@ The real app runs under Xvfb in a container on GL and Vulkan software renderers
 **Easy setup**<br>
 `lb init`, shell completion with live pane names, man pages, and `lb theme import` for iTerm2,
 Ghostty, kitty and Alacritty themes.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Review agent work**<br>
+`lb review` lists every agent worktree with its diff size and commits ahead, and the GUI
+review overlay shows unified or split diffs ([`docs/plans.md`](docs/plans.md#review)).
+
+</td>
+<td valign="top">
+
+**Runbooks**<br>
+`lb runbook` runs the shell blocks of a Markdown file step by step, stops at the first failure
+and resumes where it stopped ([`docs/runbooks.md`](docs/runbooks.md)).
+
+</td>
+<td valign="top">
+
+**Local AI, opt-in**<br>
+`lb ask` and `lb explain` send one redacted command block to a model on your own machine.
+Off by default, loopback only ([`docs/SECURITY.md`](docs/SECURITY.md#local-ai-lb-ask-lb-explain-explain-last-failure-v05)).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Right-to-left and complex scripts**<br>
+Hebrew and Arabic in display order, Arabic joining, Indic and Thai shaping, while the grid
+stays logical ([`docs/bidi.md`](docs/bidi.md)).
+
+</td>
+<td valign="top">
+
+**Animated images**<br>
+Kitty animation and relative placements, animated GIFs and one memory budget for all images
+([`docs/graphics.md`](docs/graphics.md)).
+
+</td>
+<td valign="top">
+
+**Documentation**<br>
+[CLI](docs/cli.md), [config](docs/config.md), [MCP](docs/mcp.md), [plans](docs/plans.md),
+[SSH](docs/ssh.md), [web](docs/web.md), [sharing](docs/sharing.md), [runbooks](docs/runbooks.md),
+[bidi](docs/bidi.md), [graphics](docs/graphics.md), [security](docs/SECURITY.md),
+[architecture](docs/ARCHITECTURE.md).
 
 </td>
 </tr>
@@ -423,6 +472,14 @@ Measured for 0.4.0 (see `docs/agents/*-v4.md`); the end-to-end table above was n
 - Cold scrollback (compressed history) is opt-in with `LB_COLD=1`: it still slows feeding by
   17-30%, so it is off by default.
 
+### 0.5.0 changes
+
+Measured for 0.5.0 (see `docs/agents/*-v5.md`); the end-to-end table above was not re-run.
+
+- Bidi on Latin text, full 120x40 screen build (offscreen, min of 3x300): 0.144 ms with bidi
+  off, 0.147 ms with it on. A screen of RTL and Arabic text takes 0.694 ms.
+- Web client: 112,627 B gzipped (was 75,071 B), with mouse, images and the PWA shell added.
+
 ## Architecture
 
 ```
@@ -450,7 +507,10 @@ Measured for 0.4.0 (see `docs/agents/*-v4.md`); the end-to-end table above was n
 | `lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events |
 | `lb-gui` | `ladybird`: the native window, renderer and chrome |
 | `lb-cli` | `lb`, including `lb mcp` and `lb agent` |
-| `lb-remote` | TLS pins, the server registry and SSH tunnels for remote servers |
+| `lb-remote` | TLS pins, the server registry, the native SSH client and SSH tunnels |
+| `lb-web` | The browser client (WASM) served at `/app` |
+| `lb-ai` | Opt-in client for a local model (`lb ask`, `lb explain`) |
+| `lb-common` | Small helpers shared by the binaries (contrast, crash reports, runbook parser) |
 | `fuzz` | Mutation fuzz targets for the parsers and protocol (`lbfuzz`) |
 
 The full protocol is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -460,6 +520,8 @@ The full protocol is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 Ladybird sends nothing anywhere. There is no telemetry, no crash reporting, no update check
 and no account. The server listens on a Unix socket (mode 0600) and on `127.0.0.1`; listening
 on other interfaces is opt-in and always requires the token in `~/.ladybird/server.json`.
+Local AI is off by default and, when on, talks only to a model on `127.0.0.1` unless you allow
+another endpoint.
 
 ## License
 

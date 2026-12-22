@@ -184,3 +184,124 @@ fn unicode_placeholders_show_the_image() {
     assert!(!is_red(s.cell_px(&px, 1, 4)));
     assert!(!is_red(s.cell_px(&px, 0, 2)));
 }
+
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+fn is_green(p: [u8; 4]) -> bool {
+    p[1] > 240 && p[0] < 15 && p[2] < 15
+}
+
+/// Red root frame plus a green frame, 100 ms each, playing (graphics2).
+fn feed_animation(s: &mut Scene) {
+    let mut t = s.v.term.lock();
+    t.feed(&kitty_rgba("a=T,i=1,q=2,C=1", 16, 32, RED));
+    t.feed(&kitty_rgba("a=f,i=1,q=2,z=100", 16, 32, GREEN));
+    t.feed(b"\x1b_Ga=a,i=1,q=2,r=1,z=100,s=3\x1b\\");
+}
+
+fn anim(s: &mut Scene, mode: super::AnimMode, focused: bool, now: u64) -> Option<u64> {
+    super::animate(&mut s.v.term.lock(), mode, focused, now)
+}
+
+#[test]
+fn animated_kitty_image_advances_with_a_fake_clock() {
+    let Some(mut s) = scene(10, 4) else { return };
+    feed_animation(&mut s);
+    use super::AnimMode::*;
+    assert_eq!(anim(&mut s, Focused, true, 1000), Some(1100));
+    let px = s.frame();
+    assert!(is_red(s.cell_px(&px, 0, 0)), "frame 1");
+    assert_eq!(anim(&mut s, Focused, true, 1100), Some(1200));
+    let px = s.frame();
+    assert!(is_green(s.cell_px(&px, 0, 0)), "frame 2 read back");
+    // Unfocused window: paused (no wakeup), the frame stays.
+    assert_eq!(anim(&mut s, Focused, false, 5000), None);
+    let px = s.frame();
+    assert!(is_green(s.cell_px(&px, 0, 0)));
+    // Back in focus: resumes from the shown frame, a full gap later (no catching up).
+    assert_eq!(anim(&mut s, Focused, true, 9000), Some(9100));
+    assert_eq!(anim(&mut s, Focused, true, 9100), Some(9200));
+    let px = s.frame();
+    assert!(is_red(s.cell_px(&px, 0, 0)), "looped to frame 1");
+    // "always" plays unfocused; "off" never.
+    assert_eq!(anim(&mut s, Always, false, 9200), Some(9300));
+    assert_eq!(anim(&mut s, Off, true, 9300), None);
+}
+
+#[test]
+fn hidden_animation_and_still_images_need_no_wakeups() {
+    let Some(mut s) = scene(10, 4) else { return };
+    s.v.term
+        .lock()
+        .feed(&kitty_rgba("a=T,i=2,q=2,C=1", 8, 16, RED));
+    use super::AnimMode::*;
+    for mode in [Focused, Always, Off] {
+        assert_eq!(anim(&mut s, mode, true, 0), None, "still image: {mode:?}");
+    }
+    feed_animation(&mut s);
+    assert!(anim(&mut s, Focused, true, 0).is_some());
+    // Scrolled out of the viewport: no wakeups, and it does not move while hidden.
+    s.v.term.lock().feed(&b"\r\n".repeat(12));
+    assert_eq!(anim(&mut s, Focused, true, 50), None);
+    assert_eq!(anim(&mut s, Focused, true, 10_000), None);
+}
+
+#[test]
+fn atlas_reset_marks_earlier_panes_stale_and_rebuilds_them() {
+    // CPU only: two panes share a tiny atlas that holds one image at a time.
+    let fonts = Fonts::new("Menlo", 20.0, None);
+    let cell = fonts.cell;
+    let Some(theme) = crate::theme::builtin().into_iter().next() else {
+        return;
+    };
+    let pal = lb_term::palette::Palette::from_theme(&theme);
+    let c = [0.5, 0.5, 0.5, 1.0];
+    let st = ViewStyle {
+        selection: c,
+        search_match: c,
+        search_current: c,
+        cursor: c,
+        cursor_text: c,
+        link: c,
+        failed: c,
+        pad_x: 0.0,
+        pad_y: 0.0,
+    };
+    let mut atlas = super::ImageAtlas::new(64, 64);
+    let mut panes: Vec<PaneView> = ["p1", "p2"]
+        .iter()
+        .map(|id| {
+            let mut v = PaneView::new("local", id, 10, 4, pal.clone());
+            v.rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0 * cell.w,
+                h: 4.0 * cell.h,
+            };
+            v.term
+                .lock()
+                .feed(&kitty_rgba("a=T,i=1,q=2,C=1", 40, 40, RED));
+            v
+        })
+        .collect();
+    for v in &mut panes {
+        let h = v.term.clone_handle();
+        let t = h.lock();
+        v.build_images_with(&t, &mut atlas, &cell, &st);
+    }
+    let g = atlas.generation;
+    assert!(panes[0].images_stale(g), "p2 cleared the atlas under p1");
+    assert!(!panes[1].images_stale(g));
+    // The app's repair pass: rebuild p1 (which evicts p2 in turn), then drop what is left.
+    let n1 = panes[1].batch.insts.len();
+    {
+        let h = panes[0].term.clone_handle();
+        let t = h.lock();
+        panes[0].rebuild_images_with(&t, &mut atlas, &cell, &st);
+    }
+    assert!(!panes[0].images_stale(atlas.generation));
+    assert!(panes[1].images_stale(atlas.generation));
+    panes[1].drop_images();
+    assert!(!panes[1].images_stale(atlas.generation));
+    assert!(panes[1].batch.insts.len() < n1, "stale quads removed");
+}

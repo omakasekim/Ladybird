@@ -463,26 +463,16 @@ fn parse_alacritty(text: &str) -> Result<Scheme> {
     Ok(s)
 }
 
-// ---- contrast (same maths as lb-gui/src/theme/contrast.rs) ----
-
-fn linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
+// ---- contrast (lb_common::contrast, shared with the GUI theme) ----
 
 /// WCAG relative luminance of an sRGB colour.
 pub fn luminance(c: Rgb) -> f32 {
-    0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
+    lb_common::contrast::luminance(c[0], c[1], c[2])
 }
 
 /// WCAG contrast ratio, 1..=21.
 pub fn ratio(a: Rgb, b: Rgb) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    lb_common::contrast::ratio(luminance(a), luminance(b))
 }
 
 /// Body text (WCAG AA, normal text).

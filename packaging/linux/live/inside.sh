@@ -118,6 +118,60 @@ sc_text() {
     stop_gui
 }
 
+# Bidi and Arabic joining (bidi agent; docs/bidi.md): implicit mode, explicit mode (CSI 8 l),
+# an RTL paragraph (SCP) with mirrored box drawing. The image has DejaVu only.
+sc_bidi() {
+    start_gui || return 1
+    focus
+    line 'clear; cat /live/fixtures/bidi.txt'
+    sleep 1
+    shot bidi-implicit
+    # RTL paragraph (SCP 2) with mirrored box drawing (DECSET 2500): every row right-aligned.
+    line "printf '\\033[2 k\\033[?2500h\\342\\224\\214\\342\\224\\200 \\327\\251\\327\\234\\327\\225\\327\\235 rtl\\n'"
+    sleep 1
+    shot bidi-rtl-paragraph
+    # Explicit mode: the program sends visual order (here jim beh alef reads 'abj').
+    line "clear; printf '\\033[0 k\\033[?2500l\\033[8lexplicit: \\330\\254\\330\\250\\330\\247\\n'"
+    sleep 1
+    shot bidi-explicit
+    check no_panic sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    stop_gui
+}
+
+# Animated images (graphics2): kitty a=f/a=a frames, a relative placement and an animated GIF
+# (iTerm2). Four quick frames must include both the red and the blue kitty frame, and the
+# relative child (green) must be drawn.
+frac() { # frac FILE COLOUR: fraction of the frame within 12% of COLOUR
+    convert "$1" -fuzz 12% -fill black +opaque "$2" -fill white -opaque "$2" \
+        -colorspace gray -format '%[fx:mean]' info: 2>/dev/null
+}
+sc_images() {
+    convert -size 80x40 xc:'#ff00ff' xc:'#00ffff' -set delay 30 -loop 0 /tmp/anim.gif 2>/dev/null
+    start_gui || return 1
+    focus
+    line 'clear; python3 /live/fixtures/anim.py /tmp/anim.gif; echo; echo anim done'
+    sleep 1
+    local reds=0 blues=0 greens=0 mag=0 cyan=0
+    for i in 1 2 3 4 5 6; do
+        SETTLE=0.27 shot "anim-$i"
+        local f
+        f=$(printf '%s/%s-%02d-%s.png' "$out" "$scenario" "$n" "anim-$i")
+        r=$(frac "$f" '#ff0000'); b=$(frac "$f" '#0000ff'); g=$(frac "$f" '#00ff00')
+        m=$(frac "$f" '#ff00ff'); c=$(frac "$f" '#00ffff')
+        log "frame $i red=$r blue=$b green=$g magenta=$m cyan=$c"
+        awk "BEGIN{exit !($r > 0.004)}" && reds=$((reds + 1))
+        awk "BEGIN{exit !($b > 0.004)}" && blues=$((blues + 1))
+        awk "BEGIN{exit !($g > 0.0005)}" && greens=$((greens + 1))
+        awk "BEGIN{exit !($m > 0.001)}" && mag=$((mag + 1))
+        awk "BEGIN{exit !($c > 0.001)}" && cyan=$((cyan + 1))
+    done
+    check kitty_animates sh -c "[ $reds -gt 0 ] && [ $blues -gt 0 ]"
+    check relative_child_drawn sh -c "[ $greens -gt 0 ]"
+    check gif_animates sh -c "[ $mag -gt 0 ] && [ $cyan -gt 0 ]"
+    check no_panic sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    stop_gui
+}
+
 # A long-lived second client so the GUI draws a presence badge.
 presence_client() {
     python3 /live/fixtures/presence.py "$H/ladybird.sock" "$1" "$2" &
@@ -250,8 +304,8 @@ convert -size 240x120 gradient:'#e0405a'-'#3060e0' -gravity center -pointsize 28
     -fill white -annotate 0 'kitty/sixel' /tmp/img.png 2>/dev/null
 
 case "$scenario" in
-    all) for s in smoke backends text chrome korean clipboard ime; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
-    smoke|backends|text|chrome|korean|clipboard|ime) "sc_$scenario" ;;
+    all) for s in smoke backends text chrome korean clipboard ime images bidi; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
+    smoke|backends|text|chrome|korean|clipboard|ime|images|bidi) "sc_$scenario" ;;
     *) echo "unknown scenario: $scenario" >&2; exit 2 ;;
 esac
 exit $fail

@@ -247,7 +247,7 @@ fn normalize_lexical(path: &str) -> String {
 ///
 /// URLs (e.g. `http://x:80`) and paths without a valid trailing location are
 /// returned unchanged with `(None, None)`.
-#[cfg_attr(not(test), allow(dead_code))] // used by hint/link parsing tests
+#[cfg(test)]
 pub fn split_location(s: &str) -> (&str, Option<u32>, Option<u32>) {
     if is_url(s) || s.contains("://") {
         return (s, None, None);
@@ -291,7 +291,7 @@ pub fn split_location(s: &str) -> (&str, Option<u32>, Option<u32>) {
     (s, None, None)
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // used by hint/link parsing tests
+#[cfg(test)]
 fn parse_u32_digits(s: &str) -> Option<u32> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -301,7 +301,7 @@ fn parse_u32_digits(s: &str) -> Option<u32> {
 
 /// Return `true` if `s` uses a URL scheme opened with the system handler
 /// (`http`, `https`, `file`, `mailto`, `ssh`, `ftp`).
-#[cfg_attr(not(test), allow(dead_code))] // used by hint/link parsing tests
+#[cfg(test)]
 pub fn is_url(s: &str) -> bool {
     let Some((scheme, rest)) = s.split_once(':') else {
         return false;

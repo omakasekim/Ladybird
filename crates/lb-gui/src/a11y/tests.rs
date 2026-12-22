@@ -61,6 +61,8 @@ fn snap(st: &crate::model::AppState, panes: Vec<PaneSnap>) -> Snapshot<'_> {
         tab_rects: vec![Some(Rect::new(80.0, 4.0, 120.0, 28.0)), None, None],
         panes,
         finder: None,
+        review: None,
+        runbook: None,
     }
 }
 

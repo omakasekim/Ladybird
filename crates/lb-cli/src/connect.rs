@@ -53,9 +53,19 @@ pub enum ConnectSub {
         /// Path to ladybirdd on the remote host.
         #[arg(long)]
         remote_bin: Option<String>,
-        /// Extra ssh -o Key=Value option (repeatable).
+        /// Extra ssh -o Key=Value option (repeatable; OpenSSH only).
         #[arg(short = 'o', long = "option", value_name = "KEY=VALUE")]
         options: Vec<String>,
+        /// Use the OpenSSH binary and a control master instead of the native client
+        /// (also when $LADYBIRD_SSH names an ssh binary).
+        #[arg(long)]
+        openssh: bool,
+        /// Native: upload ladybirdd from a local release tarball when the host has none.
+        #[arg(long)]
+        install: bool,
+        /// Native: answer yes to the install question (never to host keys).
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -119,6 +129,7 @@ pub fn connect_remote(ctx: &Ctx, target: &str) -> Result<Conn> {
         .get(target)
         .ok_or_else(|| unknown_server_err(target, &reg))?;
     match &entry.transport {
+        Transport::Ssh { ssh: spec, .. } if spec.native => crate::ssh::connect_native(spec, target),
         Transport::Ssh { socket, ssh: spec } => {
             let sock_path = Path::new(socket);
             if let Ok(conn) = Conn::unix(sock_path) {
@@ -178,6 +189,57 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
             remote_home,
             remote_bin,
             options,
+            openssh,
+            install,
+            yes,
+        }) if !openssh && std::env::var_os("LADYBIRD_SSH").is_none_or(|s| s.is_empty()) => {
+            if !options.is_empty() {
+                bail!("-o options are for OpenSSH; pass --openssh, or put them in ~/.ssh/config");
+            }
+            let name = crate::ssh::server_name(args.name, &target)?;
+            let r = crate::ssh::route(&target, port, None)?;
+            let mut domain = lb_remote::native::Domain::new(r, crate::ssh::options(false));
+            domain.remote_home = remote_home;
+            domain.remote_bin = remote_bin;
+            let crate::ssh::Ready::Server(boot) =
+                crate::ssh::ensure_server(&mut domain, &home, install, yes, false)?
+            else {
+                bail!("cancelled");
+            };
+            let reg = Registry::load(&home)?;
+            let clipboard_sync = clipboard_policy(args.clipboard_sync.as_deref(), &reg, &name)?;
+            crate::ssh::register(
+                &home,
+                &name,
+                &target,
+                port,
+                &domain,
+                &boot.socket,
+                Some(clipboard_sync),
+            )?;
+            let mut conn = crate::ssh::open_conn(&domain)?;
+            let info = conn.call("server.info", json!({}))?;
+            let sessions = session_count(&mut conn)?;
+            let v = json!({
+                "name": name,
+                "transport": "ssh",
+                "native": true,
+                "target": target,
+                "remote_socket": boot.socket,
+                "started": boot.started,
+                "server": info,
+                "sessions": sessions,
+            });
+            ctx.out(&v, || connected_line(&name, &target, &info, sessions))?;
+            Ok(0)
+        }
+        Some(ConnectSub::Ssh {
+            target,
+            port,
+            remote_home,
+            remote_bin,
+            options,
+            ..
         }) => {
             let name = match args.name {
                 Some(n) => {
@@ -299,7 +361,12 @@ pub fn disconnect(ctx: &Ctx, name: &str, forget: bool) -> Result<i32> {
         .clone();
     let (transport, forgot) = match &entry.transport {
         Transport::Ssh { socket, ssh: spec } => {
-            ssh::teardown(spec, Path::new(socket));
+            if spec.native {
+                // No master to stop: sessions belong to the processes that opened them.
+                let _ = std::fs::remove_file(socket);
+            } else {
+                ssh::teardown(spec, Path::new(socket));
+            }
             if forget {
                 reg.remove(name);
                 reg.save(&home)?;
@@ -334,6 +401,7 @@ pub fn servers(ctx: &Ctx) -> Result<i32> {
     let mut rows: Vec<(&str, &str, &str, &str)> = Vec::with_capacity(reg.servers.len());
     for entry in &reg.servers {
         let (transport, target, up) = match &entry.transport {
+            Transport::Ssh { ssh: spec, .. } if spec.native => ("ssh", spec.target.as_str(), None),
             Transport::Ssh { socket, ssh: spec } => {
                 let is_up = Conn::unix(Path::new(socket)).is_ok();
                 ("ssh", spec.target.as_str(), Some(is_up))

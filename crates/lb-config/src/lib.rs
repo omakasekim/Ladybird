@@ -66,6 +66,13 @@ pub fn default_settings() -> Map<String, Value> {
         "font_features": [],
         // wght axis of a variable terminal font (100..1000); null = the font's default.
         "font_weight": Value::Null,
+        // Bidi display of right-to-left text: "implicit" (reorder per row) or "off".
+        "text_bidi": "implicit",
+        // Terminal images (graphics2; docs/graphics.md): process-wide cap of image memory in
+        // MiB across panes (least recently used freed first; 0 = only the per-pane caps), and
+        // when animations play: "focused" (only while the window has focus), "always", "off".
+        "graphics_max_mb": 512,
+        "graphics_animation": "focused",
         "padding": 8,
         "line_height": 1.2,
         // GUI language: "auto" follows the system preferred languages / LANG.
@@ -79,6 +86,14 @@ pub fn default_settings() -> Map<String, Value> {
         // Built-in quick-select kinds (hints.rs) and user regex patterns added to them.
         "hint_kinds": keyboard::HINT_KINDS,
         "hint_patterns": [],
+        // Opt-in local model help (lb ask / lb explain / "Explain last failure"), crates/lb-ai.
+        "ai": {
+            "enabled": false,
+            "endpoint": "http://127.0.0.1:11434",
+            "model": "qwen2.5:1.5b",
+            "max_context_lines": 200,
+            "allow_remote": false,
+        },
     });
     match v {
         Value::Object(m) => m,

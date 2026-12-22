@@ -36,6 +36,10 @@ pub struct SshSpec {
     /// Extra `-o Key=Value` options.
     #[serde(default)]
     pub options: Vec<String>,
+    /// (v0.5) Reached with the native client (`native`, russh) instead of an OpenSSH control
+    /// master: no `control_path`, no forwarded socket file; each client opens its own session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
 }
 
 /// The ssh binary: `$LADYBIRD_SSH` (tests) or `ssh`.
@@ -69,6 +73,7 @@ impl SshSpec {
             remote_home: None,
             remote_bin: None,
             options: Vec::new(),
+            native: false,
         }
     }
 
@@ -201,10 +206,18 @@ pub fn bootstrap_script(remote_home: Option<&str>, remote_bin: Option<&str>) -> 
     script(remote_home, remote_bin, true)
 }
 
-const SEARCH: &str = r#"ladybirdd "$HOME/.cargo/bin/ladybirdd" "$HOME/.local/bin/ladybirdd" /opt/homebrew/bin/ladybirdd /usr/local/bin/ladybirdd /Applications/Ladybird.app/Contents/MacOS/ladybirdd"#;
+/// Where the bootstrap looks for `ladybirdd` (after `remote_bin`): PATH, then the usual dirs.
+pub const SEARCH: &str = r#"ladybirdd "$HOME/.cargo/bin/ladybirdd" "$HOME/.local/bin/ladybirdd" /opt/homebrew/bin/ladybirdd /usr/local/bin/ladybirdd /Applications/Ladybird.app/Contents/MacOS/ladybirdd"#;
+/// PATH and `~/.local/bin` only (where `lb ssh --install` puts it).
+pub const SEARCH_MINIMAL: &str = r#"ladybirdd "$HOME/.local/bin/ladybirdd""#;
 
 fn script(remote_home: Option<&str>, remote_bin: Option<&str>, search: bool) -> String {
-    let search = if search { SEARCH } else { "" };
+    script_with(remote_home, remote_bin, if search { SEARCH } else { "" })
+}
+
+/// [`bootstrap_script`] with an explicit search list ([`SEARCH`], [`SEARCH_MINIMAL`]).
+/// Exit status 3 means no `ladybirdd` was found.
+pub fn script_with(remote_home: Option<&str>, remote_bin: Option<&str>, search: &str) -> String {
     let home = match remote_home {
         Some(h) => sq(h),
         None => r#""${LADYBIRD_HOME:-$HOME/.ladybird}""#.to_string(),

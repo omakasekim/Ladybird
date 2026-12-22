@@ -2,6 +2,104 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.5.0 (2026-12-23)
+
+### Native SSH
+- `lb ssh HOST` opens a tab on any SSH host in one step, with only sshd needed there. It uses a
+  built-in client (russh), not the `ssh` binary. `lb connect ssh` is native too; `--openssh` or
+  `$LADYBIRD_SSH` keeps the old control-master path.
+- Bootstrap mode (the default) finds or starts `ladybirdd` on the host and talks to its socket over
+  a `direct-streamlocal` channel, so panes live on the host and reconnect after a drop. With no
+  `ladybirdd` there, it offers to upload this version's local Linux tarball (sha256 checked here
+  and on the host; nothing is downloaded). `--plain` gives a plain remote shell instead, labelled
+  as such.
+- Host keys are checked strictly against `known_hosts`, and a new key is asked about, never
+  accepted silently. `~/.ssh/config` is read (`Host`, `Match`, `Include`, `IdentityFile`,
+  one-hop `ProxyJump`, ...); `ProxyCommand` and multi-hop jumps are refused, and agent and X11
+  forwarding are never honoured. Server-initiated channels are rejected.
+- GUI: **New tab on host…** in the palette lists registered servers and `~/.ssh/config` hosts,
+  with the host-key confirm and the install offer. See `docs/ssh.md` and `docs/SECURITY.md`.
+
+### Web client v2
+- Mouse reporting (X10, SGR, SGR-pixels, wheel, alternate scroll).
+- Images: kitty graphics mirrored in the client, including relative placements and the current
+  frame of an animation; Sixel and iTerm2 images arrive through a re-attach snapshot.
+- OSC 52 clipboard writes are owner-only and ask first (Allow or Block).
+- Phones: a touch key row with sticky Alt, live IME (Hangul at commit), pinch zoom and safe-area
+  insets. It installs as a PWA, and a reconnect pill retries with backoff.
+- 112,627 B gzipped in total (was 75,071 B; the budget is now 256,000 B).
+
+### Review
+- `lb review` lists this repo's agent worktrees with `+ins -del`, files, commits ahead and dirty
+  state; `lb review NAME` shows the diff in a pager pane, or on stdout with `--print`. `--json`
+  for scripts.
+- GUI review overlay (`review.open`, and a Review chip on the sidebar's Agents row): unified and
+  split diffs with syntax colours, keyboard navigation and screen-reader nodes. See
+  `docs/plans.md` "Review".
+
+### Local AI (opt-in)
+- `lb ask` and `lb explain` send one command block, secret-redacted, to a model you already run
+  locally (Ollama or an OpenAI-compatible server). Off by default; the endpoint must be loopback
+  unless `ai.allow_remote` is set. Private panes and space-prefixed commands are refused, and the
+  answer has its control characters stripped before it is shown. `--dry-run` shows exactly what
+  would be sent.
+- GUI: **Explain last failure** (`ai.explain`) in the palette when `ai.enabled` is on. A
+  suggested command can be pasted, never run.
+- New server method `ai.context`. The server never talks to a model itself. See `docs/SECURITY.md`
+  "Local AI".
+
+### Bidirectional and complex scripts
+- Hebrew and Arabic are shown in display order (implicit UAX #9 at render time) while the grid,
+  cursor and selection stay logical. BDSM (`CSI 8 h/l`), SCP and DEC modes 2500/2501 are
+  supported, and `text.bidi = "off"` turns it off.
+- Arabic joining, Indic and Thai are shaped as runs across cells, with SF Arabic, Geeza Pro,
+  Kohinoor, Thonburi UI and the Noto fonts as fallbacks.
+- On a screen of Latin text the cost is 0.003 ms per screen (0.147 vs 0.144 ms for a full
+  120x40 build). See `docs/bidi.md`.
+
+### Graphics
+- Kitty animation (`a=f`, `a=a`, `a=c`, gaps, loops), relative placements (`P=`, `Q=`, `H=`,
+  `V=`), DECSDM (`CSI ? 80 h/l`) and animated GIFs through iTerm2 images.
+- Animations play only in the focused pane by default (`graphics.animation`), and a still or
+  hidden image causes no wakeups.
+- One image memory budget across all panes (`graphics.max_mb`, default 512 MB, LRU).
+- kitty file reads (`t=f`, `t=t`, `t=s`, with POSIX shared memory on macOS) run off the server's
+  I/O loop, in order per pane.
+- A new `graphics` fuzz target (1.84M executions, 0 crashes after one oracle fix) and an `images`
+  scenario in the Linux live harness (4/4).
+
+### Runbooks
+- `lb runbook FILE.md` runs the `sh`/`bash`/`zsh`/`console` blocks of a Markdown file one step at a
+  time in a pane, stops at the first failure and records each step's exit code and duration in
+  a sidecar file, so `--resume` continues where it stopped. Also `--from`, `--step`,
+  `--keep-going`, `--dry-run` and `{{variables}}` (secrets masked).
+- A runbook runs only after you trust its exact bytes, and an edit asks again.
+- Plan tasks can be runbooks (`runbook = "x.md"`), and the GUI has a runbook side panel
+  (`runbook.open`). See `docs/runbooks.md` and `examples/runbooks/`.
+
+### Code health
+- New `lb-common` crate for code that was copied between binaries (contrast, crash reports,
+  atomic writes, timestamps, SHA-256, the runbook parser). The GUI no longer builds Lua.
+- Long functions in the settings panel and tab bar were split, and byte-identical draw traces
+  confirmed no change in behaviour. Dead code was removed and doc tests were added.
+- Docs drift fixed: ARCHITECTURE lists every server method and part, and `docs/config.md` now
+  covers the `history` settings.
+
+### Other
+- The conformance suite has 837 cases (9 new for bidi).
+- The test harness bounds each `lb` call in the orchestration tests (120 s), so a stuck call
+  fails with its output instead of hanging the run.
+
+### Limits
+- The web client's browser end-to-end suite was not run in a real browser this release (no
+  headless browser on disk and no downloads allowed); the jsdom smoke test passes 39/39 and
+  the oracle tests compare against `lb_term`.
+- Local AI answers with the 1.5b model (`qwen2.5:1.5b`, the default) are hint-level only: in a
+  live check it named a type error correctly but also invented a problem and gave no concrete
+  fix. Larger models were not tested.
+- Not visually verified on a screen: the GUI's SSH, review, runbook and AI overlays (checked by
+  draw traces and offscreen renders only).
+
 ## 0.4.0 (2026-12-23)
 
 ### Web client

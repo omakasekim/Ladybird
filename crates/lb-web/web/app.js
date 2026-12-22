@@ -1,6 +1,6 @@
 // Ladybird web client. No dependencies, no build step: this file, lb_web.js (wasm-bindgen
 // glue) and lb_web_bg.wasm (VT parser + grid, crates/lb-web). See docs/web.md.
-import init, { WebTerm, encode_key, paste_bytes, ctrl_byte } from './lb_web.js';
+import init, { WebTerm, encode_key, paste_bytes, ctrl_byte, mouse_report, alt_scroll } from './lb_web.js';
 
 const $ = (id) => document.getElementById(id);
 const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
@@ -18,7 +18,15 @@ const PAD = 4; // css px around the grid (app.css .pane canvas margin)
 const F = { BOLD: 1, DIM: 2, ITALIC: 4, UL: 8, DUL: 16, CURL: 32, DOT: 64, DASH: 128, INV: 256,
   HID: 512, STRIKE: 1024, WIDE: 2048, SPACER: 4096, LSPACER: 8192, EXTRA: 16384 };
 const ANY_UL = F.UL | F.DUL | F.CURL | F.DOT | F.DASH;
-const M = { APP_CURSOR: 16, BRACKETED: 64, ALT: 256, ALT_SCROLL: 16384, MOUSE: 1024 | 2048 | 4096 };
+const M = { APP_CURSOR: 16, BRACKETED: 64, ALT: 256, ALT_SCROLL: 16384, MOUSE: 1024 | 2048 | 4096,
+  MOTION: 4096, PIXELS: 32768 };
+// Mouse buttons and actions: crates/lb-web/src/mouse.rs.
+const MB = { LEFT: 0, MIDDLE: 1, RIGHT: 2, NONE: 3, UP: 4, DOWN: 5, WLEFT: 6, WRIGHT: 7, BACK: 8, FWD: 9 };
+const MA = { PRESS: 0, RELEASE: 1, MOVE: 2 };
+const ZOOM_MIN = 0.5, ZOOM_MAX = 3;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const store = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* private mode */ } };
+const load = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 
 const THEMES = {
   dark: { background: '#141518', foreground: '#d8dade', cursor: '#e5484d', selection: '#2c3039',
@@ -39,8 +47,10 @@ const S = {
   token: null, ws: null, opened: false, failures: 0, retry: null,
   role: 'owner', label: null, model: null, session: null, tab: null, focus: null,
   views: new Map(), // pane number -> View
-  theme: null, palette: null, fit: false, ctrl: false,
+  theme: null, palette: null, fit: false, ctrl: false, alt: false,
   nextId: 1, pending: new Map(),
+  everOpened: false, attempt: 0, retryAt: 0,
+  zoom: clamp(Number(load('lb.zoom')) || 1, ZOOM_MIN, ZOOM_MAX),
 };
 
 const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
@@ -78,10 +88,12 @@ function readToken() {
   if (t) {
     sessionStorage.setItem('lb.token', t);
     if (h.get('pane')) sessionStorage.setItem('lb.pane', h.get('pane'));
-    // Keep the token out of history, bookmarks and screenshots of the address bar.
-    history.replaceState(null, '', location.pathname + location.search);
+    // Keep the token out of history, bookmarks and screenshots of the address bar. `/app/`
+    // rather than `/app`: the service worker (scope /app/) serves reloads offline.
+    history.replaceState(null, '', location.pathname === '/app' ? '/app/' : location.pathname + location.search);
   }
-  return t || sessionStorage.getItem('lb.token');
+  // A token remembered on this device (opt-in, menu) for the home-screen app.
+  return t || sessionStorage.getItem('lb.token') || load('lb.token');
 }
 
 const validToken = (t) => typeof t === 'string' && /^[A-Za-z0-9_-]{16,200}$/.test(t);
@@ -95,7 +107,7 @@ function call(method, params = {}) {
   });
 }
 
-function sendInput(view, bytes) {
+function sendInput(view, bytes, keepView) {
   if (!bytes || !bytes.length || !canType(view) || !S.ws || S.ws.readyState !== 1) return;
   const n = view.num;
   // Large pastes go out in 64 KiB frames.
@@ -106,7 +118,7 @@ function sendInput(view, bytes) {
     f.set(part, 5);
     S.ws.send(f);
   }
-  if (view.term && view.term.display_offset() > 0) { view.term.scroll_to_bottom(); view.schedule(); }
+  if (!keepView && view.term && view.term.display_offset() > 0) { view.term.scroll_to_bottom(); view.schedule(); }
 }
 const enc = new TextEncoder();
 const sendText = (view, s) => sendInput(view, enc.encode(s));
@@ -114,6 +126,7 @@ const canType = (view) => !!view && S.role !== 'viewer' && view.live;
 
 function connect() {
   clearTimeout(S.retry);
+  S.retry = null;
   setConn('wait');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws;
@@ -129,7 +142,7 @@ function connect() {
 
 async function onOpen(ws) {
   if (ws !== S.ws) return;
-  S.opened = true; S.failures = 0;
+  S.opened = true; S.failures = 0; S.attempt = 0; S.everOpened = true;
   setConn('ok');
   $('login').hidden = true; $('bar').hidden = false;
   await call('conn.binary');
@@ -137,7 +150,11 @@ async function onOpen(ws) {
   S.role = info.role || 'owner';
   S.label = info.label || null;
   call('presence.set', { name: localStorage.getItem('lb.name') || 'web' }).catch(() => {});
-  await call('events.subscribe', { kinds: ['state.changed', 'pane.status', 'pane.title', 'pane.exited', 'config.changed'] });
+  const kinds = ['state.changed', 'pane.status', 'pane.title', 'pane.exited', 'config.changed'];
+  // Program clipboard writes (OSC 52) are offered to the owner only; the server never sends
+  // them to share guests either (share.rs scoped_event).
+  if (S.role === 'owner') kinds.push('clipboard');
+  await call('events.subscribe', { kinds });
   if (S.role === 'owner') loadTheme();
   updateChrome();
   for (const v of S.views.values()) v.attached = false;
@@ -145,19 +162,55 @@ async function onOpen(ws) {
   if (!TOUCH) focusInput();
 }
 
-function onClose(ws) {
+async function onClose(ws) {
   if (ws !== S.ws) return;
   for (const p of S.pending.values()) p.reject(new Error('disconnected'));
   S.pending.clear();
   setConn('bad');
   for (const v of S.views.values()) { v.attached = false; v.attaching = false; }
-  if (!S.opened && ++S.failures >= 3) {
+  // A refused handshake and an unreachable server look the same to a WebSocket. Ask the
+  // server something harmless: if it answers, the token is the problem.
+  if (!S.opened && (await reachable()) && ++S.failures >= 3) {
+    if (ws !== S.ws) return;
+    if (load('lb.token') === S.token) store('lb.token', null);
     showLogin('Could not connect. The token may be wrong, expired or revoked.');
     return;
   }
-  const delay = Math.min(10000, 500 * 2 ** Math.min(S.failures, 5));
+  if (ws !== S.ws) return;
+  // Exponential backoff with jitter: 0.5 s, 1 s, 2 s ... 15 s.
+  const delay = Math.min(15000, 500 * 2 ** Math.min(S.attempt++, 5)) * (0.85 + Math.random() * 0.3);
+  S.retryAt = Date.now() + delay;
   S.retry = setTimeout(connect, delay);
+  showReconnect();
 }
+
+async function reachable() {
+  try {
+    // Not a cached shell file, so the service worker lets it through; any answer (a 404) will do.
+    await fetch('/app/ping', { cache: 'no-store', credentials: 'omit' });
+    return true;
+  } catch { return false; }
+}
+
+// The "reconnecting" pill: counts down to the next attempt; a click retries now.
+let pillTimer = null;
+function showReconnect() {
+  const p = $('reconn');
+  clearInterval(pillTimer);
+  const tick = () => {
+    if (!S.token || !$('login').hidden) { p.hidden = true; clearInterval(pillTimer); return; }
+    const s = S.retry ? Math.max(0, Math.ceil((S.retryAt - Date.now()) / 1000)) : 0;
+    p.textContent = s > 0 ? `Reconnecting in ${s} s` : 'Reconnecting…';
+    p.hidden = false;
+  };
+  tick();
+  pillTimer = setInterval(tick, 500);
+}
+function retryNow() {
+  if (S.retry && S.token) { S.attempt = 0; connect(); }
+}
+window.addEventListener('online', retryNow);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') retryNow(); });
 
 function onMessage(data) {
   if (typeof data === 'string') {
@@ -178,11 +231,18 @@ function onMessage(data) {
   const v = S.views.get(n);
   // Output queued before our attach answer is already inside its snapshot.
   if (!v || !v.term || v.attaching || !v.attached) return;
-  if (kind === 3) v.term.reset();
-  if (kind === 1 || kind === 3) { v.term.feed(b.subarray(5)); v.schedule(); }
+  if (kind === 1) { v.term.feed(b.subarray(5)); v.afterFeed(); }
+  else if (kind === 3) {
+    // A resync snapshot (after an overflow) is the server's truth: no re-attach for it.
+    v.term.reset(); v.imgs.clear();
+    v.term.feed(b.subarray(5));
+    v.term.gfx_resync();
+    v.schedule();
+  }
 }
 
 function onEvent(kind, d) {
+  if (kind === 'clipboard') { onClipboard(d); return; }
   if (kind === 'state.changed') applyState(d);
   else if (kind === 'pane.status' || kind === 'pane.title' || kind === 'pane.exited') {
     const p = S.model?.panes?.[d.pane];
@@ -426,8 +486,112 @@ function metrics(px) {
   const base = Math.round((ch - (ascentK + descentK) * fpx) / 2 + ascentK * fpx);
   const key = `${fpx}`;
   let a = atlases.get(key);
-  if (!a) { a = new Atlas(key, `${fpx}px ${FAMILY}`, cw, ch, base); atlases.set(key, a); }
+  if (a) atlases.delete(key); // re-inserted below: Map order is least recently used first
+  else a = new Atlas(key, `${fpx}px ${FAMILY}`, cw, ch, base);
+  atlases.set(key, a);
+  // A pinch walks through many sizes: keep a few atlases (16 MB each), not one per size.
+  while (atlases.size > 4) atlases.delete(atlases.keys().next().value);
   return { px, dpr, cw, ch, base, atlas: a };
+}
+
+// ------------------------------------------------------------------ images
+
+// Decoded images, shared by every pane and by re-attaches (a snapshot re-sends the same bytes):
+// key = content hash. Bitmaps past the budget are closed, least recently drawn first, and decoded
+// again from their Blob when they come back into view.
+const IMG = { cache: new Map(), bytes: 0, max: (TOUCH ? 96 : 256) << 20 };
+let imgFrame = 0;
+
+function imgKey(d, fmt, w, h, z) {
+  let x = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(d.length / 4096));
+  for (let i = 0; i < d.length; i += step) x = Math.imul(x ^ d[i], 16777619);
+  for (let i = Math.max(0, d.length - 64); i < d.length; i++) x = Math.imul(x ^ d[i], 16777619);
+  return `${fmt}.${w}x${h}.${z}.${d.length}.${(x >>> 0).toString(36)}`;
+}
+
+function imgPut(data, fmt, w, h, z) {
+  const key = imgKey(data, fmt, w, h, z);
+  if (!IMG.cache.has(key)) {
+    IMG.cache.set(key, { key, fmt, w, h, z, blob: new Blob([data], fmt === 100 ? { type: 'image/png' } : {}),
+      bmp: null, state: 'new', last: imgFrame, fails: 0 });
+    if (IMG.cache.size > 32) imgSweepSoon();
+  }
+  return key;
+}
+let sweepTimer = null;
+function imgSweepSoon() {
+  if (!sweepTimer) sweepTimer = setTimeout(() => { sweepTimer = null; imgSweep(); }, 2000);
+}
+
+// zlib (kitty o=z) through the browser, never past `max` bytes (a deflate bomb stops there).
+async function inflate(blob, max) {
+  const r = blob.stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+  const out = new Uint8Array(max);
+  let n = 0;
+  for (;;) {
+    const { done, value } = await r.read();
+    if (done) break;
+    const k = Math.min(value.length, max - n);
+    out.set(value.subarray(0, k), n);
+    n += k;
+    if (n >= max) { r.cancel().catch(() => {}); break; }
+  }
+  return out.subarray(0, n);
+}
+
+async function imgDecode(e) {
+  e.state = 'busy';
+  try {
+    let bmp;
+    if (e.fmt === 100) bmp = await createImageBitmap(e.blob);
+    else {
+      const bpp = e.fmt === 24 ? 3 : 4, n = e.w * e.h;
+      const raw = e.z ? await inflate(e.blob, n * bpp) : new Uint8Array(await e.blob.arrayBuffer());
+      if (raw.length < n * bpp) throw new Error('short image');
+      let px;
+      if (bpp === 4) px = new Uint8ClampedArray(raw.buffer, raw.byteOffset, n * 4);
+      else {
+        px = new Uint8ClampedArray(n * 4);
+        for (let i = 0, j = 0; i < n; i++, j += 3) { px[i * 4] = raw[j]; px[i * 4 + 1] = raw[j + 1]; px[i * 4 + 2] = raw[j + 2]; px[i * 4 + 3] = 255; }
+      }
+      bmp = await createImageBitmap(new ImageData(px, e.w, e.h));
+    }
+    if (!IMG.cache.has(e.key)) { bmp.close(); return; }
+    e.bmp = bmp; e.state = 'ok';
+    IMG.bytes += bmp.width * bmp.height * 4;
+    imgTrim();
+  } catch {
+    e.state = 'bad';
+    // What the server's terminal made of it is the truth: ask once for a snapshot.
+    if (e.fails++ === 0) for (const v of S.views.values()) if (v.usesImage(e.key)) v.resyncSoon();
+  }
+  for (const v of S.views.values()) if (v.usesImage(e.key)) { v.term?.touch_all(); v.schedule(); }
+}
+
+function imgTrim() {
+  if (IMG.bytes <= IMG.max) return;
+  const ok = [...IMG.cache.values()].filter((e) => e.state === 'ok' && e.last < imgFrame).sort((a, b) => a.last - b.last);
+  for (const e of ok) {
+    if (IMG.bytes <= IMG.max * 0.8) break;
+    IMG.bytes -= e.bmp.width * e.bmp.height * 4;
+    e.bmp.close(); e.bmp = null; e.state = 'new';
+  }
+}
+
+// Forget images no pane has any more (deleted, evicted, scrolled out of history).
+function imgSweep() {
+  const live = new Set();
+  for (const v of S.views.values()) {
+    if (!v.term) continue;
+    const have = new Set(v.term.gfx_ids());
+    for (const [id, i] of v.imgs) if (have.has(id)) live.add(i.key); else v.imgs.delete(id);
+  }
+  for (const [k, e] of IMG.cache) {
+    if (live.has(k)) continue;
+    if (e.bmp) { IMG.bytes -= e.bmp.width * e.bmp.height * 4; e.bmp.close(); }
+    IMG.cache.delete(k);
+  }
 }
 
 // ------------------------------------------------------------------ pane view
@@ -436,6 +600,7 @@ let frameQueued = false;
 const dirtyViews = new Set();
 function frame() {
   frameQueued = false;
+  imgFrame++;
   const now = performance.now();
   for (const v of [...dirtyViews]) {
     dirtyViews.delete(v);
@@ -462,7 +627,32 @@ class View {
     this.attached = false; this.attaching = false; this.live = true;
     this.m = null; this.focused = false; this.sel = null; this.pal = null; this.palGen = -1;
     this.wheel = 0; this.syncSince = null;
+    this.imgs = new Map(); // image id -> { gen, key } (key into IMG.cache)
+    this.gfxRev = -1; this.cellPx = [8, 16]; this.resyncTimer = null; this.lastResync = 0;
+    this.mouse = null; // last reported mouse cell (and held button)
     this.bind();
+  }
+
+  usesImage(key) {
+    for (const i of this.imgs.values()) if (i.key === key) return true;
+    return false;
+  }
+
+  afterFeed() {
+    if (this.term.gfx_resync()) this.resyncSoon();
+    this.schedule();
+  }
+
+  // Sixel, iTerm2 and kitty features this client does not mirror: re-attach for a snapshot,
+  // which carries every image as a kitty transmission (server-decoded) at its place.
+  resyncSoon() {
+    if (this.resyncTimer) return;
+    const wait = Math.max(150, 600 - (performance.now() - this.lastResync));
+    this.resyncTimer = setTimeout(() => {
+      this.resyncTimer = null;
+      this.lastResync = performance.now();
+      if (this.attached && !this.attaching && S.views.get(this.num) === this) this.attach();
+    }, wait);
   }
 
   schedule() {
@@ -488,11 +678,12 @@ class View {
     this.size();
   }
 
-  // Font size that fits the server's cols x rows in the box (never above BASE_PX).
+  // Font size that fits the server's cols x rows in the box (never above BASE_PX, never
+  // below MIN_PX: then the pane scrolls), times the pinch zoom.
   size() {
     const w = this.box.w - 2 * PAD, h = this.box.h - 2 * PAD;
-    let px = Math.min(BASE_PX, w / (this.cols * advanceK), h / (this.rows * LINE));
-    px = Math.max(MIN_PX, Math.floor(px * 4) / 4);
+    let px = Math.max(MIN_PX, Math.min(BASE_PX, w / (this.cols * advanceK), h / (this.rows * LINE)));
+    px = clamp(Math.floor(px * S.zoom * 4) / 4, 4, 48);
     const m = metrics(px);
     const W = this.cols * m.cw, H = this.rows * m.ch;
     if (!this.m || this.m.cw !== m.cw || this.m.ch !== m.ch || this.canvas.width !== W || this.canvas.height !== H) {
@@ -517,7 +708,13 @@ class View {
         this.term.resize(this.cols, this.rows);
         this.size();
       }
+      this.imgs.clear();
+      if (Array.isArray(r.cell_px)) {
+        this.cellPx = [Math.max(1, r.cell_px[0] | 0), Math.max(1, r.cell_px[1] | 0)];
+        this.term.set_cell_px(this.cellPx[0], this.cellPx[1]);
+      }
       if (r.snapshot_b64) this.term.feed(b64(r.snapshot_b64));
+      this.term.gfx_resync(); // the snapshot is the server's truth
       this.attached = true;
       this.el.querySelector('.gone')?.remove();
     } catch (e) {
@@ -532,6 +729,9 @@ class View {
 
   destroy() {
     if (this.attached) call('pane.detach', { target: this.id }).catch(() => {});
+    clearTimeout(this.resyncTimer);
+    this.imgs.clear();
+    imgSweepSoon();
     this.term?.free();
     this.term = null;
     dirtyViews.delete(this);
@@ -563,12 +763,64 @@ class View {
   draw() {
     const t = this.term, m = this.m;
     if (!t || !m) return;
+    const rev = t.gfx_rev();
+    if (rev !== this.gfxRev) {
+      this.gfxRev = rev;
+      this.pullImages();
+      t.touch_all(); // placements moved: redraw under the old ones too
+    }
     const rows = t.damaged_rows();
     if (!rows.length) return;
     const pal = this.palette();
     const cur = t.cursor();
-    for (const r of rows) this.drawRow(r, t.row(r), pal, cur);
+    const vis = this.imgs.size ? this.placements() : null;
+    for (const r of rows) this.drawRow(r, t.row(r), pal, cur, vis);
     if (this.focused) placeIme();
+  }
+
+  // New images: their bytes leave WASM memory for the browser's decoders.
+  pullImages() {
+    const p = this.term.gfx_pending();
+    for (let i = 0; i + 5 < p.length; i += 6) {
+      const [id, gen, fmt, w, h, z] = p.slice(i, i + 6);
+      const data = this.term.gfx_take(id);
+      if (!data.length) continue;
+      this.imgs.set(id, { gen, key: imgPut(data, fmt, w, h, z) });
+    }
+  }
+
+  placements() {
+    const v = this.term.gfx_visible();
+    const out = [];
+    for (let i = 0; i + 12 < v.length; i += 13) {
+      const info = this.imgs.get(v[i] >>> 0);
+      if (!info || info.gen !== v[i + 1]) continue;
+      out.push({ key: info.key, row: v[i + 2], col: v[i + 3], cols: v[i + 4], rows: v[i + 5],
+        sx: v[i + 6], sy: v[i + 7], sw: v[i + 8], sh: v[i + 9], ox: v[i + 10], oy: v[i + 11], z: v[i + 12] });
+    }
+    return out;
+  }
+
+  // Draw the part of each placement that falls in row `r` (z < 0 under the text, else over).
+  drawImages(r, vis, below) {
+    const { cw, ch } = this.m;
+    const x = this.ctx;
+    for (const p of vis) {
+      if ((p.z < 0) !== below || r < p.row || r >= p.row + p.rows) continue;
+      const e = IMG.cache.get(p.key);
+      if (!e) continue;
+      e.last = imgFrame;
+      if (e.state !== 'ok') { if (e.state === 'new') imgDecode(e); continue; }
+      const ox = Math.round((p.ox * cw) / this.cellPx[0]), oy = Math.round((p.oy * ch) / this.cellPx[1]);
+      const sw = Math.min(p.sw, e.bmp.width - p.sx), sh = Math.min(p.sh, e.bmp.height - p.sy);
+      if (sw <= 0 || sh <= 0) continue;
+      x.save();
+      x.beginPath(); x.rect(0, r * ch, this.canvas.width, ch); x.clip();
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(e.bmp, p.sx, p.sy, sw, sh, p.col * cw + ox, p.row * ch + oy,
+        Math.max(1, p.cols * cw - ox), Math.max(1, p.rows * ch - oy));
+      x.restore();
+    }
   }
 
   color(code, fg, pal) {
@@ -589,12 +841,13 @@ class View {
     return true;
   }
 
-  drawRow(r, cells, pal, cur) {
+  drawRow(r, cells, pal, cur, vis) {
     const { cw, ch, atlas } = this.m;
     const x = this.ctx, y = r * ch, n = cells.length / 4;
     const bgDefault = pal[257];
     x.fillStyle = bgDefault;
     x.fillRect(0, y, this.canvas.width, ch);
+    if (vis) this.drawImages(r, vis, true);
     const fgs = new Array(n), bgs = new Array(n);
     // Backgrounds, in runs.
     let runStart = 0, runColor = null;
@@ -643,6 +896,7 @@ class View {
         if (f & F.STRIKE) x.fillRect(c * cw, y + Math.round(ch / 2), w * cw, lw);
       }
     }
+    if (vis) this.drawImages(r, vis, false);
     if (isCur) {
       const c = cur[1];
       const w = (cells[c * 4 + 3] & F.WIDE) ? 2 : 1;
@@ -680,58 +934,147 @@ class View {
 
   bind() {
     const cv = this.canvas;
-    let drag = null, touch = null;
+    let drag = null, touch = null, pinch = null;
+    const touches = new Map(); // pointerId -> {x, y}
+    const dist = () => { const [a, b] = [...touches.values()]; return Math.hypot(a.x - b.x, a.y - b.y) || 1; };
     cv.addEventListener('pointerdown', (e) => {
       if (S.focus !== this.id) { S.focus = this.id; renderTabs(); layout(); }
       focusInput();
       if (!this.m) return;
-      if (e.pointerType === 'mouse' && e.button === 0) {
-        const [r, c] = this.cellAt(e);
-        drag = { r, c };
-        this.setSel(null);
-        cv.setPointerCapture(e.pointerId);
-        e.preventDefault();
-      } else if (e.pointerType !== 'mouse') {
-        touch = { x: e.clientX, y: e.clientY, acc: 0, moved: false };
-        cv.setPointerCapture(e.pointerId);
+      if (e.pointerType === 'mouse') {
+        // Programs that asked for the mouse get it; shift keeps local selection, as in xterm.
+        if (this.wantsMouse() && !e.shiftKey) {
+          const b = [MB.LEFT, MB.MIDDLE, MB.RIGHT, MB.BACK, MB.FWD][e.button] ?? MB.LEFT;
+          this.mouse = { ...this.mousePos(e), b };
+          this.report(b, MA.PRESS, e);
+          cv.setPointerCapture(e.pointerId);
+          e.preventDefault();
+          return;
+        }
+        if (e.button === 0) {
+          const [r, c] = this.cellAt(e);
+          drag = { r, c };
+          this.setSel(null);
+          cv.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        }
+        return;
+      }
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      cv.setPointerCapture(e.pointerId);
+      if (touches.size === 2) {
+        // Two fingers: pinch to zoom the font; the one-finger gesture is over.
+        pinch = { d0: dist(), z0: S.zoom };
+        touch = null;
+      } else if (touches.size === 1) {
+        touch = { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, moved: false, e };
       }
     });
     cv.addEventListener('pointermove', (e) => {
-      if (drag) {
-        const [r, c] = this.cellAt(e);
-        this.setSel({ r0: drag.r, c0: drag.c, r1: r, c1: c });
-      } else if (touch) {
-        const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
-        touch.x = e.clientX; touch.y = e.clientY;
-        if (Math.abs(dx) + Math.abs(dy) > 2) touch.moved = true;
-        this.el.scrollLeft -= dx;
-        const before = this.el.scrollTop;
-        this.el.scrollTop -= dy;
-        if (this.el.scrollTop === before) this.scrollLines(dy / (this.m.ch / this.m.dpr));
+      if (e.pointerType === 'mouse') {
+        if (drag) {
+          const [r, c] = this.cellAt(e);
+          this.setSel({ r0: drag.r, c0: drag.c, r1: r, c1: c });
+        } else if (this.wantsMouse() && (this.mouse || !e.buttons)) {
+          const pos = this.mousePos(e);
+          const last = this.mouse || this.hover;
+          const pixels = this.term.modes() & M.PIXELS;
+          if (last && pos.col === last.col && pos.row === last.row && (!pixels || (pos.px === last.px && pos.py === last.py))) return;
+          const held = this.mouse ? this.mouse.b : MB.NONE;
+          this.mouse = this.mouse ? { ...pos, b: held } : null;
+          this.hover = pos;
+          this.report(held, MA.MOVE, e, pos);
+        }
+        return;
       }
+      if (!touches.has(e.pointerId)) return;
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinch && touches.size >= 2) {
+        setZoom(pinch.z0 * (dist() / pinch.d0));
+        return;
+      }
+      if (!touch) return;
+      const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+      touch.x = e.clientX; touch.y = e.clientY;
+      if (Math.abs(e.clientX - touch.x0) + Math.abs(e.clientY - touch.y0) > 8) touch.moved = true;
+      this.el.scrollLeft -= dx;
+      const before = this.el.scrollTop;
+      this.el.scrollTop -= dy;
+      if (this.el.scrollTop === before) this.scrollLines(dy / (this.m.ch / this.m.dpr), touch.e);
     });
-    const end = () => { drag = null; touch = null; };
+    const end = (e) => {
+      if (e.pointerType === 'mouse') {
+        if (this.mouse) {
+          this.report(this.mouse.b, MA.RELEASE, e);
+          this.mouse = null;
+        }
+        drag = null;
+        return;
+      }
+      touches.delete(e.pointerId);
+      if (pinch) {
+        if (touches.size < 2) { pinch = null; store('lb.zoom', String(S.zoom)); if (S.fit) fitSoon(); }
+        return;
+      }
+      // A tap is a click for programs that track the mouse (htop, vim with mouse=a).
+      if (touch && !touch.moved && e.type === 'pointerup' && this.wantsMouse()) {
+        this.report(MB.LEFT, MA.PRESS, e);
+        this.report(MB.LEFT, MA.RELEASE, e);
+      }
+      touch = null;
+    };
     cv.addEventListener('pointerup', end);
     cv.addEventListener('pointercancel', end);
+    cv.addEventListener('contextmenu', (e) => { if (this.wantsMouse() && !e.shiftKey) e.preventDefault(); });
     cv.addEventListener('wheel', (e) => {
       e.preventDefault();
+      if (e.ctrlKey) { setZoom(S.zoom * Math.exp(-e.deltaY / 300)); zoomDone(); return; } // trackpad pinch
       const unit = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? this.rows : 1 / (this.m.ch / this.m.dpr);
-      this.scrollLines(-e.deltaY * unit);
+      if (e.deltaX && Math.abs(e.deltaX) > Math.abs(e.deltaY) && this.wantsMouse()) {
+        this.wheelX = (this.wheelX || 0) - e.deltaX * unit;
+        const n = Math.trunc(this.wheelX);
+        this.wheelX -= n;
+        for (let i = 0; i < Math.min(Math.abs(n), 20); i++) this.report(n > 0 ? MB.WLEFT : MB.WRIGHT, MA.PRESS, e);
+        return;
+      }
+      this.scrollLines(-e.deltaY * unit, e);
     }, { passive: false });
   }
 
-  // Positive = towards history. Alt screen with alternate-scroll: arrow keys to the app.
-  scrollLines(delta) {
+  wantsMouse() {
+    return !!this.term && (this.term.modes() & M.MOUSE) !== 0 && canType(this);
+  }
+
+  // Cell (0-based) and position in the server's cell pixels (SGR-pixels reports).
+  mousePos(e) {
+    const rc = this.canvas.getBoundingClientRect();
+    const { cw, ch, dpr } = this.m;
+    const fx = Math.max(0, ((e.clientX - rc.left) * dpr) / cw), fy = Math.max(0, ((e.clientY - rc.top) * dpr) / ch);
+    return { col: Math.min(this.cols - 1, Math.floor(fx)), row: Math.min(this.rows - 1, Math.floor(fy)),
+      px: Math.floor(Math.min(fx, this.cols) * this.cellPx[0]), py: Math.floor(Math.min(fy, this.rows) * this.cellPx[1]) };
+  }
+
+  report(button, action, e, pos) {
+    const p = pos || (e && e.clientX !== undefined ? this.mousePos(e) : this.hover) || { col: 0, row: 0, px: 0, py: 0 };
+    const mods = (e?.shiftKey ? 1 : 0) | (e?.altKey ? 2 : 0) | (e?.ctrlKey ? 4 : 0);
+    const bytes = mouse_report(button, action, p.col, p.row, p.px, p.py, mods, this.term.modes());
+    if (bytes.length) sendInput(this, bytes, true);
+  }
+
+  // Positive = towards history. Like lb_term::input: mouse reporting gets wheel events, the
+  // alternate screen with alternate-scroll gets arrow keys, otherwise local history scrolls.
+  scrollLines(delta, e) {
     this.wheel += delta;
     const n = Math.trunc(this.wheel);
     if (!n) return;
     this.wheel -= n;
+    if (this.wantsMouse()) {
+      for (let i = 0; i < Math.min(Math.abs(n), 20); i++) this.report(n > 0 ? MB.UP : MB.DOWN, MA.PRESS, e);
+      return;
+    }
     const modes = this.term.modes();
     if (modes & M.ALT) {
-      if ((modes & M.ALT_SCROLL) && !(modes & M.MOUSE) && canType(this)) {
-        const k = encode_key(n > 0 ? 'ArrowUp' : 'ArrowDown', 0, (modes & M.APP_CURSOR) !== 0);
-        for (let i = 0; i < Math.min(Math.abs(n), 20); i++) sendInput(this, k);
-      }
+      if (canType(this)) sendInput(this, alt_scroll(clamp(n, -20, 20), modes), true);
       return;
     }
     this.term.scroll(n);
@@ -804,6 +1147,19 @@ function b64(s) {
 const ime = $('ime');
 const preedit = $('preedit');
 let composing = false, committed = null, enterAfterCompose = false;
+// Touch keyboards (Gboard, SwiftKey) compose whole Latin words; sending only at the end would
+// show nothing until a space. There, non-CJK compositions are sent as they change (`live`):
+// what changed since the last update is erased with DEL and retyped. Hangul, kana and Han
+// still compose in the preedit overlay and are sent once committed.
+let live = false, liveSent = '';
+const isCJK = (s) => /[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/.test(s);
+function sendDiff(v, from, to) {
+  const a = [...from], b = [...to];
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let out = '\x7f'.repeat(a.length - p) + b.slice(p).join('');
+  if (out) sendText(v, out);
+}
 
 const focusView = () => [...S.views.values()].find((v) => v.id === S.focus);
 
@@ -857,10 +1213,13 @@ ime.addEventListener('keydown', (e) => {
   if (IS_MAC && e.altKey && !e.ctrlKey && e.key.length === 1 && !/^[a-z0-9]$/i.test(e.key)) return; // option-composed char
   if (S.ctrl && e.key.length === 1) {
     const b = ctrl_byte(e.key);
-    setCtrl(false);
-    if (b >= 0) { e.preventDefault(); sendInput(v, new Uint8Array([b])); return; }
+    const esc = S.alt;
+    setCtrl(false); setAlt(false);
+    if (b >= 0) { e.preventDefault(); sendInput(v, new Uint8Array(esc ? [27, b] : [b])); return; }
   }
-  const bytes = encode_key(e.key, mods, (v.term.modes() & M.APP_CURSOR) !== 0);
+  const sticky = (S.ctrl ? 4 : 0) | (S.alt ? 2 : 0);
+  if (sticky && e.key.length > 1) { setCtrl(false); setAlt(false); }
+  const bytes = encode_key(e.key, mods | (e.key.length > 1 ? sticky : 0), (v.term.modes() & M.APP_CURSOR) !== 0);
   if (bytes.length) {
     e.preventDefault();
     sendInput(v, bytes);
@@ -871,18 +1230,32 @@ ime.addEventListener('keydown', (e) => {
 ime.addEventListener('compositionstart', () => {
   composing = true;
   enterAfterCompose = false;
+  live = false; liveSent = '';
   preedit.textContent = '';
   preedit.hidden = false;
   placeIme();
 });
-ime.addEventListener('compositionupdate', (e) => { preedit.textContent = e.data || ''; });
+ime.addEventListener('compositionupdate', (e) => {
+  const d = e.data || '';
+  const v = focusView();
+  if (TOUCH && v && canType(v) && (live || (d && !isCJK(d)))) {
+    live = true;
+    preedit.hidden = true;
+    sendDiff(v, liveSent, d);
+    liveSent = d;
+    return;
+  }
+  preedit.textContent = d;
+});
 ime.addEventListener('compositionend', (e) => {
   composing = false;
   preedit.hidden = true;
   preedit.textContent = '';
   const v = focusView();
   const text = e.data || '';
-  if (v && text) sendText(v, text);
+  if (live) { if (v) sendDiff(v, liveSent, text); }
+  else if (v && text) sendText(v, modText(text));
+  live = false; liveSent = '';
   committed = text;
   setTimeout(() => { committed = null; }, 0);
   if (enterAfterCompose && v) sendText(v, '\r');
@@ -900,10 +1273,11 @@ ime.addEventListener('input', (e) => {
     let d = e.data ?? ime.value;
     if (S.ctrl && d.length === 1) {
       const b = ctrl_byte(d);
-      setCtrl(false);
-      if (b >= 0) { sendInput(v, new Uint8Array([b])); ime.value = ''; return; }
+      const esc = S.alt;
+      setCtrl(false); setAlt(false);
+      if (b >= 0) { sendInput(v, new Uint8Array(esc ? [27, b] : [b])); ime.value = ''; return; }
     }
-    if (d) sendText(v, d);
+    if (d) sendText(v, modText(d));
   } else if (t === 'insertLineBreak' || t === 'insertParagraph') sendText(v, '\r');
   else if (t === 'deleteContentBackward') sendInput(v, new Uint8Array([0x7f]));
   else if (t === 'deleteContentForward') sendText(v, '\x1b[3~');
@@ -939,6 +1313,16 @@ function setCtrl(on) {
   S.ctrl = on;
   $('ctrlkey').classList.toggle('on', on);
 }
+function setAlt(on) {
+  S.alt = on;
+  $('altkey').classList.toggle('on', on);
+}
+// The sticky alt key (touch toolbar): ESC before the text, as xterm's metaSendsEscape.
+function modText(t) {
+  if (!S.alt) return t;
+  setAlt(false);
+  return '\x1b' + t;
+}
 
 $('keys').addEventListener('pointerdown', (e) => {
   const b = e.target.closest('button');
@@ -948,14 +1332,114 @@ $('keys').addEventListener('pointerdown', (e) => {
   if (!v) return;
   const k = b.dataset.k;
   if (k === 'ctrl') { setCtrl(!S.ctrl); return; }
-  const mods = S.ctrl ? 4 : 0;
-  const bytes = k.length === 1 ? enc.encode(k) : encode_key(k, mods, (v.term.modes() & M.APP_CURSOR) !== 0);
-  setCtrl(false);
+  if (k === 'alt') { setAlt(!S.alt); return; }
+  const mods = (S.ctrl ? 4 : 0) | (S.alt ? 2 : 0);
+  let bytes;
+  if (k.length > 1) bytes = encode_key(k, mods, (v.term.modes() & M.APP_CURSOR) !== 0);
+  else {
+    const c = S.ctrl ? ctrl_byte(k) : -1;
+    bytes = c >= 0 ? new Uint8Array([c]) : enc.encode(k);
+    if (S.alt) bytes = new Uint8Array([27, ...bytes]);
+  }
+  setCtrl(false); setAlt(false);
   sendInput(v, bytes);
   focusInput();
 });
 
 $('copy').addEventListener('click', copySelection);
+
+// ------------------------------------------------------------------ OSC 52 (owner only)
+
+// A program in a pane wrote the clipboard (OSC 52), or another client of this server copied
+// with clipboard sync on. The server sends these to owner connections only. Here they reach
+// the system clipboard only by the user's choice: per write (the prompt), for this tab's
+// session ("Always this session"), or always (menu setting). Default: ask.
+let clipPending = null;
+function clipPolicy() {
+  return sessionStorage.getItem('lb.osc52') || load('lb.osc52') || 'ask';
+}
+function onClipboard(d) {
+  if (S.role !== 'owner' || typeof d.text !== 'string' || !d.text) return;
+  const pol = clipPolicy();
+  if (pol === 'block') return;
+  const text = d.text.slice(0, 1 << 20);
+  if (pol === 'allow') {
+    navigator.clipboard?.writeText(text).then(() => toast('Copied from a program'), () => askClip(text));
+    return;
+  }
+  askClip(text);
+}
+function askClip(text) {
+  clipPending = text;
+  const n = [...text].length;
+  $('clip-msg').textContent = `A program wants to copy ${n} character${n === 1 ? '' : 's'} to your clipboard.`;
+  // Shown as text only, control characters made visible.
+  const shown = text.length > 160 ? text.slice(0, 160) + '…' : text;
+  $('clip-text').textContent = shown.replace(/[\u0000-\u001f\u007f-\u009f]/g, (c) => (c === '\n' ? '↵' : '·'));
+  $('clip').hidden = false;
+}
+function clipDone(write, always) {
+  const t = clipPending;
+  clipPending = null;
+  $('clip').hidden = true;
+  if (always) sessionStorage.setItem('lb.osc52', 'allow');
+  if (write && t) navigator.clipboard?.writeText(t).then(() => toast('Copied'), () => toast('Copy needs https or localhost'));
+  if (!TOUCH) focusInput();
+}
+$('clip-ok').addEventListener('click', () => clipDone(true, false));
+$('clip-always').addEventListener('click', () => clipDone(true, true));
+$('clip-no').addEventListener('click', () => clipDone(false, false));
+
+// ------------------------------------------------------------------ menu, install
+
+let installEvent = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; });
+const STANDALONE = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function toggleMenu(open) {
+  const m = $('menu');
+  m.hidden = !(open ?? m.hidden);
+  $('more').setAttribute('aria-expanded', String(!m.hidden));
+  if (m.hidden) return;
+  $('m-clip-row').hidden = S.role !== 'owner';
+  $('m-clip').value = load('lb.osc52') || 'ask';
+  $('m-remember').checked = load('lb.token') === S.token;
+  $('m-install').hidden = !installEvent || STANDALONE;
+  $('m-ios').hidden = STANDALONE || !/iPhone|iPad|iPod/.test(navigator.userAgent);
+}
+$('more').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(); });
+document.addEventListener('pointerdown', (e) => {
+  if (!$('menu').hidden && !e.target.closest('#menu, #more')) toggleMenu(false);
+});
+$('m-clip').addEventListener('change', (e) => {
+  store('lb.osc52', e.target.value === 'ask' ? null : e.target.value);
+  sessionStorage.removeItem('lb.osc52');
+});
+$('m-remember').addEventListener('change', (e) => store('lb.token', e.target.checked ? S.token : null));
+$('menu').addEventListener('click', (e) => {
+  const z = e.target.closest('[data-z]')?.dataset.z;
+  if (z === undefined) return;
+  setZoom(z === '0' ? 1 : S.zoom * (z === '1' ? 1.15 : 1 / 1.15));
+  zoomDone();
+});
+$('m-install').addEventListener('click', async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  await installEvent.userChoice.catch(() => {});
+  installEvent = null;
+  toggleMenu(false);
+});
+$('reconn').addEventListener('click', retryNow);
+
+// The soft keyboard: iOS shrinks only the visual viewport, so size the page to it (the key
+// row then sits right above the keyboard), and drop the bottom safe-area inset meanwhile.
+function fitViewport() {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const r = document.documentElement.style;
+  r.setProperty('--vvh', vv.height + 'px');
+  r.setProperty('--vvt', vv.offsetTop + 'px');
+  document.body.classList.toggle('kb', window.innerHeight - vv.height > 120);
+}
 
 let fitTimer = null;
 function fitSoon() {
@@ -963,7 +1447,7 @@ function fitSoon() {
   fitTimer = setTimeout(() => {
     if (!S.fit || S.role !== 'owner') return;
     for (const v of S.views.values()) {
-      const m = metrics(BASE_PX);
+      const m = metrics(clamp(BASE_PX * S.zoom, 4, 48));
       const cols = Math.max(20, Math.floor(((v.box.w - 2 * PAD) * m.dpr) / m.cw));
       const rows = Math.max(5, Math.floor(((v.box.h - 2 * PAD) * m.dpr) / m.ch));
       if (cols !== v.cols || rows !== v.rows) call('pane.resize', { target: v.id, cols, rows }).catch(() => {});
@@ -976,6 +1460,23 @@ $('fit').addEventListener('click', () => {
   if (S.fit) { fitSoon(); toast('Panes follow this window. The desktop app may change them back.'); }
 });
 
+// Pinch (touch), ctrl+wheel (trackpad pinch) and the menu's A-/A+ change the font size.
+let zoomQueued = false, zoomSave = null;
+function setZoom(z) {
+  S.zoom = clamp(z, ZOOM_MIN, ZOOM_MAX);
+  if (zoomQueued) return;
+  zoomQueued = true;
+  requestAnimationFrame(() => {
+    zoomQueued = false;
+    for (const v of S.views.values()) if (v.box) v.size();
+    placeIme();
+  });
+}
+function zoomDone() {
+  clearTimeout(zoomSave);
+  zoomSave = setTimeout(() => { store('lb.zoom', String(S.zoom)); if (S.fit) fitSoon(); }, 300);
+}
+
 let toastTimer = null;
 function toast(msg) {
   let t = document.querySelector('.toast');
@@ -986,6 +1487,7 @@ function toast(msg) {
 }
 
 function setConn(s) {
+  if (s === 'ok') { clearInterval(pillTimer); $('reconn').hidden = true; }
   const c = $('conn');
   c.className = 'dot' + (s === 'ok' ? ' ok' : s === 'bad' ? ' bad' : '');
   c.title = s === 'ok' ? 'Connected' : s === 'bad' ? 'Reconnecting' : 'Connecting';
@@ -993,6 +1495,9 @@ function setConn(s) {
 
 function showLogin(msg) {
   clearTimeout(S.retry);
+  S.retry = null;
+  clearInterval(pillTimer);
+  $('reconn').hidden = true;
   if (S.ws) { S.ws.onclose = null; try { S.ws.close(); } catch { /* closed */ } }
   S.ws = null;
   $('bar').hidden = true;
@@ -1013,7 +1518,8 @@ $('login').addEventListener('submit', (e) => {
   $('token').value = '';
   S.token = t;
   sessionStorage.setItem('lb.token', t);
-  S.failures = 0;
+  store('lb.token', $('remember').checked ? t : null);
+  S.failures = 0; S.attempt = 0;
   connect();
 });
 
@@ -1024,7 +1530,8 @@ function onResize() {
   requestAnimationFrame(() => { resizeQueued = false; renderTabs(); layout(); });
 }
 window.addEventListener('resize', onResize);
-window.visualViewport?.addEventListener('resize', onResize);
+window.visualViewport?.addEventListener('resize', () => { fitViewport(); onResize(); });
+window.visualViewport?.addEventListener('scroll', fitViewport);
 matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', (e) => {
   if (S.role !== 'owner') applyTheme(e.matches ? THEMES.light : THEMES.dark);
 });
@@ -1032,6 +1539,11 @@ matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', (e) => 
 // ------------------------------------------------------------------ start
 
 async function main() {
+  fitViewport();
+  // The offline app shell (static files only). Needs a secure context: https or localhost.
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/app/sw.js', { scope: '/app/' }).catch(() => {});
+  }
   await init();
   measureFont();
   applyTheme(matchMedia('(prefers-color-scheme: light)').matches ? THEMES.light : THEMES.dark);
@@ -1053,4 +1565,15 @@ window.__lb = {
   },
   panes: () => [...S.views.values()].map((v) => v.id),
   tabs: () => [...document.querySelectorAll('#tabs .tab')].map((b) => b.textContent),
+  modes: (paneId) => [...S.views.values()].find((x) => x.id === paneId)?.term.modes(),
+  images: () => [...IMG.cache.values()].map((e) => ({ w: e.w, h: e.h, fmt: e.fmt, state: e.state })),
+  placements: (paneId) => ([...S.views.values()].find((x) => x.id === paneId) || focusView())?.placements() ?? [],
+  zoom: () => S.zoom,
+  // Canvas pixel (device px) at a cell's centre, for readback checks.
+  cellPixel: (paneId, row, col) => {
+    const v = [...S.views.values()].find((x) => x.id === paneId) || focusView();
+    if (!v?.m) return null;
+    const { cw, ch } = v.m;
+    return [...v.ctx.getImageData(Math.floor((col + 0.5) * cw), Math.floor((row + 0.5) * ch), 1, 1).data];
+  },
 };

@@ -1,6 +1,7 @@
 //! `ladybirdd`: the Ladybird server. Owns every terminal; clients attach over a Unix socket or
 //! WebSocket. See docs/ARCHITECTURE.md.
 
+pub mod ai;
 pub mod api;
 pub mod conn;
 pub mod crash;
@@ -31,7 +32,7 @@ use lb_proto::ServerFile;
 use server::{Options, Server};
 #[cfg(unix)]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -61,21 +62,8 @@ fn random_token() -> std::io::Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// Windows: the profile directory's ACL already limits access to the user.
-#[cfg(windows)]
-pub(crate) fn make_private_dir(p: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(p)
-}
-
-#[cfg(unix)]
-pub(crate) fn make_private_dir(p: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(p)?;
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
-}
+/// A 0700 directory (Windows: the profile directory's ACL already limits access).
+pub(crate) use lb_common::fs::make_private_dir;
 
 /// Build the runtime and run until stopped.
 pub fn run_blocking(opts: Options) -> anyhow::Result<()> {

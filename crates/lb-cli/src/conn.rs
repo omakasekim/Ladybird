@@ -168,6 +168,15 @@ impl Conn {
         }))
     }
 
+    /// A connected Unix stream (`lb ssh`: one end of a socketpair pumped over an SSH channel).
+    #[cfg(unix)]
+    pub fn from_unix_stream(stream: std::os::unix::net::UnixStream) -> Conn {
+        Conn::from_transport(Transport::Unix {
+            stream,
+            reader: FrameReader::new(),
+        })
+    }
+
     /// Connect to a `ws://` or `wss://` endpoint (path `/ws` added when missing).
     ///
     /// Checks the clear-text token policy before touching the network. For `wss://`, verifies the

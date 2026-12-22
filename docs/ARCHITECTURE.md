@@ -18,6 +18,12 @@ note the change in `docs/CONTRACT-CHANGES.md` (one line: who, what, why) so the 
 | `crates/lb-gui` core: `app.rs main.rs model.rs ui.rs render/ term/ layout/ net/ input/` | GUI core: wgpu renderer, terminal view, input, layout tree, connections, keybinding engine | GUI-core agent (C) |
 | `crates/lb-gui/src/chrome/`, `crates/lb-gui/src/theme/` | GUI chrome: tab bar, sidebar, picker, palette, activity, settings, themes | GUI-chrome agent (D) |
 | `crates/lb-cli`, `assets/` (icon), `packaging/`, `skills/`, `docs/` (except ARCHITECTURE), `README.md`, `scripts/`, `tests/e2e/`, `bench/` | CLI, app bundle, icon, docs, e2e tests, benchmarks | CLI agent (E) |
+| `crates/lb-common` (v0.5) | Small pure helpers shared by the binaries: WCAG contrast, crash reports, timestamps, private dirs, atomic writes, SHA-256, the Markdown runbook parser. serde only, no Lua. | shared |
+| `crates/lb-remote` (v0.2) | Remote servers: `servers.json` registry, URLs, TLS pinning (`known_servers.json`), SSH transport, port forwarding | remote |
+| `crates/lb-web` (v0.4) | Browser client (WASM), served by the server at `/app` (docs/web.md) | web |
+| `fuzz/`, `tests/conformance/` | Fuzz targets and corpora; terminal conformance suite (docs/conformance.md) | shared |
+
+Owners per campaign are listed in `docs/CAMPAIGN-*.md`; the table above is the original split.
 
 Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.md` or report it.
 
@@ -29,7 +35,10 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
   - `state.json`: model snapshot (sessions, tabs, layouts, pane metadata); `state.journal`: write-ahead log since the snapshot.
   - `scrollback/<pane-id>.bin`: last 4 MiB of raw PTY output per pane.
   - `uploads/`: files dropped into the GUI.
-  - `init.lua`: user config (optional). `themes/*.json`: user themes (optional).
+  - `init.lua`: user config (optional). `settings.lua`: overrides written by the GUI and `config.set`. `themes/*.json`: user themes (optional).
+  - (v0.2+) `logs/ladybirdd.log` (rotated JSON lines), `crashes/` (local crash reports, `lb doctor`), `tls/` (self-signed cert for wss),
+    `history.db` (command history, 0600), `shares.json` (share tokens), `servers.json` / `known_servers.json` (remote servers, pinned certs),
+    `plans/` (`lb plan` state), `trusted.json` (trust-on-first-use for per-repo `.ladybird.lua` / `ladybird.toml`), `shell/` (shell integration snippets).
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
   - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401. (v0.4) The token may also come as
     `Authorization: Bearer` or, for browsers, as the subprotocol `lb.token.<token>` next to `ladybird`.
@@ -111,6 +120,8 @@ Panes
 - `pane.attach { target }` → `{ pane: Pane, snapshot_b64 }`. snapshot = bytes that, written into a fresh
   terminal of the same size, reproduce scrollback + current screen + cursor (lb-term `snapshot()`).
   After attach the client receives `pane.output` events for that pane. Attach is per-connection.
+  The result also carries `cell_px: [w, h]`, the cell size the pane's images are measured in
+  (docs/graphics.md "Sizing"; the web client uses it).
 - `pane.detach { target }`.
 - `pane.capture { target, scrollback?: bool, lines?: int }` → `{ text }` (plain text, no escapes).
 - `pane.restart { target }` (respawn command in same pane, keeps scrollback, writes a dim separator line).
@@ -147,7 +158,7 @@ Config / UI
   clear search.open history.open config.reload context.copy context.send copy_mode.open hints.open
   hints.select block.prev block.next block.goto(id) block.select block.menu block.copy_output
   block.copy_last_output block.copy_command block.copy_block block.rerun block.search block.fold
-  block.unfold_all block.pager block.send`.
+  block.unfold_all block.pager block.send ai.explain review.open runbook.open domain.pick`.
   Custom actions are Lua functions defined with `ladybird.action(name, desc, fn)` and run in the server.
 - Lua → GUI prompts: a running Lua action may call `ladybird.ui.pick{title, items}` / `ladybird.ui.input{title, placeholder}`.
   Server sends event `ui.request {request_id, kind:"pick"|"input", title, items?, placeholder?}` to the
@@ -156,6 +167,29 @@ Config / UI
 - `fs.upload { name, data_b64 }` → `{ path }` (saved under uploads/, unique name). GUI then pastes the
   shell-quoted path into the pane.
 - `themes.list` → `{ themes: [{name, ...Theme}] }` (built-ins + user `themes/*.json`; see Theme below).
+
+Added in v0.2 to v0.4 (parameters: `lb api <method>`, which reads the server's `api.list`)
+- Server: `server.stop`, `config.set { key, value }`, `lua.exec { code }` → `{ result }`
+  (used by `lb do`; not listed by `api.list`), `config.error { message }` (Lua host → server log; internal, not listed).
+- Panes: `pane.clear { target }`, `pane.feed { target, data|data_b64, flush? }`,
+  `pane.tap { target, on? }`, `pane.reveal { target, line }`.
+- Sessions: `session.tree { session? }`, `session.export { session?, scrollback? }`, `session.import { doc, name?, run? }`.
+- Sharing and presence: `share.create`, `share.list`, `share.revoke`, `presence.set`, `presence.list` (docs/sharing.md).
+- TCP forwarding: `tcp.forward { channel, port, host? }`, `tcp.close { channel }` (binary kind 4).
+- History and search: `history.search`, `history.get`, `history.delete`, `history.prune`, `history.stats`,
+  `history.private { target, on? }`, `search.scrollback { pattern, ... }`.
+
+Added in v0.5
+- Local AI: `ai.context { target?, block?: "last"|"last_failed"|id, lines?, question? }` →
+  `{ pane, block, command, exit_code, cwd, output, omitted_lines, redactions, question? }`: one command
+  block, secret-redacted with history's patterns, for a local model (`lb ask`, `lb explain`, the GUI's
+  `ai.explain`). Refuses private panes and space-prefixed commands with `conflict`. The server never
+  talks to a model itself.
+- `pane.attach` results gain `cell_px` (above). Native SSH domains, `lb review` and runbooks add no
+  server methods: they are client-side (docs/ssh.md, docs/plans.md "Review", docs/runbooks.md).
+- `api.list` deliberately leaves out `lua.exec` (only `lb do` uses it, and it runs arbitrary Lua) and
+  `config.error` (the Lua host's internal log line). Both stay callable; the list is what agents and
+  `lb api` should discover.
 
 ### Theme JSON
 `{ "name", "appearance": "dark"|"light", "background", "foreground", "cursor", "selection",
@@ -269,7 +303,7 @@ Finds the server via `$LADYBIRD_HOME/server.json` / socket. Starts `ladybirdd` i
 `lb status L working [--reason r]`, `lb notify "title" "body"`, `lb open` (launch GUI / print browser URL with token),
 `lb do script.lua`, `lb api [method]`, `lb call method '{json}'`, `lb server [start|stop|status]`,
 `lb attach L` (raw TTY attach in the current terminal, detach with ctrl+\), `lb version`.
-Output human-readable by default, `--json` everywhere.
+Output human-readable by default, `--json` everywhere. The full, generated reference of every command is docs/cli.md.
 
 ## Quality bar
 

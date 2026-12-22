@@ -337,7 +337,7 @@ fn not_running_status_and_fast_roundtrip() {
     assert_eq!(o.status.code(), Some(3));
     assert_eq!(stdout(&o).trim(), "not running");
     let o = lb(&home, &["version"]);
-    assert!(stdout(&o).starts_with("lb 0.4.0"));
+    assert!(stdout(&o).starts_with(&format!("lb {}", env!("CARGO_PKG_VERSION"))));
     let _ = std::fs::remove_dir_all(&home);
 
     // A local round trip (process start + connect + request + print) should be a few ms.

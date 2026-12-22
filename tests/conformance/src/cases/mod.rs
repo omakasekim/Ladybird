@@ -5,6 +5,7 @@
 
 use crate::suite::Case;
 
+pub mod bidi;
 pub mod charsets;
 pub mod colors;
 pub mod cursor;
@@ -44,6 +45,7 @@ pub fn all() -> Vec<Case> {
     v.extend(kitty::cases());
     v.extend(sync::cases());
     v.extend(width::cases());
+    v.extend(bidi::cases());
     v.extend(reset::cases());
     v.extend(vttest::cases());
     #[cfg(unix)]

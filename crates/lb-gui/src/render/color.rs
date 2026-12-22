@@ -7,13 +7,7 @@
 //! an sRGB surface: no oversaturation.
 
 /// sRGB electro-optical transfer: encoded 0..1 to linear light.
-pub fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
+pub use lb_common::contrast::srgb_to_linear;
 
 /// Inverse of [`srgb_to_linear`]. Display P3 uses the same transfer function.
 pub fn linear_to_srgb(c: f32) -> f32 {
@@ -33,7 +27,7 @@ pub const SRGB_TO_P3: [[f32; 3]; 3] = [
 ];
 
 /// Linear Display P3 to linear sRGB (inverse of [`SRGB_TO_P3`]).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub const P3_TO_SRGB: [[f32; 3]; 3] = [
     [1.224_940_2, -0.224_940_2, 0.0],
     [-0.042_056_955, 1.042_056_9, 0.0],
@@ -67,7 +61,7 @@ pub fn srgb_to_p3(c: [f32; 4]) -> [f32; 4] {
 }
 
 /// A Display P3-encoded colour as sRGB-encoded values (clamped to the sRGB gamut).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn p3_to_srgb(c: [f32; 4]) -> [f32; 4] {
     let l = mul(
         &P3_TO_SRGB,
@@ -86,9 +80,9 @@ pub fn p3_to_srgb(c: [f32; 4]) -> [f32; 4] {
 }
 
 /// Relative luminance (linear light) of an sRGB-encoded colour, BT.709 weights.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn luminance(c: [f32; 4]) -> f32 {
-    0.2126 * srgb_to_linear(c[0]) + 0.7152 * srgb_to_linear(c[1]) + 0.0722 * srgb_to_linear(c[2])
+    lb_common::contrast::luminance(c[0], c[1], c[2])
 }
 
 /// Pack an opaque sRGB background into the glyph instance's spare float (`Inst::p[3]`):
@@ -105,7 +99,7 @@ pub fn pack_cell_bg(bg: Option<[f32; 4]>, default_bg: [f32; 4]) -> f32 {
 }
 
 /// Inverse of [`pack_bg`]; `None` for 0.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn unpack_bg(p: f32) -> Option<[f32; 4]> {
     if p < 0.5 {
         return None;
@@ -160,7 +154,7 @@ impl TextTuning {
 
 /// DirectWrite-style contrast enhancement of coverage: `k = 0` is identity, larger `k` lifts
 /// partial coverage (heavier stems) while keeping 0 and 1 fixed.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn enhance(cov: f32, k: f32) -> f32 {
     cov * (k + 1.0) / (cov * k + 1.0)
 }
@@ -168,7 +162,7 @@ pub fn enhance(cov: f32, k: f32) -> f32 {
 /// CPU copy of the shader's linear-light text alpha: the alpha that, blended in the encoded
 /// (sRGB) space the hardware uses, gives the luminance of `fg` over `bg` mixed in linear light
 /// with (contrast-enhanced) coverage `cov`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn text_alpha(cov: f32, fg: [f32; 4], bg: [f32; 4], t: &TextTuning) -> f32 {
     let fl = luminance(fg);
     let bl = luminance(bg);

@@ -23,6 +23,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("proto_json", targets::proto_json),
     ("term_feed", targets::term_feed),
     ("snapshot", targets::snapshot),
+    ("graphics", targets::graphics),
     ("kitty_keys", targets::kitty_keys),
     ("links", targets::links),
     ("lua_config", targets::lua_config),

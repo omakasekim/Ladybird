@@ -1,10 +1,13 @@
 //! Terminal images on the GPU: one RGBA atlas for every image placement (kitty graphics, sixel,
 //! iTerm2) of every pane, and the code that turns `lb_term` placements into quads in cell space.
 //!
-//! Images are keyed by (pane-scoped image key, generation), so a re-transmitted image gets a new
-//! entry. The atlas is a shelf packer like the glyph atlases; when it is full it is cleared and
-//! the images visible in the next frame are uploaded again. Images larger than
-//! [`MAX_SIDE`] are downscaled once on the CPU before upload.
+//! Images are keyed by their pane-scoped image key; each entry remembers the image generation
+//! it holds. A new generation of the same size (an animation frame, an edited frame) is
+//! uploaded into the same slot, so animations never grow the atlas; a different size gets a new
+//! slot. The atlas is a shelf packer like the glyph atlases; when it is full it is cleared
+//! (`generation` bumps) and callers rebuild every pane's image quads (see
+//! `PaneView::images_stale`). Images larger than [`MAX_SIDE`] are downscaled once on the CPU
+//! before upload.
 
 use std::collections::HashMap;
 
@@ -23,6 +26,10 @@ struct Entry {
     uv: [f32; 4],
     /// Scale from image pixels to atlas texels.
     scale: f32,
+    /// Image generation in the slot.
+    generation: u64,
+    /// Source image size (a same-size new generation reuses the slot).
+    src: (u32, u32),
 }
 
 pub struct ImageUpload {
@@ -35,7 +42,7 @@ pub struct ImageUpload {
 
 pub struct ImageAtlas {
     packer: Packer,
-    entries: HashMap<(u64, u64), Entry>,
+    entries: HashMap<u64, Entry>,
     uploads: Vec<ImageUpload>,
     grow: Option<u32>,
     /// Bumped when the atlas is cleared.
@@ -74,8 +81,23 @@ impl ImageAtlas {
 
     /// Atlas texel rect and image->texel scale for an image, uploading it if needed.
     pub fn get(&mut self, key: u64, generation: u64, img: &ImageData) -> Option<([f32; 4], f32)> {
-        if let Some(e) = self.entries.get(&(key, generation)) {
-            return Some((e.uv, e.scale));
+        if let Some(e) = self.entries.get_mut(&key) {
+            if e.generation == generation {
+                return Some((e.uv, e.scale));
+            }
+            if e.src == (img.width, img.height) {
+                // Same size: overwrite the slot (animation frames).
+                let (w, h, data, _) = fit(img, MAX_SIDE);
+                e.generation = generation;
+                self.uploads.push(ImageUpload {
+                    x: e.uv[0] as u32,
+                    y: e.uv[1] as u32,
+                    w,
+                    h,
+                    data,
+                });
+                return Some((e.uv, e.scale));
+            }
         }
         if img.width == 0 || img.height == 0 {
             return None;
@@ -106,8 +128,52 @@ impl ImageAtlas {
             h,
             data,
         });
-        self.entries.insert((key, generation), Entry { uv, scale });
+        self.entries.insert(
+            key,
+            Entry {
+                uv,
+                scale,
+                generation,
+                src: (img.width, img.height),
+            },
+        );
         Some((uv, scale))
+    }
+}
+
+/// When animated images play (setting `graphics_animation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimMode {
+    /// Only while the window has focus (default).
+    Focused,
+    Always,
+    Off,
+}
+
+impl AnimMode {
+    pub fn from_setting(v: Option<&serde_json::Value>) -> AnimMode {
+        match v.and_then(|v| v.as_str()) {
+            Some("always") => AnimMode::Always,
+            Some("off") => AnimMode::Off,
+            _ => AnimMode::Focused,
+        }
+    }
+}
+
+/// Advance `t`'s on-screen animations to `now_ms` (a monotonic clock in ms; tests pass a fake
+/// one), or hold them when `mode` says so. Returns when the next frame is due (`None`: no
+/// wakeup needed: nothing animates, or paused).
+pub fn animate(t: &mut Terminal, mode: AnimMode, window_focused: bool, now_ms: u64) -> Option<u64> {
+    let play = match mode {
+        AnimMode::Always => true,
+        AnimMode::Focused => window_focused,
+        AnimMode::Off => false,
+    };
+    if play {
+        t.animate(now_ms, true)
+    } else {
+        t.pause_animations();
+        None
     }
 }
 
@@ -345,6 +411,24 @@ mod tests {
         let up = a.take_uploads();
         assert_eq!(up[0].data.len(), 2048 * 512 * 4);
         assert_eq!(up[0].data[0], 200);
+    }
+
+    #[test]
+    fn same_size_generation_reuses_the_slot() {
+        let mut a = ImageAtlas::new(64, 64);
+        let (uv, _) = a.get(1, 1, &img(40, 40)).unwrap();
+        a.take_uploads();
+        let g = a.generation;
+        // A thousand animation frames: one slot, one upload each, no reset.
+        for gen_ in 2..1000 {
+            assert_eq!(a.get(1, gen_, &img(40, 40)).unwrap().0, uv);
+            let up = a.take_uploads();
+            assert_eq!(
+                (up.len(), up[0].x, up[0].y),
+                (1, uv[0] as u32, uv[1] as u32)
+            );
+        }
+        assert_eq!(a.generation, g);
     }
 
     #[test]

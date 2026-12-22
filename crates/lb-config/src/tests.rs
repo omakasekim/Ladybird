@@ -483,3 +483,69 @@ fn overrides_set_updates_config_load() {
     assert_eq!(c.settings["font_fallback"], json!(["JetBrains Mono"]));
     assert_eq!(c.settings["status_bar"], json!(true));
 }
+
+/// `text = { bidi = ... }` (bidi agent): stored as `settings.text_bidi`, validated, and the
+/// dotted key from `lb config set text.bidi off` round-trips through settings.lua.
+#[test]
+fn text_bidi_setting() {
+    let h = home("text_bidi", &[]);
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.settings["text_bidi"], json!("implicit"));
+    overrides::set(&h, "text.bidi", json!("off")).unwrap();
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.settings["text_bidi"], json!("off"));
+    assert!(crate::check::check(&h).errors.is_empty());
+    let h = home(
+        "text_bidi_bad",
+        &[("init.lua", r#"ladybird.set { text = { bidi = "visual" } }"#)],
+    );
+    let (_, err) = Config::load(&h);
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("text.bidi")),
+        "{err:?}"
+    );
+}
+
+/// `graphics = { max_mb, animation }` (graphics2): defaults, `lb config set` round trip,
+/// validation.
+#[test]
+fn graphics_settings() {
+    let h = home("graphics_settings", &[]);
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.settings["graphics_max_mb"], json!(512));
+    assert_eq!(c.settings["graphics_animation"], json!("focused"));
+    overrides::set(&h, "graphics.max_mb", json!(64)).unwrap();
+    overrides::set(&h, "graphics.animation", json!("always")).unwrap();
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.settings["graphics_max_mb"].as_f64(), Some(64.0));
+    assert_eq!(c.settings["graphics_animation"], json!("always"));
+    assert!(crate::check::check(&h).errors.is_empty());
+    for (name, lua, needle) in [
+        (
+            "graphics_bad_anim",
+            r#"ladybird.set { graphics = { animation = "sometimes" } }"#,
+            "graphics.animation",
+        ),
+        (
+            "graphics_bad_mb",
+            r#"ladybird.set { graphics = { max_mb = -1 } }"#,
+            "graphics.max_mb",
+        ),
+        (
+            "graphics_not_table",
+            r#"ladybird.set { graphics = 5 }"#,
+            "graphics must be a table",
+        ),
+    ] {
+        let h = home(name, &[("init.lua", lua)]);
+        let (_, err) = Config::load(&h);
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains(needle)),
+            "{name}: {err:?}"
+        );
+    }
+}

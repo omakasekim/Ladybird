@@ -54,6 +54,8 @@ pub struct Overlays {
     pub settings: bool,
     /// Command history finder (`history.open`).
     pub history: bool,
+    /// Agent worktree review (`review.open`, review/).
+    pub review: bool,
 }
 
 /// One `history.search` entry (newest first in [`HistoryView::rows`]).
@@ -144,6 +146,29 @@ pub struct AppState {
     pub history: HistoryView,
     /// The focused pane's latest command block (status bar), None without shell integration.
     pub block_info: Option<BlockInfo>,
+    /// "Explain last failure" overlay (`ai.explain`, chrome/ai.rs), Some while open.
+    pub ai: Option<AiView>,
+}
+
+/// The "Explain last failure" overlay: a local model's streamed answer (chrome/ai.rs).
+#[derive(Clone, Debug, Default)]
+pub struct AiView {
+    /// Which request this is: answers for an older one are dropped.
+    pub generation: u64,
+    /// `(server, pane id)` the failed block came from.
+    pub pane: Option<(ServerId, String)>,
+    /// The failed command line (from `ai.context`), cleaned.
+    pub command: Option<String>,
+    /// The answer so far, cleaned of control characters (drawn as plain text).
+    pub text: String,
+    /// Waiting for `ai.context` or the model.
+    pub busy: bool,
+    /// One line, shown instead of (or after) the answer.
+    pub error: Option<String>,
+    /// Single-line command from the answer's code block, never with a newline.
+    pub suggested: Option<String>,
+    /// Set to stop the model request (Esc, close, a newer request).
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Status of the focused pane's latest command block (term/blocks_ui.rs fills it per frame).
@@ -250,7 +275,6 @@ pub enum Intent {
     },
     MarkActivityRead,
     /// Ask for another frame (animations, caret blink).
-    #[allow(dead_code)] // part of the chrome contract; the core handles it
     Redraw,
     /// Ask for a frame after this many seconds (slow animations).
     RedrawIn(f32),
@@ -274,6 +298,13 @@ pub enum Intent {
     PasteCommand {
         text: String,
     },
+    /// Close the "Explain last failure" overlay and cancel its request.
+    AiClose,
+    /// Paste the overlay's suggested command into the focused pane. Never runs it: the core
+    /// strips every CR/LF and control character before typing it.
+    AiPasteCommand {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,4 +314,5 @@ pub enum Overlay {
     Activity,
     Settings,
     History,
+    Review,
 }

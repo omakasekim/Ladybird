@@ -70,6 +70,15 @@ const WORKING_PATTERNS: &[&str] = &["esc to interrupt", "esc to cancel", "ctrl+c
 
 /// Detect a coding agent from a command line (`argv`), looking through interpreters
 /// (`node …/claude`, `python -m aider`) and wrappers (`npx`, `env`).
+///
+/// ```
+/// use lb_proto::model::Agent;
+/// use lb_term::status::detect_agent;
+/// let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+/// assert_eq!(detect_agent(&argv(&["claude", "--continue"])), Some(Agent::Claude));
+/// assert_eq!(detect_agent(&argv(&["python3", "-m", "aider"])), Some(Agent::Aider));
+/// assert_eq!(detect_agent(&argv(&["vim", "notes.md"])), None);
+/// ```
 pub fn detect_agent(cmdline: &[String]) -> Option<Agent> {
     for (i, a) in cmdline.iter().enumerate() {
         if i >= 6 {

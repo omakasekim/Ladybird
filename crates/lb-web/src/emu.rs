@@ -58,6 +58,8 @@ pub mod modes {
     pub const MOUSE_MOTION: u32 = 1 << 12;
     pub const SGR_MOUSE: u32 = 1 << 13;
     pub const ALTERNATE_SCROLL: u32 = 1 << 14;
+    /// SGR-pixel mouse reports (DEC 1016), as lb-term/src/xterm.rs.
+    pub const SGR_PIXELS: u32 = 1 << 15;
     pub const MOUSE_ANY: u32 = MOUSE_CLICK | MOUSE_DRAG | MOUSE_MOTION;
     pub const DEFAULT: u32 = LINE_WRAP | SHOW_CURSOR | ALTERNATE_SCROLL;
 }
@@ -270,6 +272,10 @@ pub struct Emu {
     alt_saved: Option<Cursor>,
     /// Inside an insert-mode print (see `input`).
     irm_busy: bool,
+    /// Lines dropped off the top of history (absolute line numbers for image placements).
+    evicted: u64,
+    /// Images (kitty graphics, see `gfx.rs`).
+    pub gfx: crate::gfx::Gfx,
 }
 
 impl Emu {
@@ -301,6 +307,8 @@ impl Emu {
             saved_origin: [false; 2],
             alt_saved: None,
             irm_busy: false,
+            evicted: 0,
+            gfx: crate::gfx::Gfx::default(),
         }
     }
 
@@ -328,7 +336,48 @@ impl Emu {
     /// Full reset (RIS-like, also clears history): before replaying a snapshot.
     pub fn hard_reset(&mut self) {
         let (c, r, h) = (self.cols, self.rows, self.max_history);
+        let mut gfx = std::mem::take(&mut self.gfx);
+        gfx.reset();
         *self = Emu::new(c, r, h);
+        self.gfx = gfx;
+    }
+
+    /// Absolute line of screen row 0 (primary), or 0 on the alternate screen.
+    pub fn screen_top(&self) -> i64 {
+        if self.alt_active {
+            0
+        } else {
+            (self.evicted + self.history.len() as u64) as i64
+        }
+    }
+
+    /// Absolute line of the oldest history line.
+    pub fn first_abs_line(&self) -> i64 {
+        self.evicted as i64
+    }
+
+    pub fn alt_active(&self) -> bool {
+        self.alt_active
+    }
+
+    /// Cursor in placement coordinates (line, col, alt), as lb_term's `cursor_anchor`.
+    pub fn cursor_anchor(&self) -> (i64, u16, bool) {
+        let c = self.scr().cursor;
+        (
+            self.screen_top() + c.row as i64,
+            c.col as u16,
+            self.alt_active,
+        )
+    }
+
+    /// The cursor after a kitty placement: `rows - 1` line feeds, then `cols` right of `col`.
+    pub fn move_after_image(&mut self, col: u16, cols: u16, rows: u16) {
+        for _ in 1..rows.max(1) {
+            Handler::linefeed(self);
+        }
+        let last = self.cols.saturating_sub(1);
+        let c = (usize::from(col) + usize::from(cols)).min(last);
+        Handler::goto_col(self, c);
     }
 
     fn scr(&self) -> &Screen {
@@ -566,6 +615,7 @@ impl Emu {
         self.history.push_back(l);
         if self.history.len() > self.max_history {
             self.history.pop_front();
+            self.evicted += 1;
         } else if self.display_offset != 0 {
             self.display_offset += 1;
         }
@@ -1120,6 +1170,11 @@ impl Handler for Emu {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
+        if matches!(mode, ClearMode::All) && !self.gfx.placements.is_empty() {
+            // ED 2 clears the images on the screen first (lb_term `graphics::on_clear_screen`).
+            let (top, rows, alt) = (self.screen_top(), self.rows as i64, self.alt_active);
+            self.gfx.clear_screen(top, rows, alt);
+        }
         let c = self.scr().cursor;
         match mode {
             ClearMode::Above => self.split_at(c.col + 1),
@@ -1165,6 +1220,7 @@ impl Handler for Emu {
             }
             ClearMode::Saved => {
                 if !self.alt_active {
+                    self.evicted += self.history.len() as u64;
                     self.history.clear();
                     self.display_offset = 0;
                 }
@@ -1195,6 +1251,9 @@ impl Handler for Emu {
         let mut fresh = Emu::new(c, r, h);
         // RIS keeps nothing; alacritty clears history too.
         fresh.palette_gen = self.palette_gen.wrapping_add(1);
+        fresh.gfx = std::mem::take(&mut self.gfx);
+        fresh.gfx.reset();
+        fresh.evicted = self.evicted + self.history.len() as u64;
         *self = fresh;
     }
 
@@ -1499,6 +1558,21 @@ impl Emu {
                 true
             }
             PrivateMode::Named(NamedPrivateMode::ColumnMode) => true,
+            // One extended-coordinates mode at a time, as in xterm (lb-term/src/xterm.rs).
+            PrivateMode::Unknown(1016) => {
+                if on {
+                    self.mode = (self.mode & !modes::SGR_MOUSE) | modes::SGR_PIXELS;
+                } else {
+                    self.mode &= !modes::SGR_PIXELS;
+                }
+                true
+            }
+            PrivateMode::Named(NamedPrivateMode::SgrMouse | NamedPrivateMode::Utf8Mouse) => {
+                if on {
+                    self.mode &= !modes::SGR_PIXELS;
+                }
+                false
+            }
             PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
                 if on && !self.alt_active {
                     self.saved_origin[0] = self.has(modes::ORIGIN);

@@ -313,7 +313,7 @@ impl Sidebar {
         }
         let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
         let y = r.center_v(lh);
-        cx.p.text(
+        let lw = cx.p.text(
             r.x + 8.0,
             y,
             i18n::t(K::Agents),
@@ -321,6 +321,27 @@ impl Sidebar {
             Weight::Medium,
             t.text_faint,
         );
+        // [review] "Review" chip: opens the worktree review overlay (review/).
+        let label = i18n::t(K::RvTitle);
+        let cw = cx.m.width(cx.p, label, FONT_XS, Weight::Medium) + 12.0;
+        let chip = Rect::new((r.x + 8.0 + lw + 6.0).round(), r.center_v(18.0), cw, 18.0);
+        let ch = hit(cx.input, chip);
+        cx.p.rect(chip, RADIUS_SM, if ch.hover { t.hover } else { t.selected });
+        cx.p.text(
+            chip.x + 6.0,
+            chip.center_v(lh),
+            label,
+            FONT_XS,
+            Weight::Medium,
+            t.text_muted,
+        );
+        if ch.clicked {
+            cx.out.push(Intent::Action {
+                name: "review.open".into(),
+                args: serde_json::json!({}),
+            });
+            return false;
+        }
         let mut x = r.right() - 8.0;
         for (st, n) in c.by_state().into_iter().rev() {
             if n == 0 {
@@ -759,7 +780,8 @@ mod tests {
         let first = texts.iter().position(|t| *t == "Agents").expect("overview");
         assert!(first < texts.iter().position(|t| *t == "Needs you").unwrap());
         // Drawn right to left: failed/done are zero and skipped, then waiting 2, working 1.
-        assert_eq!(&texts[first + 1..first + 3], &["2", "1"]);
+        // [review] then the "Review" chip.
+        assert_eq!(&texts[first + 1..first + 4], &["Review", "2", "1"]);
         let t = Resolved::default();
         let (_, y) = p.text_pos("Agents").unwrap();
         let dots_on_row = |c| {
@@ -770,7 +792,8 @@ mod tests {
         assert!(dots_on_row(t.waiting), "{}", p.dump());
         assert!(dots_on_row(t.working));
         let click = Input {
-            mouse: (60.0, y + 4.0),
+            // On the "Agents" label (the Review chip follows it).
+            mouse: (20.0, y + 4.0),
             clicked: true,
             down: true,
             ..Default::default()
