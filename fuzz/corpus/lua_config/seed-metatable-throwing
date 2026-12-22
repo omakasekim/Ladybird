@@ -1,0 +1,5 @@
+local bad = setmetatable({}, {
+  __index = function() error('idx') end,
+  __tostring = function() error('str') end,
+})
+lb.set { theme = bad, font = bad }

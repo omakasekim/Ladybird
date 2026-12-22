@@ -247,10 +247,28 @@ fn parse_133(p: &[u8]) -> Option<MarkKind> {
 }
 
 /// Interpret one complete OSC (`num ; payload`).
+/// Characters program output may not put into titles, labels, reasons, notifications or cwds:
+/// C0/C1 controls and DEL (they reach `lb ls`, logs and native notifications, where an ESC or
+/// CSI would be live again) and bidi overrides/isolates (visual spoofing).
+pub(crate) fn unsafe_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Longest title / label / notification text kept (chars).
+pub(crate) const MAX_TEXT: usize = 1024;
+
+/// Drop [`unsafe_char`]s and cap the length (docs/SECURITY.md, "Program-controlled text").
+pub fn clean_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !unsafe_char(*c))
+        .take(MAX_TEXT)
+        .collect()
+}
+
 fn parse_osc(num: u32, payload: &str, out: &mut Vec<TermEvent>) {
     match num {
         7 => {
-            if let Some(path) = parse_file_url(payload) {
+            if let Some(path) = parse_file_url(payload).filter(|p| !p.chars().any(unsafe_char)) {
                 out.push(TermEvent::Cwd(path));
             }
         }
@@ -274,7 +292,7 @@ fn parse_osc(num: u32, payload: &str, out: &mut Vec<TermEvent>) {
             } else {
                 out.push(TermEvent::Notify {
                     title: String::new(),
-                    body: payload.to_owned(),
+                    body: clean_text(payload),
                 });
             }
         }
@@ -282,8 +300,8 @@ fn parse_osc(num: u32, payload: &str, out: &mut Vec<TermEvent>) {
             // rxvt-unicode: `777;notify;title;body`.
             let mut it = payload.splitn(3, ';');
             if it.next() == Some("notify") {
-                let title = it.next().unwrap_or("").to_owned();
-                let body = it.next().unwrap_or("").to_owned();
+                let title = clean_text(it.next().unwrap_or(""));
+                let body = clean_text(it.next().unwrap_or(""));
                 out.push(TermEvent::Notify { title, body });
             }
         }
@@ -330,14 +348,14 @@ fn parse_7711(payload: &str, out: &mut Vec<TermEvent>) {
                     _ => None,
                 };
             }
-            "reason" => reason = Some(value.to_owned()).filter(|s| !s.is_empty()),
+            "reason" => reason = Some(clean_text(value)).filter(|s| !s.is_empty()),
             "resume" => {
                 let words = shell_split(value);
                 out.push(TermEvent::Resume(words));
             }
             "label" => {
                 let l = value.trim();
-                out.push(TermEvent::Label(l.to_owned()));
+                out.push(TermEvent::Label(clean_text(l)));
             }
             _ => {}
         }

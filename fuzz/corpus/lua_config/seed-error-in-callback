@@ -1,0 +1,2 @@
+lb.action("bad", "throws", function() error("inside") end)
+lb.on("pane.status", function() error(nil) end)

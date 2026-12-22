@@ -1,0 +1,5 @@
+local t = {}
+t[1] = t
+t.self = t
+lb.set(t)
+lb.resume_rule('c', t)

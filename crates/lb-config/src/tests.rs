@@ -391,3 +391,89 @@ fn ui_input_and_action_timeout() {
     );
     let _ = (lua, host);
 }
+
+#[test]
+fn settings_lua_overrides_init_lua_and_maps_font_keys() {
+    let h = home(
+        "settings-override",
+        &[
+            (
+                "init.lua",
+                r#"ladybird.set {
+                    theme = "Nord",
+                    padding = 12,
+                    font = { family = "Menlo", size = 12, fallback = { "A" }, ligatures = false },
+                }"#,
+            ),
+            (
+                "settings.lua",
+                r#"ladybird.set {
+                    theme = "Dracula",
+                    font = { size = 15, fallback = { "Symbols Nerd Font" }, ligatures = true },
+                    theme_dark = "Tokyo Night",
+                }"#,
+            ),
+        ],
+    );
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.theme, "Dracula");
+    assert_eq!(c.settings["padding"], json!(12));
+    assert_eq!(c.font.family, "Menlo");
+    assert_eq!(c.font.size, 15.0);
+    assert_eq!(c.settings["font_fallback"], json!(["Symbols Nerd Font"]));
+    assert_eq!(c.settings["font_ligatures"], json!(true));
+    assert_eq!(c.settings["theme_dark"], json!("Tokyo Night"));
+}
+
+#[test]
+fn broken_settings_lua_keeps_init_and_combines_errors() {
+    let h = home(
+        "settings-broken",
+        &[
+            (
+                "init.lua",
+                r#"ladybird.set { theme = "Nord", padding = 16 }"#,
+            ),
+            ("settings.lua", "ladybird.set { theme = \n error('bad')"),
+        ],
+    );
+    let (c, err) = Config::load(&h);
+    assert_eq!(c.theme, "Nord");
+    assert_eq!(c.settings["padding"], json!(16));
+    let err = err.unwrap_or_else(|| panic!("expected settings.lua error"));
+    assert!(err.starts_with("settings.lua:"), "{err}");
+
+    let h2 = home(
+        "both-broken",
+        &[
+            ("init.lua", "error('init fail')"),
+            ("settings.lua", "error('settings fail')"),
+        ],
+    );
+    let (_c, err) = Config::load(&h2);
+    let err = err.unwrap_or_else(|| panic!("expected combined error"));
+    assert!(err.contains("init.lua:1: init fail"), "{err}");
+    assert!(err.contains("; settings.lua:1: settings fail"), "{err}");
+}
+
+#[test]
+fn overrides_set_updates_config_load() {
+    let h = home(
+        "overrides-to-load",
+        &[("init.lua", r#"ladybird.set { theme = "Nord" }"#)],
+    );
+    overrides::set(&h, "theme", json!("Ladybird Day")).unwrap();
+    overrides::set(&h, "font.size", json!(18)).unwrap();
+    overrides::set(&h, "font.ligatures", json!(true)).unwrap();
+    overrides::set(&h, "font.fallback", json!(["JetBrains Mono"])).unwrap();
+    overrides::set(&h, "status_bar", json!(true)).unwrap();
+
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.theme, "Ladybird Day");
+    assert_eq!(c.font.size, 18.0);
+    assert_eq!(c.settings["font_ligatures"], json!(true));
+    assert_eq!(c.settings["font_fallback"], json!(["JetBrains Mono"]));
+    assert_eq!(c.settings["status_bar"], json!(true));
+}

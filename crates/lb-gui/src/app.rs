@@ -3,9 +3,15 @@
 
 mod actions;
 mod events;
+mod ime;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mouse;
+mod sched;
+#[cfg(windows)]
+pub mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -42,6 +48,8 @@ const TITLEBAR_H: f64 = 36.0;
 pub enum UserEvent {
     Wake,
     FontDb(Arc<fontdb::Database>),
+    /// macOS menu bar item picked (no native menu bar elsewhere).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menu(String),
     /// A link target was checked off-thread: (path, exists, open it now).
     Checked(String, bool, bool),
@@ -53,7 +61,11 @@ pub(crate) enum Pending {
     Config,
     Themes,
     Attach(PaneKey),
-    Upload { pane: PaneKey },
+    Upload {
+        pane: PaneKey,
+    },
+    /// `pane.capture` for the session picker's preview of a pane.
+    Preview(PaneKey),
     Ignore,
 }
 
@@ -121,12 +133,19 @@ pub struct App {
     pub(crate) redraw_at: Option<Instant>,
     pub(crate) needs_redraw: bool,
     pub(crate) hints: Option<Hints>,
+    /// Replays the key winit drops after a Hangul commit (app/ime.rs).
+    pub(crate) ime_fix: ime::CommitKey,
+    /// System appearance (dark?) for `follow_system_appearance`; None until known.
+    pub(crate) system_dark: Option<bool>,
+    /// Last keyboard resize (time, action, repeat count) for acceleration.
+    pub(crate) resize_streak: Option<(Instant, String, u32)>,
     pub(crate) paste_queue: VecDeque<(String, u32, Vec<u8>)>,
     pub(crate) paste_held: Option<(PaneKey, String)>,
     pub(crate) exists: HashMap<String, bool>,
     pub(crate) hover_tip: Option<String>,
     pub(crate) clipboard: Option<arboard::Clipboard>,
-    pub(crate) last_clip: String,
+    /// Clipboard sync state (last text, our source id for echo suppression).
+    pub(crate) last_clip: crate::net::clip::ClipSync,
     pub(crate) home: PathBuf,
     pub(crate) base_font: f32,
     pub(crate) first_frame: bool,
@@ -180,6 +199,7 @@ fn default_state() -> AppState {
         paste_confirm: None,
         context: None,
         focused_pane_rect: None,
+        previews: Default::default(),
     }
 }
 
@@ -262,7 +282,11 @@ impl App {
             r: None,
             db: None,
             state,
-            chrome: Chrome::default(),
+            chrome: {
+                let mut c = Chrome::default();
+                c.set_recents_path(Some(home.join("gui-recents.json")));
+                c
+            },
             net,
             backlog: VecDeque::new(),
             panes: HashMap::new(),
@@ -293,8 +317,11 @@ impl App {
             exists: HashMap::new(),
             hover_tip: None,
             clipboard: None,
-            last_clip: String::new(),
+            last_clip: crate::net::clip::ClipSync::new(),
             home,
+            ime_fix: ime::CommitKey::default(),
+            system_dark: None,
+            resize_streak: None,
             base_font: 13.0,
             first_frame: true,
             trace: Trace {
@@ -354,12 +381,30 @@ impl App {
             && let Ok(list) = serde_json::from_str::<Vec<(String, String, String)>>(&s)
         {
             for (name, url, token) in list {
-                self.add_remote(name, url, token, false);
+                self.add_remote(name, url, token, None, false);
             }
+        }
+        // Servers registered by `lb connect` (ssh tunnels and pinned wss://).
+        match crate::net::servers::load(&self.home) {
+            Ok(list) => {
+                for r in list {
+                    self.add_registered(r);
+                }
+            }
+            Err(e) => eprintln!("ladybird: {e}"),
         }
     }
 
-    pub(crate) fn add_remote(&mut self, name: String, url: String, token: String, save: bool) {
+    /// A server added in Settings (or loaded from gui-servers.json). A given `fingerprint` is checked
+    /// on connect and then pinned in known_servers.json (lb_remote::pin), so it is not stored here.
+    pub(crate) fn add_remote(
+        &mut self,
+        name: String,
+        url: String,
+        token: String,
+        fingerprint: Option<String>,
+        save: bool,
+    ) {
         let id = format!("r{}", self.remotes.len() + 1);
         self.state.servers.insert(
             id.clone(),
@@ -377,12 +422,31 @@ impl App {
             Endpoint::Remote {
                 url: url.clone(),
                 token: token.clone(),
+                home: self.home.clone(),
+                fingerprint,
             },
         );
         self.remotes.push((name, url, token));
         if save {
             self.save_remotes();
         }
+    }
+
+    /// A server from servers.json. Not written to gui-servers.json (`lb connect` / `lb disconnect` own it).
+    fn add_registered(&mut self, r: crate::net::servers::Registered) {
+        let id = format!("x-{}", r.name);
+        self.state.servers.insert(
+            id.clone(),
+            ServerView {
+                id: id.clone(),
+                name: r.name,
+                url: r.display,
+                conn: Conn::Connecting,
+                sessions: Vec::new(),
+                panes: Default::default(),
+            },
+        );
+        self.net.connect(id, r.endpoint);
     }
 
     pub(crate) fn save_remotes(&self) {
@@ -433,8 +497,16 @@ impl App {
             .as_ref()
             .map(|c| c.font.family.clone())
             .unwrap_or_else(|| "Menlo".into());
+        let fallback = self.font_fallback();
         if let Some(r) = &mut self.r {
             r.glyphs.fonts = Fonts::new(&family, px, self.db.clone());
+            let missing = r.glyphs.fonts.set_fallback_families(&fallback);
+            if !missing.is_empty() {
+                eprintln!(
+                    "ladybird: font.fallback: not installed: {}",
+                    missing.join(", ")
+                );
+            }
             r.glyphs.clear();
         }
         for p in self.panes.values_mut() {
@@ -442,6 +514,21 @@ impl App {
         }
         self.layout_tab = None;
         self.redraw();
+    }
+
+    /// `font.fallback` families (settings.font_fallback), tried before the built-in fallbacks.
+    pub(crate) fn font_fallback(&self) -> Vec<String> {
+        self.state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("font_fallback"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn focused_key(&self) -> Option<PaneKey> {
@@ -615,6 +702,13 @@ impl App {
         };
         self.sync_layout();
         let st = self.view_style();
+        let ligatures = self
+            .state
+            .config
+            .as_ref()
+            .and_then(|c| c.settings.get("font_ligatures"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let resolved = self.chrome.theme(&self.state).clone();
         let focus_key = self.focused_key();
         let now = Instant::now();
@@ -641,7 +735,10 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                v.set_ligatures(ligatures);
                 v.build(&mut r.glyphs, &st, focused, cursor_on, &failed);
+                let cell = r.glyphs.fonts.cell;
+                v.build_images(&mut r.images, &cell, &st);
             }
         }
         // Core layer: placeholder, dividers, dimming, hints, tooltip.
@@ -887,32 +984,34 @@ impl App {
         }
     }
 
+    fn sched(&self) -> sched::Sched {
+        sched::Sched::with_state(self.blink_on, self.blink_at, self.last_input)
+    }
+
+    fn apply_sched(&mut self, s: sched::Sched) {
+        self.blink_on = s.blink_on;
+        self.blink_at = s.blink_at;
+        self.last_input = s.last_input;
+    }
+
+    fn sched_inputs(&self) -> sched::Inputs {
+        sched::Inputs {
+            focused_window: self.focused_window,
+            blink_enabled: self.cursor_blink_enabled(),
+            cursor_blinks: self.cursor_blinks(),
+            redraw_at: self.redraw_at,
+            resize_at: self.resize_pending.values().map(|(_, t)| *t).min(),
+            paste_pending: !self.paste_queue.is_empty(),
+            pump_pending: !self.backlog.is_empty() || self.pump_again,
+            search_running: self
+                .panes
+                .values()
+                .any(|p| p.search.as_ref().is_some_and(|s| !s.search.is_done())),
+        }
+    }
+
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let mut d: Option<Instant> = self.redraw_at;
-        let mut min = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
-        for (_, t) in self.resize_pending.values() {
-            min(*t);
-        }
-        if self.cursor_blink_enabled() && self.focused_window && self.cursor_blinks() {
-            // Stop blinking after 30 s without input (idle CPU stays at zero).
-            if now.duration_since(self.last_input) < Duration::from_secs(30) || !self.blink_on {
-                min(self.blink_at + Duration::from_millis(530));
-            }
-        }
-        if !self.paste_queue.is_empty() {
-            min(now + Duration::from_millis(1));
-        }
-        if !self.backlog.is_empty() || self.pump_again {
-            min(now);
-        }
-        if self
-            .panes
-            .values()
-            .any(|p| p.search.as_ref().is_some_and(|s| !s.search.is_done()))
-        {
-            min(now);
-        }
-        d
+        self.sched().next_deadline(now, &self.sched_inputs())
     }
 
     fn cursor_blinks(&self) -> bool {
@@ -937,6 +1036,12 @@ impl App {
                 .with_fullsize_content_view(true)
                 .with_title_hidden(true);
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            attrs = linux::window_attributes(attrs);
+        }
+        #[cfg(windows)]
+        let _ = &mut attrs;
         let tr = self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some();
         let tw = Instant::now();
         let window = Arc::new(el.create_window(attrs)?);
@@ -973,6 +1078,7 @@ impl App {
             .max(30_000);
         self.frame_interval = Duration::from_micros(1_000_000_000 / hz as u64);
         self.r = Some(r);
+        self.system_dark = window.theme().map(|t| t == winit::window::Theme::Dark);
         self.window = Some(window);
         #[cfg(target_os = "macos")]
         {
@@ -1073,27 +1179,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if !matches!(cause, StartCause::Init) {
             let now = Instant::now();
-            if self.redraw_at.is_some_and(|t| t <= now) {
+            let inputs = self.sched_inputs();
+            let mut sched = self.sched();
+            let wake = sched.on_wake(now, &inputs);
+            self.apply_sched(sched);
+            if wake.clear_redraw_at {
                 self.redraw_at = None;
-                self.redraw();
             }
-            if now.duration_since(self.blink_at) >= Duration::from_millis(530)
-                && self.cursor_blink_enabled()
-                && self.focused_window
-                && now.duration_since(self.last_input) < Duration::from_secs(30)
-            {
-                self.blink_on = !self.blink_on;
-                self.blink_at = now;
-                if let Some(k) = self.focused_key()
-                    && self.panes.contains_key(&k)
-                {
-                    self.redraw();
-                }
-            } else if !self.blink_on
-                && now.duration_since(self.blink_at) >= Duration::from_millis(530)
-            {
-                // Blinking stopped (idle or unfocused): leave the cursor visible.
-                self.blink_on = true;
+            if wake.should_redraw() {
                 self.redraw();
             }
         }
@@ -1114,12 +1207,16 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FontDb(db) => {
                 self.db = Some(db.clone());
                 let family = self.state.config.as_ref().map(|c| c.font.family.clone());
+                let fallback = self.font_fallback();
                 if let Some(r) = &mut self.r {
+                    // `set_db` reloads the current family; a second reload is only needed
+                    // when the config names another one (it used to run twice every start).
                     r.glyphs.fonts.set_db(db);
-                    if let Some(f) = family {
+                    if let Some(f) = family.filter(|f| *f != r.glyphs.fonts.family) {
                         let px = r.glyphs.fonts.size;
                         r.glyphs.fonts.reload(&f, px);
                     }
+                    r.glyphs.fonts.set_fallback_families(&fallback);
                     r.glyphs.clear();
                 }
                 for p in self.panes.values_mut() {
@@ -1133,7 +1230,7 @@ impl ApplicationHandler<UserEvent> for App {
                     el.exit();
                     return;
                 }
-                self.run_action(&action, serde_json::Value::Null);
+                self.menu_action(&action);
             }
             UserEvent::Checked(path, exists, open) => {
                 self.exists.insert(path.clone(), exists);
@@ -1209,6 +1306,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::DroppedFile(path) => self.dropped(path),
             WindowEvent::Occluded(false) => self.redraw(),
+            WindowEvent::ThemeChanged(t) => {
+                self.system_dark = Some(t == winit::window::Theme::Dark);
+                self.pick_theme();
+            }
             _ => {}
         }
     }
@@ -1225,6 +1326,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // At most one frame per display refresh; the rest coalesce into it.
                 self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
             } else {
+                if self.redraw_at.is_some_and(|t| t <= now) {
+                    self.redraw_at = None;
+                }
                 self.last_frame = now;
                 self.frame();
             }
@@ -1240,41 +1344,10 @@ impl ApplicationHandler<UserEvent> for App {
 
 impl App {
     fn ime(&mut self, ime: Ime) {
-        let wants = self.chrome.wants_keyboard(&self.state);
-        match ime {
-            Ime::Preedit(text, _) => {
-                if wants {
-                    self.ui_in.preedit = text;
-                } else if let Some(k) = self.focused_key()
-                    && let Some(v) = self.panes.get_mut(&k)
-                {
-                    v.preedit = text;
-                }
-                self.redraw();
-            }
-            Ime::Commit(text) => {
-                self.ui_in.preedit.clear();
-                if let Some(k) = self.focused_key()
-                    && let Some(v) = self.panes.get_mut(&k)
-                {
-                    v.preedit.clear();
-                }
-                if wants {
-                    self.ui_in.text.push_str(&text);
-                } else {
-                    self.send_text(&text);
-                }
-                self.redraw();
-            }
-            Ime::Disabled => {
-                self.ui_in.preedit.clear();
-                for v in self.panes.values_mut() {
-                    v.preedit.clear();
-                }
-                self.redraw();
-            }
-            Ime::Enabled => {}
-        }
+        let mut fix = std::mem::take(&mut self.ime_fix);
+        ime::route(ime, &mut fix, &mut ImeTarget(self));
+        self.ime_fix = fix;
+        self.redraw();
     }
 
     /// Typed text (IME commit) to the focused pane.
@@ -1322,5 +1395,36 @@ impl App {
         if changed {
             self.redraw();
         }
+    }
+}
+
+/// The app as the destination of IME output (see app/ime.rs).
+struct ImeTarget<'a>(&'a mut App);
+
+impl ime::ImeSink for ImeTarget<'_> {
+    fn chrome_has_keyboard(&self) -> bool {
+        self.0.chrome.wants_keyboard(&self.0.state)
+    }
+    fn set_ui_preedit(&mut self, text: String) {
+        self.0.ui_in.preedit = text;
+    }
+    fn set_pane_preedit(&mut self, text: String) {
+        if let Some(k) = self.0.focused_key()
+            && let Some(v) = self.0.panes.get_mut(&k)
+        {
+            v.preedit = text;
+        }
+    }
+    fn clear_all_preedit(&mut self) {
+        self.0.ui_in.preedit.clear();
+        for v in self.0.panes.values_mut() {
+            v.preedit.clear();
+        }
+    }
+    fn commit_to_ui(&mut self, text: &str) {
+        self.0.ui_in.text.push_str(text);
+    }
+    fn commit_to_pane(&mut self, text: &str) {
+        self.0.send_text(text);
     }
 }

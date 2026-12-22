@@ -1,0 +1,7 @@
+local lb = ladybird
+lb.bind("ctrl+a r", "mode.enter", { name = "resize" })
+lb.mode("resize", {
+  { "left", "pane.resize.left" },
+  { "right", "pane.resize.right" },
+  { "escape", "mode.exit" },
+})

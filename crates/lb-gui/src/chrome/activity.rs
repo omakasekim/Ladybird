@@ -226,6 +226,15 @@ impl ActivityView {
                 t.text_muted,
                 right - text_x,
             );
+            if let Some(p) = item.progress {
+                // A slim bar along the bottom of the row: track, then the done part.
+                let track = Rect::new(text_x, row.bottom() - 6.0, row.right() - 16.0 - text_x, 2.0);
+                cx.p.rect(track, 1.0, t.hairline);
+                let w = (track.w * p.clamp(0.0, 1.0)).round();
+                if w > 0.0 {
+                    cx.p.rect(Rect::new(track.x, track.y, w, track.h), 1.0, t.accent);
+                }
+            }
         }
         cx.p.pop_clip();
         clicked
@@ -307,6 +316,42 @@ mod tests {
                 }
             )
         })
+    }
+
+    #[test]
+    fn upload_row_draws_a_slim_progress_bar() {
+        let mut st = fixture();
+        let t = Resolved::default();
+        let bars = |rec: &Recorder| -> Vec<Rect> {
+            rec.ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::Rect(r, _, c) if r.h == 2.0 && *c == t.accent => Some(*r),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut v = ActivityView::default();
+        let (rec, _) = run(&mut v, &st, &Input::default(), true);
+        assert!(bars(&rec).is_empty(), "no bar without progress");
+        st.activity[0].progress = Some(0.25);
+        let (rec, _) = run(&mut v, &st, &Input::default(), false);
+        let b = bars(&rec);
+        assert_eq!(b.len(), 1, "{}", rec.dump());
+        let track = rec
+            .ops
+            .iter()
+            .find_map(|o| match o {
+                Op::Rect(r, _, c) if r.h == 2.0 && *c == t.hairline => Some(*r),
+                _ => None,
+            })
+            .expect("track");
+        assert!((b[0].w - (track.w * 0.25).round()).abs() < 0.01);
+        assert_eq!(b[0].x, track.x);
+        // Done: no bar.
+        st.activity[0].progress = None;
+        let (rec, _) = run(&mut v, &st, &Input::default(), false);
+        assert!(bars(&rec).is_empty());
     }
 
     #[test]

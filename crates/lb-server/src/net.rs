@@ -1,20 +1,30 @@
-//! Transports: Unix socket (J/B frames, no token) and TCP HTTP + WebSocket (token).
+//! Transports: Unix socket (J/B frames, no token) and TCP HTTP + WebSocket (token), optionally TLS.
+//!
+//! With TLS on, the TCP port takes both: a connection whose first byte is a TLS record (0x16) gets a
+//! TLS handshake, anything else is plain HTTP, which then only serves `/health` to non-loopback peers
+//! (so a token is never accepted in clear text from the network).
 
 use crate::api;
 use crate::conn::{ConnQueue, Out};
 use crate::server::Server;
+use crate::tcpfwd::TcpMux;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
-use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT};
+use lb_proto::frame::{
+    self, FRAME_BINARY, FRAME_JSON, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT, KIND_TCP,
+};
 use lb_proto::{ErrorCode, Request, RpcError};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -81,7 +91,18 @@ fn run_resyncs(srv: &Server, conn: &Arc<ConnQueue>, pending: &[u32]) -> Option<D
     next
 }
 
-async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, bytes: &[u8]) {
+async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, mux: &Arc<TcpMux>, bytes: &[u8]) {
+    // Per-connection TCP channels live here, next to the transport.
+    if let Ok(peek) = serde_json::from_slice::<Peek>(bytes)
+        && (peek.method == "tcp.forward" || peek.method == "tcp.close")
+    {
+        let params = peek
+            .params
+            .and_then(|r| serde_json::from_str::<serde_json::Value>(r.get()).ok())
+            .unwrap_or(serde_json::Value::Null);
+        mux.request(conn, peek.id, &peek.method, &params);
+        return;
+    }
     // Fast path for big pastes: borrow the base64 from the frame and stream it to the PTY,
     // never building a JSON string or a whole decoded copy.
     if let Ok(peek) = serde_json::from_slice::<Peek>(bytes)
@@ -105,22 +126,45 @@ async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, bytes: &[u8]) {
     }
 }
 
-async fn handle_binary(srv: &Arc<Server>, conn: &Arc<ConnQueue>, payload: &[u8]) {
-    conn.binary.store(true, Ordering::Relaxed);
-    if let Some((KIND_INPUT, pane, data)) = frame::decode_data(payload)
-        && let Some(rt) = srv.pane_rt(pane)
-    {
-        rt.inner.lock().tracker.on_input(std::time::Instant::now());
-        rt.write_input(data).await;
+async fn handle_binary(
+    srv: &Arc<Server>,
+    conn: &Arc<ConnQueue>,
+    mux: &Arc<TcpMux>,
+    payload: &[u8],
+) {
+    match frame::decode_data(payload) {
+        Some((KIND_INPUT, pane, data)) => {
+            conn.binary.store(true, Ordering::Relaxed);
+            if let Some(rt) = srv.pane_rt(pane) {
+                rt.inner.lock().tracker.on_input(std::time::Instant::now());
+                rt.write_input(data).await;
+            }
+        }
+        Some((KIND_TCP, channel, data)) => mux.data(channel, data).await,
+        _ => conn.binary.store(true, Ordering::Relaxed),
     }
 }
 
 // ---------- Unix socket ----------
 
+/// Defence in depth on top of the 0600 socket: the peer must run as our effective uid
+/// (`getpeereid` on macOS/BSD, `SO_PEERCRED` on Linux, via tokio's `peer_cred`).
+#[cfg(unix)]
+fn peer_is_owner(stream: &UnixStream) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    stream.peer_cred().is_ok_and(|c| c.uid() == me)
+}
+
+#[cfg(unix)]
 pub async fn unix_accept(srv: Arc<Server>, listener: UnixListener) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
+                if !peer_is_owner(&stream) {
+                    crate::log("unix: refused a connection from another user");
+                    continue;
+                }
                 let srv = srv.clone();
                 tokio::spawn(async move { unix_conn(srv, stream).await });
             }
@@ -132,10 +176,21 @@ pub async fn unix_accept(srv: Arc<Server>, listener: UnixListener) {
     }
 }
 
+#[cfg(unix)]
 async fn unix_conn(srv: Arc<Server>, stream: UnixStream) {
+    let (rd, wr) = stream.into_split();
+    stream_conn(srv, rd, wr).await;
+}
+
+/// J/B frames over any byte stream: Unix socket halves, or a Windows named pipe.
+pub(crate) async fn stream_conn<R, W>(srv: Arc<Server>, mut rd: R, wr: W)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let conn = srv.new_conn();
-    let (mut rd, wr) = stream.into_split();
-    let writer = tokio::spawn(unix_writer(srv.clone(), conn.clone(), wr));
+    let (mux, tcp_rx) = TcpMux::new();
+    let writer = tokio::spawn(unix_writer(srv.clone(), conn.clone(), wr, tcp_rx));
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     'outer: loop {
         // Reserve exactly what a large frame needs (one allocation), else a read chunk.
@@ -162,8 +217,8 @@ async fn unix_conn(srv: Arc<Server>, stream: UnixStream) {
                     let end = start + payload.len();
                     off += used;
                     match kind {
-                        FRAME_JSON => handle_text(&srv, &conn, &buf[start..end]).await,
-                        FRAME_BINARY => handle_binary(&srv, &conn, &buf[start..end]).await,
+                        FRAME_JSON => handle_text(&srv, &conn, &mux, &buf[start..end]).await,
+                        FRAME_BINARY => handle_binary(&srv, &conn, &mux, &buf[start..end]).await,
                         _ => break 'outer,
                     }
                 }
@@ -176,25 +231,47 @@ async fn unix_conn(srv: Arc<Server>, stream: UnixStream) {
             buf.shrink_to(READ_CHUNK);
         }
     }
+    mux.shutdown();
     srv.drop_conn(&conn);
     let _ = writer.await;
 }
 
-async fn unix_writer(
+/// Move queued TCP-channel payloads into `out` without waiting (bounded per round).
+fn drain_tcp(rx: &mut mpsc::Receiver<Vec<u8>>, mut each: impl FnMut(Vec<u8>)) {
+    let mut n = 0usize;
+    while n < (1 << 20) {
+        match rx.try_recv() {
+            Ok(p) => {
+                n += p.len();
+                each(p);
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn unix_writer<W: AsyncWrite + Unpin>(
     srv: Arc<Server>,
     conn: Arc<ConnQueue>,
-    mut wr: tokio::net::unix::OwnedWriteHalf,
+    mut wr: W,
+    mut tcp_rx: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut items = VecDeque::new();
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
     let mut next_resync: Option<Duration> = None;
     'outer: loop {
+        drain_tcp(&mut tcp_rx, |p| {
+            frame::encode_frame(FRAME_BINARY, &p, &mut buf)
+        });
         let pending = conn.take(&mut items);
-        if items.is_empty() && (pending.is_empty() || next_resync.is_some()) {
+        if items.is_empty() && buf.is_empty() && (pending.is_empty() || next_resync.is_some()) {
             if conn.is_closed() {
                 break;
             }
-            conn.wait(next_resync.take()).await;
+            tokio::select! {
+                _ = conn.wait(next_resync.take()) => {}
+                Some(p) = tcp_rx.recv() => frame::encode_frame(FRAME_BINARY, &p, &mut buf),
+            }
             continue;
         }
         let binary = conn.binary.load(Ordering::Relaxed);
@@ -250,15 +327,20 @@ async fn unix_writer(
     conn.close();
 }
 
-// ---------- TCP: HTTP + WebSocket ----------
+// ---------- TCP: HTTP + WebSocket (+ TLS) ----------
 
-pub async fn tcp_accept(srv: Arc<Server>, listener: TcpListener) {
+pub async fn tcp_accept(
+    srv: Arc<Server>,
+    listener: TcpListener,
+    tls: Option<Arc<crate::tls::Tls>>,
+) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let srv = srv.clone();
-                tokio::spawn(async move { tcp_conn(srv, stream).await });
+                let tls = tls.clone();
+                tokio::spawn(async move { tcp_dispatch(srv, stream, peer, tls).await });
             }
             Err(e) => {
                 crate::log(&format!("tcp accept: {e}"));
@@ -268,15 +350,56 @@ pub async fn tcp_accept(srv: Arc<Server>, listener: TcpListener) {
     }
 }
 
-struct Head {
-    path: String,
-    query: String,
-    headers: Vec<(String, String)>,
-    rest: Vec<u8>,
+fn peer_is_loopback(peer: &std::net::SocketAddr) -> bool {
+    match peer.ip() {
+        std::net::IpAddr::V4(a) => a.is_loopback(),
+        std::net::IpAddr::V6(a) => {
+            a.is_loopback() || a.to_ipv4_mapped().is_some_and(|v| v.is_loopback())
+        }
+    }
 }
 
+async fn tcp_dispatch(
+    srv: Arc<Server>,
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    tls: Option<Arc<crate::tls::Tls>>,
+) {
+    let local_loopback = stream.local_addr().is_ok_and(|a| a.ip().is_loopback());
+    let Some(tls) = tls else {
+        return tcp_conn(srv, stream, true, local_loopback).await;
+    };
+    let mut first = [0u8; 1];
+    let peeked = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await;
+    match peeked {
+        Ok(Ok(1)) if first[0] == 0x16 => {
+            let hs =
+                tokio::time::timeout(Duration::from_secs(10), tls.acceptor.accept(stream)).await;
+            match hs {
+                Ok(Ok(s)) => tcp_conn(srv, s, true, local_loopback).await,
+                Ok(Err(e)) => crate::log(&format!("tls handshake from {peer}: {e}")),
+                Err(_) => crate::log(&format!("tls handshake from {peer}: timeout")),
+            }
+        }
+        Ok(Ok(1)) => tcp_conn(srv, stream, peer_is_loopback(&peer), local_loopback).await,
+        _ => {}
+    }
+}
+
+/// A parsed HTTP request head (only `GET` is accepted).
+#[derive(Debug)]
+pub struct Head {
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub rest: Vec<u8>,
+}
+
+/// Largest request head we read before giving up.
+pub const MAX_HEAD: usize = 16 * 1024;
+
 impl Head {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -284,13 +407,13 @@ impl Head {
     }
 }
 
-async fn read_head(stream: &mut TcpStream) -> Option<Head> {
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Head> {
     let mut buf = Vec::with_capacity(2048);
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i;
         }
-        if buf.len() > 16 * 1024 {
+        if buf.len() > MAX_HEAD {
             return None;
         }
         let mut tmp = [0u8; 2048];
@@ -300,7 +423,15 @@ async fn read_head(stream: &mut TcpStream) -> Option<Head> {
         }
         buf.extend_from_slice(&tmp[..n]);
     };
-    let text = std::str::from_utf8(&buf[..end]).ok()?;
+    parse_head(&buf, end)
+}
+
+/// Parse a request head; `end` is the offset of the blank line (`\r\n\r\n`) in `buf`.
+/// Pure and panic-free on any input (fuzzed: fuzz target `http_head`).
+pub fn parse_head(buf: &[u8], end: usize) -> Option<Head> {
+    let head = buf.get(..end)?;
+    let rest = buf.get(end.checked_add(4)?..)?;
+    let text = std::str::from_utf8(head).ok()?;
     let mut lines = text.split("\r\n");
     let mut first = lines.next()?.split(' ');
     if first.next()? != "GET" {
@@ -318,8 +449,46 @@ async fn read_head(stream: &mut TcpStream) -> Option<Head> {
         path: path.to_string(),
         query: query.to_string(),
         headers,
-        rest: buf[end + 4..].to_vec(),
+        rest: rest.to_vec(),
     })
+}
+
+/// DNS-rebinding guard: when the listener is on loopback, the `Host` header (if any) must name
+/// loopback (`localhost`, `127.0.0.1`, `[::1]`, any port). A page on `evil.example` that rebinds
+/// its name to 127.0.0.1 still sends `Host: evil.example` and is refused.
+pub fn host_allowed(host: Option<&str>, loopback_listener: bool) -> bool {
+    let Some(h) = host else { return true };
+    if !loopback_listener {
+        return true;
+    }
+    let h = h.trim();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip6, port)) if port.is_empty() || port.starts_with(':') => ip6,
+            _ => return false,
+        }
+    } else {
+        h.rsplit_once(':').map_or(h, |(n, _)| n)
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Cross-site WebSocket hijacking guard. Native clients (the GUI, `lb`, phones' apps) send no
+/// `Origin`; browsers always do. A request with an `Origin` is refused unless that exact origin is
+/// listed in `allowed` (from `LADYBIRD_WS_ORIGINS`, comma-separated). `null` is never allowed.
+pub fn origin_allowed(origin: Option<&str>, allowed: &str) -> bool {
+    let Some(o) = origin else { return true };
+    let o = o.trim();
+    if o.is_empty() || o.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    allowed
+        .split(',')
+        .map(str::trim)
+        .any(|a| !a.is_empty() && !a.eq_ignore_ascii_case("null") && a.eq_ignore_ascii_case(o))
 }
 
 fn query_param<'a>(q: &'a str, key: &str) -> Option<&'a str> {
@@ -338,7 +507,7 @@ pub fn token_ok(given: &str, want: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn reply(stream: &mut TcpStream, status: &str, ctype: &str, body: &str) {
+async fn reply<S: AsyncWrite + Unpin>(stream: &mut S, status: &str, ctype: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -347,7 +516,12 @@ async fn reply(stream: &mut TcpStream, status: &str, ctype: &str, body: &str) {
     let _ = stream.shutdown().await;
 }
 
-async fn tcp_conn(srv: Arc<Server>, mut stream: TcpStream) {
+/// One HTTP request, maybe upgraded to a WebSocket. `may_auth`: false for plain-text connections from
+/// the network while TLS is on; those only get `/health`.
+async fn tcp_conn<S>(srv: Arc<Server>, mut stream: S, may_auth: bool, loopback: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let Ok(Some(head)) =
         tokio::time::timeout(Duration::from_secs(10), read_head(&mut stream)).await
     else {
@@ -360,15 +534,45 @@ async fn tcp_conn(srv: Arc<Server>, mut stream: TcpStream) {
         .await;
         return;
     };
+    if !host_allowed(head.header("host"), loopback) {
+        reply(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            "forbidden host\n",
+        )
+        .await;
+        return;
+    }
     match head.path.as_str() {
         "/health" => {
             let body = json!({ "ok": true, "version": lb_proto::VERSION }).to_string();
             reply(&mut stream, "200 OK", "application/json", &body).await;
         }
+        "/ws" if !may_auth => {
+            reply(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                r#"{"error":"tls_required","message":"this server takes tokens over TLS only: use wss://"}"#,
+            )
+            .await;
+        }
         "/ws" => {
             let bearer = head
                 .header("authorization")
                 .and_then(|v| v.strip_prefix("Bearer "));
+            let origins = std::env::var("LADYBIRD_WS_ORIGINS").unwrap_or_default();
+            if !origin_allowed(head.header("origin"), &origins) {
+                reply(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    "forbidden origin\n",
+                )
+                .await;
+                return;
+            }
             let token = query_param(&head.query, "token").or(bearer).unwrap_or("");
             if !token_ok(token, &srv.token) {
                 reply(
@@ -442,8 +646,12 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
     }
 }
 
-async fn ws_conn(srv: Arc<Server>, ws: WebSocketStream<TcpStream>) {
+async fn ws_conn<S>(srv: Arc<Server>, ws: WebSocketStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let conn = srv.new_conn();
+    let (mux, mut tcp_rx) = TcpMux::new();
     let (mut sink, mut stream) = ws.split();
     let writer = {
         let srv = srv.clone();
@@ -451,14 +659,27 @@ async fn ws_conn(srv: Arc<Server>, ws: WebSocketStream<TcpStream>) {
         tokio::spawn(async move {
             let mut items = VecDeque::new();
             let mut next_resync: Option<Duration> = None;
+            let mut tcp: Vec<Vec<u8>> = Vec::new();
             'outer: loop {
+                drain_tcp(&mut tcp_rx, |p| tcp.push(p));
                 let pending = conn.take(&mut items);
-                if items.is_empty() && (pending.is_empty() || next_resync.is_some()) {
+                if items.is_empty()
+                    && tcp.is_empty()
+                    && (pending.is_empty() || next_resync.is_some())
+                {
                     if conn.is_closed() {
                         break;
                     }
-                    conn.wait(next_resync.take()).await;
+                    tokio::select! {
+                        _ = conn.wait(next_resync.take()) => {}
+                        Some(p) = tcp_rx.recv() => tcp.push(p),
+                    }
                     continue;
+                }
+                for p in tcp.drain(..) {
+                    if sink.feed(Message::binary(p)).await.is_err() {
+                        break 'outer;
+                    }
                 }
                 let binary = conn.binary.load(Ordering::Relaxed);
                 while let Some(o) = items.pop_front() {
@@ -478,12 +699,13 @@ async fn ws_conn(srv: Arc<Server>, ws: WebSocketStream<TcpStream>) {
     };
     while let Some(msg) = stream.next().await {
         match msg {
-            Ok(Message::Text(t)) => handle_text(&srv, &conn, t.as_bytes()).await,
-            Ok(Message::Binary(b)) => handle_binary(&srv, &conn, &b).await,
+            Ok(Message::Text(t)) => handle_text(&srv, &conn, &mux, t.as_bytes()).await,
+            Ok(Message::Binary(b)) => handle_binary(&srv, &conn, &mux, &b).await,
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => {}
         }
     }
+    mux.shutdown();
     srv.drop_conn(&conn);
     let _ = writer.await;
 }
@@ -498,5 +720,64 @@ mod tests {
         assert!(!token_ok("", ""));
         assert!(!token_ok("ab", "abc"));
         assert_eq!(query_param("a=1&token=xyz", "token"), Some("xyz"));
+    }
+
+    #[test]
+    fn host_guard() {
+        for ok in [
+            "localhost",
+            "localhost:7711",
+            "127.0.0.1:7711",
+            "127.9.9.9",
+            "[::1]:7711",
+            "[::1]",
+            "LOCALHOST",
+        ] {
+            assert!(host_allowed(Some(ok), true), "{ok}");
+        }
+        for bad in [
+            "evil.example",
+            "evil.example:7711",
+            "127.0.0.1.nip.io",
+            "[::1",
+            "[::1]x",
+            "",
+            "0.0.0.0:7711",
+            "localhost.evil",
+        ] {
+            assert!(!host_allowed(Some(bad), true), "{bad}");
+        }
+        assert!(host_allowed(None, true));
+        assert!(host_allowed(Some("my-mac.tailnet.ts.net"), false));
+    }
+
+    #[test]
+    fn origin_guard() {
+        assert!(origin_allowed(None, ""));
+        assert!(!origin_allowed(Some("https://evil.example"), ""));
+        assert!(!origin_allowed(Some("null"), "null"));
+        assert!(!origin_allowed(Some(""), ""));
+        assert!(!origin_allowed(Some("http://localhost:3000"), ""));
+        assert!(origin_allowed(
+            Some("http://localhost:3000"),
+            "https://a.b, http://localhost:3000"
+        ));
+        assert!(!origin_allowed(
+            Some("http://localhost:3001"),
+            "http://localhost:3000"
+        ));
+    }
+
+    #[test]
+    fn head_parse() {
+        let b = b"GET /ws?token=x HTTP/1.1\r\nHost: localhost\r\nOrigin: https://e.x\r\n\r\nrest";
+        let end = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let h = parse_head(b, end).unwrap();
+        assert_eq!((h.path.as_str(), h.query.as_str()), ("/ws", "token=x"));
+        assert_eq!(h.header("ORIGIN"), Some("https://e.x"));
+        assert_eq!(h.rest, b"rest");
+        assert!(parse_head(b"POST / HTTP/1.1\r\n\r\n", 15).is_none());
+        assert!(parse_head(b"GET", 99).is_none());
+        assert!(parse_head(b"GET / HTTP/1.1\r\n\r", 14).is_none());
     }
 }

@@ -254,6 +254,26 @@ impl Default for Resolved {
     }
 }
 
+/// The theme to use: `theme`, or with `follow_system_appearance` the `theme_dark` /
+/// `theme_light` setting matching the system appearance (`theme_dark` defaults to `theme`).
+pub fn effective_theme_name(c: &lb_proto::ConfigResult, system_dark: Option<bool>) -> String {
+    let s = &c.settings;
+    let follow = s
+        .get("follow_system_appearance")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pick = |key: &str| {
+        s.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty())
+    };
+    match (follow, system_dark) {
+        (true, Some(true)) => pick("theme_dark").unwrap_or(&c.theme).to_string(),
+        (true, Some(false)) => pick("theme_light").unwrap_or(&c.theme).to_string(),
+        _ => c.theme.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +338,27 @@ mod tests {
         let mut t = presets::day();
         t.appearance = Appearance::Dark; // mislabelled light theme
         assert!(!Resolved::from_theme(&t).dark);
+    }
+
+    #[test]
+    fn appearance_following_picks_light_or_dark() {
+        let mut c = lb_proto::ConfigResult {
+            theme: "Mine".into(),
+            ..Default::default()
+        };
+        c.settings = serde_json::json!({
+            "follow_system_appearance": false,
+            "theme_light": "Ladybird Day",
+            "theme_dark": "Ladybird Night",
+        });
+        assert_eq!(effective_theme_name(&c, Some(false)), "Mine");
+        c.settings["follow_system_appearance"] = serde_json::json!(true);
+        assert_eq!(effective_theme_name(&c, Some(false)), "Ladybird Day");
+        assert_eq!(effective_theme_name(&c, Some(true)), "Ladybird Night");
+        assert_eq!(effective_theme_name(&c, None), "Mine", "unknown appearance");
+        c.settings["theme_dark"] = serde_json::json!("");
+        assert_eq!(effective_theme_name(&c, Some(true)), "Mine");
+        c.settings = serde_json::Value::Null;
+        assert_eq!(effective_theme_name(&c, Some(true)), "Mine");
     }
 }

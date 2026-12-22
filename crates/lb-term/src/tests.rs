@@ -1,7 +1,7 @@
 use super::*;
 
-use alacritty_terminal::grid::Grid;
-use alacritty_terminal::vte::ansi::Color as VColor;
+use alacritty_terminal::grid::{Charsets, Grid};
+use alacritty_terminal::vte::ansi::{CharsetIndex, Color as VColor};
 
 const MODE_MASK: TermMode = TermMode::SHOW_CURSOR
     .union(TermMode::APP_CURSOR)
@@ -16,6 +16,7 @@ const MODE_MASK: TermMode = TermMode::SHOW_CURSOR
     .union(TermMode::ALT_SCREEN)
     .union(TermMode::LINE_WRAP)
     .union(TermMode::ALTERNATE_SCROLL)
+    .union(TermMode::ORIGIN)
     .union(TermMode::DISAMBIGUATE_ESC_CODES)
     .union(TermMode::REPORT_EVENT_TYPES)
     .union(TermMode::REPORT_ALTERNATE_KEYS)
@@ -34,12 +35,26 @@ struct CellDump {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorDump {
+    point: (i32, usize),
+    input_needs_wrap: bool,
+    fg: VColor,
+    bg: VColor,
+    flags: CellFlags,
+    underline: Option<VColor>,
+    hyperlink: Option<(String, String)>,
+    charsets: Charsets,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct GridDump {
     cols: usize,
     rows: usize,
     history_size: usize,
     cursor: (i32, usize),
     input_needs_wrap: bool,
+    charsets: Charsets,
+    saved_cursor: CursorDump,
     /// Lines in order from `-(history_size as i32)` to `rows as i32 - 1`.
     lines: Vec<Vec<CellDump>>,
 }
@@ -50,6 +65,9 @@ struct TermDump {
     alt: Option<GridDump>,
     modes: TermMode,
     title: String,
+    scroll_region: std::ops::Range<usize>,
+    tabs: Vec<bool>,
+    active_charset: CharsetIndex,
 }
 
 /// States that no byte stream can recreate (left behind by ICH/DCH cutting through wide chars
@@ -130,6 +148,28 @@ fn dump_grid(grid: &Grid<Cell>) -> GridDump {
         lines.push(cells);
     }
     normalize_unrepresentable(&mut lines);
+    let dump_cursor = |c: &alacritty_terminal::grid::Cursor<Cell>| {
+        let (underline, hyperlink) = if c.template.extra.is_some() {
+            (
+                c.template.underline_color(),
+                c.template
+                    .hyperlink()
+                    .map(|h| (h.id().to_owned(), h.uri().to_owned())),
+            )
+        } else {
+            (None, None)
+        };
+        CursorDump {
+            point: (c.point.line.0, c.point.column.0),
+            input_needs_wrap: c.input_needs_wrap,
+            fg: c.template.fg,
+            bg: c.template.bg,
+            flags: c.template.flags,
+            underline,
+            hyperlink,
+            charsets: c.charsets,
+        }
+    };
     let p = grid.cursor.point;
     GridDump {
         cols,
@@ -137,6 +177,8 @@ fn dump_grid(grid: &Grid<Cell>) -> GridDump {
         history_size,
         cursor: (p.line.0, p.column.0),
         input_needs_wrap: grid.cursor.input_needs_wrap,
+        charsets: grid.cursor.charsets,
+        saved_cursor: dump_cursor(&grid.saved_cursor),
         lines,
     }
 }
@@ -144,6 +186,9 @@ fn dump_grid(grid: &Grid<Cell>) -> GridDump {
 fn grid_dump(t: &mut Terminal) -> TermDump {
     let modes = t.mode() & MODE_MASK;
     let title = t.title().to_owned();
+    let scroll_region = t.mode_state.scroll_region.clone();
+    let tabs = t.mode_state.tabs.clone();
+    let active_charset = t.mode_state.active_charset;
     let alt_active = modes.contains(TermMode::ALT_SCREEN);
     if alt_active {
         let term = t.term_mut();
@@ -160,6 +205,9 @@ fn grid_dump(t: &mut Terminal) -> TermDump {
             alt: Some(alt),
             modes,
             title,
+            scroll_region,
+            tabs,
+            active_charset,
         }
     } else {
         let primary = dump_grid(t.term().grid());
@@ -168,6 +216,9 @@ fn grid_dump(t: &mut Terminal) -> TermDump {
             alt: None,
             modes,
             title,
+            scroll_region,
+            tabs,
+            active_charset,
         }
     }
 }
@@ -197,6 +248,18 @@ fn first_grid_diff(label: &str, a: &GridDump, b: &GridDump) -> Option<String> {
             a.input_needs_wrap, b.input_needs_wrap
         ));
     }
+    if a.charsets != b.charsets {
+        return Some(format!(
+            "{label}: charsets mismatch: {:?} vs {:?}",
+            a.charsets, b.charsets
+        ));
+    }
+    if a.saved_cursor != b.saved_cursor {
+        return Some(format!(
+            "{label}: saved_cursor mismatch:\n  expected: {:?}\n  got:      {:?}",
+            a.saved_cursor, b.saved_cursor
+        ));
+    }
     let hist = a.history_size as i32;
     for (idx, (ra, rb)) in a.lines.iter().zip(b.lines.iter()).enumerate() {
         let line_no = idx as i32 - hist;
@@ -217,6 +280,21 @@ fn first_diff(a: &TermDump, b: &TermDump) -> Option<String> {
     }
     if a.title != b.title {
         return Some(format!("title mismatch: {:?} vs {:?}", a.title, b.title));
+    }
+    if a.scroll_region != b.scroll_region {
+        return Some(format!(
+            "scroll_region mismatch: {:?} vs {:?}",
+            a.scroll_region, b.scroll_region
+        ));
+    }
+    if a.tabs != b.tabs {
+        return Some(format!("tabs mismatch: {:?} vs {:?}", a.tabs, b.tabs));
+    }
+    if a.active_charset != b.active_charset {
+        return Some(format!(
+            "active_charset mismatch: {:?} vs {:?}",
+            a.active_charset, b.active_charset
+        ));
     }
     if let Some(d) = first_grid_diff("primary", &a.primary, &b.primary) {
         return Some(d);
@@ -875,6 +953,122 @@ fn fuzz_snapshot_round_trip() {
         let n_tokens = rng.range(0, 3000);
         let stream = generate_stream(&mut rng, cols, rows, n_tokens);
         let ctx = format!("fuzz seed=0x{seed:016x} case={case}");
+        assert_round_trip(cols, rows, scrollback, &stream, &ctx);
+    }
+}
+
+fn generate_stream_extended(rng: &mut Rng, cols: u16, rows: u16, n_tokens: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n_tokens * 3);
+    let mut in_alt = false;
+    for _ in 0..n_tokens {
+        match rng.range(0, 100) {
+            0..=26 => {
+                let len = rng.range_inclusive(1, 5);
+                for _ in 0..len {
+                    out.push(rng.range_inclusive(0x20, 0x7e) as u8);
+                }
+            }
+            27..=31 => {
+                const CJK: &[&str] = &["中", "文", "한", "글"];
+                out.extend_from_slice(CJK[rng.range(0, CJK.len())].as_bytes());
+            }
+            32..=36 => out.extend_from_slice(b"\r\n"),
+            37..=39 => out.push(b'\n'),
+            40..=42 => out.push(b'\r'),
+            43..=45 => out.push(b'\t'),
+            46..=53 => push_random_sgr(&mut out, rng),
+            54..=59 => {
+                let r = rng.range_inclusive(1, usize::from(rows) + 1);
+                let c = rng.range_inclusive(1, usize::from(cols) + 1);
+                out.extend_from_slice(format!("\x1b[{r};{c}H").as_bytes());
+            }
+            60..=64 => {
+                // DECSC / DECRC / CSI s / CSI u
+                match rng.range(0, 4) {
+                    0 => out.extend_from_slice(b"\x1b7"),
+                    1 => out.extend_from_slice(b"\x1b8"),
+                    2 => out.extend_from_slice(b"\x1b[s"),
+                    _ => out.extend_from_slice(b"\x1b[u"),
+                }
+            }
+            65..=70 => {
+                // DECSTBM (left dirty to exercise snapshot round-trip)
+                if rows >= 2 && rng.range(0, 3) != 0 {
+                    let top = rng.range_inclusive(1, usize::from(rows) - 1);
+                    let bot = rng.range_inclusive(top + 1, usize::from(rows));
+                    out.extend_from_slice(format!("\x1b[{top};{bot}r").as_bytes());
+                } else {
+                    out.extend_from_slice(b"\x1b[r");
+                }
+            }
+            71..=76 => {
+                // HTS / TBC (current or all)
+                match rng.range(0, 3) {
+                    0 => out.extend_from_slice(b"\x1bH"),
+                    1 => out.extend_from_slice(b"\x1b[0g"),
+                    _ => out.extend_from_slice(b"\x1b[3g"),
+                }
+            }
+            77..=83 => {
+                // Charsets: G0/G1 designation and SI/SO
+                match rng.range(0, 6) {
+                    0 => out.extend_from_slice(b"\x1b(0"),
+                    1 => out.extend_from_slice(b"\x1b(B"),
+                    2 => out.extend_from_slice(b"\x1b)0"),
+                    3 => out.extend_from_slice(b"\x1b)B"),
+                    4 => out.push(0x0e), // SO (G1)
+                    _ => out.push(0x0f), // SI (G0)
+                }
+            }
+            84..=87 => {
+                // Alt screen on/off
+                if !in_alt {
+                    out.extend_from_slice(b"\x1b[?1049h");
+                    in_alt = true;
+                } else {
+                    out.extend_from_slice(b"\x1b[?1049l");
+                    in_alt = false;
+                }
+            }
+            88..=90 => {
+                // ED / EL
+                let p = rng.range(0, 3);
+                let cmd = if rng.range(0, 2) == 0 { 'J' } else { 'K' };
+                out.extend_from_slice(format!("\x1b[{p}{cmd}").as_bytes());
+            }
+            91..=93 => out.extend_from_slice(b"\x1bM"), // RI
+            94..=96 => {
+                // Origin mode (occasionally)
+                if rng.range(0, 2) == 0 {
+                    out.extend_from_slice(b"\x1b[?6h");
+                } else {
+                    out.extend_from_slice(b"\x1b[?6l");
+                }
+            }
+            _ => {
+                // Reset charsets or cursor visibility
+                if rng.range(0, 2) == 0 {
+                    out.extend_from_slice(b"\x1b[?25l");
+                } else {
+                    out.extend_from_slice(b"\x1b[?25h");
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn fuzz_snapshot_round_trip_extended() {
+    let seed = 0xD00D_F00D_1234_5678u64;
+    let mut rng = Rng(seed);
+    for case in 0..300 {
+        let cols = rng.range_inclusive(2, 60) as u16;
+        let rows = rng.range_inclusive(1, 24) as u16;
+        let scrollback = rng.range_inclusive(0, 120);
+        let n_tokens = rng.range(0, 1000);
+        let stream = generate_stream_extended(&mut rng, cols, rows, n_tokens);
+        let ctx = format!("fuzz_ext seed=0x{seed:016x} case={case}");
         assert_round_trip(cols, rows, scrollback, &stream, &ctx);
     }
 }

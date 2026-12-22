@@ -162,6 +162,7 @@ pub fn pane(id: &str, title: &str, state: StatusState, agent: Option<Agent>) -> 
             ahead: 0,
             behind: 0,
         }),
+        lineage: None,
     }
 }
 
@@ -291,6 +292,7 @@ pub fn fixture() -> AppState {
                 body: "Do you want to apply this edit?".into(),
                 status: Some(local_status(Waiting)),
                 read: false,
+                progress: None,
             },
             ActivityItem {
                 at: 9_000,
@@ -300,6 +302,7 @@ pub fn fixture() -> AppState {
                 body: "exit 101".into(),
                 status: Some(local_status(Failed)),
                 read: true,
+                progress: None,
             },
         ],
         ui_request: None,
@@ -311,6 +314,7 @@ pub fn fixture() -> AppState {
         paste_confirm: None,
         context: None,
         focused_pane_rect: Some(crate::ui::Rect::new(0.0, 36.0, 1000.0, 664.0)),
+        previews: Default::default(),
     }
 }
 

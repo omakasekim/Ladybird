@@ -1,0 +1,5 @@
+local lb = ladybird
+lb.set { theme = "Ladybird Night", font = { family = "JetBrains Mono", size = 13 } }
+lb.bind("cmd+d", "split.right")
+lb.bind("cmd+shift+d", "split.below")
+lb.unbind("cmd+k")

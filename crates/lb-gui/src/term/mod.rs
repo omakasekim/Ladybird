@@ -75,6 +75,13 @@ pub struct PaneView {
     last_hover: Option<(usize, usize, usize)>,
     pub sync_started: Option<Instant>,
     scratch: Vec<Inst>,
+    /// Damaged rows of this frame (kept: no allocation per frame).
+    damaged: Vec<usize>,
+    /// Ligature scratch: the row's chars and the ligatures found (column, ligature).
+    lig_chars: Vec<char>,
+    ligs: Vec<(usize, crate::render::text::Ligature)>,
+    /// Draw programming ligatures (setting `font.ligatures`, off by default).
+    ligatures: bool,
     pub has_snapshot: bool,
     /// Palette overrides may have changed (OSC 4/10/11).
     pub palette_dirty: bool,
@@ -111,8 +118,20 @@ impl PaneView {
             last_hover: None,
             sync_started: None,
             scratch: Vec::new(),
+            damaged: Vec::new(),
+            lig_chars: Vec::new(),
+            ligs: Vec::new(),
+            ligatures: false,
             has_snapshot: false,
             palette_dirty: false,
+        }
+    }
+
+    /// Turn ligatures on or off (rebuilds every row when it changes).
+    pub fn set_ligatures(&mut self, on: bool) {
+        if self.ligatures != on {
+            self.ligatures = on;
+            self.all_dirty = true;
         }
     }
 
@@ -243,14 +262,16 @@ impl PaneView {
             self.all_dirty = true;
         }
         self.row_dirty.resize(nrows, false);
-        let mut damaged = Vec::new();
+        let mut damaged = std::mem::take(&mut self.damaged);
+        damaged.clear();
         match self.term.damage() {
             Damage::Full => self.all_dirty = true,
             Damage::Partial(it) => damaged.extend(it.map(|d| d.0)),
         }
-        for r in damaged {
+        for &r in &damaged {
             self.mark_row(r);
         }
+        self.damaged = damaged;
         self.term.reset_damage();
         let sel = self.term.selection_rect();
         if sel != self.last_sel {
@@ -360,6 +381,13 @@ impl PaneView {
         let hover = self.hover.filter(|h| h.0 == r);
         let ncols = self.term.cols() as usize;
         let mut last_bg: Option<[f32; 4]> = None;
+        let mut ligs = std::mem::take(&mut self.ligs);
+        ligs.clear();
+        if self.ligatures {
+            self.find_ligatures(r, ncols, glyphs, &mut ligs);
+        }
+        let mut lig_i = 0;
+        let mut lig_skip_to = 0;
         for (c_col, cv) in self.term.row(r).enumerate().take(ncols) {
             let mut bg;
             let fgf;
@@ -412,18 +440,37 @@ impl PaneView {
                 bold: cv.flags.contains(CellFlags::BOLD),
                 italic: cv.flags.contains(CellFlags::ITALIC),
             };
-            if cv.c != ' ' && cv.c != '\0' && !cv.flags.contains(CellFlags::HIDDEN) {
-                if let Some(e) = glyphs.cell(cv.c, style, wide) {
+            // A ligature starting here replaces the glyphs of the cells it covers.
+            while lig_i < ligs.len() && ligs[lig_i].0 < c_col {
+                lig_i += 1;
+            }
+            if lig_i < ligs.len() && ligs[lig_i].0 == c_col {
+                let lg = &ligs[lig_i].1;
+                if let Some(e) = glyphs.ligature(lg.face, lg.glyph, style, lg.cells as u32) {
                     fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
+                    lig_skip_to = c_col + lg.cells;
                 }
-                if cv.has_extra
-                    && let Some(extra) = self.term.cell_extra(r, c_col)
-                {
-                    for z in extra.zerowidth {
-                        if let Some(e) = glyphs.cell(z, style, wide) {
+            }
+            let covered = c_col < lig_skip_to;
+            // U+10EEEE: a kitty unicode placeholder; the image is drawn there instead.
+            if !covered
+                && cv.c != ' '
+                && cv.c != '\0'
+                && cv.c != lb_term::graphics::placeholder::PLACEHOLDER
+                && !cv.flags.contains(CellFlags::HIDDEN)
+            {
+                if cv.has_extra {
+                    if let Some(extra) = self.term.cell_extra(r, c_col)
+                        && !extra.zerowidth.is_empty()
+                    {
+                        if let Some(e) = glyphs.cluster(cv.c, &extra.zerowidth, style, wide) {
                             fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                         }
+                    } else if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                        fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                     }
+                } else if let Some(e) = glyphs.cell(cv.c, style, wide) {
+                    fg_insts.push(Inst::glyph(x, y + cell.baseline, &e, fgf));
                 }
             }
             // Decorations.
@@ -471,6 +518,139 @@ impl PaneView {
         flush(&mut run, ncols, out);
         out.extend_from_slice(&fg_insts);
         self.scratch = fg_insts;
+        self.ligs = ligs;
+    }
+
+    /// Ligatures on row `r`: shapes maximal runs of plain ASCII cells that share a style and
+    /// colour, never across the cursor cell (the cursor redraws its own cell). Shaping is
+    /// cached in `Fonts`, and rows are only rebuilt when they change.
+    fn find_ligatures(
+        &mut self,
+        r: usize,
+        ncols: usize,
+        glyphs: &mut GlyphCache,
+        out: &mut Vec<(usize, crate::render::text::Ligature)>,
+    ) {
+        let cur = self.term.cursor();
+        let cursor_col = (cur.row == Some(r)).then_some(cur.col);
+        let mut chars = std::mem::take(&mut self.lig_chars);
+        let mut run_start = 0;
+        let mut run_key: Option<(Style, [u8; 3])> = None;
+        chars.clear();
+        let mut flush_run = |chars: &mut Vec<char>,
+                             start: usize,
+                             key: Option<(Style, [u8; 3])>,
+                             out: &mut Vec<_>| {
+            if let Some((style, _)) = key
+                && chars.len() >= 2
+            {
+                for l in glyphs.fonts.ligature_runs(chars, style) {
+                    out.push((start + l.start, l));
+                }
+            }
+            chars.clear();
+        };
+        for (col, cv) in self.term.row(r).enumerate().take(ncols) {
+            let plain = cv.c.is_ascii_graphic()
+                && !cv.is_spacer()
+                && !cv.has_extra
+                && !cv
+                    .flags
+                    .intersects(CellFlags::WIDE_CHAR | CellFlags::HIDDEN)
+                && cursor_col != Some(col);
+            let key = plain.then(|| {
+                let (fg, _) = self.palette.cell_colors(&cv);
+                (
+                    Style {
+                        bold: cv.flags.contains(CellFlags::BOLD),
+                        italic: cv.flags.contains(CellFlags::ITALIC),
+                    },
+                    fg,
+                )
+            });
+            if key != run_key || key.is_none() {
+                flush_run(&mut chars, run_start, run_key, out);
+                run_start = col;
+                run_key = key;
+            }
+            if key.is_some() {
+                chars.push(cv.c);
+            }
+        }
+        flush_run(&mut chars, run_start, run_key, out);
+        self.lig_chars = chars;
+    }
+
+    /// Terminal images (kitty graphics, sixel, iTerm2; graphics agent). Call after
+    /// [`build`](Self::build): appends to the per-frame overlay part of the batch. Images with
+    /// z >= 0 are drawn over the text. Images with z < 0 are drawn first and the rows they
+    /// cover are drawn again on top, so text (and non-default cell backgrounds) stay above them.
+    pub fn build_images(
+        &mut self,
+        atlas: &mut crate::render::image::ImageAtlas,
+        cell: &CellMetrics,
+        st: &ViewStyle,
+    ) {
+        use crate::render::image::{CellSpace, Layer, push_images};
+        if self.term.graphics().is_empty() {
+            return;
+        }
+        let space = CellSpace {
+            x: self.rect.x + st.pad_x,
+            y: self.rect.y + st.pad_y,
+            cw: cell.w,
+            ch: cell.h,
+            clip: [
+                self.rect.x,
+                self.rect.y,
+                self.rect.x + self.rect.w,
+                self.rect.y + self.rect.h,
+            ],
+        };
+        for _ in 0..2 {
+            let gen_before = atlas.generation;
+            let start = self.batch.insts.len();
+            let mut below = Vec::new();
+            push_images(
+                atlas,
+                &self.term,
+                self.num,
+                &space,
+                Layer::Below,
+                &mut below,
+            );
+            if !below.is_empty() {
+                let nrows = self.rows.len() as f32;
+                let mut covered = vec![false; self.rows.len()];
+                for i in &below {
+                    let r0 = ((i.rect[1] - space.y) / cell.h).floor().max(0.0);
+                    let r1 = ((i.rect[1] + i.rect[3] - space.y) / cell.h)
+                        .ceil()
+                        .min(nrows);
+                    let (r0, r1) = (r0 as usize, (r1 as usize).max(r0 as usize));
+                    covered[r0..r1].iter_mut().for_each(|c| *c = true);
+                }
+                self.batch.insts.extend_from_slice(&below);
+                for (r, c) in covered.iter().enumerate() {
+                    if *c {
+                        self.batch.insts.extend_from_slice(&self.rows[r]);
+                    }
+                }
+            }
+            push_images(
+                atlas,
+                &self.term,
+                self.num,
+                &space,
+                Layer::Above,
+                &mut self.batch.insts,
+            );
+            if atlas.generation == gen_before {
+                return;
+            }
+            // The atlas was reset while placing: every entry is new, place again.
+            self.batch.insts.truncate(start);
+        }
     }
 
     fn build_overlay(

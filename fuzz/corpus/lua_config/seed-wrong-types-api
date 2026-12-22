@@ -1,0 +1,8 @@
+lb.set('not-a-table')
+lb.set { font = { size = -999999, family = 42 }, theme = {} }
+lb.mode(123, 'nope')
+lb.mode('m', { 1, 2, { true } })
+lb.action(nil, 9, 'fn')
+lb.on(false, {})
+lb.resume_rule(1, 2)
+lb.resume_rule('x', { 1, false, {} })

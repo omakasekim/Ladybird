@@ -1,0 +1,8 @@
+local lb = ladybird
+lb.action("deploy", "Run deploy in a split", function(ctx)
+  local env = lb.ui.pick { title = "Env", items = { "staging", "prod" } }
+  if env then
+    local tag = lb.ui.input { title = "Tag", placeholder = "v1" }
+    lb.run { command = "make deploy ENV=" .. env, split = "below", label = tag }
+  end
+end)

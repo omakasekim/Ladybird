@@ -1,0 +1,1 @@
+{"id": 8, "method": "events.subscribe", "params": {"kinds": ["pane.status", "state.changed"], "session": "s1"}}

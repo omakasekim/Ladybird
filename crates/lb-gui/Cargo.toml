@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 lb_proto = { path = "../lb-proto" }
 lb_term = { path = "../lb-term" }
+lb_remote = { path = "../lb-remote", features = ["tokio"] }
 winit = "0.30"
 wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"] }
 swash = "0.2"
@@ -29,11 +30,23 @@ serde_json.workspace = true
 anyhow.workspace = true
 unicode-width = "0.2"
 
+# Linux/BSD/Windows: OpenGL/GLES fallback when Vulkan/DX12 has no adapter; Wayland clipboard;
+# desktop notifications over D-Bus (pure Rust zbus, no libdbus).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "31", default-features = false, features = ["gles"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+fontdb = { version = "0.23", default-features = false, features = ["fontconfig"] }
+notify-rust = { version = "4", default-features = false, features = ["z"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSString", "NSThread", "NSProcessInfo", "NSBundle", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSMenu", "NSMenuItem", "NSDockTile", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSColor", "NSEvent"] }
-objc2-user-notifications = { version = "0.3", features = ["UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSThread", "NSProcessInfo", "NSBundle", "NSGeometry", "NSError"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSMenu", "NSMenuItem", "NSDockTile", "NSResponder", "NSRunningApplication", "NSWindow", "NSView", "NSColor", "NSEvent", "NSButton", "NSControl", "NSTextInputContext"] }
+objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger"] }
 
 [dev-dependencies]
 tempfile = "3"
+tiny-skia = "0.11"

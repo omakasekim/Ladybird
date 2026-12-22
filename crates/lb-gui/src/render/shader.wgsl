@@ -10,6 +10,8 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var tmask: texture_2d<f32>;
 @group(0) @binding(2) var tcolor: texture_2d<f32>;
+@group(0) @binding(3) var timage: texture_2d<f32>;
+@group(0) @binding(4) var simage: sampler;
 
 struct VIn {
     @builtin(vertex_index) vi: u32,
@@ -38,6 +40,7 @@ const MASK: u32 = 3u;
 const COLOR: u32 = 4u;
 const CURL: u32 = 5u;
 const LINE: u32 = 6u;
+const IMAGE: u32 = 7u;
 
 @vertex
 fn vs(v: VIn) -> VOut {
@@ -118,6 +121,15 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     if (kind == COLOR) {
         let c = textureLoad(tcolor, vec2<i32>(floor(i.tc)), 0);
         return c * i.color.a;
+    }
+    if (kind == IMAGE) {
+        // Bilinear, clamped half a texel inside the image's atlas rect (no bleeding).
+        let dim = vec2<f32>(textureDimensions(timage));
+        let lo = i.seg.xy + vec2<f32>(0.5, 0.5);
+        let hi = max(i.seg.xy + i.seg.zw - vec2<f32>(0.5, 0.5), lo);
+        let t = clamp(i.tc, lo, hi) / dim;
+        let c = textureSampleLevel(timage, simage, t, 0.0);
+        return vec4<f32>(c.rgb * c.a, c.a) * i.color.a;
     }
     if (kind == CURL) {
         let thick = max(i.p.y, 1.0);

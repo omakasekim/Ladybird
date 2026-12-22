@@ -30,6 +30,9 @@ pub struct GlyphCache {
     mask: Packer,
     color: Packer,
     cells: HashMap<(char, Style, bool), Option<GlyphEntry>>,
+    clusters: HashMap<String, Vec<(Style, bool, Option<GlyphEntry>)>>,
+    cluster_key: String,
+    ligatures: HashMap<(usize, u16, Style, u32), Option<GlyphEntry>>,
     ui: HashMap<(u32, u16, u32), Option<GlyphEntry>>,
     uploads: Vec<Upload>,
     mask_grow: Option<u32>,
@@ -45,6 +48,9 @@ impl GlyphCache {
             mask: Packer::new(mask, mask_max),
             color: Packer::new(color, color_max),
             cells: HashMap::new(),
+            clusters: HashMap::new(),
+            cluster_key: String::new(),
+            ligatures: HashMap::new(),
             ui: HashMap::new(),
             uploads: Vec::new(),
             mask_grow: None,
@@ -72,6 +78,8 @@ impl GlyphCache {
     /// Drop every cached glyph (font change, or the atlas is full).
     pub fn clear(&mut self) {
         self.cells.clear();
+        self.clusters.clear();
+        self.ligatures.clear();
         self.ui.clear();
         self.mask.clear();
         self.color.clear();
@@ -166,6 +174,73 @@ impl GlyphCache {
         e
     }
 
+    /// Glyph for a grapheme cluster (`base` + `zerowidth` combining marks, variation selectors,
+    /// skin-tone modifiers, flags, or ZWJ emoji sequences), shaped and rasterized into a single
+    /// atlas entry. Falls back to `cell(base, style, wide)` if shaping fails.
+    pub fn cluster(
+        &mut self,
+        base: char,
+        zerowidth: &[char],
+        style: Style,
+        wide: bool,
+    ) -> Option<GlyphEntry> {
+        if zerowidth.is_empty() {
+            return self.cell(base, style, wide);
+        }
+        let mut key = std::mem::take(&mut self.cluster_key);
+        key.clear();
+        key.push(base);
+        for &z in zerowidth {
+            key.push(z);
+        }
+        if let Some(variants) = self.clusters.get(key.as_str())
+            && let Some(&(_, _, e)) = variants.iter().find(|&&(s, w, _)| s == style && w == wide)
+        {
+            self.cluster_key = key;
+            return e;
+        }
+        let cells = if wide { 2 } else { 1 };
+        let e = self
+            .fonts
+            .raster_cluster(base, zerowidth, style, cells)
+            .and_then(|r| self.place(r))
+            .or_else(|| self.cell(base, style, wide));
+        let owned = key.clone();
+        self.cluster_key = key;
+        let variants = self.clusters.entry(owned).or_default();
+        if let Some(slot) = variants
+            .iter_mut()
+            .find(|(s, w, _)| *s == style && *w == wide)
+        {
+            slot.2 = e;
+        } else {
+            variants.push((style, wide, e));
+        }
+        e
+    }
+
+    /// Glyph for a ligature spanning `cells` cells, keyed separately from per-char glyphs.
+    /// Rasterized with the same metrics and baseline as `cell`, with width = `cells * cell.w`
+    /// (wider only if the glyph overhangs its cell span).
+    pub fn ligature(
+        &mut self,
+        face: usize,
+        glyph: u16,
+        style: Style,
+        cells: u32,
+    ) -> Option<GlyphEntry> {
+        let key = (face, glyph, style, cells);
+        if let Some(e) = self.ligatures.get(&key) {
+            return *e;
+        }
+        let e = self
+            .fonts
+            .raster_ligature(face, glyph, style, cells)
+            .and_then(|r| self.place(r));
+        self.ligatures.insert(key, e);
+        e
+    }
+
     /// UI glyph for `c` at `size` physical px. Returns (entry, advance).
     pub fn ui(&mut self, c: char, weight: UiWeight, size: f32) -> (Option<GlyphEntry>, f32) {
         let Some((face, g)) = self.fonts.ui_glyph(c, weight) else {
@@ -189,5 +264,162 @@ impl GlyphCache {
             Some((face, g)) => self.fonts.advance(face, g, size),
             None => size * 0.5,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ligature_raster_spans_cells_and_caches_separately() {
+        let fonts = Fonts::new("Menlo", 14.0, None);
+        let mut cache = GlyphCache::new(fonts, 512, 1024, 256, 512);
+        let style = Style {
+            bold: false,
+            italic: false,
+        };
+        let (face, gid) = cache.fonts.resolve('=', style).expect("'=' glyph");
+        let single = cache.cell('=', style, false).expect("single cell glyph");
+        let lig2 = cache
+            .ligature(face, gid, style, 2)
+            .expect("2-cell ligature");
+        let cell_w = cache.fonts.cell.w;
+
+        assert_eq!(lig2.uv[2], cell_w * 2.0);
+        assert_eq!(lig2.top, single.top);
+        assert_eq!(lig2.color, single.color);
+        assert_ne!(lig2.uv, single.uv);
+
+        // Cache hit returns identical entry without queuing another upload.
+        let uploads_before = cache.take_uploads().len();
+        assert!(uploads_before >= 2);
+        let lig2_again = cache
+            .ligature(face, gid, style, 2)
+            .expect("cached ligature");
+        assert_eq!(lig2_again, lig2);
+        assert!(cache.take_uploads().is_empty());
+
+        // 3-cell span is keyed separately and gets width = 3 * cell.w.
+        let lig3 = cache
+            .ligature(face, gid, style, 3)
+            .expect("3-cell ligature");
+        assert_eq!(lig3.uv[2], cell_w * 3.0);
+        assert_ne!(lig3.uv, lig2.uv);
+
+        // Invalid inputs return None.
+        assert_eq!(cache.ligature(face, gid, style, 0), None);
+        assert_eq!(cache.ligature(face, 0, style, 2), None);
+
+        // clear() drops ligature entries too.
+        cache.clear();
+        assert!(cache.ligatures.is_empty());
+    }
+
+    #[test]
+    fn cluster_caches_one_entry_and_handles_emoji_accents_flags() {
+        let fonts = Fonts::new("Menlo", 28.0, None);
+        let has_color = fonts.faces.iter().any(|f| f.color);
+        let mut cache = GlyphCache::new(fonts, 1024, 2048, 1024, 2048);
+        let style = Style {
+            bold: false,
+            italic: false,
+        };
+        let cell_w = cache.fonts.cell.w;
+
+        // Combining acute accent on 'e'.
+        let plain_e = cache.cell('e', style, false).expect("plain 'e'");
+        let acc_e = cache
+            .cluster('e', &['\u{0301}'], style, false)
+            .expect("e + U+0301 cluster");
+        assert!(!acc_e.color);
+        assert!(
+            acc_e.top > plain_e.top,
+            "expected accent above 'e' (acc_e.top={} > plain_e.top={})",
+            acc_e.top,
+            plain_e.top
+        );
+        assert_ne!(acc_e.uv, plain_e.uv);
+
+        let uploads = cache.take_uploads();
+        let acc_up = uploads
+            .iter()
+            .find(|u| !u.color && u.x == acc_e.uv[0] as u32 && u.y == acc_e.uv[1] as u32)
+            .expect("accent upload");
+        let plain_up = uploads
+            .iter()
+            .find(|u| !u.color && u.x == plain_e.uv[0] as u32 && u.y == plain_e.uv[1] as u32)
+            .expect("plain 'e' upload");
+        assert_ne!(acc_up.data, plain_up.data);
+
+        // Cache hit returns identical uv and queues zero uploads.
+        let acc_e_hit = cache
+            .cluster('e', &['\u{0301}'], style, false)
+            .expect("cached e + U+0301");
+        assert_eq!(acc_e_hit, acc_e);
+        assert!(cache.take_uploads().is_empty());
+
+        // Different style/width is keyed separately.
+        let bold = Style {
+            bold: true,
+            italic: false,
+        };
+        let acc_e_bold = cache
+            .cluster('e', &['\u{0301}'], bold, false)
+            .expect("bold e + U+0301");
+        assert_ne!(acc_e_bold.uv, acc_e.uv);
+
+        // Empty zerowidth delegates to cell().
+        let empty_zw = cache.cluster('e', &[], style, false).expect("empty zw");
+        assert_eq!(empty_zw, plain_e);
+
+        if has_color {
+            let man = cache.cell('👨', style, true).expect("man alone");
+            let zwj = ['\u{200d}', '👩', '\u{200d}', '👧'];
+            let fam = cache
+                .cluster('👨', &zwj, style, true)
+                .expect("family ZWJ cluster");
+            assert!(fam.color);
+            assert_ne!(fam.uv, man.uv);
+            assert!(
+                fam.uv[2] >= cell_w * 1.4 && fam.uv[2] <= cell_w * 2.2,
+                "expected family width ~2 cells, got {} (cell_w={cell_w})",
+                fam.uv[2]
+            );
+            let emoji_uploads = cache.take_uploads();
+            let fam_up = emoji_uploads
+                .iter()
+                .find(|u| u.color && u.x == fam.uv[0] as u32 && u.y == fam.uv[1] as u32)
+                .expect("family upload");
+            let man_up = emoji_uploads
+                .iter()
+                .find(|u| u.color && u.x == man.uv[0] as u32 && u.y == man.uv[1] as u32)
+                .expect("man upload");
+            assert_ne!(fam_up.data, man_up.data);
+
+            // Cache hit for family emoji returns same uv with no upload.
+            let fam_hit = cache
+                .cluster('👨', &zwj, style, true)
+                .expect("cached family ZWJ");
+            assert_eq!(fam_hit.uv, fam.uv);
+            assert!(cache.take_uploads().is_empty());
+
+            // Flag 🇰🇷 gives one colour entry and caches.
+            let kr = cache
+                .cluster('\u{1f1f0}', &['\u{1f1f7}'], style, true)
+                .expect("KR flag");
+            assert!(kr.color);
+            assert!(kr.uv[2] > 0.0 && kr.uv[3] > 0.0);
+            let kr_hit = cache
+                .cluster('\u{1f1f0}', &['\u{1f1f7}'], style, true)
+                .expect("cached KR flag");
+            assert_eq!(kr_hit.uv, kr.uv);
+        } else {
+            eprintln!("skipping emoji assertions: no colour emoji font installed");
+        }
+
+        // clear() drops clusters.
+        cache.clear();
+        assert!(cache.clusters.is_empty());
     }
 }

@@ -15,7 +15,12 @@ pub fn home_dir(flag: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("LADYBIRD_HOME").filter(|p| !p.is_empty()) {
         return Ok(PathBuf::from(p));
     }
+    #[cfg(unix)]
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    #[cfg(windows)]
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or_else(|| anyhow!("HOME or USERPROFILE is not set"))?;
     Ok(PathBuf::from(home).join(".ladybird"))
 }
 
@@ -25,8 +30,12 @@ pub fn read_server_file(home: &Path) -> Option<ServerFile> {
 }
 
 /// Socket path: `<home>/ladybird.sock` first (no file read on the fast path), then `server.json`'s `socket`.
+/// On Windows: `lb_proto::local_pipe_name(home)` first, then `server.json`'s `socket`.
 pub fn try_connect_local(home: &Path) -> Option<Conn> {
+    #[cfg(unix)]
     let default = home.join("ladybird.sock");
+    #[cfg(windows)]
+    let default = PathBuf::from(lb_proto::local_pipe_name(&home.to_string_lossy()));
     if let Ok(c) = Conn::unix(&default) {
         return Some(c);
     }
@@ -68,7 +77,13 @@ pub fn spawn_server(home: &Path, extra: &[String]) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log2);
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        0x0000_0008 | 0x0000_0200, // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    );
     let child = cmd
         .spawn()
         .with_context(|| format!("starting {} (is ladybirdd installed?)", bin.display()))?;

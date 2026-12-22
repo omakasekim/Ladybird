@@ -7,11 +7,12 @@ use alacritty_terminal::index::Column;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
-    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode,
+    PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 
 use crate::Listener;
+use crate::modestate::ModeState;
 
 /// Per-terminal state the wrapper maintains.
 #[derive(Default, Clone, Copy, Debug)]
@@ -31,11 +32,18 @@ pub(crate) struct Extra {
     pub line_max: usize,
     /// The primary scrollback was cleared (ED 3) during this parse.
     pub history_cleared: bool,
+    /// Grapheme clustering (on by default): emoji ZWJ sequences, VS16, skin tones and flags
+    /// form one cell cluster (see `grapheme.rs`).
+    pub graphemes: bool,
 }
 
 pub(crate) struct Counting<'a> {
     pub term: &'a mut Term<Listener>,
     pub extra: &'a mut Extra,
+    /// Mirror of alacritty's private scroll region, tab stops and active charset.
+    pub mode: &'a mut ModeState,
+    /// Images (kitty graphics, sixel, iTerm2); see `graphics/`.
+    pub gfx: &'a mut crate::graphics::Graphics,
 }
 
 impl Counting<'_> {
@@ -100,6 +108,21 @@ impl Counting<'_> {
 impl Handler for Counting<'_> {
     #[inline(always)]
     fn input(&mut self, c: char) {
+        if self.extra.graphemes {
+            // Widening a cluster in the last column wraps it to the next line, which may scroll
+            // a full scrollback: count that eviction like an autowrap.
+            let last_col = {
+                let g = self.term.grid();
+                g.cursor.point.column.0 + 1 >= g.columns()
+            };
+            let full = last_col && self.at_full_bottom();
+            if crate::grapheme::join(self.term, c) {
+                if full && self.term.grid().cursor.point.column.0 <= 2 {
+                    self.extra.evicted += 1;
+                }
+                return;
+            }
+        }
         if self.term.grid().cursor.input_needs_wrap && self.at_full_bottom() {
             self.term.input(c);
             let g = self.term.grid();
@@ -192,6 +215,12 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn identify_terminal(&mut self, a0: Option<char>) {
+        // DA1: advertise sixel (4) on top of VT220 (62) and ANSI colour (22), so sixel tools
+        // (chafa, img2sixel, lsix...) use it. Queued in order with every other reply.
+        if a0.is_none() {
+            self.gfx.reply("\x1b[?62;4;22c".to_owned());
+            return;
+        }
         self.term.identify_terminal(a0)
     }
     #[inline(always)]
@@ -236,6 +265,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_horizontal_tabstop(&mut self) {
+        self.mode.set_tab(self.term.grid().cursor.point.column.0);
         self.term.set_horizontal_tabstop()
     }
     #[inline(always)]
@@ -286,10 +316,13 @@ impl Handler for Counting<'_> {
             self.extra.evicted += self.term.grid().history_size() as u64;
             self.extra.history_cleared = true;
         }
+        crate::graphics::on_clear_screen(self, &a0);
         self.term.clear_screen(a0)
     }
     #[inline(always)]
     fn clear_tabs(&mut self, a0: TabulationClearMode) {
+        self.mode
+            .clear_tabs(&a0, self.term.grid().cursor.point.column.0);
         self.term.clear_tabs(a0)
     }
     #[inline(always)]
@@ -298,6 +331,8 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn reset_state(&mut self) {
+        self.gfx.reset();
+        self.mode.reset();
         self.term.reset_state()
     }
     #[inline(always)]
@@ -322,10 +357,16 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_private_mode(&mut self, a0: PrivateMode) {
+        if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.mode.set_scrolling_region(1, None);
+        }
         self.term.set_private_mode(a0)
     }
     #[inline(always)]
     fn unset_private_mode(&mut self, a0: PrivateMode) {
+        if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.mode.set_scrolling_region(1, None);
+        }
         self.term.unset_private_mode(a0)
     }
     #[inline(always)]
@@ -334,6 +375,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_scrolling_region(&mut self, a0: usize, a1: Option<usize>) {
+        self.mode.set_scrolling_region(a0, a1);
         self.term.set_scrolling_region(a0, a1)
     }
     #[inline(always)]
@@ -346,6 +388,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_active_charset(&mut self, a0: CharsetIndex) {
+        self.mode.active_charset = a0;
         self.term.set_active_charset(a0)
     }
     #[inline(always)]

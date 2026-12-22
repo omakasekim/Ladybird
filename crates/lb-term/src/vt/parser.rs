@@ -10,6 +10,9 @@ use super::params::Params;
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
 const MAX_OSC_RAW: usize = 1024;
+/// Fork addition: largest APC string kept (kitty graphics chunks are 4 KiB, but a single
+/// unchunked transmission may be large). Longer strings are dropped whole.
+const MAX_APC: usize = 64 << 20;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -30,6 +33,11 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    /// Fork addition: the SOS/PM/APC string being read is an APC (kept, not ignored).
+    apc: bool,
+    /// Fork addition: the APC string exceeded `MAX_APC` and will be dropped.
+    apc_overflow: bool,
+    apc_raw: Vec<u8>,
 }
 
 impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
@@ -62,6 +70,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 State::Ground => i += self.advance_ground(performer, &bytes[i..]),
                 State::CsiEntry | State::CsiParam if matches!(bytes[i], b'0'..=b'9' | b';') => {
                     i += self.advance_csi_params(&bytes[i..]);
+                }
+                State::SosPmApcString if self.apc && !matches!(bytes[i], 0x18 | 0x1A | 0x1B) => {
+                    i += self.advance_apc_run(&bytes[i..]);
+                }
+                State::DcsPassthrough if matches!(bytes[i], 0x20..=0x7E) => {
+                    i += self.advance_dcs_run(performer, &bytes[i..]);
                 }
                 _ => {
                     // Inlining it results in worse codegen.
@@ -101,6 +115,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 State::CsiEntry | State::CsiParam if matches!(bytes[i], b'0'..=b'9' | b';') => {
                     i += self.advance_csi_params(&bytes[i..]);
                 }
+                State::SosPmApcString if self.apc && !matches!(bytes[i], 0x18 | 0x1A | 0x1B) => {
+                    i += self.advance_apc_run(&bytes[i..]);
+                }
+                State::DcsPassthrough if matches!(bytes[i], 0x20..=0x7E) => {
+                    i += self.advance_dcs_run(performer, &bytes[i..]);
+                }
                 _ => {
                     // Inlining it results in worse codegen.
                     let byte = bytes[i];
@@ -128,7 +148,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
-            State::SosPmApcString => self.anywhere(performer, byte),
+            State::SosPmApcString => self.advance_sos_pm_apc(performer, byte),
             State::Ground => unreachable!(),
         }
     }
@@ -305,7 +325,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             }
-            0x58 => self.state = State::SosPmApcString,
+            0x58 => {
+                self.apc = false;
+                self.state = State::SosPmApcString
+            }
             0x59..=0x5A => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -323,7 +346,12 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.osc_num_params = 0;
                 self.state = State::OscString
             }
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E..=0x5F => {
+                self.apc = byte == 0x5F;
+                self.apc_overflow = false;
+                self.apc_raw.clear();
+                self.state = State::SosPmApcString
+            }
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -373,6 +401,68 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x3B => self.action_osc_put_param(),
             _ => self.action_osc_put(byte),
         }
+    }
+
+    /// Fork addition: SOS/PM/APC string bytes. SOS and PM are ignored as in vte; an APC is
+    /// collected and handed to [`Perform::apc_dispatch`] when ESC (the start of ST) ends it.
+    /// CAN/SUB abort it.
+    #[inline(always)]
+    fn advance_sos_pm_apc<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        if self.apc {
+            match byte {
+                0x1B => {
+                    if !self.apc_overflow {
+                        performer.apc_dispatch(&self.apc_raw);
+                    }
+                    self.apc_end();
+                }
+                0x18 | 0x1A => self.apc_end(),
+                _ => self.apc_push(&[byte]),
+            }
+        }
+        self.anywhere(performer, byte)
+    }
+
+    fn apc_end(&mut self) {
+        self.apc = false;
+        self.apc_overflow = false;
+        self.apc_raw.clear();
+        if self.apc_raw.capacity() > 1 << 16 {
+            self.apc_raw = Vec::new();
+        }
+    }
+
+    #[inline]
+    fn apc_push(&mut self, bytes: &[u8]) {
+        if self.apc_overflow {
+            return;
+        }
+        if self.apc_raw.len() + bytes.len() > MAX_APC {
+            self.apc_overflow = true;
+            self.apc_raw = Vec::new();
+            return;
+        }
+        self.apc_raw.extend_from_slice(bytes);
+    }
+
+    /// Fork addition: a run of APC bytes up to the next CAN, SUB or ESC.
+    #[inline]
+    fn advance_apc_run(&mut self, bytes: &[u8]) -> usize {
+        let n = memchr::memchr3(0x18, 0x1A, 0x1B, bytes).unwrap_or(bytes.len());
+        self.apc_push(&bytes[..n]);
+        n
+    }
+
+    /// Fork addition: a run of printable DCS passthrough bytes (0x20..=0x7E), handed over at
+    /// once; same effect as `put` for each.
+    #[inline]
+    fn advance_dcs_run<P: Perform>(&mut self, performer: &mut P, bytes: &[u8]) -> usize {
+        let n = bytes
+            .iter()
+            .position(|b| !matches!(b, 0x20..=0x7E))
+            .unwrap_or(bytes.len());
+        performer.put_slice(&bytes[..n]);
+        n
     }
 
     #[inline(always)]
@@ -785,6 +875,18 @@ pub trait Perform {
     /// Pass bytes as part of a device control string to the handle chosen in
     /// `hook`. C0 controls will also be passed to the handler.
     fn put(&mut self, _byte: u8) {}
+
+    /// Fork addition: several DCS passthrough bytes at once; same as `put` for each.
+    #[inline]
+    fn put_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.put(b);
+        }
+    }
+
+    /// Fork addition: a complete APC string (`ESC _ ... ESC \`), without the introducer and
+    /// terminator. vte ignores APC; the default does too.
+    fn apc_dispatch(&mut self, _data: &[u8]) {}
 
     /// Called when a device control string is terminated.
     ///

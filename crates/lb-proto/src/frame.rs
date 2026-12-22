@@ -6,6 +6,9 @@ pub const KIND_OUTPUT: u8 = 1;
 pub const KIND_INPUT: u8 = 2;
 /// Server → client: reset this pane's terminal, then feed these bytes (sent after a queue overflow).
 pub const KIND_SNAPSHOT: u8 = 3;
+/// Both directions: bytes of a `tcp.forward` channel (the u32 is the channel id, not a pane).
+/// A zero-length payload closes the channel.
+pub const KIND_TCP: u8 = 4;
 /// Refuse frames above this size (protects both ends).
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 

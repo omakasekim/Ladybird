@@ -75,12 +75,33 @@ pub fn expand(template: &str, file: &str, line: u32, col: u32) -> Vec<String> {
     }
     words
         .into_iter()
-        .map(|w| {
-            w.replace("{file}", file)
-                .replace("{line}", &line.to_string())
-                .replace("{col}", &col.to_string())
-        })
+        .map(|w| fill(&w, file, line, col))
         .collect()
+}
+
+/// Substitute placeholders in one pass, so a file name containing `{line}` stays literal.
+fn fill(word: &str, file: &str, line: u32, col: u32) -> String {
+    let mut out = String::with_capacity(word.len() + file.len());
+    let mut rest = word;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let t = &rest[i..];
+        if let Some(r) = t.strip_prefix("{file}") {
+            out.push_str(file);
+            rest = r;
+        } else if let Some(r) = t.strip_prefix("{line}") {
+            out.push_str(&line.to_string());
+            rest = r;
+        } else if let Some(r) = t.strip_prefix("{col}") {
+            out.push_str(&col.to_string());
+            rest = r;
+        } else {
+            out.push('{');
+            rest = &t[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn spawn_detached(argv: &[String]) -> Result<()> {
@@ -92,7 +113,13 @@ fn spawn_detached(argv: &[String]) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        0x0000_0008 | 0x0000_0200, // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    );
     cmd.spawn().with_context(|| format!("running {prog}"))?;
     Ok(())
 }
@@ -157,6 +184,7 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
         bail!("the GUI connects to remote servers from its sidebar; use --browser for a URL");
     }
     let gui = home::find_sibling("ladybird");
+    #[cfg(target_os = "macos")]
     let mut cmd = if gui.is_absolute() {
         Command::new(&gui)
     } else {
@@ -164,13 +192,21 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
         c.args(["-b", "dev.ladybird.app"]);
         c
     };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new(&gui);
     if let Some(h) = ctx.home_flag() {
         cmd.env("LADYBIRD_HOME", h);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        0x0000_0008 | 0x0000_0200, // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    );
     cmd.spawn().context("launching the Ladybird GUI")?;
     let v = json!({ "opened": "gui" });
     ctx.out(&v, String::new)?;
@@ -222,5 +258,23 @@ mod tests {
             expand("'my editor' +{line} {file}", "/x", 7, 1),
             vec!["my editor", "+7", "/x"]
         );
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::expand;
+
+    #[test]
+    fn file_names_are_one_literal_argument() {
+        let v = expand(
+            "code -g {file}:{line}:{col}",
+            "/tmp/a {line} $(rm -rf ~);x",
+            3,
+            4,
+        );
+        assert_eq!(v, ["code", "-g", "/tmp/a {line} $(rm -rf ~);x:3:4"]);
+        let v = expand("open {file}", "/tmp/{col}{file}", 1, 1);
+        assert_eq!(v, ["open", "/tmp/{col}{file}"]);
     }
 }

@@ -1,0 +1,4 @@
+error[E0308]: mismatched types
+  --> crates/lb-term/src/lib.rs:42:9
+   |
+42 |     let x: u32 = "hi";

@@ -81,6 +81,28 @@ impl Style {
     }
 }
 
+/// Server strings (titles, names, labels, cwds, reasons; possibly from a remote server) with
+/// control characters and bidi overrides removed, so printing them cannot drive the user's
+/// terminal (docs/SECURITY.md). Newlines and tabs stay.
+pub fn clean_value(v: &Value) -> Value {
+    match v {
+        Value::String(t) => Value::String(
+            t.chars()
+                .filter(|c| {
+                    matches!(c, '\n' | '\t')
+                        || !(c.is_control()
+                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(clean_value).collect()),
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, v)| (k.clone(), clean_value(v))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
@@ -104,6 +126,7 @@ fn layout_panes(node: &Value, out: &mut Vec<String>) {
 
 /// Human tree of `state.get`.
 pub fn render_ls(state: &Value, st: &Style) -> String {
+    let state = &clean_value(state);
     let mut out = String::new();
     let empty = Vec::new();
     let sessions = state
@@ -166,6 +189,7 @@ pub fn render_ls(state: &Value, st: &Style) -> String {
 
 /// Human table of `pane.blocks`.
 pub fn render_blocks(res: &Value) -> String {
+    let res = &clean_value(res);
     let empty = Vec::new();
     let blocks = res
         .get("blocks")
@@ -296,5 +320,19 @@ mod tests {
         let out = render_blocks(&r);
         assert!(out.contains("1      0     2      ls"));
         assert!(out.contains("2      ...   -      make"));
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean_value;
+    use serde_json::json;
+
+    #[test]
+    fn server_strings_lose_escapes() {
+        let v = clean_value(
+            &json!({"a": "x\u{1b}]52;c;aGk=\u{7}y\u{9b}2J\u{202e}z\n\tw", "b": [1, "\u{7f}"]}),
+        );
+        assert_eq!(v, json!({"a": "x]52;c;aGk=y2Jz\n\tw", "b": [1, ""]}));
     }
 }

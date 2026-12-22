@@ -9,6 +9,24 @@ use serde_json::Value;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PORT: u16 = 7711;
 
+/// Windows local transport: the named pipe that replaces `<home>/ladybird.sock`.
+/// `\\.\pipe\ladybird-<16 hex>`, where the hex is FNV-1a 64 of the home path
+/// (ASCII-lowercased, `/` → `\\`, trailing separators dropped) so every client derives the
+/// same name. The server also writes it to `server.json` `socket`.
+pub fn local_pipe_name(home: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let norm = home.trim_end_matches(['/', '\\']);
+    for b in norm.bytes() {
+        let b = match b {
+            b'/' => b'\\',
+            b => b.to_ascii_lowercase(),
+        };
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!(r"\\.\pipe\ladybird-{h:016x}")
+}
+
 /// Client → server request.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Request {
@@ -60,6 +78,12 @@ pub struct ServerFile {
     pub token: String,
     pub socket: String,
     pub version: String,
+    /// The TCP port speaks TLS (wss://).
+    #[serde(default)]
+    pub tls: bool,
+    /// "sha256:<64 hex>" of the TLS certificate (DER), when `tls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -151,4 +175,18 @@ pub struct Theme {
 pub enum Appearance {
     Dark,
     Light,
+}
+
+#[cfg(test)]
+mod pipe_name_tests {
+    use super::local_pipe_name;
+
+    #[test]
+    fn stable_and_normalised() {
+        let a = local_pipe_name(r"C:\Users\Me\.ladybird");
+        assert!(a.starts_with(r"\\.\pipe\ladybird-"));
+        assert_eq!(a.len(), r"\\.\pipe\ladybird-".len() + 16);
+        assert_eq!(a, local_pipe_name("c:/users/me/.ladybird/"));
+        assert_ne!(a, local_pipe_name(r"C:\Users\Me\.ladybird2"));
+    }
 }

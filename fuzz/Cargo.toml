@@ -1,0 +1,22 @@
+[package]
+name = "lb_fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fuzz targets, a stable-toolchain mutation fuzzer (lbfuzz) and corpus regression tests."
+
+[dependencies]
+lb_proto = { path = "../crates/lb-proto" }
+lb_term = { path = "../crates/lb-term" }
+lb_config = { path = "../crates/lb-config" }
+lb_server = { path = "../crates/lb-server" }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "lbfuzz"
+path = "src/bin/lbfuzz.rs"

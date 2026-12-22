@@ -3,24 +3,35 @@
 use crate::conn::{Conn, Incoming, Transport};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use lb_proto::frame::{
-    FRAME_BINARY, FRAME_JSON, KIND_INPUT, KIND_OUTPUT, decode_data, encode_data, encode_frame,
-};
+#[cfg(unix)]
+use lb_proto::frame::FRAME_BINARY;
+#[cfg(any(unix, test))]
+use lb_proto::frame::{FRAME_JSON, encode_frame};
+use lb_proto::frame::{KIND_INPUT, KIND_OUTPUT, decode_data, encode_data};
+#[cfg(unix)]
 use rustix::termios::{self, OptionalActions, Termios};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(windows)]
+use crate::windows::RawMode;
 
 /// ctrl+\ (FS).
 const DETACH: u8 = 0x1c;
 
+#[cfg(unix)]
 struct RawMode {
     orig: Termios,
 }
 
+#[cfg(unix)]
 impl RawMode {
     fn enter() -> Result<RawMode> {
         let stdin = std::io::stdin();
@@ -33,15 +44,32 @@ impl RawMode {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = termios::tcsetattr(std::io::stdin().as_fd(), OptionalActions::Flush, &self.orig);
     }
 }
 
+#[cfg(unix)]
+fn is_tty() -> bool {
+    termios::isatty(std::io::stdin().as_fd())
+}
+
+#[cfg(windows)]
+fn is_tty() -> bool {
+    crate::windows::is_tty()
+}
+
+#[cfg(unix)]
 fn term_size() -> Option<(u16, u16)> {
     let ws = termios::tcgetwinsize(std::io::stdout().as_fd()).ok()?;
     (ws.ws_col > 0 && ws.ws_row > 0).then_some((ws.ws_col, ws.ws_row))
+}
+
+#[cfg(windows)]
+fn term_size() -> Option<(u16, u16)> {
+    crate::windows::term_size()
 }
 
 enum End {
@@ -50,10 +78,24 @@ enum End {
     Closed,
 }
 
-pub fn run(mut conn: Conn, target: &str) -> Result<i32> {
-    if !termios::isatty(std::io::stdin().as_fd()) {
+pub fn run(mut conn: Conn, target: &str, home_flag: Option<&std::path::Path>) -> Result<i32> {
+    if !is_tty() {
         bail!("lb attach needs an interactive terminal");
     }
+    #[cfg(windows)]
+    if matches!(conn.transport, Transport::Unix { .. }) {
+        let home = crate::home::home_dir(home_flag)?;
+        let sf = crate::home::read_server_file(&home)
+            .with_context(|| format!("server.json missing in {}", home.display()))?;
+        conn = Conn::websocket(
+            &format!("ws://127.0.0.1:{}", sf.port),
+            Some(&sf.token),
+            &home,
+            None,
+        )?;
+    }
+    #[cfg(not(windows))]
+    let _ = home_flag;
     let attached = conn.call("pane.attach", json!({ "target": target }))?;
     let pane_id = attached
         .pointer("/pane/id")
@@ -82,7 +124,10 @@ pub fn run(mut conn: Conn, target: &str) -> Result<i32> {
     stdout.flush()?;
 
     let end = match &conn.transport {
+        #[cfg(unix)]
         Transport::Unix { .. } => run_unix(&mut conn, &pane_id, pane_num, &mut stdout)?,
+        #[cfg(windows)]
+        Transport::Unix { .. } => bail!("internal: windows attach must use WebSocket"),
         Transport::Ws(_) => run_polling(&mut conn, &pane_id, pane_num, &mut stdout)?,
     };
     drop(raw);
@@ -142,6 +187,7 @@ fn output_bytes(msg: &Incoming, pane_num: u32, pane_id: &str) -> Option<Vec<u8>>
     }
 }
 
+#[cfg(any(unix, test))]
 fn resize_frame(id: u64, pane_id: &str, cols: u16, rows: u16) -> Option<Vec<u8>> {
     let req = json!({"id": id, "method": "pane.resize",
                      "params": {"target": pane_id, "cols": cols, "rows": rows}});
@@ -151,6 +197,7 @@ fn resize_frame(id: u64, pane_id: &str, cols: u16, rows: u16) -> Option<Vec<u8>>
     Some(frame)
 }
 
+#[cfg(unix)]
 fn run_unix(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Write) -> Result<End> {
     let Transport::Unix { stream, .. } = &conn.transport else {
         bail!("internal: unix attach on another transport");
@@ -264,6 +311,7 @@ fn run_polling(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Wri
             }
         });
     }
+    #[cfg(unix)]
     if let Ok(mut signals) = signal_hook::iterator::Signals::new([signal_hook::consts::SIGWINCH]) {
         std::thread::spawn(move || {
             for _ in signals.forever() {
@@ -271,6 +319,24 @@ fn run_polling(conn: &mut Conn, pane_id: &str, pane_num: u32, out: &mut impl Wri
                     && tx.send(Cmd::Resize(c, r)).is_err()
                 {
                     break;
+                }
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        let mut last = term_size();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let cur = term_size();
+                if cur != last {
+                    last = cur;
+                    if let Some((c, r)) = cur
+                        && tx.send(Cmd::Resize(c, r)).is_err()
+                    {
+                        break;
+                    }
                 }
             }
         });

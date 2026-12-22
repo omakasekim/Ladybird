@@ -5,6 +5,7 @@
 use super::Ctx;
 use super::data;
 use super::fuzzy::Matcher;
+use super::recents::{self, Recents};
 use super::style::*;
 use super::widgets::{self, Edit, ListState, TextInput, hit};
 use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId};
@@ -12,6 +13,7 @@ use crate::ui::{Icon, Key, Rect, Weight};
 use lb_proto::model::StatusState;
 use serde_json::{Value, json};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 
 /// Built-in actions shown in the palette: (action, title).
 pub const BUILTINS: &[(&str, &str)] = &[
@@ -76,6 +78,10 @@ struct Item {
     detail: String,
     hint: String,
     hay: String,
+    /// Stable frecency key for palette entries.
+    key: Option<String>,
+    /// `"<server>/<pane id>"` key into `AppState::previews` for picker pane rows.
+    preview_key: Option<String>,
     status: Option<StatusState>,
     agent: bool,
     act: Act,
@@ -94,10 +100,30 @@ impl Item {
             detail,
             hint: String::new(),
             hay,
+            key: None,
+            preview_key: None,
             status: None,
             agent: false,
             act,
         }
+    }
+}
+
+fn entry_key(act: &Act) -> Option<String> {
+    match act {
+        Act::Action(name, args) => {
+            if name == "mode.enter" {
+                args.get("name")
+                    .and_then(Value::as_str)
+                    .map(|m| format!("mode:{m}"))
+            } else if args.is_null() || args.as_object().is_some_and(|o| o.is_empty()) {
+                Some(name.clone())
+            } else {
+                Some(format!("{name}:{args}"))
+            }
+        }
+        Act::Theme(name) => Some(format!("theme:{name}")),
+        _ => None,
     }
 }
 
@@ -127,8 +153,24 @@ pub struct Finder {
     sig: u64,
     /// Enter pressed in a free-text prompt.
     submitted: bool,
+    /// Frecency store for palette entries.
+    pub recents: Recents,
+    recents_path: Option<PathBuf>,
+    /// Number of leading rows belonging to the "Recent" group (empty palette query only).
+    recent_count: usize,
+    recent_scratch: Vec<(u32, f32)>,
+    /// Reusable sanitized lines for the selected picker pane preview.
+    preview_lines: [String; 3],
+    preview_count: usize,
     /// Rect of the panel on the last frame.
     pub panel: Rect,
+}
+
+impl super::Chrome {
+    /// Sets the file used to persist command-palette recents and loads existing entries.
+    pub fn set_recents_path(&mut self, path: Option<PathBuf>) {
+        self.finder.set_recents_path(path);
+    }
 }
 
 fn picker_sig(cx: &Ctx) -> u64 {
@@ -155,6 +197,14 @@ fn picker_sig(cx: &Ctx) -> u64 {
 }
 
 impl Finder {
+    /// Sets the file used to persist command-palette recents and loads existing entries.
+    pub fn set_recents_path(&mut self, path: Option<PathBuf>) {
+        if let Some(p) = &path {
+            self.recents = Recents::load(p);
+        }
+        self.recents_path = path;
+    }
+
     fn open(&mut self, kind: Kind) {
         self.kind = Some(kind);
         self.field.clear();
@@ -164,12 +214,55 @@ impl Finder {
         self.matcher.set_query("");
         self.sig = 0;
         self.submitted = false;
+        self.recent_count = 0;
+        self.preview_count = 0;
     }
 
-    fn rerank(&mut self) {
+    fn rerank(&mut self, now_secs: u64) {
         self.matcher.set_query(&self.field.text);
-        self.matcher
-            .rank(self.items.iter().map(|i| i.hay.as_str()), &mut self.ranked);
+        let is_palette = matches!(self.kind, Some(Kind::Palette));
+        self.recent_count = 0;
+        if is_palette && self.matcher.is_empty() {
+            self.ranked.clear();
+            self.recent_scratch.clear();
+            for (i, item) in self.items.iter().enumerate() {
+                if let Some(key) = item.key.as_deref() {
+                    let sc = self.recents.score(key, now_secs);
+                    if sc > 0.0 {
+                        self.recent_scratch.push((i as u32, sc));
+                    }
+                }
+            }
+            // Highest frecency first; stable tie-break by original order.
+            self.recent_scratch
+                .sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            self.recent_scratch.truncate(RECENT_GROUP_MAX);
+            self.recent_count = self.recent_scratch.len();
+            for &(i, _) in &self.recent_scratch {
+                self.ranked.push((i, 0));
+            }
+            for i in 0..self.items.len() as u32 {
+                if !self.recent_scratch.iter().any(|&(ri, _)| ri == i) {
+                    self.ranked.push((i, 0));
+                }
+            }
+        } else if is_palette {
+            let items = &self.items;
+            let recents = &self.recents;
+            self.matcher.rank_with_bonus(
+                items.iter().map(|i| i.hay.as_str()),
+                |i| {
+                    items[i]
+                        .key
+                        .as_deref()
+                        .map_or(0, |k| recents::frecency_bonus(recents.score(k, now_secs)))
+                },
+                &mut self.ranked,
+            );
+        } else {
+            self.matcher
+                .rank(self.items.iter().map(|i| i.hay.as_str()), &mut self.ranked);
+        }
     }
 
     fn ensure(&mut self, cx: &Ctx, kind: Kind, opened: bool) {
@@ -185,14 +278,14 @@ impl Finder {
             if kind == Kind::Picker {
                 self.sig = picker_sig(cx);
             }
-            self.rerank();
+            self.rerank(cx.state.now);
         } else if kind == Kind::Picker {
             let s = picker_sig(cx);
             if s != self.sig {
                 self.sig = s;
                 self.items.clear();
                 self.build_picker(cx);
-                self.rerank();
+                self.rerank(cx.state.now);
             }
         }
     }
@@ -204,6 +297,7 @@ impl Finder {
         let null = Value::Null;
         for (name, title) in BUILTINS {
             let mut it = Item::new(*title, *name, Act::Action((*name).into(), json!({})));
+            it.key = entry_key(&it.act);
             if let Some(k) = data::binding_for(st, name, &null) {
                 data::format_keys(k, &mut it.hint);
             }
@@ -217,6 +311,7 @@ impl Finder {
                     "mode.enter",
                     Act::Action("mode.enter".into(), args.clone()),
                 );
+                it.key = entry_key(&it.act);
                 if let Some(k) = data::binding_for(st, "mode.enter", &args) {
                     data::format_keys(k, &mut it.hint);
                 }
@@ -237,6 +332,7 @@ impl Finder {
                     a.name.as_str(),
                     Act::Action(a.name.clone(), json!({})),
                 );
+                it.key = entry_key(&it.act);
                 if let Some(k) = data::binding_for(st, &a.name, &null) {
                     data::format_keys(k, &mut it.hint);
                 }
@@ -250,11 +346,9 @@ impl Finder {
         };
         for t in themes {
             if t.name != st.theme.name {
-                self.items.push(Item::new(
-                    format!("Theme: {}", t.name),
-                    "",
-                    Act::Theme(t.name),
-                ));
+                let mut it = Item::new(format!("Theme: {}", t.name), "", Act::Theme(t.name));
+                it.key = entry_key(&it.act);
+                self.items.push(it);
             }
         }
     }
@@ -263,10 +357,12 @@ impl Finder {
         let multi = cx.state.servers.len() > 1;
         for sv in data::servers(cx.state) {
             for s in &sv.sessions {
+                let n = s.tabs.len();
+                let tabs = if n == 1 { "tab" } else { "tabs" };
                 let detail = if multi {
-                    format!("{} tabs · {}", s.tabs.len(), sv.name)
+                    format!("{n} {tabs} · {}", sv.name)
                 } else {
-                    format!("{} tabs", s.tabs.len())
+                    format!("{n} {tabs}")
                 };
                 if let Some(f) = data::focus_session(sv, s) {
                     let mut it = Item::new(s.name.as_str(), detail, Act::Focus(f));
@@ -316,6 +412,7 @@ impl Finder {
                                 it.hay.push(' ');
                                 it.hay.push_str(&g.repo);
                             }
+                            it.preview_key = Some(format!("{}/{}", sv.id, id));
                             it.status = Some(p.status.state);
                             it.agent = p.agent.is_some();
                             self.items.push(it);
@@ -398,6 +495,13 @@ impl Finder {
         match self.draw_list(cx, "Type a command", None, true) {
             Outcome::Chosen(i) => {
                 let act = self.items[i].act.clone();
+                if let Some(key) = self.items[i].key.as_deref() {
+                    self.recents.record(key, cx.state.now);
+                    if let Some(path) = &self.recents_path {
+                        let _ = self.recents.save(path);
+                    }
+                }
+                self.rerank(cx.state.now);
                 cx.close(Overlay::Palette);
                 emit(cx, act);
             }
@@ -476,7 +580,7 @@ impl Finder {
                 (Act::What(what), ContextPick::Send) => {
                     self.open(Kind::Target(what));
                     self.build_targets(cx);
-                    self.rerank();
+                    self.rerank(cx.state.now);
                 }
                 (Act::Target(server, pane), _) => {
                     if let Some(Kind::Target(what)) = self.kind {
@@ -517,10 +621,44 @@ fn emit(cx: &mut Ctx, act: Act) {
 }
 
 const ROW: f32 = 36.0;
+const HEADER_ROW: f32 = 24.0;
+const PREVIEW_ROW: f32 = 16.0;
+const PREVIEW_PAD_BOTTOM: f32 = 4.0;
 const INPUT_ROW: f32 = 48.0;
 const TITLE_ROW: f32 = 32.0;
+const RECENT_GROUP_MAX: usize = 5;
 
 impl Finder {
+    /// Copies up to 3 sanitized non-empty preview lines for the selected picker pane row.
+    fn prepare_preview(&mut self, cx: &Ctx) {
+        self.preview_count = 0;
+        let Some(&(ii, _)) = self.ranked.get(self.list.selected) else {
+            return;
+        };
+        let Some(key) = self.items[ii as usize].preview_key.as_deref() else {
+            return;
+        };
+        let Some(lines) = cx.state.previews.get(key) else {
+            return;
+        };
+        for line in lines {
+            if self.preview_count >= 3 {
+                break;
+            }
+            let buf = &mut self.preview_lines[self.preview_count];
+            buf.clear();
+            for c in line.chars() {
+                let c = if c == '\t' { ' ' } else { c };
+                if !c.is_control() {
+                    buf.push(c);
+                }
+            }
+            if !buf.trim().is_empty() {
+                self.preview_count += 1;
+            }
+        }
+    }
+
     /// Draws the panel, handles keys and mouse. `list` = false for a bare text prompt.
     fn draw_list(
         &mut self,
@@ -532,6 +670,8 @@ impl Finder {
         let t = cx.t;
         let input = cx.input;
         let win = cx.window;
+        let is_palette = matches!(self.kind, Some(Kind::Palette));
+        let is_picker = matches!(self.kind, Some(Kind::Picker));
         // Keys.
         let mut out = Outcome::None;
         let mut changed = false;
@@ -552,11 +692,11 @@ impl Finder {
             }
         }
         if changed {
-            self.rerank();
+            self.rerank(cx.state.now);
             self.list.reset();
         }
         let n = if list { self.ranked.len() } else { 0 };
-        let max_rows =
+        let base_max_rows =
             PALETTE_MAX_ROWS.min(((win.h * 0.7 - INPUT_ROW) / ROW).floor().max(1.0) as usize);
         if cx.keys && list {
             let nav = crate::ui::Input {
@@ -570,23 +710,53 @@ impl Finder {
                 ..Default::default()
             };
             if !nav.keys.is_empty() {
-                self.list.handle_keys(&nav, n, max_rows);
+                self.list.handle_keys(&nav, n, base_max_rows);
             }
         }
 
+        if is_picker && list {
+            self.prepare_preview(cx);
+        } else {
+            self.preview_count = 0;
+        }
+        let preview_h = if self.preview_count > 0 {
+            self.preview_count as f32 * PREVIEW_ROW + PREVIEW_PAD_BOTTOM
+        } else {
+            0.0
+        };
+        let has_recents = is_palette && self.matcher.is_empty() && self.recent_count > 0;
+
         let w = PALETTE_W.min(win.w - 48.0).max(200.0);
-        let visible = n.min(max_rows);
+        let head_h = title.map_or(0.0, |_| TITLE_ROW);
+        let panel_y = (win.y + (win.h * 0.16).max(56.0)).round();
+        let max_body_h =
+            (win.bottom() - panel_y - head_h - INPUT_ROW - HAIRLINE - 8.0).max(ROW + 8.0);
+
+        let mut visible = n.min(base_max_rows);
+        let mut show_recent_header = has_recents && self.list.top == 0;
+        let mut header_h = if show_recent_header { HEADER_ROW } else { 0.0 };
+        while visible > 1 && visible as f32 * ROW + header_h + preview_h + 8.0 > max_body_h {
+            visible -= 1;
+        }
+        self.list.clamp(n, visible);
+        // Re-check in case clamping wrapped or scrolled `top` to 0.
+        show_recent_header = has_recents && self.list.top == 0;
+        header_h = if show_recent_header { HEADER_ROW } else { 0.0 };
+        while visible > 1 && visible as f32 * ROW + header_h + preview_h + 8.0 > max_body_h {
+            visible -= 1;
+        }
+        self.list.clamp(n, visible);
+
         let body_h = if !list {
             0.0
         } else if n == 0 {
             ROW + 8.0
         } else {
-            visible as f32 * ROW + 8.0
+            visible as f32 * ROW + header_h + preview_h + 8.0
         };
-        let head_h = title.map_or(0.0, |_| TITLE_ROW);
-        let h = head_h + INPUT_ROW + if list { HAIRLINE + body_h } else { 0.0 };
-        let y = (win.y + (win.h * 0.16).max(56.0)).round();
-        let panel = Rect::new((win.x + (win.w - w) * 0.5).round(), y, w.round(), h);
+        let raw_h = head_h + INPUT_ROW + if list { HAIRLINE + body_h } else { 0.0 };
+        let h = raw_h.min((win.bottom() - panel_y).max(0.0));
+        let panel = Rect::new((win.x + (win.w - w) * 0.5).round(), panel_y, w.round(), h);
         self.panel = panel;
         widgets::panel(cx.p, panel, t);
 
@@ -626,7 +796,7 @@ impl Finder {
         y += HAIRLINE + 4.0;
 
         // Rows.
-        let body = Rect::new(panel.x, y, panel.w, visible.max(1) as f32 * ROW);
+        let body = Rect::new(panel.x, y, panel.w, (panel.bottom() - 4.0 - y).max(0.0));
         if n == 0 {
             let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
             cx.p.text(
@@ -644,17 +814,50 @@ impl Finder {
         }
         self.list.top = self.list.top.min(n.saturating_sub(visible));
         cx.p.push_clip(body);
+        let mut cur_y = y;
+        if has_recents && self.list.top == 0 {
+            let hr = Rect::new(panel.x + 8.0, cur_y, panel.w - 16.0, HEADER_ROW);
+            let lh_xs = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
+            cx.p.text(
+                hr.x + 12.0,
+                hr.center_v(lh_xs) + 2.0,
+                "Recent",
+                FONT_XS,
+                Weight::Medium,
+                t.text_faint,
+            );
+            cur_y += HEADER_ROW;
+        }
         let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
         let lh_sm = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
+        let lh_xs = if self.preview_count > 0 {
+            cx.m.line_h(cx.p, FONT_XS, Weight::Regular)
+        } else {
+            0.0
+        };
         for row in 0..visible {
             let ri = self.list.top + row;
             let Some(&(ii, _)) = self.ranked.get(ri) else {
                 break;
             };
+            if has_recents && ri == self.recent_count {
+                cx.p.rect(
+                    Rect::new(panel.x + 16.0, cur_y, panel.w - 32.0, HAIRLINE),
+                    0.0,
+                    t.hairline,
+                );
+            }
             let item = &self.items[ii as usize];
-            let r = Rect::new(panel.x + 8.0, y + row as f32 * ROW, panel.w - 16.0, ROW);
+            let is_selected = ri == self.list.selected;
+            let row_preview_h = if is_selected && is_picker {
+                preview_h
+            } else {
+                0.0
+            };
+            let r = Rect::new(panel.x + 8.0, cur_y, panel.w - 16.0, ROW + row_preview_h);
+            let top_r = Rect::new(r.x, r.y, r.w, ROW);
             let hh = hit(input, r);
-            if ri == self.list.selected {
+            if is_selected {
                 cx.p.rect(r, RADIUS_SM, t.selected);
             } else if hh.hover {
                 cx.p.rect(r, RADIUS_SM, t.hover);
@@ -663,8 +866,8 @@ impl Finder {
                 self.list.selected = ri;
                 out = Outcome::Chosen(ii as usize);
             }
-            let mut x = r.x + 12.0;
-            let cy = r.y + r.h * 0.5;
+            let mut x = top_r.x + 12.0;
+            let cy = top_r.y + top_r.h * 0.5;
             if item.agent {
                 let c = item.status.map_or(t.text_muted, |s| status_or_muted(t, s));
                 cx.p.icon(Rect::new(x - 1.0, cy - 7.0, 14.0, 14.0), Icon::Agent, c);
@@ -680,13 +883,13 @@ impl Finder {
             let hint_w = if item.hint.is_empty() {
                 0.0
             } else {
-                widgets::key_hint(cx.p, cx.m, r.right() - 8.0, cy, &item.hint, t) + 12.0
+                widgets::key_hint(cx.p, cx.m, top_r.right() - 8.0, cy, &item.hint, t) + 12.0
             };
-            let avail = r.right() - 12.0 - hint_w - x;
+            let avail = top_r.right() - 12.0 - hint_w - x;
             let tw = cx.m.draw_fit(
                 cx.p,
                 x,
-                r.center_v(lh),
+                top_r.center_v(lh),
                 &item.title,
                 FONT,
                 Weight::Regular,
@@ -697,7 +900,7 @@ impl Finder {
                 cx.m.draw_fit(
                     cx.p,
                     x + tw + 12.0,
-                    r.center_v(lh_sm) + 1.0,
+                    top_r.center_v(lh_sm) + 1.0,
                     &item.detail,
                     FONT_SM,
                     Weight::Regular,
@@ -705,6 +908,30 @@ impl Finder {
                     avail - tw - 12.0,
                 );
             }
+            if is_selected && is_picker && self.preview_count > 0 {
+                let px = x;
+                let p_avail = top_r.right() - 12.0 - px;
+                for (k, line) in self
+                    .preview_lines
+                    .iter()
+                    .enumerate()
+                    .take(self.preview_count)
+                {
+                    let py = r.y + ROW + k as f32 * PREVIEW_ROW;
+                    let band = Rect::new(px, py, p_avail, PREVIEW_ROW);
+                    cx.m.draw_fit(
+                        cx.p,
+                        px,
+                        band.center_v(lh_xs),
+                        line,
+                        FONT_XS,
+                        Weight::Regular,
+                        t.text_faint,
+                        p_avail,
+                    );
+                }
+            }
+            cur_y += r.h;
         }
         cx.p.pop_clip();
         self.outside(cx, out)
@@ -770,6 +997,15 @@ mod tests {
             }
         }
         fn frame(&mut self, st: &AppState, s: S, input: &Input) -> (Recorder, Vec<Intent>) {
+            self.frame_in(st, s, input, Rect::new(0.0, 0.0, 1000.0, 700.0))
+        }
+        fn frame_in(
+            &mut self,
+            st: &AppState,
+            s: S,
+            input: &Input,
+            window: Rect,
+        ) -> (Recorder, Vec<Intent>) {
             let mut p = Recorder::default();
             let mut out = Vec::new();
             let mut cx = Ctx {
@@ -780,7 +1016,7 @@ mod tests {
                 t: &self.t,
                 out: &mut out,
                 keys: true,
-                window: Rect::new(0.0, 0.0, 1000.0, 700.0),
+                window,
                 redraw_in: None,
             };
             let o = std::mem::replace(&mut self.first, false);
@@ -1063,5 +1299,223 @@ mod tests {
         assert!(h.f.list.top > 0);
         let (p, _) = h.frame(&st, S::Picker, &Input::default());
         assert!(p.texts().len() < 40, "only visible rows drawn");
+    }
+
+    #[test]
+    fn palette_recents_group_order_and_header() {
+        let st = fixture();
+        let mut h = H::new();
+        for _ in 0..3 {
+            h.f.recents.record("split.right", st.now);
+        }
+        h.f.recents.record("tab.new", st.now);
+
+        let (p, _) = h.frame(&st, S::Palette, &Input::default());
+        let shown: Vec<_> = h.f.shown().collect();
+        assert_eq!(shown[0], "Split right");
+        assert_eq!(shown[1], "New tab");
+        assert_eq!(
+            shown.iter().filter(|s| **s == "Split right").count(),
+            1,
+            "no duplicates between Recent and main list"
+        );
+        assert_eq!(shown.iter().filter(|s| **s == "New tab").count(), 1);
+        assert_eq!(shown[2], "Split down", "rest stays in existing order");
+
+        // Header style: "Recent", 11 px, Medium weight, text_faint.
+        let header_op = p
+            .ops
+            .iter()
+            .find(|op| matches!(op, Op::Text(_, _, s, _, _, _) if s == "Recent"));
+        match header_op {
+            Some(Op::Text(_, _, _, size, weight, color)) => {
+                assert_eq!(*size, FONT_XS);
+                assert_eq!(*weight, Weight::Medium);
+                assert_eq!(*color, h.t.text_faint);
+            }
+            other => panic!("expected Recent header text op, got {other:?}"),
+        }
+
+        // First recent row sits directly below the header and is selectable with Enter / Ctrl+N.
+        let (_, out) = h.frame(&st, S::Palette, &key(Key::Enter));
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Action { name, .. } if name == "split.right"))
+        );
+
+        let mut h2 = H::new();
+        for _ in 0..3 {
+            h2.f.recents.record("split.right", st.now);
+        }
+        h2.f.recents.record("tab.new", st.now);
+        h2.frame(&st, S::Palette, &Input::default());
+        h2.frame(
+            &st,
+            S::Palette,
+            &Input {
+                keys: vec![Key::Char('n')],
+                mods: crate::ui::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let (_, out) = h2.frame(&st, S::Palette, &key(Key::Enter));
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Action { name, .. } if name == "tab.new")),
+            "ctrl+n selects second recent row"
+        );
+    }
+
+    #[test]
+    fn palette_recents_caps_group_at_five() {
+        let st = fixture();
+        let mut h = H::new();
+        for (idx, (name, _)) in BUILTINS.iter().take(8).enumerate() {
+            for _ in 0..=idx {
+                h.f.recents.record(name, st.now);
+            }
+        }
+        h.frame(&st, S::Palette, &Input::default());
+        assert_eq!(h.f.recent_count, 5);
+        let shown: Vec<_> = h.f.shown().collect();
+        // Highest count (idx 7) first down to idx 3.
+        assert_eq!(shown[0], BUILTINS[7].1);
+        assert_eq!(shown[4], BUILTINS[3].1);
+    }
+
+    #[test]
+    fn palette_query_boosts_frequent_without_overriding_strong_fuzzy_match() {
+        let st = fixture();
+        let mut h = H::new();
+        for _ in 0..5 {
+            h.f.recents.record("split.above", st.now);
+        }
+        // Heavily boost a weak mid-string match; strong prefix split.* matches must still beat it.
+        for _ in 0..500 {
+            h.f.recents.record("deploy", st.now);
+        }
+        h.frame(&st, S::Palette, &Input::default());
+        h.frame(&st, S::Palette, &typed("split"));
+        let shown: Vec<_> = h.f.shown().collect();
+        assert_eq!(shown[0], "Split up", "frequent split.* floats to top");
+        let deploy_pos = shown
+            .iter()
+            .position(|s| *s == "Run deploy in a split")
+            .unwrap();
+        let split_right_pos = shown.iter().position(|s| *s == "Split right").unwrap();
+        assert!(
+            split_right_pos < deploy_pos,
+            "strong fuzzy match must still beat heavily used weak match: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn chrome_set_recents_path_persists_palette_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.json");
+        let mut st = fixture();
+        st.overlays.palette = true;
+
+        let mut c = crate::chrome::Chrome::default();
+        c.set_recents_path(Some(path.clone()));
+        let l = c.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
+        let mut p = Recorder::default();
+        let _ = c.draw(&mut p, &Input::default(), &st, &l);
+        // Move to "Split down" and run it once.
+        let _ = c.draw(&mut p, &key(Key::Down), &st, &l);
+        let _ = c.draw(&mut p, &key(Key::Enter), &st, &l);
+        assert!(path.exists(), "running a palette item saves recents file");
+
+        // Fresh Chrome loads the saved recents and puts "Split down" first.
+        let mut c2 = crate::chrome::Chrome::default();
+        c2.set_recents_path(Some(path));
+        let l2 = c2.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
+        let _ = c2.draw(&mut p, &Input::default(), &st, &l2);
+        assert_eq!(c2.finder.shown().next(), Some("Split down"));
+    }
+
+    #[test]
+    fn picker_previews_selected_pane_only_sanitized_and_clipped() {
+        let mut st = fixture();
+        let long_line = "output line ".repeat(20);
+        st.previews.insert(
+            "local/p1".into(),
+            vec![
+                "first\x1b[32m\x07 line".into(),
+                "second\tline\r".into(),
+                long_line,
+                "fourth should not show".into(),
+            ],
+        );
+        st.previews
+            .insert("local/p2".into(), vec!["codex secret preview".into()]);
+
+        let mut h = H::new();
+        // Initially row 0 ("main", a session row) is selected: no previews shown.
+        let (p0, _) = h.frame(&st, S::Picker, &Input::default());
+        assert!(!p0.has_text("first"));
+        assert!(!p0.has_text("codex secret preview"));
+        let base_h = h.f.panel.h;
+
+        // Move down to "claude" (local/p1, pane row).
+        h.frame(&st, S::Picker, &key(Key::Down)); // agents (tab)
+        let (p_tab, _) = h.frame(&st, S::Picker, &Input::default());
+        assert!(!p_tab.has_text("first"), "tab row has no preview");
+
+        let (p1, _) = h.frame(&st, S::Picker, &key(Key::Down)); // claude (pane local/p1)
+        assert!(p1.has_text("first[32m line"), "control chars stripped");
+        assert!(p1.has_text("second line"), "tab->space, CR stripped");
+        assert!(
+            p1.texts()
+                .iter()
+                .any(|t| t.starts_with("output line") && t.ends_with('…')),
+            "long preview line truncated with ellipsis: {:?}",
+            p1.texts()
+        );
+        assert!(!p1.has_text("fourth should not show"), "capped at 3 lines");
+        assert!(
+            !p1.has_text("codex secret preview"),
+            "unselected pane preview stays hidden"
+        );
+        assert!(
+            h.f.panel.h > base_h,
+            "panel grows to fit selected pane preview"
+        );
+
+        // Verify 11 px, text_faint, 16 px vertical spacing, inside panel bounds.
+        let (x1, y1) = p1.text_pos("first[32m line").unwrap();
+        let (_, y2) = p1.text_pos("second line").unwrap();
+        assert_eq!(y2 - y1, PREVIEW_ROW);
+        assert!(x1 >= h.f.panel.x && y1 >= h.f.panel.y && y2 + PREVIEW_ROW <= h.f.panel.bottom());
+        let first_op = p1
+            .ops
+            .iter()
+            .find(|op| matches!(op, Op::Text(_, _, s, _, _, _) if s == "first[32m line"))
+            .unwrap();
+        match first_op {
+            Op::Text(_, _, _, size, weight, color) => {
+                assert_eq!(*size, FONT_XS);
+                assert_eq!(*weight, Weight::Regular);
+                assert_eq!(*color, h.t.text_faint);
+            }
+            _ => unreachable!(),
+        }
+
+        // Steady-state frame does no text re-measurement.
+        let (p_idle, _) = h.frame(&st, S::Picker, &Input::default());
+        assert_eq!(p_idle.measures, 0, "preview lines cached across frames");
+
+        // Moving to a short window keeps the panel inside the window.
+        let small_win = Rect::new(0.0, 0.0, 1000.0, 260.0);
+        let _ = h.frame_in(&st, S::Picker, &Input::default(), small_win);
+        assert!(
+            h.f.panel.bottom() <= small_win.bottom(),
+            "panel bottom {} exceeds window bottom {}",
+            h.f.panel.bottom(),
+            small_win.bottom()
+        );
     }
 }

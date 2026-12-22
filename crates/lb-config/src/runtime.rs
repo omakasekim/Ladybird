@@ -2,7 +2,7 @@
 //! thread, calling back into the server through [`Host`].
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,6 +65,10 @@ struct Shared {
     /// Watchdog deadline in ms since `epoch` (0 = none).
     deadline: AtomicU64,
     epoch: Instant,
+    /// `ladybird.after` / `every` timers (see timers.rs).
+    timers: Arc<Mutex<crate::timers::Queue>>,
+    /// Set once init.lua has been evaluated (`ladybird.reload()` is refused before that).
+    loaded: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -205,6 +209,16 @@ fn install_api(
                             {
                                 return Err(lua_err(format!("font.size {s} out of range (4..96)")));
                             }
+                            let fallback_v: LV = f.get("fallback")?;
+                            let fallback = match fallback_v {
+                                LV::Nil => None,
+                                LV::Table(t) if t.is_empty() => Some(Value::Array(Vec::new())),
+                                other => {
+                                    let list: Vec<String> = lua.from_value(other)?;
+                                    Some(json!(list))
+                                }
+                            };
+                            let ligatures: Option<bool> = f.get("ligatures")?;
                             sh.with_builder(|b| {
                                 if family.is_some() {
                                     b.font_family = family;
@@ -212,10 +226,16 @@ fn install_api(
                                 if size.is_some() {
                                     b.font_size = size;
                                 }
+                                if let Some(fb) = fallback {
+                                    b.settings.insert("font_fallback".into(), fb);
+                                }
+                                if let Some(lig) = ligatures {
+                                    b.settings.insert("font_ligatures".into(), Value::Bool(lig));
+                                }
                             });
                         } else {
                             return Err(lua_err(
-                                "font must be a table { family = ..., size = ... }",
+                                "font must be a table { family = ..., size = ..., fallback = ..., ligatures = ... }",
                             ));
                         }
                     }
@@ -474,6 +494,16 @@ fn install_api(
     )?;
     lb.set("ui", ui)?;
 
+    // Recipe library, project-file trust, timers (recipes.rs, trust.rs, timers.rs).
+    crate::recipes::install(lua, &lb, home)?;
+    crate::timers::install(
+        lua,
+        &lb,
+        shared.timers.clone(),
+        shared.host.clone(),
+        shared.loaded.clone(),
+    )?;
+
     lua.globals().set("ladybird", lb)?;
 
     // require() of sibling files.
@@ -484,6 +514,17 @@ fn install_api(
         format!("{h}/?.lua;{h}/?/init.lua;{h}/lua/?.lua;{h}/lua/?/init.lua"),
     )?;
     package.set("cpath", "")?;
+    // Text chunks only: crafted Lua bytecode can break the VM's memory safety
+    // (docs/SECURITY.md, "Lua"). `...` keeps an omitted `env` omitted.
+    lua.load(
+        "local l, lf = load, loadfile\n\
+         load = function(c, n, _, ...) return l(c, n, 't', ...) end\n\
+         loadfile = function(f, _, ...) return lf(f, 't', ...) end\n\
+         dofile = function(f) return assert(lf(f, 't'))() end",
+    )
+    .set_name("=sandbox")
+    .set_mode(mlua::chunk::ChunkMode::Text)
+    .exec()?;
 
     // Watchdog.
     let sh = shared.clone();
@@ -546,9 +587,20 @@ struct State {
     shared: Arc<Shared>,
 }
 
-/// Build a fresh Lua state and evaluate init.lua. Returns the state (for actions) even when
-/// init.lua failed (then only the defaults and whatever ran before the error are in effect).
+/// Build a fresh Lua state and evaluate init.lua, then settings.lua (overrides). Returns the
+/// state (for actions) even when a file failed; an error in settings.lua never discards init.lua's
+/// config, and errors from both files are joined with `"; "`.
 fn build(home: &Path, host: Arc<dyn Host>, platform: Platform) -> (State, Config, Option<String>) {
+    let (state, config, errors) = build_with_errors(home, host, platform);
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    (state, config, error)
+}
+
+fn build_with_errors(
+    home: &Path,
+    host: Arc<dyn Host>,
+    platform: Platform,
+) -> (State, Config, Vec<String>) {
     let lua = mlua::Lua::new();
     let shared = Arc::new(Shared {
         builder: Mutex::new(Builder {
@@ -559,28 +611,53 @@ fn build(home: &Path, host: Arc<dyn Host>, platform: Platform) -> (State, Config
         conn: Mutex::new(None),
         deadline: AtomicU64::new(0),
         epoch: Instant::now(),
+        timers: Arc::default(),
+        loaded: Arc::new(AtomicBool::new(false)),
     });
-    let mut error = None;
+    let mut errors = Vec::new();
     if let Err(e) = install_api(&lua, &shared, home, platform) {
-        error = Some(format!("internal: {}", format_error(&e)));
+        errors.push(format!("internal: {}", format_error(&e)));
     }
-    let path = home.join("init.lua");
-    if error.is_none() {
-        match std::fs::read_to_string(&path) {
-            Ok(src) => {
-                shared.set_budget(Some(LOAD_BUDGET));
-                let r = lua.load(src).set_name("@init.lua").exec();
-                shared.set_budget(None);
-                if let Err(e) = r {
-                    error = Some(format_error(&e));
+    if errors.is_empty() {
+        eval_config_file(&lua, &shared, home, "init.lua", &mut errors);
+        eval_config_file(&lua, &shared, home, "settings.lua", &mut errors);
+    }
+    shared.loaded.store(true, Ordering::Relaxed);
+    let config = finish(&shared, platform);
+    (State { lua, shared }, config, errors)
+}
+
+fn eval_config_file(
+    lua: &mlua::Lua,
+    shared: &Shared,
+    home: &Path,
+    filename: &str,
+    errors: &mut Vec<String>,
+) {
+    let path = home.join(filename);
+    match std::fs::read_to_string(&path) {
+        Ok(src) => {
+            let chunk_name = format!("@{filename}");
+            shared.set_budget(Some(LOAD_BUDGET));
+            let r = lua
+                .load(src)
+                .set_name(chunk_name)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .exec();
+            shared.set_budget(None);
+            if let Err(e) = r {
+                let msg = format_error(&e);
+                let prefix = format!("{filename}:");
+                if msg.starts_with(&prefix) {
+                    errors.push(msg);
+                } else {
+                    errors.push(format!("{filename}: {msg}"));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => error = Some(format!("init.lua: {e}")),
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errors.push(format!("{filename}: {e}")),
     }
-    let config = finish(&shared, platform);
-    (State { lua, shared }, config, error)
 }
 
 fn finish(shared: &Shared, platform: Platform) -> Config {
@@ -626,6 +703,12 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
 pub(crate) fn load_once(home: &Path) -> (Config, Option<String>) {
     let (_state, config, err) = build(home, Arc::new(NullHost), Platform::current());
     (config, err)
+}
+
+/// Evaluate `init.lua` and `settings.lua`, keeping each file's error separate.
+pub(crate) fn load_once_errors(home: &Path) -> (Config, Vec<String>) {
+    let (_state, config, errs) = build_with_errors(home, Arc::new(NullHost), Platform::current());
+    (config, errs)
 }
 
 /// Runtime factory: `Lua::spawn(home, host)`.
@@ -712,7 +795,26 @@ fn lua_thread(
     platform: Platform,
     handlers: Arc<Mutex<Vec<String>>>,
 ) {
-    while let Ok(cmd) = rx.recv() {
+    loop {
+        // Due timers first, so a steady stream of commands cannot starve them.
+        run_timers(&state, &host);
+        let wait = state
+            .shared
+            .timers
+            .lock()
+            .ok()
+            .and_then(|q| q.next_wait(Instant::now()));
+        let cmd = match wait {
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(c) => c,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+        };
         match cmd {
             Cmd::Reload { reply } => {
                 let (new_state, config, err) = build(&home, host.clone(), platform);
@@ -747,6 +849,38 @@ fn lua_thread(
                     );
                 }
             }
+        }
+    }
+}
+
+/// Run the callbacks of due `ladybird.after` / `every` timers.
+fn run_timers(state: &State, host: &Arc<dyn Host>) {
+    let due = match state.shared.timers.lock() {
+        Ok(mut q) => q.take_due(Instant::now()),
+        Err(_) => return,
+    };
+    if due.is_empty() {
+        return;
+    }
+    let lua = &state.lua;
+    let Ok(reg) = lua.named_registry_value::<Table>(crate::timers::REGISTRY) else {
+        return;
+    };
+    for (id, once) in due {
+        let f: Option<Function> = reg.get(id).ok().flatten();
+        if once {
+            let _ = reg.set(id, LV::Nil);
+        }
+        let Some(f) = f else { continue };
+        let r = with_call(state, None, || {
+            f.call::<()>(()).map_err(|e| format_error(&e))
+        });
+        if let Err(e) = r {
+            let _ = host.call(
+                None,
+                "config.error",
+                json!({ "message": format!("timer: {e}") }),
+            );
         }
     }
 }
@@ -797,11 +931,18 @@ fn exec(state: &State, code: &str, conn: Option<u64>) -> Result<Value, String> {
     with_call(state, conn, || {
         let ret: MultiValue = lua
             .load(code)
+            .set_mode(mlua::chunk::ChunkMode::Text)
             .set_name("@script.lua")
             .eval()
             .map_err(|e| format_error(&e))?;
         match ret.into_iter().next() {
-            Some(v) => to_json(lua, v).map_err(|e| format_error(&e)),
+            // A value JSON can't hold (e.g. `lb do` of `require("recipes.x").setup {}`, which
+            // returns the module with its functions) is reported by type, not as an error: the
+            // script already ran.
+            Some(v) => {
+                let kind = v.type_name();
+                Ok(to_json(lua, v).unwrap_or_else(|_| json!(format!("<{kind}>"))))
+            }
             None => Ok(Value::Null),
         }
     })

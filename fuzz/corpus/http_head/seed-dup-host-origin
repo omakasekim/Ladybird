@@ -1,0 +1,6 @@
+GET /ws?token=0123456789abcdef HTTP/1.1
+Host: localhost:7711
+Host: evil.example
+Origin: null
+origin: http://localhost:7711
+

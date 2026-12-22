@@ -1,0 +1,603 @@
+//! One event loop for every pane's PTY: reads, writes and child exits on a single kqueue
+//! (`polling` crate), so a server with 50 panes runs one I/O thread instead of 150.
+//!
+//! - Read: a readable master fd is drained (≤ 1 MiB per wake per pane, for fairness) into the
+//!   pane's feed queue, which fans out to clients and schedules a parse. Past `PENDING_LIMIT`
+//!   unparsed bytes the pane's read interest is switched off until the parser catches up
+//!   (backpressure to the PTY, as the old blocking reader did by waiting).
+//! - Write: input is queued on the pane (`InQ`) and written here when the fd is writable.
+//! - Exit: kqueue `EVFILT_PROC`/`NOTE_EXIT` on the child; where that is missing (non-kqueue
+//!   platforms) or registration fails, a small waiter thread per child reports the exit.
+//!   The exit is reported after the PTY hit EOF, or 300 ms after the exit (grandchildren may
+//!   hold the slave open), like before.
+//!
+//! The fd shares its open file description with portable-pty's master, which is only used for
+//! ioctls (resize, foreground pgrp), so making it non-blocking is safe.
+
+use super::PaneRt;
+use crate::server::Server;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use polling::{Event, Events, PollMode, Poller};
+use portable_pty::Child;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Max `READ_BUF`s read from one pane per wake before serving the others (1 MiB).
+const READS_PER_WAKE: usize = 16;
+/// How long an exited process's PTY may keep producing output (held open by grandchildren).
+const EOF_GRACE: Duration = Duration::from_millis(300);
+/// A loop turn that read this much means output is flooding ...
+const FLOOD_BYTES: usize = 32 * 1024;
+/// ... and the loop naps this long before the next wait (≈ 20 KiB more per read burst at
+/// 100 MB/s; well under a frame).
+const FLOOD_NAP: Duration = Duration::from_micros(200);
+
+pub(super) enum Cmd {
+    Add(Box<Entry>),
+    /// The pane was killed or restarted: close the fd now, keep watching the child.
+    Close(u64),
+    /// The parser caught up: read again.
+    Resume(u64),
+    /// Input was queued.
+    Write(u64),
+    /// Exit status from a fallback waiter thread.
+    Exited(u64, i32),
+}
+
+pub(super) struct Entry {
+    pub srv: Arc<Server>,
+    pub rt: Arc<PaneRt>,
+    pub epoch: u64,
+    pub token: u64,
+    pub file: Option<File>,
+    pub child: Option<Box<dyn Child + Send + Sync>>,
+    eof: bool,
+    exit: Option<i32>,
+    deadline: Option<Instant>,
+    paused: bool,
+    writing: bool,
+    /// Registered for kqueue exit notification.
+    #[cfg_attr(
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )),
+        allow(dead_code)
+    )]
+    proc_watch: Option<std::num::NonZeroI32>,
+    done: bool,
+}
+
+impl Entry {
+    pub fn new(
+        srv: Arc<Server>,
+        rt: Arc<PaneRt>,
+        epoch: u64,
+        token: u64,
+        file: File,
+        child: Box<dyn Child + Send + Sync>,
+    ) -> Entry {
+        Entry {
+            srv,
+            rt,
+            epoch,
+            token,
+            file: Some(file),
+            child: Some(child),
+            eof: false,
+            exit: None,
+            deadline: None,
+            paused: false,
+            writing: false,
+            proc_watch: None,
+            done: false,
+        }
+    }
+}
+
+/// One shard: a poller, its command queue and the thread running `run`.
+pub(super) struct Loop {
+    poller: Poller,
+    cmds: Mutex<Vec<Cmd>>,
+}
+
+impl Loop {
+    fn send(&self, c: Cmd) {
+        let mut q = self.cmds.lock();
+        let wake = q.is_empty();
+        q.push(c);
+        drop(q);
+        if wake {
+            let _ = self.poller.notify();
+        }
+    }
+}
+
+/// Routes commands to I/O loop shards by token. macOS PTYs hand out ≤ 1 KiB per read, so one
+/// thread tops out near ~150 MB/s of syscalls; several panes flooding at once are spread over
+/// up to `shards` loops, started on demand (a server whose panes are quiet runs one).
+pub(super) struct Io {
+    next: AtomicU64,
+    shards: Box<[OnceLock<Option<&'static Loop>>]>,
+}
+
+static IO: OnceLock<Result<&'static Io, String>> = OnceLock::new();
+
+fn start_loop(i: usize) -> std::io::Result<&'static Loop> {
+    let lp: &'static Loop = Box::leak(Box::new(Loop {
+        poller: Poller::new()?,
+        cmds: Mutex::new(Vec::new()),
+    }));
+    std::thread::Builder::new()
+        .name(format!("lb-io-{i}"))
+        .stack_size(512 * 1024)
+        .spawn(move || run(lp))?;
+    Ok(lp)
+}
+
+/// The process-wide I/O router (its first loop starts here).
+pub(super) fn get() -> std::io::Result<&'static Io> {
+    IO.get_or_init(|| {
+        let n = std::env::var("LB_IO_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() / 3)
+                    .unwrap_or(1)
+            })
+            .clamp(1, 4);
+        let first = start_loop(0).map_err(|e| e.to_string())?;
+        let shards: Box<[OnceLock<Option<&'static Loop>>]> =
+            (0..n).map(|_| OnceLock::new()).collect();
+        let _ = shards[0].set(Some(first));
+        Ok(&*Box::leak(Box::new(Io {
+            next: AtomicU64::new(1),
+            shards,
+        })))
+    })
+    .as_ref()
+    .copied()
+    .map_err(|e| std::io::Error::other(e.clone()))
+}
+
+impl Io {
+    pub fn token(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn send(&self, c: Cmd) {
+        let t = match &c {
+            Cmd::Add(e) => e.token,
+            Cmd::Close(t) | Cmd::Resume(t) | Cmd::Write(t) | Cmd::Exited(t, _) => *t,
+        };
+        let i = (t as usize) % self.shards.len();
+        let lp = self.shards[i]
+            .get_or_init(|| start_loop(i).ok())
+            .or_else(|| self.shards[0].get().copied().flatten());
+        if let Some(lp) = lp {
+            lp.send(c);
+        }
+    }
+}
+
+fn fd_key(token: u64) -> usize {
+    (token as usize) << 1
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )),
+    allow(dead_code)
+)]
+fn proc_key(token: u64) -> usize {
+    ((token as usize) << 1) | 1
+}
+
+fn exit_code(s: portable_pty::ExitStatus) -> i32 {
+    if s.signal().is_some() && s.exit_code() == 1 {
+        129
+    } else {
+        s.exit_code() as i32
+    }
+}
+
+fn run(io: &'static Loop) {
+    let mut entries: HashMap<u64, Box<Entry>> = HashMap::new();
+    let mut events = Events::new();
+    let mut buf = vec![0u8; super::READ_BUF];
+    let mut cmds: Vec<Cmd> = Vec::new();
+    let mut read_last_turn = 0usize;
+    loop {
+        if read_last_turn >= FLOOD_BYTES {
+            // Flooding: let the PTYs fill up a little so each wake reads more than the ~1 KiB
+            // macOS hands out per read (fewer kevent/EAGAIN syscalls per byte). Never when
+            // output is interactive-sized.
+            std::thread::sleep(FLOOD_NAP);
+        }
+        read_last_turn = 0;
+        let now = Instant::now();
+        let timeout = entries
+            .values()
+            .filter_map(|e| e.deadline)
+            .min()
+            .map(|d| d.saturating_duration_since(now));
+        events.clear();
+        let _ = io.poller.wait(&mut events, timeout);
+        std::mem::swap(&mut cmds, &mut *io.cmds.lock());
+        for c in cmds.drain(..) {
+            match c {
+                Cmd::Add(e) => {
+                    let token = e.token;
+                    let mut e = e;
+                    add(io, &mut e);
+                    entries.insert(token, e);
+                }
+                Cmd::Close(t) => {
+                    if let Some(e) = entries.get_mut(&t) {
+                        close_fd(io, e);
+                        e.rt.drop_input();
+                        e.maybe_finish(io);
+                    }
+                }
+                Cmd::Resume(t) => {
+                    if let Some(e) = entries.get_mut(&t)
+                        && e.paused
+                    {
+                        e.paused = false;
+                        read_last_turn += e.read(io, &mut buf);
+                        e.rearm(io);
+                    }
+                }
+                Cmd::Write(t) => {
+                    if let Some(e) = entries.get_mut(&t) {
+                        e.write(io);
+                    }
+                }
+                Cmd::Exited(t, code) => {
+                    if let Some(e) = entries.get_mut(&t) {
+                        e.exited(io, code);
+                    }
+                }
+            }
+        }
+        for ev in events.iter() {
+            let token = (ev.key >> 1) as u64;
+            let Some(e) = entries.get_mut(&token) else {
+                continue;
+            };
+            if ev.key & 1 == 1 {
+                e.proc_event(io);
+                continue;
+            }
+            if ev.readable {
+                read_last_turn += e.read(io, &mut buf);
+            }
+            if ev.writable {
+                e.write(io);
+            }
+        }
+        let now = Instant::now();
+        for e in entries.values_mut() {
+            if e.deadline.is_some_and(|d| d <= now) {
+                if e.paused {
+                    // The parser is still draining output: keep reading before reporting.
+                    e.deadline = Some(now + Duration::from_millis(50));
+                } else {
+                    e.deadline = None;
+                    close_fd(io, e);
+                    e.maybe_finish(io);
+                }
+            }
+        }
+        entries.retain(|_, e| !e.done);
+    }
+}
+
+fn add(io: &'static Loop, e: &mut Entry) {
+    if let Some(f) = &e.file {
+        // SAFETY: the fd is deleted from the poller (close_fd) before `file` is dropped.
+        let r = unsafe {
+            io.poller.add_with_mode(
+                f.as_raw_fd(),
+                Event::readable(fd_key(e.token)),
+                PollMode::Level,
+            )
+        };
+        if r.is_err() {
+            // Not pollable: treat as closed (the pane shows no output, the exit is still seen).
+            e.file = None;
+            e.eof = true;
+        }
+    }
+    watch_exit(io, e);
+    // Input queued before the loop saw the pane.
+    e.write(io);
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn watch_exit(io: &'static Loop, e: &mut Entry) {
+    use polling::os::kqueue::{PollerKqueueExt, Process, ProcessOps};
+    let pid = e
+        .child
+        .as_ref()
+        .and_then(|c| c.process_id())
+        .and_then(|p| std::num::NonZeroI32::new(p as i32));
+    if let Some(pid) = pid {
+        // SAFETY: `pid` is our unreaped child: it is only reaped (try_wait) after this filter
+        // fired or was deleted, so the pid cannot be reused while registered.
+        let filter = unsafe { Process::from_pid(pid, ProcessOps::Exit) };
+        match io
+            .poller
+            .add_filter(filter, proc_key(e.token), PollMode::Oneshot)
+        {
+            Ok(()) => {
+                e.proc_watch = Some(pid);
+                // It may have exited before the filter was in place.
+                e.proc_event(io);
+                return;
+            }
+            Err(_) => {
+                // SAFETY: as above; deleting only cleans up the poller's bookkeeping.
+                let _ = io
+                    .poller
+                    .delete_filter(unsafe { Process::from_pid(pid, ProcessOps::Exit) });
+                if let Some(Ok(Some(s))) = e.child.as_mut().map(|c| c.try_wait()) {
+                    let code = exit_code(s);
+                    e.child = None;
+                    e.exited(io, code);
+                    return;
+                }
+            }
+        }
+    }
+    waiter_thread(io, e);
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn watch_exit(io: &'static Loop, e: &mut Entry) {
+    waiter_thread(io, e);
+}
+
+/// Fallback: block in `wait` on a tiny thread and post the status to the loop.
+fn waiter_thread(io: &'static Loop, e: &mut Entry) {
+    let Some(mut child) = e.child.take() else {
+        return;
+    };
+    let token = e.token;
+    let spawned = std::thread::Builder::new()
+        .name(format!("lb-x-{}", e.rt.id))
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let code = child.wait().map(exit_code).unwrap_or(-1);
+            io.send(Cmd::Exited(token, code));
+        });
+    if spawned.is_err() {
+        e.exited(io, -1);
+    }
+}
+
+fn close_fd(io: &'static Loop, e: &mut Entry) {
+    if let Some(f) = e.file.take() {
+        let _ = io.poller.delete(f.as_fd());
+        drop(f);
+    }
+    e.paused = false;
+    e.writing = false;
+}
+
+impl Entry {
+    fn rearm(&self, io: &'static Loop) {
+        if let Some(f) = &self.file {
+            let key = fd_key(self.token);
+            let ev = match (!self.paused, self.writing) {
+                (true, true) => Event::all(key),
+                (true, false) => Event::readable(key),
+                (false, true) => Event::writable(key),
+                (false, false) => Event::none(key),
+            };
+            let _ = io.poller.modify_with_mode(f, ev, PollMode::Level);
+        }
+    }
+
+    /// Drain the PTY. macOS hands out ≤ 1 KiB per read, so reads are coalesced into one
+    /// buffer (up to `READ_BUF`) and pushed as one chunk: one allocation, one fan-out and one
+    /// parse wake per 64 KiB instead of per KiB.
+    /// Returns the bytes read.
+    fn read(&mut self, io: &'static Loop, buf: &mut [u8]) -> usize {
+        let mut hit_eof = false;
+        let mut total = 0;
+        'wake: while !self.paused && total < READS_PER_WAKE * buf.len() {
+            let mut filled = 0;
+            let mut drained = false;
+            while filled < buf.len() {
+                let Some(mut f) = self.file.as_ref() else {
+                    return total;
+                };
+                match f.read(&mut buf[filled..]) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        drained = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    // EIO: the slave side is closed.
+                    Err(_) => {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+            total += filled;
+            if filled > 0 {
+                if self.rt.generation() != self.epoch {
+                    close_fd(io, self);
+                    return total;
+                }
+                if self
+                    .rt
+                    .push_pty(Bytes::copy_from_slice(&buf[..filled]), self.token)
+                {
+                    self.paused = true;
+                    self.rearm(io);
+                }
+            }
+            if hit_eof || drained {
+                break 'wake;
+            }
+        }
+        if !hit_eof {
+            // Drained, paused or out of budget: level-triggered polling brings us back.
+            return total;
+        }
+        self.eof = true;
+        close_fd(io, self);
+        self.maybe_finish(io);
+        total
+    }
+
+    fn write(&mut self, io: &'static Loop) {
+        let Some(mut f) = self.file.as_ref() else {
+            return;
+        };
+        let want = {
+            let mut g = self.rt.inq.lock();
+            let q = &mut *g;
+            let before = q.bytes;
+            while let Some(front) = q.bufs.front() {
+                match f.write(&front[q.off..]) {
+                    Ok(n) => {
+                        q.off += n;
+                        q.bytes -= n;
+                        if q.off >= front.len() {
+                            q.bufs.pop_front();
+                            q.off = 0;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        q.clear();
+                        break;
+                    }
+                }
+            }
+            if q.bytes < before {
+                self.rt.in_space.notify_waiters();
+            }
+            !q.bufs.is_empty()
+        };
+        if want != self.writing {
+            self.writing = want;
+            self.rearm(io);
+        }
+    }
+
+    fn proc_event(&mut self, io: &'static Loop) {
+        if self.exit.is_some() {
+            return;
+        }
+        let r = match self.child.as_mut() {
+            Some(c) => c.try_wait(),
+            None => return,
+        };
+        let code = match r {
+            Ok(Some(s)) => exit_code(s),
+            // Not exited (the check right after registering): wait for the event.
+            Ok(None) => return,
+            Err(_) => -1,
+        };
+        self.exited(io, code);
+    }
+
+    fn exited(&mut self, io: &'static Loop, code: i32) {
+        if self.exit.is_some() {
+            return;
+        }
+        self.exit = Some(code);
+        self.child = None;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        if let Some(pid) = self.proc_watch.take() {
+            use polling::os::kqueue::{PollerKqueueExt, Process, ProcessOps};
+            // The kernel dropped the filter on exit; this cleans the poller's bookkeeping (it
+            // ignores ENOENT). SAFETY: only the pid is used, to identify the registration.
+            let _ = io
+                .poller
+                .delete_filter(unsafe { Process::from_pid(pid, ProcessOps::Exit) });
+        }
+        if self.file.is_some() && !self.eof {
+            self.deadline = Some(Instant::now() + EOF_GRACE);
+        }
+        self.maybe_finish(io);
+    }
+
+    /// Exited and no more output: report it (off the loop: draining may take a while).
+    fn maybe_finish(&mut self, _io: &'static Loop) {
+        let Some(code) = self.exit else {
+            return;
+        };
+        if self.file.is_some() || self.done {
+            return;
+        }
+        self.done = true;
+        self.deadline = None;
+        self.rt.in_space.notify_waiters();
+        let srv = self.srv.clone();
+        let rt = self.rt.clone();
+        let epoch = self.epoch;
+        let report = move || {
+            rt.drain(Duration::from_secs(5));
+            srv.on_exit(&rt, epoch, code);
+        };
+        let spawned = std::thread::Builder::new()
+            .name(format!("lb-x-{}", self.rt.id))
+            .stack_size(256 * 1024)
+            .spawn(report);
+        if spawned.is_err() {
+            // No thread: report inline (the drain is bounded).
+            self.rt.drain(Duration::from_millis(200));
+            self.srv.on_exit(&self.rt, epoch, code);
+        }
+    }
+}

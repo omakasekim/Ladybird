@@ -32,7 +32,7 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
   - `init.lua`: user config (optional). `themes/*.json`: user themes (optional).
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
   - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401.
-  - `GET /health` → `{"ok":true,"version":"0.1.0"}` (no token).
+  - `GET /health` → `{"ok":true,"version":"0.2.0"}` (no token).
   - `--listen 0.0.0.0` is opt-in (for phones on the LAN / Tailscale); token always required.
 - The Unix socket needs no token (file mode 0600 protects it).
 

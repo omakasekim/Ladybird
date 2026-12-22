@@ -66,7 +66,6 @@ impl Matcher {
         }
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
     }
@@ -192,10 +191,26 @@ impl Matcher {
     /// Filters `items`, writing `(index, score)` into `out`, best first (stable on ties).
     /// With an empty query every item is kept in its original order.
     pub fn rank<'a>(&mut self, items: impl Iterator<Item = &'a str>, out: &mut Vec<(u32, i32)>) {
+        self.rank_with_bonus(items, |_| 0, out);
+    }
+
+    /// Like [`Matcher::rank`], adding `bonus(index)` to each match's fuzzy score when the query
+    /// is non-empty. Ties break stably by original index.
+    pub fn rank_with_bonus<'a>(
+        &mut self,
+        items: impl Iterator<Item = &'a str>,
+        mut bonus: impl FnMut(usize) -> i32,
+        out: &mut Vec<(u32, i32)>,
+    ) {
         out.clear();
         for (i, s) in items.enumerate() {
             if let Some(sc) = self.score(s) {
-                out.push((i as u32, sc));
+                let final_sc = if self.terms.is_empty() {
+                    sc
+                } else {
+                    sc.saturating_add(bonus(i))
+                };
+                out.push((i as u32, final_sc));
             }
         }
         if !self.terms.is_empty() {

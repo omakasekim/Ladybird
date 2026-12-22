@@ -256,6 +256,7 @@ impl Engine {
     }
 
     /// Keys bound to an action (for menus and the palette), first match.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn keys_for(&self, action: &str) -> Option<&[Chord]> {
         self.keymap
             .iter()

@@ -30,6 +30,34 @@ const WIDE: Flags = Flags::WIDE_CHAR.union(Flags::WIDE_CHAR_SPACER);
 /// Template flags `Term::input` would add and then strip again.
 const WIDE_ANY: Flags = WIDE.union(Flags::LEADING_WIDE_CHAR_SPACER);
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only switch so `fast_tests` can compare the fast path against our own per-char slow
+    /// path with grapheme clustering enabled.
+    pub(crate) static DISABLE_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Does the cell immediately before `col` (skipping a `WIDE_CHAR_SPACER`) end with U+200D (ZWJ)?
+/// When grapheme clustering is enabled, a following `Extended_Pictographic` char (even in the
+/// BMP) must go through `Counting::input` -> `grapheme::join`.
+#[inline]
+fn prev_ends_with_zwj(row: &alacritty_terminal::grid::Row<Cell>, col: usize) -> bool {
+    let Some(mut prev) = col.checked_sub(1) else {
+        return false;
+    };
+    if row[Column(prev)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        let Some(base) = prev.checked_sub(1) else {
+            return false;
+        };
+        prev = base;
+    }
+    let cell = &row[Column(prev)];
+    cell.extra.is_some()
+        && cell
+            .zerowidth()
+            .is_some_and(|zw| zw.last() == Some(&'\u{200D}'))
+}
+
 /// Printable ASCII, 0x20..=0x7e (0x7f is printed by vte but dropped by `Term::input`).
 #[inline(always)]
 fn printable_ascii(b: u8) -> bool {
@@ -97,6 +125,10 @@ impl Counting<'_> {
     /// span: only escape sequences set insert mode, charsets or SGR.
     #[inline(always)]
     fn fast_ok(&self) -> bool {
+        #[cfg(test)]
+        if DISABLE_FAST_PATH.get() {
+            return false;
+        }
         let g = self.term.grid();
         let cs = &g.cursor.charsets;
         !self.term.mode().contains(TermMode::INSERT)
@@ -133,6 +165,7 @@ impl Counting<'_> {
     /// char that needs the per-char path. Returns the new offset and the last char written.
     #[inline(always)]
     fn write_line(&mut self, bytes: &[u8], mut i: usize) -> (usize, Option<char>) {
+        let graphemes = self.extra.graphemes;
         let cols = self.term.columns();
         let grid = self.term.grid_mut();
         if grid.cursor.input_needs_wrap {
@@ -146,6 +179,9 @@ impl Counting<'_> {
         let extra = t.extra.clone();
         let row = &mut grid[line];
         let n = bytes.len();
+        if graphemes && i < n && bytes[i] >= 0x80 && prev_ends_with_zwj(row, col) {
+            return (i, None);
+        }
         let mut last = None;
         while col < cols && i < n {
             let b = bytes[i];
@@ -197,6 +233,12 @@ impl Counting<'_> {
             };
             if ('\u{80}'..='\u{9f}').contains(&c) {
                 break; // C1 control: executed, not printed
+            }
+            if graphemes
+                && (crate::grapheme::is_regional_indicator(c)
+                    || crate::grapheme::is_emoji_modifier(c))
+            {
+                break; // may join previous cluster or widen
             }
             match char_width(c) {
                 Some(1) => {
@@ -271,6 +313,30 @@ impl Counting<'_> {
 }
 
 impl RunHandler for Counting<'_> {
+    fn apc(&mut self, data: &[u8]) {
+        crate::graphics::apc(self, data);
+    }
+
+    fn dcs_hook(&mut self, params: &[u16], intermediates: &[u8], action: char) {
+        crate::graphics::dcs_hook(self, params, intermediates, action);
+    }
+
+    fn dcs_put(&mut self, bytes: &[u8]) {
+        self.gfx.dcs_put(bytes);
+    }
+
+    fn dcs_unhook(&mut self) {
+        crate::graphics::dcs_unhook(self);
+    }
+
+    fn osc_1337(&mut self, params: &[&[u8]]) {
+        crate::graphics::osc_1337(self, params);
+    }
+
+    fn xtsmgraphics(&mut self, item: u16, action: u16) {
+        crate::graphics::xtsmgraphics(self, item, action);
+    }
+
     fn input_text(&mut self, bytes: &[u8]) -> (usize, Option<char>) {
         if !self.fast_ok() {
             return (0, None);

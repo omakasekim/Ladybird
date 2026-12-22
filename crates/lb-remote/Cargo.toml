@@ -1,0 +1,27 @@
+[package]
+name = "lb_remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ladybird remote access: TLS pinning (TOFU), servers.json registry, ssh transport commands"
+
+[features]
+default = []
+# Async TLS connect helper for tokio clients (the GUI).
+tokio = ["dep:tokio", "dep:tokio-rustls", "dep:lb_proto", "dep:tokio-tungstenite", "dep:futures-util"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+tokio = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
+lb_proto = { path = "../lb-proto", optional = true }
+tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["sink", "std"] }
+
+[dev-dependencies]
+tempfile = "3"

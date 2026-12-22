@@ -137,13 +137,13 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "pane.fork",
-        "New split in the same cwd running the resume command (or the command)",
-        r#"{"target":"pane","direction?":"right|left|below|above"}"#,
+        "New split in the same cwd running the resume command (or the command); records lineage",
+        r#"{"target":"pane","direction?":"right|left|below|above","label?":"string","block?":"\"last\"|int"}"#,
     ),
     (
         "run",
         "Run a command in a new tab or split",
-        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","env?":"{string:string}"}"#,
+        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","target?":"pane to split (default: the active pane)","env?":"{string:string}","resume?":"[string]","agent?":"claude|codex|gemini|aider|other","lineage?":"{parent, block?, label?, origin?}"}"#,
     ),
     (
         "wait",
@@ -170,7 +170,12 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "Keymap, modes, actions, theme, font, settings",
         "{}",
     ),
-    ("config.reload", "Re-read init.lua", "{}"),
+    ("config.reload", "Re-read init.lua and settings.lua", "{}"),
+    (
+        "config.set",
+        "Set one override in settings.lua (init.lua is never modified) and reload",
+        r#"{"key":"string (dotted, e.g. font.size)","value":"any (null removes)"}"#,
+    ),
     (
         "action.run",
         "Run an action (built-ins are handled by the GUI)",
@@ -192,6 +197,31 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         r#"{"name?":"string","data_b64":"base64","more?":"bool","upload_id?":"string"}"#,
     ),
     ("themes.list", "Built-in and user themes", "{}"),
+    (
+        "tcp.forward",
+        "Open a TCP channel to a loopback port on the server (bytes flow as binary kind 4)",
+        r#"{"channel":"u32 (client-chosen)","port":"u16","host?":"127.0.0.1|::1|localhost"}"#,
+    ),
+    (
+        "tcp.close",
+        "Close a tcp.forward channel",
+        r#"{"channel":"u32"}"#,
+    ),
+    (
+        "session.tree",
+        "Fork tree of each session (pane lineage: parent, fork block, branch label)",
+        r#"{"session?":"id|name"}"#,
+    ),
+    (
+        "session.export",
+        "One session as a self-contained document: layout, commands, cwd, labels, lineage, scrollback",
+        r#"{"session?":"id|name","scrollback?":"bool (default true)"}"#,
+    ),
+    (
+        "session.import",
+        "Rebuild an exported session as a new session (commands run only with run=true)",
+        r#"{"doc":"session.export result","name?":"string","run?":"bool (default false)"}"#,
+    ),
 ];
 
 pub const BUILTIN_ACTIONS: &[&str] = &[
@@ -834,11 +864,15 @@ pub async fn call(
                     .panes
                     .get(&target)
                     .ok_or_else(|| ApiErr::not_found("no such pane"))?;
-                (
-                    x.resume.clone().unwrap_or_else(|| x.command.clone()),
-                    m.shells.contains(&target),
-                )
+                (crate::tree::fork_command(x), m.shells.contains(&target))
             };
+            let label = os(&p, "label").filter(|l| !l.is_empty());
+            if let Some(l) = &label
+                && lb_proto::model::pane_number(l).is_some()
+            {
+                return Err(ApiErr::bad("a label may not look like a pane id"));
+            }
+            let block = crate::tree::fork_block(srv, target, p.get("block"))?;
             let spec = NewPane {
                 cwd: live_cwd(srv, target),
                 command: if shell && pty::is_interactive_shell(&command) {
@@ -846,9 +880,19 @@ pub async fn call(
                 } else {
                     Some(command)
                 },
+                label: label.clone(),
                 ..Default::default()
             };
             let num = split_model(srv, target, dir, 0.5, &spec)?;
+            if let Some(x) = srv.model.lock().panes.get_mut(&num) {
+                x.lineage = Some(lb_proto::model::Lineage {
+                    parent: format!("p{target}"),
+                    block,
+                    label,
+                    origin: None,
+                    forked_at: now_s(),
+                });
+            }
             let pane = srv.start_pane(num, Vec::new(), None)?;
             Ok(json!({ "pane": pane }))
         }
@@ -881,6 +925,26 @@ pub async fn call(
                 });
                 (si, active)
             };
+            // v0.2: split a given pane instead of the active one.
+            let active = match os(&p, "target") {
+                Some(t) => Some(srv.resolve(&t)?),
+                None => active,
+            };
+            let resume = match p.get("resume") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(
+                    command_param(&p, "resume")?
+                        .ok_or_else(|| ApiErr::bad("resume must be a non-empty array"))?,
+                ),
+            };
+            let agent: Option<lb_proto::model::Agent> =
+                match p.get("agent") {
+                    None | Some(Value::Null) => None,
+                    Some(a) => Some(serde_json::from_value(a.clone()).map_err(|_| {
+                        ApiErr::bad("agent must be claude|codex|gemini|aider|other")
+                    })?),
+                };
+            let lineage = crate::tree::lineage_param(srv, &p)?;
             let cwd = os(&p, "cwd").or_else(|| active.and_then(|a| live_cwd(srv, a)));
             let spec = NewPane {
                 cwd,
@@ -923,6 +987,18 @@ pub async fn call(
                     num
                 }
             };
+            if resume.is_some() || agent.is_some() || lineage.is_some() {
+                let mut m = srv.model.lock();
+                if let Some(x) = m.panes.get_mut(&num) {
+                    if resume.is_some() {
+                        x.resume = resume;
+                    }
+                    if agent.is_some() {
+                        x.agent = agent;
+                    }
+                    x.lineage = lineage;
+                }
+            }
             let pane = srv.start_pane(num, env, None)?;
             Ok(json!({ "pane": pane }))
         }
@@ -987,10 +1063,11 @@ pub async fn call(
                 Some(t) => Some(format!("p{}", srv.resolve(&t)?)),
                 None => None,
             };
+            // Same cleaning as OSC 9/777 text: no controls or bidi overrides, capped.
             srv.notify(
                 pane.as_deref(),
-                &os(&p, "title").unwrap_or_default(),
-                &os(&p, "body").unwrap_or_default(),
+                &lb_term::clean_text(&os(&p, "title").unwrap_or_default()),
+                &lb_term::clean_text(&os(&p, "body").unwrap_or_default()),
             );
             Ok(json!({}))
         }
@@ -1010,19 +1087,23 @@ pub async fn call(
         }
         "config.get" => Ok(json!(srv.config.read().result)),
         "config.reload" => {
-            let cfg = match srv.lua.get() {
-                Some(l) => {
-                    let l = l.clone();
-                    let home = srv.home.clone();
-                    tokio::task::spawn_blocking(move || l.reload(&home))
-                        .await
-                        .map_err(|e| ApiErr::internal(e.to_string()))?
-                }
-                None => return Err(ApiErr::internal("config host not running")),
-            };
-            let err = cfg.error.clone();
-            *srv.config.write() = cfg;
-            srv.emit("config.changed", json!({}));
+            let err = crate::watch::reload(srv).await.map_err(ApiErr::internal)?;
+            Ok(match err {
+                Some(e) => json!({ "ok": false, "error": e }),
+                None => json!({ "ok": true }),
+            })
+        }
+        "config.set" => {
+            // Settings UI: write one override to settings.lua (init.lua is never touched),
+            // then reload. `value: null` removes the override.
+            let key = s(&p, "key")?.to_string();
+            let value = p.get("value").cloned().unwrap_or(Value::Null);
+            let home = srv.home.clone();
+            tokio::task::spawn_blocking(move || lb_config::overrides::set(&home, &key, value))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+                .map_err(|e| ApiErr::bad(e.to_string()))?;
+            let err = crate::watch::reload(srv).await.map_err(ApiErr::internal)?;
             Ok(match err {
                 Some(e) => json!({ "ok": false, "error": e }),
                 None => json!({ "ok": true }),
@@ -1097,10 +1178,15 @@ pub async fn call(
         }
         "clipboard.set" => {
             let text = s(&p, "text")?;
-            srv.emit(
-                "clipboard",
-                json!({ "text": text, "origin_host": srv.hostname }),
-            );
+            if text.len() > lb_term::MAX_CLIPBOARD_WRITE {
+                return Err(ApiErr::bad("clipboard text too large"));
+            }
+            // `source` (optional, opaque) is echoed so a syncing client can drop its own mirrors.
+            let mut ev = json!({ "text": text, "origin_host": srv.hostname });
+            if let Some(src) = p.get("source").and_then(Value::as_str) {
+                ev["source"] = json!(src);
+            }
+            srv.emit("clipboard", ev);
             Ok(json!({}))
         }
         "fs.upload" => {
@@ -1134,6 +1220,19 @@ pub async fn call(
                 Err(upload::UploadError::NotFound) => Err(ApiErr::not_found("no such upload")),
                 Err(upload::UploadError::Io(e)) => Err(ApiErr::internal(e)),
             }
+        }
+        "session.tree" => crate::tree::tree(&srv.model.lock(), os(&p, "session").as_deref()),
+        "session.export" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::tree::export(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        "session.import" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::tree::import(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
         }
         "themes.list" => {
             let home = srv.home.clone();
@@ -1169,6 +1268,13 @@ fn split_model(
     ratio: f32,
     spec: &NewPane,
 ) -> ApiResult<u32> {
+    // A wild ratio (1e6, NaN) would size the new terminal at up to 65535 rows/cols before the
+    // PTY clamp: a 1 GB grid from one request (docs/SECURITY.md).
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.05, 0.95)
+    } else {
+        0.5
+    };
     let mut m = srv.model.lock();
     let tid = format!("p{target}");
     let (si, ti) = m
@@ -1182,12 +1288,12 @@ fn split_model(
     let mut spec = spec.clone();
     match dir {
         Direction::Left | Direction::Right => {
-            spec.cols = ((tc as f32 * ratio) as u16).max(2);
+            spec.cols = ((tc as f32 * ratio) as u16).clamp(2, 1000);
             spec.rows = tr;
         }
         _ => {
             spec.cols = tc;
-            spec.rows = ((tr as f32 * ratio) as u16).max(1);
+            spec.rows = ((tr as f32 * ratio) as u16).clamp(1, 500);
         }
     }
     let num = m.alloc_pane();

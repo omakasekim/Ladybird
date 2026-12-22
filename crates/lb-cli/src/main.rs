@@ -1,11 +1,19 @@
 //! `lb`: the Ladybird command line. Talks to `ladybirdd` over its Unix socket (or `--server ws://...`).
 //! Fully synchronous: one connect, one request, one response for most commands.
 
+mod agent;
 mod attach;
+mod config;
 mod conn;
+mod connect;
+mod forward;
 mod home;
+mod mcp;
 mod open;
 mod text;
+mod tree;
+#[cfg(windows)]
+mod windows;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -38,12 +46,15 @@ struct Global {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
-    /// Remote server, e.g. ws://host:7711 (default: local Unix socket). Env: LADYBIRD_SERVER.
-    #[arg(long, global = true, value_name = "URL")]
+    /// Remote server URL (ws://, wss://) or name from servers.json. Env: LADYBIRD_SERVER.
+    #[arg(long, global = true, value_name = "URL|NAME")]
     server: Option<String>,
     /// Token for --server. Env: LADYBIRD_TOKEN.
     #[arg(long, global = true)]
     token: Option<String>,
+    /// TLS certificate fingerprint for wss:// URLs (sha256:<64 hex>). Env: LADYBIRD_FINGERPRINT.
+    #[arg(long, global = true, value_name = "FP")]
+    fingerprint: Option<String>,
     /// Data directory (default $LADYBIRD_HOME or ~/.ladybird).
     #[arg(long, global = true, value_name = "DIR")]
     home: Option<PathBuf>,
@@ -258,10 +269,50 @@ enum Cmd {
     KillSession { session: String },
     /// Upload a file to the server's uploads/ dir; prints the stored path.
     Upload { file: PathBuf },
-    /// Re-read init.lua.
+    /// Re-read init.lua and settings.lua.
     Reload,
+    /// Check, read and change settings (`check` works without a server).
+    Config {
+        #[command(subcommand)]
+        cmd: config::ConfigCmd,
+    },
     /// Print versions of lb and the server.
     Version,
+    /// Serve the Model Context Protocol on stdin/stdout so coding agents can drive Ladybird.
+    Mcp(mcp::McpArgs),
+    /// Show the fork tree of each session (pane lineage).
+    Tree(tree::TreeArgs),
+    /// Fork a pane into a new branch of the session tree.
+    Branch(tree::BranchArgs),
+    /// Export or import a whole session (layout, commands, cwd, labels, scrollback) as one file.
+    Session {
+        #[command(subcommand)]
+        cmd: tree::SessionCmd,
+    },
+    /// Spawn, list, watch and answer coding agents (claude, codex, gemini, agy).
+    Agent {
+        #[command(subcommand)]
+        cmd: agent::AgentCmd,
+    },
+    /// Connect to a remote ladybirdd over SSH or ws:// / wss:// and save it in servers.json.
+    Connect(connect::ConnectArgs),
+    /// Disconnect a remote server (SSH tears down the control master; --forget removes it).
+    Disconnect {
+        /// Server name from servers.json.
+        name: String,
+        /// Also remove the server from servers.json.
+        #[arg(long)]
+        forget: bool,
+    },
+    /// List registered remote servers from servers.json.
+    Servers,
+    /// Manage pinned TLS certificate fingerprints in known_servers.json.
+    Known {
+        #[command(subcommand)]
+        cmd: Option<connect::KnownCmd>,
+    },
+    /// Forward a local TCP port to a loopback port on a local or remote server.
+    Forward(forward::ForwardArgs),
 }
 
 #[derive(Subcommand)]
@@ -271,9 +322,13 @@ enum ServerCmd {
         /// Port for HTTP/WebSocket clients (default 7711, 0 = pick a free one).
         #[arg(long)]
         port: Option<u16>,
-        /// Address to listen on, e.g. 0.0.0.0 for LAN/Tailscale (token always required).
+        /// Address to listen on, e.g. 0.0.0.0 for LAN/Tailscale (token always required; a
+        /// non-loopback address turns on TLS with a self-signed, pinned certificate).
         #[arg(long)]
         listen: Option<String>,
+        /// Serve TLS (wss://) even on loopback.
+        #[arg(long)]
+        tls: bool,
         /// Start with no sessions instead of restoring the saved ones.
         #[arg(long)]
         no_restore: bool,
@@ -284,10 +339,34 @@ enum ServerCmd {
     Status,
 }
 
+/// True when `e` comes from writing to a closed pipe (`lb ... | head`, `| grep -q`).
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
 fn main() {
+    // A closed stdout is not an error: exit quietly with status 0 like other Rust CLIs
+    // (ripgrep, fd). `print!` panics on EPIPE, so catch that path in the panic hook too.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.contains("Broken pipe") || msg.contains("os error 32") {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
     let cli = Cli::parse();
     let code = match real_main(cli) {
         Ok(code) => code,
+        Err(e) if is_broken_pipe(&e) => 0,
         Err(e) => {
             if let Some(se) = e.downcast_ref::<ServerError>() {
                 eprintln!("lb: {se}");
@@ -326,6 +405,14 @@ impl Ctx {
         })
     }
 
+    pub(crate) fn fingerprint(&self) -> Option<String> {
+        self.g.fingerprint.clone().or_else(|| {
+            std::env::var("LADYBIRD_FINGERPRINT")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+    }
+
     pub(crate) fn home(&self) -> Result<PathBuf> {
         home::home_dir(self.g.home.as_deref())
     }
@@ -337,7 +424,7 @@ impl Ctx {
     /// Connect, starting a local server when needed.
     pub(crate) fn connect(&self) -> Result<Conn> {
         match self.remote() {
-            Some(url) => Conn::websocket(&url, self.token().as_deref()),
+            Some(target) => connect::connect_remote(self, &target),
             None => home::connect_or_start(&self.home()?),
         }
     }
@@ -345,7 +432,7 @@ impl Ctx {
     /// Connect without starting anything.
     pub(crate) fn connect_existing(&self) -> Result<Option<Conn>> {
         match self.remote() {
-            Some(url) => Conn::websocket(&url, self.token().as_deref()).map(Some),
+            Some(target) => connect::connect_remote(self, &target).map(Some),
             None => Ok(home::try_connect_local(&self.home()?)),
         }
     }
@@ -474,6 +561,17 @@ fn send_bytes(ctx: &Ctx, target: &str, bytes: Vec<u8>) -> Result<()> {
 fn real_main(cli: Cli) -> Result<i32> {
     let ctx = Ctx { g: cli.g };
     match cli.cmd {
+        Cmd::Mcp(a) => return mcp::run(&ctx, a),
+        Cmd::Config { cmd } => return config::run(&ctx, cmd),
+        Cmd::Tree(a) => return tree::tree(&ctx, a),
+        Cmd::Branch(a) => return tree::branch(&ctx, a),
+        Cmd::Session { cmd } => return tree::session(&ctx, cmd),
+        Cmd::Agent { cmd } => return agent::run(&ctx, cmd),
+        Cmd::Connect(a) => return connect::connect(&ctx, a),
+        Cmd::Disconnect { name, forget } => return connect::disconnect(&ctx, &name, forget),
+        Cmd::Servers => return connect::servers(&ctx),
+        Cmd::Known { cmd } => return connect::known(&ctx, cmd),
+        Cmd::Forward(a) => return forward::run(&ctx, a),
         Cmd::Version => {
             let server = match ctx.connect_existing() {
                 Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),
@@ -700,6 +798,7 @@ fn real_main(cli: Cli) -> Result<i32> {
             ServerCmd::Start {
                 port,
                 listen,
+                tls,
                 no_restore,
             } => {
                 if ctx.remote().is_some() {
@@ -722,6 +821,9 @@ fn real_main(cli: Cli) -> Result<i32> {
                 if no_restore {
                     args.push("--no-restore".into());
                 }
+                if tls {
+                    args.push("--tls".into());
+                }
                 home::spawn_server(&home, &args)?;
                 let mut c = home::wait_for_server(&home, Duration::from_secs(5))?;
                 let info = c.call("server.info", json!({}))?;
@@ -738,21 +840,41 @@ fn real_main(cli: Cli) -> Result<i32> {
                     ctx.out(&json!({ "running": false }), || "not running".into())?;
                     return Ok(3);
                 };
-                let info = c.call("server.info", json!({}))?;
+                let mut info = c.call("server.info", json!({}))?;
+                // TLS identity of a local server, for checking a client's pin out of band.
+                let sf = match ctx.remote() {
+                    None => home::read_server_file(&ctx.home()?),
+                    Some(_) => None,
+                };
+                if let (Some(sf), Some(m)) = (&sf, info.as_object_mut()) {
+                    m.insert("port".into(), json!(sf.port));
+                    m.insert("tls".into(), json!(sf.tls));
+                    m.insert("fingerprint".into(), json!(sf.fingerprint));
+                }
                 ctx.out(&info, || {
                     let g = |k: &str| match info.get(k) {
                         Some(Value::String(s)) => s.clone(),
                         Some(v) => v.to_string(),
                         None => String::new(),
                     };
-                    format!(
+                    let mut s = format!(
                         "running  ladybirdd {}  pid {}  up {}s\nhome     {}\nhost     {}",
                         g("version"),
                         g("pid"),
                         g("uptime_s"),
                         g("home"),
                         g("hostname")
-                    )
+                    );
+                    if let Some(sf) = &sf {
+                        match &sf.fingerprint {
+                            Some(fp) if sf.tls => s.push_str(&format!(
+                                "\nport     {} (TLS, wss://)\ncert     {fp}",
+                                sf.port
+                            )),
+                            _ => s.push_str(&format!("\nport     {} (loopback, ws://)", sf.port)),
+                        }
+                    }
+                    s
                 })?;
             }
         },
@@ -760,7 +882,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Attach { target } => {
             let target = target_or_env(target)?;
             let c = ctx.connect()?;
-            return attach::run(c, &target);
+            return attach::run(c, &target, ctx.home_flag());
         }
         Cmd::New { name, cwd, command } => {
             let mut p = json!({});
@@ -946,17 +1068,33 @@ fn stop_server(ctx: &Ctx) -> Result<i32> {
         // The server may close the socket before answering; that is success too.
         if e.is::<ServerError>() {
             // Fall back to SIGTERM for servers without server.stop (local only).
-            let pid = info
-                .as_ref()
-                .and_then(|i| i.get("pid"))
-                .and_then(Value::as_i64)
-                .and_then(|p| rustix::process::Pid::from_raw(p as i32));
-            match (ctx.remote(), pid) {
-                (None, Some(pid)) => {
-                    rustix::process::kill_process(pid, rustix::process::Signal::TERM)
-                        .context("sending SIGTERM to ladybirdd")?
+            #[cfg(unix)]
+            {
+                let pid = info
+                    .as_ref()
+                    .and_then(|i| i.get("pid"))
+                    .and_then(Value::as_i64)
+                    .and_then(|p| rustix::process::Pid::from_raw(p as i32));
+                match (ctx.remote(), pid) {
+                    (None, Some(pid)) => {
+                        rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+                            .context("sending SIGTERM to ladybirdd")?
+                    }
+                    _ => return Err(e),
                 }
-                _ => return Err(e),
+            }
+            #[cfg(windows)]
+            {
+                let pid = info
+                    .as_ref()
+                    .and_then(|i| i.get("pid"))
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                match (ctx.remote(), pid) {
+                    (None, Some(pid)) => windows::terminate_process(pid)?,
+                    _ => return Err(e),
+                }
             }
         }
     }

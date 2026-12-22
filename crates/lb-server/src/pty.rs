@@ -1,11 +1,20 @@
-//! Pane runtime: PTY, the emulator state, attached subscribers, and the I/O threads.
+//! Pane runtime: PTY, the emulator state, attached subscribers, and the I/O.
 //!
-//! Hot path, per pane (threads block in `read` / on a condvar when idle, so idle CPU is 0):
-//! - reader: read ≤ 64 KiB → push one shared `Bytes` to every attached connection queue (never
-//!   blocks) and to the parse queue. Clients get output before the server has even parsed it.
-//! - parser: `Terminal::feed_into` on queued chunks, status heuristics, events.
+//! Hot path (threads block in kqueue / on a condvar when idle, so idle CPU is 0):
+//! - I/O loop (one thread for all panes, `ioloop`): read ≤ 64 KiB → push one shared `Bytes` to
+//!   every attached connection queue (never blocks) and to the pane's parse queue. Clients get
+//!   output before the server has even parsed it. Input and child exits go through it too.
+//! - parse pool (a few threads for all panes): `Terminal::feed_into` on queued chunks, status
+//!   heuristics, events. A pane is parsed by one worker at a time, in batches of ≤ 1 MiB.
 //!
 //! No JSON anywhere on this path. Reading and parsing overlap, so the PTY drains faster.
+
+#[cfg(unix)]
+mod ioloop;
+// Windows: ConPTY pipes cannot be polled; a thread-based backend with the same interface.
+#[cfg(windows)]
+#[path = "pty/windows.rs"]
+mod ioloop;
 
 use crate::conn::ConnQueue;
 use crate::server::Server;
@@ -15,16 +24,18 @@ use lb_proto::model::StatusState;
 use parking_lot::{Condvar, Mutex};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 pub const READ_BUF: usize = 64 * 1024;
-/// Input is written to the PTY in chunks of this size by the writer thread.
+/// Input is queued for the PTY in chunks of this size.
 pub const INPUT_CHUNK: usize = 64 * 1024;
+/// Queued input above this makes `write_input` wait (a huge paste streams through).
+const INPUT_LIMIT: usize = 16 * INPUT_CHUNK;
+/// Max output parsed per pane per turn before other panes get a worker.
+const PARSE_BATCH: usize = 1 << 20;
 pub const SCROLLBACK_LINES: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,8 +59,30 @@ struct FeedQ {
     pending_bytes: usize,
     /// The parser has taken chunks and is feeding them.
     parsing: bool,
+    /// Queued on (or running in) the parse pool.
+    scheduled: bool,
+    /// The I/O loop stopped reading this pane (token) until the parser catches up.
+    paused: Option<u64>,
     closed: bool,
     subs: Vec<Arc<ConnQueue>>,
+    last_bell: Option<Instant>,
+}
+
+/// Input waiting for the PTY (written by the I/O loop).
+#[derive(Default)]
+struct InQ {
+    bufs: VecDeque<Vec<u8>>,
+    /// Bytes of `bufs[0]` already written.
+    off: usize,
+    bytes: usize,
+}
+
+impl InQ {
+    fn clear(&mut self) {
+        self.bufs.clear();
+        self.off = 0;
+        self.bytes = 0;
+    }
 }
 
 /// Unparsed output above this makes the reader wait (backpressure to the PTY).
@@ -57,8 +90,9 @@ const PENDING_LIMIT: usize = 4 << 20;
 
 struct PtyIo {
     master: Box<dyn MasterPty + Send>,
-    input: mpsc::SyncSender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    /// The I/O loop's handle for this process.
+    token: u64,
 }
 
 pub struct PaneRt {
@@ -69,12 +103,20 @@ pub struct PaneRt {
     feed: Mutex<FeedQ>,
     feed_cv: Condvar,
     io: Mutex<Option<PtyIo>>,
+    inq: Mutex<InQ>,
+    /// Input queue drained or process gone (wakes `write_input`).
+    in_space: Notify,
+    /// The server this pane reports to (set by `spawn_parser`).
+    srv: OnceLock<Weak<Server>>,
     pub wait_tx: watch::Sender<WaitState>,
     epoch: AtomicU64,
     /// The PTY has unflushed output (cheap check for the flusher).
     pub dirty: AtomicBool,
     /// (last scrollback flush, its cost): expensive snapshots back off.
     flush: Mutex<(Option<Instant>, Duration)>,
+    /// Turns kitty graphics file transmissions into direct ones before anything sees the
+    /// output, so no terminal (and no remote GUI) reads files (graphics agent; docs/graphics.md).
+    gfx_files: Mutex<lb_term::graphics::FileRewriter>,
 }
 
 impl PaneRt {
@@ -94,10 +136,14 @@ impl PaneRt {
             feed: Mutex::new(FeedQ::default()),
             feed_cv: Condvar::new(),
             io: Mutex::new(None),
+            inq: Mutex::new(InQ::default()),
+            in_space: Notify::new(),
+            srv: OnceLock::new(),
             wait_tx,
             epoch: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             flush: Mutex::new((None, Duration::ZERO)),
+            gfx_files: Mutex::new(lb_term::graphics::FileRewriter::default()),
         })
     }
 
@@ -105,25 +151,50 @@ impl PaneRt {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Queue output (from the PTY or injected) for parsing and send it to attached clients.
-    /// Blocks only when the parser is more than `PENDING_LIMIT` behind.
-    fn push_output(&self, b: Bytes, wait_for_space: bool) {
+    /// Queue output for parsing and send it to attached clients. Never blocks. With `reader`
+    /// (the I/O loop's token), returns true when the parser is more than `PENDING_LIMIT` behind:
+    /// the loop then stops reading until `parse_turn` resumes it.
+    fn push_output(self: &Arc<Self>, b: Bytes, reader: Option<u64>) -> bool {
         let mut f = self.feed.lock();
-        while wait_for_space && f.pending_bytes > PENDING_LIMIT && !f.closed {
-            self.feed_cv.wait(&mut f);
+        if f.closed {
+            return false;
         }
         for s in &f.subs {
             s.push_data(self.num, &b);
         }
         f.pending_bytes += b.len();
         f.pending.push_back(b);
+        let pause = reader.filter(|_| f.pending_bytes > PENDING_LIMIT);
+        if pause.is_some() {
+            f.paused = pause;
+        }
+        let schedule = !f.scheduled;
+        f.scheduled = true;
         drop(f);
-        self.feed_cv.notify_all();
+        if schedule {
+            pool_submit(self.clone());
+        }
+        pause.is_some()
+    }
+
+    fn push_pty(self: &Arc<Self>, b: Bytes, token: u64) -> bool {
+        // Borrowed (no copy) unless the chunk holds a kitty file transmission.
+        let rewritten = match self.gfx_files.lock().rewrite(&b) {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(v) => Some(Bytes::from(v)),
+        };
+        self.push_output(rewritten.unwrap_or(b), Some(token))
     }
 
     /// Bytes that did not come from the PTY (hint lines, separators): parsed and forwarded in order.
-    pub fn inject(&self, bytes: &[u8]) {
-        self.push_output(Bytes::copy_from_slice(bytes), false);
+    pub fn inject(self: &Arc<Self>, bytes: &[u8]) {
+        self.push_output(Bytes::copy_from_slice(bytes), None);
+    }
+
+    /// Drop queued input (the process is gone) and wake writers.
+    fn drop_input(&self) {
+        self.inq.lock().clear();
+        self.in_space.notify_waiters();
     }
 
     /// Terminal state as bytes, including output not parsed yet. Call with `inner` locked.
@@ -218,38 +289,57 @@ impl PaneRt {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    fn token(&self) -> Option<u64> {
+        self.io.lock().as_ref().map(|io| io.token)
+    }
+
+    /// Terminal replies (DA, DSR, ...) go straight to the PTY, ahead of nothing else.
     fn reply(&self, bytes: Vec<u8>) {
-        if let Some(io) = self.io.lock().as_ref() {
-            let _ = io.input.try_send(bytes);
+        let Some(token) = self.token() else { return };
+        {
+            let mut q = self.inq.lock();
+            q.bytes += bytes.len();
+            q.bufs.push_back(bytes);
+        }
+        if let Ok(io) = ioloop::get() {
+            io.send(ioloop::Cmd::Write(token));
         }
     }
 
-    fn input_tx(&self) -> Option<mpsc::SyncSender<Vec<u8>>> {
-        self.io.lock().as_ref().map(|io| io.input.clone())
-    }
-
-    /// Hand one chunk to the writer thread; waits (off the async runtime) when it is behind.
-    async fn send_chunk(tx: &mpsc::SyncSender<Vec<u8>>, v: Vec<u8>) -> bool {
-        match tx.try_send(v) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(v)) => {
-                let tx = tx.clone();
-                tokio::task::spawn_blocking(move || tx.send(v).is_ok())
-                    .await
-                    .unwrap_or(false)
+    /// Queue one chunk for the I/O loop; waits while `INPUT_LIMIT` bytes are queued.
+    async fn send_chunk(&self, v: Vec<u8>) -> bool {
+        loop {
+            let space = self.in_space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            let Some(token) = self.token() else {
+                return false;
+            };
+            {
+                let mut q = self.inq.lock();
+                if q.bytes < INPUT_LIMIT {
+                    q.bytes += v.len();
+                    q.bufs.push_back(v);
+                    drop(q);
+                    match ioloop::get() {
+                        Ok(io) => io.send(ioloop::Cmd::Write(token)),
+                        Err(_) => return false,
+                    }
+                    return true;
+                }
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
+            space.await;
         }
     }
 
     /// Queue input for the PTY in `INPUT_CHUNK` pieces through a small bounded queue.
     /// Returns false if the pane has no live process.
     pub async fn write_input(&self, data: &[u8]) -> bool {
-        let Some(tx) = self.input_tx() else {
+        if self.token().is_none() {
             return false;
-        };
+        }
         for chunk in data.chunks(INPUT_CHUNK) {
-            if !Self::send_chunk(&tx, chunk.to_vec()).await {
+            if !self.send_chunk(chunk.to_vec()).await {
                 return false;
             }
         }
@@ -259,9 +349,9 @@ impl PaneRt {
     /// Like `write_input` but decodes base64 piece by piece: a big paste is never held whole.
     pub async fn write_input_b64(&self, b64: &str) -> Result<usize, &'static str> {
         use base64::Engine;
-        let Some(tx) = self.input_tx() else {
+        if self.token().is_none() {
             return Err("pane process is not running");
-        };
+        }
         let mut total = 0;
         // 4 base64 chars = 3 bytes; INPUT_CHUNK / 3 * 4 keeps pieces aligned.
         for piece in b64.as_bytes().chunks(INPUT_CHUNK / 3 * 4) {
@@ -269,7 +359,7 @@ impl PaneRt {
                 .decode(piece)
                 .map_err(|_| "bad base64")?;
             total += v.len();
-            if !Self::send_chunk(&tx, v).await {
+            if !self.send_chunk(v).await {
                 return Err("pane process is not running");
             }
         }
@@ -290,6 +380,7 @@ impl PaneRt {
         self.inner.lock().term.resize(cols, rows);
     }
 
+    #[cfg(unix)]
     pub fn foreground_pid(&self) -> Option<i32> {
         self.io
             .lock()
@@ -297,13 +388,24 @@ impl PaneRt {
             .and_then(|io| io.master.process_group_leader())
     }
 
-    /// Stop the process (SIGHUP) and close the PTY. Old reader threads see a new generation.
+    /// Windows: no process groups on a ConPTY.
+    #[cfg(windows)]
+    pub fn foreground_pid(&self) -> Option<i32> {
+        None
+    }
+
+    /// Stop the process (SIGHUP) and close the PTY. The I/O loop sees a new generation.
     pub fn kill(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        if let Some(mut io) = self.io.lock().take() {
+        let io = self.io.lock().take();
+        if let Some(mut io) = io {
             let _ = io.killer.kill();
+            if let Ok(l) = ioloop::get() {
+                l.send(ioloop::Cmd::Close(io.token));
+            }
             drop(io);
         }
+        self.drop_input();
     }
 
     /// The process of generation `epoch` exited: drop its PTY. False if the pane was restarted or killed since.
@@ -312,6 +414,7 @@ impl PaneRt {
             return false;
         }
         self.io.lock().take();
+        self.drop_input();
         true
     }
 
@@ -362,166 +465,262 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    let mut child = pair.slave.spawn_command(cmd)?;
+    let io = ioloop::get()?;
+    let child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let pid = child.process_id();
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut writer = pair.master.take_writer()?;
+    let file = match master_file(pair.master.as_ref()) {
+        Ok(f) => f,
+        Err(e) => {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.into());
+        }
+    };
     let killer = child.clone_killer();
-    // Small bounded queue: a huge paste streams through ~1 MiB at a time.
-    let (in_tx, in_rx) = mpsc::sync_channel::<Vec<u8>>(16);
     let epoch = rt.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    let token = io.token();
     rt.wait_tx.send_modify(|w| w.exit_code = None);
+    rt.inq.lock().clear();
+    // The loop sees `Add` before any `Write` for this token: those are sent once `io` is set.
+    io.send(ioloop::Cmd::Add(Box::new(ioloop::Entry::new(
+        srv.clone(),
+        rt.clone(),
+        epoch,
+        token,
+        file,
+        child,
+    ))));
     *rt.io.lock() = Some(PtyIo {
         master: pair.master,
-        input: in_tx.clone(),
         killer,
+        token,
     });
-
-    // Writer: owns the PTY write end; blocking writes never touch the async runtime.
-    std::thread::Builder::new()
-        .name(format!("lb-w-{}", rt.id))
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            while let Ok(buf) = in_rx.recv() {
-                if writer.write_all(&buf).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
-            }
-        })?;
-
-    // Reader: the hot path.
-    let (eof_tx, eof_rx) = mpsc::channel::<()>();
-    {
-        let rt = rt.clone();
-        std::thread::Builder::new()
-            .name(format!("lb-r-{}", rt.id))
-            .stack_size(512 * 1024)
-            .spawn(move || {
-                read_loop(&rt, epoch, &mut reader);
-                let _ = eof_tx.send(());
-            })?;
-    }
-    // Waiter: exit status, reported after the reader drained the PTY (or 300 ms).
-    {
-        let srv = srv.clone();
-        let rt = rt.clone();
-        std::thread::Builder::new()
-            .name(format!("lb-x-{}", rt.id))
-            .stack_size(64 * 1024)
-            .spawn(move || {
-                let code = match child.wait() {
-                    Ok(s) => {
-                        if s.signal().is_some() && s.exit_code() == 1 {
-                            129
-                        } else {
-                            s.exit_code() as i32
-                        }
-                    }
-                    Err(_) => -1,
-                };
-                let _ = eof_rx.recv_timeout(Duration::from_millis(300));
-                rt.drain(Duration::from_secs(5));
-                srv.on_exit(&rt, epoch, code);
-            })?;
-    }
     Ok(pid)
 }
 
-fn read_loop(rt: &Arc<PaneRt>, epoch: u64, reader: &mut Box<dyn Read + Send>) {
-    let mut buf = vec![0u8; READ_BUF];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        if rt.epoch.load(Ordering::Relaxed) != epoch {
-            break;
-        }
-        rt.push_output(Bytes::copy_from_slice(&buf[..n]), true);
-    }
+/// Windows: the ConPTY output and input pipes for the I/O backend.
+#[cfg(windows)]
+fn master_file(master: &(dyn MasterPty + Send)) -> std::io::Result<ioloop::Streams> {
+    Ok(ioloop::Streams {
+        reader: master.try_clone_reader().map_err(std::io::Error::other)?,
+        writer: master.take_writer().map_err(std::io::Error::other)?,
+    })
 }
 
-/// One parser thread per pane: feeds queued output into the emulator, off the read path.
+/// A non-blocking handle on the master side for the I/O loop.
+#[cfg(unix)]
+fn master_file(master: &(dyn MasterPty + Send)) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
+    let raw = master
+        .as_raw_fd()
+        .ok_or_else(|| std::io::Error::other("pty has no fd"))?;
+    // SAFETY: `raw` is the master's open fd, alive for this call (we hold `master`).
+    let fd: OwnedFd = unsafe { BorrowedFd::borrow_raw(raw) }.try_clone_to_owned()?;
+    // SAFETY: plain fcntl on an fd we own.
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0
+        // SAFETY: as above.
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::fs::File::from(fd))
+}
+
+/// Attach the pane to its server and make sure the parse pool runs. (Parsing used to be one
+/// thread per pane; it is now a shared pool, see `parse_turn`.)
 pub fn spawn_parser(srv: &Arc<Server>, rt: &Arc<PaneRt>) -> std::io::Result<()> {
-    let srv = srv.clone();
-    let rt = rt.clone();
-    std::thread::Builder::new()
-        .name(format!("lb-p-{}", rt.id))
-        .stack_size(1 << 20)
-        .spawn(move || parse_loop(&srv, &rt))?;
+    let _ = rt.srv.set(Arc::downgrade(srv));
+    pool()?;
     Ok(())
 }
 
-fn parse_loop(srv: &Arc<Server>, rt: &Arc<PaneRt>) {
-    let mut events: Vec<TermEvent> = Vec::new();
-    let mut chunks: Vec<Bytes> = Vec::new();
-    let mut last_bell: Option<Instant> = None;
-    loop {
-        {
-            let mut f = rt.feed.lock();
-            while f.pending.is_empty() && !f.closed {
-                rt.feed_cv.wait(&mut f);
-            }
-            if f.closed {
-                return;
-            }
-        }
-        let now = Instant::now();
-        let status = {
-            let mut g = rt.inner.lock();
-            {
-                let mut f = rt.feed.lock();
-                chunks.extend(f.pending.drain(..));
-                f.pending_bytes = 0;
-                f.parsing = true;
-            }
-            rt.feed_cv.notify_all();
-            let inner = &mut *g;
-            let mut changed = false;
-            for c in chunks.drain(..) {
-                let before = events.len();
-                inner.term.feed_into(&c, &mut events);
-                // Tracker effects of events first (in order), then this chunk's output.
-                for ev in &events[before..] {
-                    changed |= match ev {
-                        TermEvent::Bell => inner.tracker.on_bell(now),
-                        TermEvent::Notify { body, .. } => inner.tracker.on_notify(now, body),
-                        TermEvent::Status { state, reason } => {
-                            inner.tracker.on_protocol(*state, reason.clone())
-                        }
-                        TermEvent::CommandStart { .. } => inner.tracker.on_command_start(now),
-                        TermEvent::CommandEnd { exit_code, .. } => {
-                            inner.tracker.on_command_end(now, *exit_code)
-                        }
-                        _ => false,
-                    };
-                }
-                changed |= inner.tracker.on_output(now, &c);
-            }
-            inner.dirty = true;
-            changed.then(|| crate::server::tracked(&inner.tracker))
-        };
-        {
-            rt.feed.lock().parsing = false;
-            rt.feed_cv.notify_all();
-        }
-        if !events.is_empty() {
-            dispatch_events(srv, rt, &mut events, &mut last_bell, now);
-        }
-        if !rt.dirty.swap(true, Ordering::Relaxed) {
-            srv.scroll_dirty.notify_one();
-        }
-        if srv.ticker_idle.swap(false, Ordering::SeqCst) || status.is_some() {
-            srv.tick.notify_one();
-        }
-        if let Some(t) = status {
-            srv.on_tracked(rt, t);
+struct Pool {
+    q: Mutex<PoolQ>,
+    cv: Condvar,
+    max: usize,
+}
+
+#[derive(Default)]
+struct PoolQ {
+    ready: VecDeque<Arc<PaneRt>>,
+    /// Workers started / waiting for work. Workers start on demand (none while every pane is
+    /// idle, up to `max` under parallel floods) and then stay.
+    spawned: usize,
+    idle: usize,
+}
+
+static POOL: OnceLock<&'static Pool> = OnceLock::new();
+
+fn pool() -> std::io::Result<&'static Pool> {
+    Ok(POOL.get_or_init(|| {
+        let max = std::env::var("LB_PARSE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().saturating_sub(2))
+                    .unwrap_or(2)
+            })
+            .clamp(1, 6);
+        Box::leak(Box::new(Pool {
+            q: Mutex::new(PoolQ::default()),
+            cv: Condvar::new(),
+            max,
+        }))
+    }))
+}
+
+fn pool_submit(rt: Arc<PaneRt>) {
+    let Ok(p) = pool() else { return };
+    let mut q = p.q.lock();
+    q.ready.push_back(rt);
+    if q.idle > 0 {
+        drop(q);
+        p.cv.notify_one();
+        return;
+    }
+    if q.spawned < p.max {
+        let i = q.spawned;
+        q.spawned += 1;
+        drop(q);
+        let ok = std::thread::Builder::new()
+            .name(format!("lb-parse-{i}"))
+            .stack_size(1 << 20)
+            .spawn(move || worker(p))
+            .is_ok();
+        if !ok {
+            p.q.lock().spawned -= 1;
         }
     }
+    // Otherwise every worker is busy and will pick it up.
+}
+
+#[derive(Default)]
+struct Scratch {
+    events: Vec<TermEvent>,
+    chunks: Vec<Bytes>,
+}
+
+fn worker(p: &'static Pool) {
+    let mut s = Scratch::default();
+    loop {
+        let mut rt = {
+            let mut q = p.q.lock();
+            loop {
+                if let Some(rt) = q.ready.pop_front() {
+                    break rt;
+                }
+                q.idle += 1;
+                p.cv.wait(&mut q);
+                q.idle -= 1;
+            }
+        };
+        // Keep parsing the same pane while nobody else is waiting (no handoff, warm caches);
+        // otherwise go to the back of the queue so a flood can't starve other panes.
+        while parse_turn(&rt, &mut s) {
+            let mut q = p.q.lock();
+            if q.ready.is_empty() {
+                continue;
+            }
+            q.ready.push_back(rt);
+            rt = match q.ready.pop_front() {
+                Some(r) => r,
+                None => break,
+            };
+        }
+    }
+}
+
+/// Parse up to `PARSE_BATCH` of the pane's queued output. Returns true if more is queued (the
+/// pane stays scheduled and goes to the back of the queue, so one flood can't starve others).
+fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
+    let srv = rt.srv.get().and_then(Weak::upgrade);
+    let now = Instant::now();
+    let status = {
+        let mut g = rt.inner.lock();
+        let resume = {
+            let mut f = rt.feed.lock();
+            if f.closed || srv.is_none() {
+                f.pending.clear();
+                f.pending_bytes = 0;
+                f.scheduled = false;
+                drop(f);
+                rt.feed_cv.notify_all();
+                return false;
+            }
+            let mut took = 0;
+            while took < PARSE_BATCH {
+                let Some(c) = f.pending.pop_front() else {
+                    break;
+                };
+                took += c.len();
+                s.chunks.push(c);
+            }
+            f.pending_bytes -= took;
+            f.parsing = true;
+            if f.pending_bytes <= PENDING_LIMIT {
+                f.paused.take()
+            } else {
+                None
+            }
+        };
+        if let Some(t) = resume
+            && let Ok(io) = ioloop::get()
+        {
+            io.send(ioloop::Cmd::Resume(t));
+        }
+        let inner = &mut *g;
+        let mut changed = false;
+        for c in s.chunks.drain(..) {
+            let before = s.events.len();
+            inner.term.feed_into(&c, &mut s.events);
+            // Tracker effects of events first (in order), then this chunk's output.
+            for ev in &s.events[before..] {
+                changed |= match ev {
+                    TermEvent::Bell => inner.tracker.on_bell(now),
+                    TermEvent::Notify { body, .. } => inner.tracker.on_notify(now, body),
+                    TermEvent::Status { state, reason } => {
+                        inner.tracker.on_protocol(*state, reason.clone())
+                    }
+                    TermEvent::CommandStart { .. } => inner.tracker.on_command_start(now),
+                    TermEvent::CommandEnd { exit_code, .. } => {
+                        inner.tracker.on_command_end(now, *exit_code)
+                    }
+                    _ => false,
+                };
+            }
+            changed |= inner.tracker.on_output(now, &c);
+        }
+        inner.dirty = true;
+        changed.then(|| crate::server::tracked(&inner.tracker))
+    };
+    rt.feed.lock().parsing = false;
+    rt.feed_cv.notify_all();
+    let Some(srv) = srv else { return false };
+    if !s.events.is_empty() {
+        let mut last_bell = rt.feed.lock().last_bell;
+        dispatch_events(&srv, rt, &mut s.events, &mut last_bell, now);
+        rt.feed.lock().last_bell = last_bell;
+    }
+    if !rt.dirty.swap(true, Ordering::Relaxed) {
+        srv.scroll_dirty.notify_one();
+    }
+    if srv.ticker_idle.swap(false, Ordering::SeqCst) || status.is_some() {
+        srv.tick.notify_one();
+    }
+    if let Some(t) = status {
+        srv.on_tracked(rt, t);
+    }
+    // Stay scheduled while output is queued.
+    let mut f = rt.feed.lock();
+    let more = !f.pending.is_empty() && !f.closed;
+    if !more {
+        f.scheduled = false;
+    }
+    more
 }
 
 /// Host-side effects of a batch of events, coalesced: one title/cwd (the last), bells at most
@@ -555,16 +754,71 @@ fn dispatch_events(
     }
 }
 
+#[cfg(unix)]
 pub fn home_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }
 
+#[cfg(windows)]
+pub fn home_dir() -> String {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| r"C:\".into())
+}
+
+/// Default pane command: the login shell (`$SHELL -l`; Windows: the shell alone).
+pub fn default_shell_argv() -> Vec<String> {
+    if cfg!(windows) {
+        vec![default_shell()]
+    } else {
+        vec![default_shell(), "-l".into()]
+    }
+}
+
+/// Windows: `%COMSPEC%` (cmd.exe) unless `settings.shell` names pwsh or another shell.
+#[cfg(windows)]
+pub fn default_shell() -> String {
+    std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cmd.exe".into())
+}
+
 /// The user's login shell.
+#[cfg(unix)]
 pub fn default_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".into())
+        .unwrap_or_else(fallback_shell)
+}
+
+/// `$SHELL` unset: macOS ships zsh as the default login shell.
+#[cfg(target_os = "macos")]
+fn fallback_shell() -> String {
+    "/bin/zsh".into()
+}
+
+/// `$SHELL` unset elsewhere: the passwd entry's shell, else `/bin/sh` (containers and minimal
+/// images have no zsh).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn fallback_shell() -> String {
+    // SAFETY: getpwuid returns null or a pointer to static storage valid until the next
+    // getpw* call; we copy pw_shell out immediately and check both pointers for null.
+    let from_passwd = unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if pw.is_null() || (*pw).pw_shell.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr((*pw).pw_shell)
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        }
+    };
+    from_passwd
+        .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/sh".into())
 }
 
 pub fn is_shell(argv: &[String]) -> bool {

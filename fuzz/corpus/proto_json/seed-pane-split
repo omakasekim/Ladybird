@@ -1,0 +1,1 @@
+{"id": 2, "method": "pane.split", "params": {"target": "p1", "direction": "below", "cwd": "/tmp", "label": "build", "ratio": 0.4}}

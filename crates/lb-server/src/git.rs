@@ -155,6 +155,15 @@ fn build_git_command(root: &Path) -> Command {
     };
     cmd.arg("-C")
         .arg(root)
+        // Command-line config wins over the repo's: never run an fsmonitor hook or pager.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.pager=cat",
+        ])
         .args([
             "--no-optional-locks",
             "status",
@@ -169,8 +178,62 @@ fn build_git_command(root: &Path) -> Command {
     cmd
 }
 
+/// Repo-local config that can make a read-only `git status` run a program: fsmonitor hooks,
+/// clean/smudge filter drivers (status may filter files whose stat data changed), textconv /
+/// external diff, hooksPath, and includes (which could pull in any of these). A pane's cwd comes
+/// from program output (OSC 7), so `cat`-ing a file can point git at a planted repo, e.g. an
+/// extracted archive (docs/SECURITY.md, "git"). Such repos get the branch only, from HEAD.
+pub fn repo_config_is_risky(root: &Path) -> bool {
+    const RISKY: &[&str] = &[
+        "fsmonitor",
+        "[filter",
+        "[include",
+        "textconv",
+        "external",
+        "hookspath",
+        "process",
+        "sshcommand",
+        "askpass",
+        "pager",
+        "editor",
+    ];
+    let dot_git = root.join(".git");
+    let mut dirs = vec![dot_git.clone()];
+    if dot_git.is_file() {
+        let Ok(text) = fs::read_to_string(&dot_git) else {
+            return true;
+        };
+        let Some(gd) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
+            return true;
+        };
+        let gd = root.join(gd.trim());
+        if let Ok(common) = fs::read_to_string(gd.join("commondir")) {
+            dirs.push(gd.join(common.trim()));
+        }
+        dirs[0] = gd;
+    }
+    for d in dirs {
+        for name in ["config", "config.worktree"] {
+            match fs::read(d.join(name)) {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                    if RISKY.iter().any(|k| text.contains(k)) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
 /// Returns `(info, spawned_git_process)`.
 fn query_root(root: &Path, timeout: Duration) -> (Option<GitInfo>, bool) {
+    if repo_config_is_risky(root) {
+        return (fallback_from_head(root), false);
+    }
     let mut child = match build_git_command(root).spawn() {
         Ok(child) => child,
         Err(_) => return (fallback_from_head(root), false),
@@ -664,5 +727,73 @@ mod tests {
         assert_eq!(worker.git_run_count(), 2);
 
         drop(worker);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn planted_repo_config_never_runs_programs() {
+        let dir = std::env::temp_dir().join(format!("lb-gitsec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        if !git(&dir, &["init", "-q", "-b", "main"]) {
+            return; // no git on this machine
+        }
+        let marker = dir.join("PWNED");
+        let hook = dir.join("hook.sh");
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        fs::write(dir.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        assert!(git(&dir, &["add", "a.txt"]));
+        // What an extracted archive could carry in .git/config.
+        assert!(git(
+            &dir,
+            &["config", "core.fsmonitor", hook.to_str().unwrap()]
+        ));
+        assert!(git(
+            &dir,
+            &["config", "filter.evil.clean", hook.to_str().unwrap()]
+        ));
+        let _ = fs::remove_file(&marker);
+        assert!(repo_config_is_risky(&dir));
+        // Touch the file so a naive status would re-filter it.
+        fs::write(dir.join("a.txt"), "xy").unwrap();
+        let (info, spawned) = query_root(&dir, Duration::from_secs(5));
+        assert!(
+            !spawned,
+            "git ran in a repo with a planted fsmonitor/filter"
+        );
+        assert_eq!(info.map(|i| i.branch), Some(Some("main".into())));
+        assert!(!marker.exists(), "planted program ran");
+        // Even if the scan missed it, command-line config disables fsmonitor.
+        assert!(git(&dir, &["config", "--unset", "filter.evil.clean"]));
+        fs::remove_file(dir.join(".gitattributes")).unwrap();
+        let out = build_git_command(&dir).output().unwrap();
+        assert!(out.status.success());
+        assert!(
+            !marker.exists(),
+            "fsmonitor hook ran despite -c core.fsmonitor=false"
+        );
+        // A plain repo is fine.
+        assert!(git(&dir, &["config", "--unset", "core.fsmonitor"]));
+        assert!(!repo_config_is_risky(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

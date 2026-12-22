@@ -1,0 +1,495 @@
+//! The fuzz targets. See the crate docs for the oracle each one checks.
+
+use crate::Bytes;
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::Line;
+use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::Processor;
+use lb_term::alacritty_terminal;
+
+// ---------- lb_proto ----------
+
+/// Unix-socket frames and binary data payloads: decode a stream of frames, re-encode each and
+/// check it round-trips; never panics, never accepts a frame above `MAX_FRAME`.
+pub fn proto_frame(data: &[u8]) {
+    use lb_proto::frame::*;
+    let mut off = 0;
+    while off < data.len() {
+        match decode_frame(&data[off..]) {
+            Ok(Some((kind, payload, used))) => {
+                assert!(kind == FRAME_JSON || kind == FRAME_BINARY);
+                assert!(payload.len() <= MAX_FRAME);
+                assert_eq!(used, payload.len() + 5);
+                let mut re = Vec::new();
+                encode_frame(kind, payload, &mut re);
+                assert_eq!(&re[..], &data[off..off + used]);
+                if let Some((k, pane, bytes)) = decode_data(payload) {
+                    let mut d = Vec::new();
+                    encode_data(k, pane, bytes, &mut d);
+                    assert_eq!(d, payload);
+                } else {
+                    assert!(payload.len() < 5);
+                }
+                if kind == FRAME_JSON {
+                    proto_json(payload);
+                }
+                off += used;
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Peek<'a> {
+    #[allow(dead_code)]
+    id: u64,
+    #[serde(borrow)]
+    method: std::borrow::Cow<'a, str>,
+    #[serde(borrow, default)]
+    params: Option<&'a serde_json::value::RawValue>,
+}
+
+#[derive(serde::Deserialize)]
+struct InputB64<'a> {
+    #[serde(borrow)]
+    #[allow(dead_code)]
+    target: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    data_b64: &'a str,
+}
+
+/// JSON control messages exactly as the server's `handle_text` reads them: the borrowed
+/// `pane.input` fast path, then the generic `Request`, then a response/event round trip.
+pub fn proto_json(data: &[u8]) {
+    if let Ok(peek) = serde_json::from_slice::<Peek>(data)
+        && peek.method == "pane.input"
+        && let Some(raw) = peek.params
+        && let Ok(inp) = serde_json::from_str::<InputB64>(raw.get())
+    {
+        // The server streams this straight to base64 decoding in aligned pieces.
+        assert!(inp.data_b64.len() <= data.len());
+    }
+    if let Ok(req) = serde_json::from_slice::<lb_proto::Request>(data) {
+        let s = serde_json::to_string(&req).unwrap_or_default();
+        let back: lb_proto::Request = match serde_json::from_str(&s) {
+            Ok(r) => r,
+            Err(e) => panic!("request does not round-trip: {e}: {s}"),
+        };
+        assert_eq!(back.id, req.id);
+        assert_eq!(back.method, req.method);
+        // Target strings go through the pane-number parser used for binary frames.
+        if let Some(t) = req.params.get("target").and_then(|v| v.as_str()) {
+            let _ = lb_proto::model::pane_number(t);
+        }
+    }
+    let _ = serde_json::from_slice::<lb_proto::StateSnapshot>(data);
+}
+
+// ---------- lb_term vs stock alacritty ----------
+
+#[derive(Clone, Default)]
+struct Null;
+impl EventListener for Null {
+    fn send_event(&self, _: Event) {}
+}
+
+struct Size(usize, usize);
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.1
+    }
+    fn screen_lines(&self) -> usize {
+        self.1
+    }
+    fn columns(&self) -> usize {
+        self.0
+    }
+}
+
+fn same_cell(a: &Cell, b: &Cell) -> bool {
+    a.c == b.c
+        && a.fg == b.fg
+        && a.bg == b.bg
+        && a.flags == b.flags
+        && a.zerowidth() == b.zerowidth()
+        && a.underline_color() == b.underline_color()
+        && a.hyperlink().map(|h| h.uri().to_owned()) == b.hyperlink().map(|h| h.uri().to_owned())
+}
+
+fn compare_grids(ga: &Grid<Cell>, gb: &Grid<Cell>, ctx: &str) {
+    assert_eq!(ga.history_size(), gb.history_size(), "{ctx}: history size");
+    assert_eq!(ga.cursor.point, gb.cursor.point, "{ctx}: cursor");
+    assert_eq!(
+        ga.cursor.input_needs_wrap, gb.cursor.input_needs_wrap,
+        "{ctx}: pending wrap"
+    );
+    assert!(
+        same_cell(&ga.cursor.template, &gb.cursor.template),
+        "{ctx}: cursor template"
+    );
+    assert_eq!(
+        ga.saved_cursor.point, gb.saved_cursor.point,
+        "{ctx}: saved cursor"
+    );
+    let top = -(ga.history_size() as i32);
+    for line in top..ga.screen_lines() as i32 {
+        let (ra, rb) = (&ga[Line(line)][..], &gb[Line(line)][..]);
+        assert_eq!(ra.len(), rb.len(), "{ctx}: line {line} length");
+        if let Some(col) = (0..ra.len()).find(|&i| !same_cell(&ra[i], &rb[i])) {
+            panic!(
+                "{ctx}: line {line} col {col} differs:\n  lb: {:?}\n ref: {:?}",
+                ra[col], rb[col]
+            );
+        }
+    }
+}
+
+/// lb_term deliberately differs from stock alacritty in two places, so inputs that reach them
+/// are only checked for panics: graphics (sixel and other DCS, kitty APC, iTerm2 OSC 1337, the
+/// kitty placeholder U+10EEEE) and emoji grapheme clusters (ZWJ, VS15/16, skin-tone modifiers,
+/// regional indicators, tags, keycaps), which lb_term keeps in one cell.
+fn differential_ok(input: &[u8]) -> bool {
+    // Any DCS as upstream vte sees it (also after junk such as `ESC <byte> P`).
+    struct Dcs(bool);
+    impl alacritty_terminal::vte::Perform for Dcs {
+        fn hook(&mut self, _: &alacritty_terminal::vte::Params, _: &[u8], _: bool, _: char) {
+            self.0 = true;
+        }
+    }
+    let mut dcs = Dcs(false);
+    alacritty_terminal::vte::Parser::new().advance(&mut dcs, input);
+    if dcs.0 {
+        return false;
+    }
+    let has = |n: &[u8]| input.windows(n.len()).any(|w| w == n);
+    if has(b"\x1bP")
+        || has(b"\x1b_")
+        || has(b"]1337")
+        || has("\u{90}".as_bytes())
+        || has("\u{9f}".as_bytes())
+    {
+        return false;
+    }
+    !String::from_utf8_lossy(input).chars().any(|c| {
+        matches!(c as u32,
+            0x200D | 0xFE0E | 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF
+            | 0xE0020..=0xE007F | 0x10EEEE)
+    })
+}
+
+/// Size and chunking from the first bytes, then the rest is PTY output. lb_term::Terminal
+/// (forked vte + bulk-print fast path + OSC pre-scan) must leave exactly the grid, cursor and
+/// modes that stock alacritty + upstream vte leave.
+pub fn term_feed(data: &[u8]) {
+    let mut r = Bytes::new(data);
+    let cols = 2 + usize::from(r.u8() % 40);
+    let rows = 1 + usize::from(r.u8() % 12);
+    let scrollback = [0usize, 1, 5, 50][usize::from(r.u8() % 4)];
+    let chunk = 1 + usize::from(r.u8());
+    let input = r.rest();
+
+    let mut a = lb_term::Terminal::new(cols as u16, rows as u16, scrollback);
+    if !differential_ok(input) {
+        // Deliberate differences from stock alacritty (images, emoji clusters): no-panic only.
+        let mut events = Vec::new();
+        for part in input.chunks(chunk) {
+            a.feed_into(part, &mut events);
+            events.clear();
+        }
+        let _ = a.snapshot();
+        return;
+    }
+    let config = Config {
+        scrolling_history: scrollback,
+        kitty_keyboard: true,
+        ..Config::default()
+    };
+    let mut b: Term<Null> = Term::new(config, &Size(cols, rows), Null);
+    let mut parser: Processor = Processor::new();
+    let mut events = Vec::new();
+    for part in input.chunks(chunk) {
+        events.clear();
+        a.feed_into(part, &mut events);
+        parser.advance(&mut b, part);
+    }
+    let ctx = format!("{cols}x{rows} sb {scrollback} chunk {chunk}");
+    assert_eq!(a.term().mode(), b.mode(), "{ctx}: modes");
+    assert_eq!(
+        a.in_sync_update(),
+        parser.sync_timeout().sync_timeout().is_some(),
+        "{ctx}: sync update"
+    );
+    compare_grids(a.term().grid(), b.grid(), &ctx);
+    // Leave sync mode and the alternate screen so the primary grid is compared too.
+    let tail = b"\x1b[?2026l\x1b[?1049l\x1b[0mtail\r\n";
+    a.feed_into(tail, &mut events);
+    parser.advance(&mut b, tail);
+    assert_eq!(a.term().mode(), b.mode(), "{ctx}: modes after tail");
+    compare_grids(a.term().grid(), b.grid(), &format!("{ctx} after tail"));
+}
+
+/// `snapshot()` written into a fresh terminal of the same size reproduces the text (screen and
+/// scrollback, compared without blanks: alacritty can reach a few states no byte stream can
+/// recreate exactly, e.g. a leading wide-char spacer whose wide char DECALN erased, which then
+/// replays as a plain blank), the cursor row and visibility, and the title; and `snapshot()`
+/// does not change the source terminal.
+pub fn snapshot(data: &[u8]) {
+    let mut r = Bytes::new(data);
+    let cols = 2 + r.u8() % 40;
+    let rows = 1 + r.u8() % 12;
+    let scrollback = [0usize, 3, 50][usize::from(r.u8() % 3)];
+    let input = r.rest();
+    let squeeze = |s: String| s.replace(' ', "");
+    let mut a = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
+    a.feed(input);
+    let _ = a.flush_sync();
+    let text_a = a.text(true, None);
+    let cur_a = (a.cursor().row, a.cursor().visible);
+    let snap = a.snapshot();
+    assert_eq!(
+        a.text(true, None),
+        text_a,
+        "snapshot() changed the terminal"
+    );
+    let mut b = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
+    b.feed(&snap);
+    let _ = b.flush_sync();
+    assert_eq!(
+        squeeze(b.text(true, None)),
+        squeeze(text_a),
+        "{cols}x{rows} sb {scrollback}: text differs after replay"
+    );
+    assert_eq!(
+        (b.cursor().row, b.cursor().visible),
+        cur_a,
+        "{cols}x{rows} sb {scrollback}: cursor differs after replay"
+    );
+    assert_eq!(b.title(), a.title(), "title differs after replay");
+    // The replayed terminal snapshots to something that replays to the same text again.
+    let snap_b = b.snapshot();
+    let mut c = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
+    c.feed(&snap_b);
+    assert_eq!(
+        c.text(true, None),
+        b.text(true, None),
+        "second replay differs"
+    );
+}
+
+// ---------- keyboard encoder ----------
+
+/// Every key, modifier, action and mode combination (kitty flags 0..31, modifyOtherKeys 0..2):
+/// never panics, output is bounded, and nothing but the key's own text can leak unescaped.
+pub fn kitty_keys(data: &[u8]) {
+    use lb_term::input::*;
+    let mut r = Bytes::new(data);
+    while !r.is_empty() {
+        let k = r.u8();
+        let key = match k % 34 {
+            0 => Key::Char(char::from_u32(r.u32() % 0x11_0000).unwrap_or('a')),
+            1 => Key::Enter,
+            2 => Key::Tab,
+            3 => Key::Backspace,
+            4 => Key::Escape,
+            5 => Key::Space,
+            6 => Key::Up,
+            7 => Key::Down,
+            8 => Key::Left,
+            9 => Key::Right,
+            10 => Key::Home,
+            11 => Key::End,
+            12 => Key::PageUp,
+            13 => Key::PageDown,
+            14 => Key::Insert,
+            15 => Key::Delete,
+            16 => Key::F(r.u8()),
+            17 => Key::Keypad(char::from(r.u8())),
+            18 => Key::KeypadEnter,
+            19 => Key::CapsLock,
+            20 => Key::ScrollLock,
+            21 => Key::NumLock,
+            22 => Key::PrintScreen,
+            23 => Key::Pause,
+            24 => Key::Menu,
+            25 => Key::LeftShift,
+            26 => Key::LeftControl,
+            27 => Key::LeftAlt,
+            28 => Key::LeftSuper,
+            29 => Key::RightShift,
+            30 => Key::RightControl,
+            31 => Key::RightAlt,
+            32 => Key::RightSuper,
+            _ => Key::Char(char::from(r.u8())),
+        };
+        let m = r.u8();
+        let mods = Mods {
+            shift: m & 1 != 0,
+            alt: m & 2 != 0,
+            ctrl: m & 4 != 0,
+            super_: m & 8 != 0,
+            caps_lock: m & 16 != 0,
+            num_lock: m & 32 != 0,
+        };
+        let action = match r.u8() % 3 {
+            0 => KeyAction::Press,
+            1 => KeyAction::Repeat,
+            _ => KeyAction::Release,
+        };
+        let tlen = usize::from(r.u8() % 8);
+        let text_bytes = r.take(tlen);
+        let text_owned = String::from_utf8_lossy(text_bytes).into_owned();
+        let text = (r.bool()).then_some(text_owned.as_str());
+        let shifted = r
+            .bool()
+            .then(|| char::from_u32(r.u32() % 0x11_0000))
+            .flatten();
+        let base_layout = r
+            .bool()
+            .then(|| char::from_u32(r.u32() % 0x11_0000))
+            .flatten();
+        let f = r.u8();
+        let modes = lb_term::Modes {
+            app_cursor: f & 1 != 0,
+            app_keypad: f & 2 != 0,
+            kitty_flags: r.u8() % 32,
+            modify_other_keys: r.u8() % 3,
+            ..Default::default()
+        };
+        let ev = KeyEvent {
+            key,
+            mods,
+            action,
+            text,
+            shifted,
+            base_layout,
+        };
+        let mut out = Vec::new();
+        let _ = encode_key(&ev, &modes, &mut out);
+        assert!(
+            out.len() <= 128 + 8 * text_owned.len(),
+            "unbounded key output {} for {ev:?} {modes:?}",
+            out.len()
+        );
+        // Paste and focus encoders on the same modes.
+        let mut p = Vec::new();
+        let pm = lb_term::Modes {
+            bracketed_paste: f & 4 != 0,
+            ..modes
+        };
+        encode_paste(text_bytes, &pm, &mut p);
+        if pm.bracketed_paste {
+            let inner = &p[6..p.len() - 6];
+            assert!(
+                !inner.windows(6).any(|w| w == b"\x1b[201~"),
+                "paste end marker leaked: {p:?}"
+            );
+        }
+        let _ = encode_focus(f & 8 != 0, &pm, &mut p);
+    }
+}
+
+// ---------- link detection ----------
+
+pub fn links(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let found = lb_term::links::find_links(&text);
+    let mut last = 0;
+    for l in &found {
+        assert!(
+            l.range.start >= last,
+            "links overlap or unsorted: {found:?}"
+        );
+        assert!(l.range.start < l.range.end, "empty link: {found:?}");
+        assert!(l.range.end <= text.len());
+        assert!(text.is_char_boundary(l.range.start) && text.is_char_boundary(l.range.end));
+        let cr = lb_term::links::char_range(&text, &l.range);
+        assert!(cr.start <= cr.end && cr.end <= text.chars().count());
+        last = l.range.end;
+    }
+}
+
+// ---------- Lua config ----------
+
+/// The fuzz input as `init.lua`, behind a prelude that removes everything that touches the
+/// machine (the real config is trusted user code; fuzzing must not run `os.execute`).
+pub fn lua_config(data: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let src = String::from_utf8_lossy(data);
+    if src.contains("\\27Lua") || data.starts_with(b"\x1bLua") {
+        return; // binary chunks are refused by mlua anyway
+    }
+    // Loops only exercise the 5 s watchdog (covered by lb-config's own tests); skip them so a
+    // fuzz run stays fast.
+    if ["while", "repeat", "goto", "for"]
+        .iter()
+        .any(|k| src.contains(k))
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "lbfuzz-lua-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let prelude = "os=nil io=nil require=nil dofile=nil loadfile=nil package=nil \
+                   collectgarbage=nil string.rep=nil debug=nil\n";
+    let _ = std::fs::write(dir.join("init.lua"), format!("{prelude}{src}"));
+    let (cfg, _err) = lb_config::Config::load(&dir);
+    let _ = cfg.to_result();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- uploads ----------
+
+/// Sanitised upload names are a single safe component, bounded, and stable.
+pub fn upload_name(data: &[u8]) {
+    let name = String::from_utf8_lossy(data);
+    let s = lb_server::upload::sanitize_name(&name);
+    assert!(!s.is_empty() && s != "." && s != "..", "{name:?} -> {s:?}");
+    assert!(!s.contains(['/', '\\', '\0']), "{name:?} -> {s:?}");
+    assert!(!s.chars().any(char::is_control), "{name:?} -> {s:?}");
+    assert!(!s.starts_with(['.', ' ']), "hidden or blank-led name {s:?}");
+    assert!(s.len() <= 120, "{name:?} -> {} bytes", s.len());
+    let p = std::path::Path::new("/up").join(&s);
+    assert_eq!(
+        p.parent(),
+        Some(std::path::Path::new("/up")),
+        "{s:?} escapes"
+    );
+    assert_eq!(lb_server::upload::sanitize_name(&s), s, "not idempotent");
+}
+
+// ---------- HTTP head ----------
+
+pub fn http_head(data: &[u8]) {
+    use lb_server::net::*;
+    let data = &data[..data.len().min(MAX_HEAD + 64)];
+    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n")
+        && let Some(h) = parse_head(data, end)
+    {
+        assert!(!h.path.contains('?'));
+        let _ = h.header("host");
+        let loop_ok = host_allowed(h.header("host"), true);
+        if loop_ok && let Some(host) = h.header("host") {
+            // An allowed Host on a loopback listener names loopback, never a domain.
+            let lower = host.to_ascii_lowercase();
+            assert!(
+                lower.starts_with("localhost")
+                    || lower.starts_with('[')
+                    || lower.as_bytes().first().is_some_and(u8::is_ascii_digit),
+                "suspicious allowed host {host:?}"
+            );
+        }
+        let o = h.header("origin");
+        assert!(origin_allowed(o, "") == o.is_none(), "origin {o:?}");
+        let _ = token_ok(&h.query, "0123456789abcdef");
+    }
+}

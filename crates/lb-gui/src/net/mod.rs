@@ -6,11 +6,16 @@
 //! and handed to the GUI in batches under one lock. Output that has not been drained yet is capped at
 //! `BACKPRESSURE_LIMIT` bytes: above it the readers stop reading and the OS socket buffer pushes back.
 
+pub mod clip;
 mod conn;
 #[cfg(test)]
 mod mock;
+pub mod servers;
 #[cfg(test)]
 mod tests;
+mod upload;
+#[cfg(windows)]
+mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,9 +38,24 @@ pub enum Endpoint {
         home: std::path::PathBuf,
         spawn: bool,
     },
-    /// Remote WebSocket server: url like "ws://host:7711/ws"; connect to "<url>?token=<token>" (url-encode the token).
-    /// Text frames = JSON control messages, binary frames = lb_proto::frame data payloads.
-    Remote { url: String, token: String },
+    /// Remote WebSocket server: url like "ws://host:7711/ws" or "wss://host:7711/ws"; connect to
+    /// "<url>?token=<token>" (url-encode the token). Text frames = JSON control messages, binary frames =
+    /// lb_proto::frame data payloads. wss:// pins the certificate in `home`/known_servers.json (trust on
+    /// first use, refused on mismatch) or checks `fingerprint` when given. A token is never sent over
+    /// plain ws:// to a non-loopback host.
+    Remote {
+        url: String,
+        token: String,
+        home: std::path::PathBuf,
+        fingerprint: Option<String>,
+    },
+    /// A remote server's Unix socket forwarded to `socket` by an ssh control master (`lb connect ssh`).
+    /// When the socket does not answer, the tunnel is re-established without prompting (BatchMode), at
+    /// most once per 5 s.
+    Ssh {
+        socket: std::path::PathBuf,
+        spec: Box<lb_remote::ssh::SshSpec>,
+    },
 }
 
 #[derive(Debug)]
@@ -71,6 +91,16 @@ pub enum NetEvent {
         pane: u32,
         data: Vec<u8>,
     },
+    /// Progress of `Net::upload` (at most ~10 per second), then once with `result` set: the server-side
+    /// path, or an error message.
+    Upload {
+        server: ServerId,
+        id: u64,
+        name: String,
+        sent: u64,
+        total: u64,
+        result: Option<Result<String, String>>,
+    },
 }
 
 /// Readers pause while more than this many output bytes wait to be drained.
@@ -88,7 +118,11 @@ struct Live {
     gen_id: u64,
     tx: mpsc::UnboundedSender<Outgoing>,
     pending: HashSet<u64>,
+    /// Calls made by the net thread itself (uploads): answered here, never shown to the GUI.
+    internal: HashMap<u64, tokio::sync::oneshot::Sender<Result<serde_json::Value, RpcError>>>,
 }
+
+type Reply = tokio::sync::oneshot::Receiver<Result<serde_json::Value, RpcError>>;
 
 #[derive(Default)]
 struct Registry {
@@ -109,6 +143,8 @@ pub(crate) struct Shared {
     closing: AtomicBool,
     /// Last daemon spawn per home (rate limit, shared by all connections).
     spawns: Mutex<HashMap<std::path::PathBuf, std::time::Instant>>,
+    /// Request ids (GUI calls and internal calls share one sequence).
+    next_id: AtomicU64,
     #[cfg(test)]
     peak_bytes: AtomicUsize,
 }
@@ -206,9 +242,60 @@ impl Shared {
                 gen_id,
                 tx,
                 pending: HashSet::new(),
+                internal: HashMap::new(),
             },
         );
         true
+    }
+
+    /// A call from the net thread; the answer comes back on the returned receiver (Err offline when the
+    /// connection drops first). None when not connected.
+    pub(crate) fn call_internal(
+        &self,
+        server: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Option<Reply> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let text = serde_json::to_string(&lb_proto::Request {
+            id,
+            method: method.to_string(),
+            params,
+        })
+        .ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut r = lock(&self.registry);
+        let l = r.live.get_mut(server)?;
+        l.tx.send(Outgoing::Json(text)).ok()?;
+        l.internal.insert(id, tx);
+        Some(rx)
+    }
+
+    /// An internal call's answer; true if it was one (then it is consumed here).
+    pub(crate) fn take_internal(
+        &self,
+        server: &str,
+        gen_id: u64,
+        id: u64,
+        result: &mut Option<Result<serde_json::Value, RpcError>>,
+    ) -> bool {
+        let tx = {
+            let mut r = lock(&self.registry);
+            match r.live.get_mut(server) {
+                Some(l) if l.gen_id == gen_id => l.internal.remove(&id),
+                _ => None,
+            }
+        };
+        match (tx, result.take()) {
+            (Some(tx), Some(res)) => {
+                let _ = tx.send(res);
+                true
+            }
+            (_, res) => {
+                *result = res;
+                false
+            }
+        }
     }
 
     /// Remove a live connection (if it is still this generation) and fail its pending calls.
@@ -279,13 +366,18 @@ enum Cmd {
     Disconnect {
         id: ServerId,
     },
+    Upload {
+        server: ServerId,
+        id: u64,
+        path: std::path::PathBuf,
+        name: String,
+    },
 }
 
 pub struct Net {
     shared: Arc<Shared>,
     cmd: Option<mpsc::UnboundedSender<Cmd>>,
     thread: Option<JoinHandle<()>>,
-    next_id: AtomicU64,
     next_gen: AtomicU64,
 }
 
@@ -303,6 +395,7 @@ impl Net {
             registry: Mutex::new(Registry::default()),
             closing: AtomicBool::new(false),
             spawns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
             #[cfg(test)]
             peak_bytes: AtomicUsize::new(0),
         });
@@ -322,7 +415,6 @@ impl Net {
             shared,
             cmd: Some(tx),
             thread,
-            next_id: AtomicU64::new(1),
             next_gen: AtomicU64::new(1),
         }
     }
@@ -361,7 +453,7 @@ impl Net {
     /// Send a JSON request {"id","method","params"}; returns the id (unique per Net, from 1). If the server is
     /// not connected, a Response with Err(RpcError{code: Internal, message: "offline"}) is queued instead.
     pub fn call(&self, server: &str, method: &str, params: serde_json::Value) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let req = lb_proto::Request {
             id,
             method: method.to_string(),
@@ -385,6 +477,33 @@ impl Net {
                 server: server.to_string(),
                 id,
                 result: Err(offline()),
+            });
+        }
+        id
+    }
+
+    /// Upload a local file to `server`'s uploads/ dir in chunks (`fs.upload` with `upload_id`/`more`),
+    /// read and encoded off the GUI thread, a few chunks in flight. Any size up to the server's cap
+    /// (512 MiB). Returns an id; progress and the result arrive as `NetEvent::Upload`.
+    pub fn upload(&self, server: &str, path: std::path::PathBuf, name: String) -> u64 {
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let sent = self.cmd.as_ref().is_some_and(|c| {
+            c.send(Cmd::Upload {
+                server: server.to_string(),
+                id,
+                path,
+                name: name.clone(),
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.shared.push(NetEvent::Upload {
+                server: server.to_string(),
+                id,
+                name,
+                sent: 0,
+                total: 0,
+                result: Some(Err("offline".into())),
             });
         }
         id
@@ -474,6 +593,14 @@ fn run_thread(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
                     if let Some(old) = tasks.remove(&id) {
                         old.abort();
                     }
+                }
+                Cmd::Upload {
+                    server,
+                    id,
+                    path,
+                    name,
+                } => {
+                    tokio::spawn(upload::run(shared.clone(), server, id, path, name));
                 }
             }
             tasks.retain(|_, t| !t.is_finished());

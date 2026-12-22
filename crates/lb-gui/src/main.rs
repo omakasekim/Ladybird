@@ -7,6 +7,8 @@ mod input;
 mod layout;
 mod model;
 mod net;
+#[cfg(test)]
+mod perfbench;
 mod render;
 mod term;
 mod theme;

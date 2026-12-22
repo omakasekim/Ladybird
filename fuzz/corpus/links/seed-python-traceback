@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "pkg/module.py", line 3, in <module>
+  File "/Users/alice/my project/app.py", line 127, in run
+ValueError: bad

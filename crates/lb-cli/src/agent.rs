@@ -1,0 +1,1281 @@
+//! `lb agent`: spawn coding agents in panes, list them, watch their state with CLI hooks, and
+//! route permission prompts (`pending` / `answer`). No runtime: hooks are plain shell commands.
+//!
+//! Spawn rules (command, initial prompt, resume) live in [`RULES`]; see docs/mcp.md.
+
+use crate::conn::{Incoming, ServerError};
+use crate::{Ctx, SplitArg, insert_opt, local_cwd, pane_line, send_bytes, str_of, text};
+use anyhow::{Context as _, Result, anyhow, bail};
+use clap::{Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_PROMPT_BYTES: usize = 256 * 1024;
+const MAX_HOOKS: usize = 8;
+const HOOK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const PROMPT_MAX_LINES: usize = 20;
+const PROMPT_SEARCH_UP: usize = 6;
+const PROMPT_NO_CUE_LINES: usize = 8;
+/// Non-blank lines kept above the question (the command or edit it is about).
+const PROMPT_CONTEXT_LINES: usize = 3;
+
+/// All cues that indicate a permission/confirmation prompt on a terminal screen.
+const ALL_CUES: &[&str] = &[
+    "do you want",
+    "allow",
+    "approve",
+    "permission",
+    "proceed",
+    "continue?",
+    "(y/n)",
+    "[y/n]",
+    "yes/no",
+    "❯ 1.",
+    "> 1.",
+];
+
+struct Rule {
+    kind: Kind,
+    bin: &'static str,
+    agent: &'static str,
+    prompt_flag: Option<&'static str>,
+    resume_args: &'static [&'static str],
+}
+
+const RULES: &[Rule] = &[
+    Rule {
+        kind: Kind::Claude,
+        bin: "claude",
+        agent: "claude",
+        prompt_flag: None,
+        resume_args: &["--continue"],
+    },
+    Rule {
+        kind: Kind::Codex,
+        bin: "codex",
+        agent: "codex",
+        prompt_flag: None,
+        resume_args: &["resume", "--last"],
+    },
+    Rule {
+        kind: Kind::Gemini,
+        bin: "gemini",
+        agent: "gemini",
+        prompt_flag: Some("-i"),
+        resume_args: &["--resume", "latest"],
+    },
+    Rule {
+        kind: Kind::Agy,
+        bin: "agy",
+        agent: "gemini",
+        prompt_flag: Some("-i"),
+        resume_args: &["--continue"],
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Kind {
+    Claude,
+    Codex,
+    Gemini,
+    Agy,
+}
+
+#[derive(Subcommand)]
+pub enum AgentCmd {
+    /// Start an agent in a new pane with its resume rule; prints the pane id.
+    Spawn {
+        kind: Kind,
+        /// Initial prompt from a file.
+        #[arg(long, value_name = "FILE", conflicts_with = "prompt")]
+        prompt_file: Option<PathBuf>,
+        /// Initial prompt text.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Unique pane label (any command accepts it as a target).
+        #[arg(long, short)]
+        label: Option<String>,
+        /// Where: right, left, below, above (split) or tab (default: tab).
+        #[arg(long, short)]
+        split: Option<SplitArg>,
+        /// Pane to split (default: the active pane).
+        #[arg(long)]
+        target: Option<String>,
+        /// Working directory (default: the current directory, for local servers).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Session id or name.
+        #[arg(long)]
+        session: Option<String>,
+        /// Executable to run instead of the agent's default name (wrappers, tests).
+        #[arg(long, value_name = "PATH")]
+        bin: Option<String>,
+        /// Do not record the calling pane ($LADYBIRD_PANE) as the parent in the session tree.
+        #[arg(long)]
+        no_lineage: bool,
+        /// Extra arguments for the agent (kept in the resume command too).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// List agent panes with their status.
+    #[command(alias = "list")]
+    Ls {
+        /// Include every pane, not only agents.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stream agent state changes; run hook commands on them.
+    Watch {
+        /// Shell command run when an agent starts waiting (env: LB_PANE LB_LABEL LB_AGENT LB_STATE LB_PREVIOUS LB_REASON LB_TITLE LB_CWD).
+        #[arg(long, value_name = "CMD")]
+        on_waiting: Option<String>,
+        /// Shell command run when an agent fails.
+        #[arg(long, value_name = "CMD")]
+        on_failed: Option<String>,
+        /// Shell command run when an agent is done.
+        #[arg(long, value_name = "CMD")]
+        on_done: Option<String>,
+        /// Shell command run on every state change.
+        #[arg(long, value_name = "CMD")]
+        on_change: Option<String>,
+        /// Watch every pane, not only agents.
+        #[arg(long)]
+        all: bool,
+        /// Exit after this many state changes.
+        #[arg(long, value_name = "N")]
+        count: Option<u64>,
+    },
+    /// List agents waiting on a permission prompt, with the prompt text.
+    Pending,
+    /// Answer an agent's prompt: SENDS KEYSTROKES to the agent (escapes like \r \e \x03 work).
+    Answer {
+        target: String,
+        /// The keys, e.g. "1", "y", "\r".
+        keys: String,
+        /// Press enter afterwards.
+        #[arg(long)]
+        enter: bool,
+        /// Send the keys as is (no escape processing).
+        #[arg(long)]
+        raw: bool,
+        /// Send even when the pane is not waiting.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Wait until an agent reaches one of the states (default: waiting, done, failed).
+    Wait {
+        target: String,
+        /// Comma-separated states.
+        #[arg(long, value_delimiter = ',', default_value = "waiting,done,failed")]
+        state: Vec<String>,
+        /// Give up after this many seconds (exit 124).
+        #[arg(long, short)]
+        timeout: Option<f64>,
+    },
+}
+
+pub fn run(ctx: &Ctx, cmd: AgentCmd) -> Result<i32> {
+    match cmd {
+        AgentCmd::Spawn {
+            kind,
+            prompt_file,
+            prompt,
+            label,
+            split,
+            target,
+            cwd,
+            session,
+            bin,
+            no_lineage,
+            args,
+        } => spawn(
+            ctx,
+            kind,
+            prompt_file,
+            prompt,
+            label,
+            split,
+            target,
+            cwd,
+            session,
+            bin,
+            no_lineage,
+            args,
+        ),
+        AgentCmd::Ls { all } => ls(ctx, all),
+        AgentCmd::Watch {
+            on_waiting,
+            on_failed,
+            on_done,
+            on_change,
+            all,
+            count,
+        } => watch(ctx, on_waiting, on_failed, on_done, on_change, all, count),
+        AgentCmd::Pending => cmd_pending(ctx),
+        AgentCmd::Answer {
+            target,
+            keys,
+            enter,
+            raw,
+            force,
+        } => answer(ctx, target, keys, enter, raw, force),
+        AgentCmd::Wait {
+            target,
+            state,
+            timeout,
+        } => wait(ctx, target, state, timeout),
+    }
+}
+
+fn rule_for(kind: Kind) -> &'static Rule {
+    RULES.iter().find(|r| r.kind == kind).unwrap_or(&RULES[0])
+}
+
+fn build_spawn_cmd(
+    kind: Kind,
+    bin_override: Option<&str>,
+    args: &[String],
+    prompt: Option<&str>,
+) -> (Vec<String>, Vec<String>, &'static str) {
+    let r = rule_for(kind);
+    let bin = bin_override.filter(|s| !s.is_empty()).unwrap_or(r.bin);
+
+    let mut command = Vec::with_capacity(1 + args.len() + 2);
+    command.push(bin.to_string());
+    command.extend(args.iter().cloned());
+    if let Some(p) = prompt {
+        if let Some(flag) = r.prompt_flag {
+            command.push(flag.to_string());
+        }
+        command.push(p.to_string());
+    }
+
+    let mut resume = Vec::with_capacity(1 + args.len() + r.resume_args.len());
+    resume.push(bin.to_string());
+    resume.extend(args.iter().cloned());
+    resume.extend(r.resume_args.iter().map(|s| (*s).to_string()));
+
+    (command, resume, r.agent)
+}
+
+fn read_prompt_file(path: &Path) -> Result<String> {
+    let f = std::fs::File::open(path)
+        .with_context(|| format!("opening prompt file {}", path.display()))?;
+    let mut buf = Vec::new();
+    f.take((MAX_PROMPT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading prompt file {}", path.display()))?;
+    if buf.len() > MAX_PROMPT_BYTES {
+        bail!("prompt file {} is larger than 256 KiB", path.display());
+    }
+    let s = String::from_utf8(buf)
+        .with_context(|| format!("prompt file {} is not valid UTF-8", path.display()))?;
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn local_hostname(ctx: &Ctx) -> Option<String> {
+    let home = ctx.home().ok()?;
+    let mut local = crate::home::try_connect_local(&home)?;
+    let info = local.call("server.info", json!({})).ok()?;
+    let host = info.get("hostname").and_then(Value::as_str)?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn(
+    ctx: &Ctx,
+    kind: Kind,
+    prompt_file: Option<PathBuf>,
+    prompt: Option<String>,
+    label: Option<String>,
+    split: Option<SplitArg>,
+    target: Option<String>,
+    cwd: Option<String>,
+    session: Option<String>,
+    bin: Option<String>,
+    no_lineage: bool,
+    args: Vec<String>,
+) -> Result<i32> {
+    let prompt_text = match (prompt, prompt_file) {
+        (Some(p), _) => Some(p),
+        (None, Some(path)) => Some(read_prompt_file(&path)?),
+        (None, None) => None,
+    };
+    let (command, resume, agent) =
+        build_spawn_cmd(kind, bin.as_deref(), &args, prompt_text.as_deref());
+
+    let mut p = json!({
+        "command": command,
+        "resume": resume,
+        "agent": agent,
+    });
+    insert_opt(&mut p, "label", label.clone().map(Value::String));
+    insert_opt(&mut p, "split", split.map(|s| json!(s.as_str())));
+    insert_opt(&mut p, "target", target.map(Value::String));
+    insert_opt(&mut p, "cwd", local_cwd(ctx, cwd).map(Value::String));
+    insert_opt(&mut p, "session", session.map(Value::String));
+
+    if !no_lineage
+        && let Ok(parent) = std::env::var("LADYBIRD_PANE")
+        && !parent.is_empty()
+    {
+        let origin = if ctx.remote().is_some() {
+            local_hostname(ctx)
+        } else {
+            None
+        };
+        if ctx.remote().is_none() || origin.is_some() {
+            let mut lin = json!({ "parent": parent });
+            insert_opt(&mut lin, "label", label.map(Value::String));
+            insert_opt(&mut lin, "origin", origin.map(Value::String));
+            insert_opt(&mut p, "lineage", Some(lin));
+        }
+    }
+
+    let res = ctx.connect()?.call("run", p)?;
+    ctx.out(&res, || pane_line(&res))?;
+    Ok(0)
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_age(now_s: u64, since_s: u64) -> String {
+    if since_s == 0 {
+        return "-".to_string();
+    }
+    let d = now_s.saturating_sub(since_s);
+    if d < 60 {
+        format!("{d}s")
+    } else if d < 3600 {
+        format!("{}m", d / 60)
+    } else if d < 86400 {
+        format!("{}h", d / 3600)
+    } else {
+        format!("{}d", d / 86400)
+    }
+}
+
+fn utc_hms(now_s: u64) -> String {
+    let day_s = now_s % 86400;
+    let h = day_s / 3600;
+    let m = (day_s % 3600) / 60;
+    let s = day_s % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn shorten_cwd(path: &str, home: Option<&str>) -> String {
+    let Some(h) = home.filter(|h| !h.is_empty()) else {
+        return path.to_string();
+    };
+    let h = h.trim_end_matches('/');
+    if h.is_empty() {
+        return path.to_string();
+    }
+    if path == h {
+        "~".to_string()
+    } else if let Some(rest) = path.strip_prefix(h)
+        && rest.starts_with('/')
+    {
+        format!("~{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
+fn sorted_panes(state: &Value) -> Vec<(&str, &Value)> {
+    let Some(map) = state.get("panes").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut panes: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    panes.sort_by_key(|(id, _)| (lb_proto::model::pane_number(id).unwrap_or(u32::MAX), *id));
+    panes
+}
+
+fn is_agent_pane(pane: &Value) -> bool {
+    pane.get("agent").is_some_and(|v| !v.is_null())
+}
+
+fn pane_status_fields(pane: &Value) -> (&str, Option<String>, Option<u64>) {
+    let status = pane.get("status");
+    let state = status
+        .and_then(|s| s.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("idle");
+    let reason = status
+        .and_then(|s| s.get("reason"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let since = status.and_then(|s| s.get("since")).and_then(Value::as_u64);
+    (state, reason, since)
+}
+
+fn opt_dash(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-")
+        .to_string()
+}
+
+fn render_ls_table(rows: &[Value], now_s: u64, all: bool) -> String {
+    if rows.is_empty() {
+        return if all {
+            "no panes\n".to_string()
+        } else {
+            "no agents\n".to_string()
+        };
+    }
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let mut table: Vec<[String; 7]> = Vec::with_capacity(rows.len() + 1);
+    table.push([
+        "PANE".into(),
+        "LABEL".into(),
+        "AGENT".into(),
+        "STATE".into(),
+        "AGE".into(),
+        "REASON".into(),
+        "CWD".into(),
+    ]);
+    for r in rows {
+        let pane = str_of(r, "pane").to_string();
+        let label = opt_dash(r, "label");
+        let agent = opt_dash(r, "agent");
+        let state = str_of(r, "state").to_string();
+        let age = r
+            .get("since")
+            .and_then(Value::as_u64)
+            .map(|s| format_age(now_s, s))
+            .unwrap_or_else(|| "-".into());
+        let reason = opt_dash(r, "reason");
+        let cwd = shorten_cwd(str_of(r, "cwd"), home.as_deref());
+        table.push([pane, label, agent, state, age, reason, cwd]);
+    }
+    let mut widths = [0usize; 6];
+    for row in &table {
+        for (i, w) in widths.iter_mut().enumerate() {
+            *w = (*w).max(row[i].chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in &table {
+        for (i, w) in widths.iter().enumerate() {
+            let pad = w.saturating_sub(row[i].chars().count());
+            out.push_str(&row[i]);
+            for _ in 0..pad + 2 {
+                out.push(' ');
+            }
+        }
+        out.push_str(&row[6]);
+        out.push('\n');
+    }
+    out
+}
+
+fn ls(ctx: &Ctx, all: bool) -> Result<i32> {
+    let st = ctx.connect()?.call("state.get", json!({}))?;
+    let mut rows = Vec::new();
+    for (id, p) in sorted_panes(&st) {
+        if !all && !is_agent_pane(p) {
+            continue;
+        }
+        let (state, reason, since) = pane_status_fields(p);
+        rows.push(json!({
+            "pane": id,
+            "label": p.get("label").cloned().unwrap_or(Value::Null),
+            "agent": p.get("agent").cloned().unwrap_or(Value::Null),
+            "state": state,
+            "reason": reason,
+            "since": since,
+            "cwd": p.get("cwd").cloned().unwrap_or(json!("")),
+            "title": p.get("title").cloned().unwrap_or(json!("")),
+            "lineage": p.get("lineage").cloned().unwrap_or(Value::Null),
+            "git": p.get("git").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let now = now_unix_s();
+    let payload = json!({ "agents": rows });
+    ctx.out(&payload, || render_ls_table(&rows, now, all))?;
+    Ok(0)
+}
+
+#[derive(Default, Clone)]
+struct PaneInfo {
+    label: String,
+    agent: String,
+    title: String,
+    cwd: String,
+}
+
+fn update_cache(cache: &mut HashMap<String, PaneInfo>, state: &Value) {
+    let Some(map) = state.get("panes").and_then(Value::as_object) else {
+        return;
+    };
+    cache.clear();
+    for (id, p) in map {
+        cache.insert(
+            id.clone(),
+            PaneInfo {
+                label: str_of(p, "label").to_string(),
+                agent: str_of(p, "agent").to_string(),
+                title: str_of(p, "title").to_string(),
+                cwd: str_of(p, "cwd").to_string(),
+            },
+        );
+    }
+}
+
+struct HookRunner {
+    shared: Arc<(Mutex<usize>, Condvar)>,
+    tx: Option<mpsc::Sender<Child>>,
+    reaper: Option<thread::JoinHandle<()>>,
+}
+
+impl HookRunner {
+    fn new() -> Self {
+        let shared = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let (tx, rx) = mpsc::channel::<Child>();
+        let shared_bg = Arc::clone(&shared);
+        let reaper = thread::spawn(move || {
+            let mut children: Vec<Child> = Vec::new();
+            loop {
+                if children.is_empty() {
+                    match rx.recv() {
+                        Ok(c) => children.push(c),
+                        Err(_) => break,
+                    }
+                } else {
+                    match rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(c) => children.push(c),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                    }
+                }
+                while let Ok(c) = rx.try_recv() {
+                    children.push(c);
+                }
+                let mut exited = 0usize;
+                children.retain_mut(|child| match child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(_)) | Err(_) => {
+                        exited += 1;
+                        false
+                    }
+                });
+                if exited > 0 {
+                    let (lock, cvar) = &*shared_bg;
+                    if let Ok(mut active) = lock.lock() {
+                        *active = active.saturating_sub(exited);
+                        cvar.notify_all();
+                    }
+                }
+            }
+        });
+        Self {
+            shared,
+            tx: Some(tx),
+            reaper: Some(reaper),
+        }
+    }
+
+    fn spawn(&self, cmd_str: &str, envs: &[(&str, &str)]) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (lock, cvar) = &*self.shared;
+        let mut active = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if *active >= MAX_HOOKS {
+            eprintln!("lb: hook skipped ({MAX_HOOKS} hooks already running): {cmd_str}");
+            return;
+        }
+        let mut cmd = shell_cmd(cmd_str);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match cmd.spawn() {
+            Ok(child) => {
+                *active += 1;
+                drop(active);
+                if let Err(err) = tx.send(child) {
+                    let mut child = err.0;
+                    let _ = child.wait();
+                    if let Ok(mut g) = lock.lock() {
+                        *g = g.saturating_sub(1);
+                        cvar.notify_all();
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("lb: hook failed to start ({cmd_str}): {e}");
+            }
+        }
+    }
+
+    fn drain(mut self, timeout: Duration) {
+        self.tx.take();
+        let (lock, cvar) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let mut g = guard;
+        while *g > 0 {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next_g, res) = match cvar.wait_timeout(g, rem) {
+                Ok(pair) => pair,
+                Err(e) => e.into_inner(),
+            };
+            g = next_g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        let finished = *g == 0;
+        drop(g);
+        if finished && let Some(handle) = self.reaper.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn shell_cmd(cmd: &str) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg(cmd);
+    c
+}
+
+#[cfg(windows)]
+fn shell_cmd(cmd: &str) -> Command {
+    let mut c = Command::new("cmd");
+    c.arg("/C").arg(cmd);
+    c
+}
+
+fn watch(
+    ctx: &Ctx,
+    on_waiting: Option<String>,
+    on_failed: Option<String>,
+    on_done: Option<String>,
+    on_change: Option<String>,
+    all: bool,
+    count: Option<u64>,
+) -> Result<i32> {
+    if count == Some(0) {
+        return Ok(0);
+    }
+    let mut sub = ctx.connect()?;
+    sub.call("events.subscribe", json!({ "kinds": ["pane.status"] }))?;
+    let mut info_conn = ctx.connect()?;
+    let mut cache: HashMap<String, PaneInfo> = HashMap::new();
+    if let Ok(st) = info_conn.call("state.get", json!({})) {
+        update_cache(&mut cache, &st);
+    }
+
+    let hooks = HookRunner::new();
+    let mut printed = 0u64;
+
+    while let Some(msg) = sub.recv()? {
+        let Incoming::Json(v) = msg else {
+            continue;
+        };
+        if v.get("event").and_then(Value::as_str) != Some("pane.status") {
+            continue;
+        }
+        let Some(data) = v.get("data") else {
+            continue;
+        };
+        let pane_id = str_of(data, "pane");
+        if pane_id.is_empty() {
+            continue;
+        }
+        let state = data
+            .pointer("/status/state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let previous = data
+            .pointer("/previous/state")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if state == previous {
+            continue;
+        }
+        if !cache.contains_key(pane_id)
+            && let Ok(st) = info_conn.call("state.get", json!({}))
+        {
+            update_cache(&mut cache, &st);
+        }
+        let info = cache.get(pane_id).cloned().unwrap_or_default();
+        if !all && info.agent.is_empty() {
+            continue;
+        }
+        let reason = data
+            .pointer("/status/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let at = now_unix_s();
+
+        let obj = json!({
+            "pane": pane_id,
+            "label": if info.label.is_empty() { Value::Null } else { json!(info.label) },
+            "agent": if info.agent.is_empty() { Value::Null } else { json!(info.agent) },
+            "state": state,
+            "previous": previous,
+            "reason": if reason.is_empty() { Value::Null } else { json!(reason) },
+            "at": at,
+        });
+        {
+            let mut o = std::io::stdout().lock();
+            if ctx.g.json {
+                serde_json::to_writer(&mut o, &obj)?;
+                o.write_all(b"\n")?;
+            } else {
+                let mut line = format!("{} {pane_id}", utc_hms(at));
+                if !info.label.is_empty() {
+                    line.push(' ');
+                    line.push_str(&info.label);
+                }
+                if !info.agent.is_empty() {
+                    line.push(' ');
+                    line.push_str(&info.agent);
+                }
+                line.push_str(&format!(" {previous} -> {state}"));
+                if !reason.is_empty() {
+                    line.push_str(&format!(" ({reason})"));
+                }
+                line.push('\n');
+                o.write_all(line.as_bytes())?;
+            }
+            o.flush()?;
+        }
+
+        let envs = [
+            ("LB_PANE", pane_id),
+            ("LB_LABEL", info.label.as_str()),
+            ("LB_AGENT", info.agent.as_str()),
+            ("LB_STATE", state),
+            ("LB_PREVIOUS", previous),
+            ("LB_REASON", reason),
+            ("LB_TITLE", info.title.as_str()),
+            ("LB_CWD", info.cwd.as_str()),
+        ];
+        if let Some(cmd) = &on_change {
+            hooks.spawn(cmd, &envs);
+        }
+        match state {
+            "waiting" => {
+                if let Some(cmd) = &on_waiting {
+                    hooks.spawn(cmd, &envs);
+                }
+            }
+            "failed" => {
+                if let Some(cmd) = &on_failed {
+                    hooks.spawn(cmd, &envs);
+                }
+            }
+            "done" => {
+                if let Some(cmd) = &on_done {
+                    hooks.spawn(cmd, &envs);
+                }
+            }
+            _ => {}
+        }
+
+        printed += 1;
+        if let Some(limit) = count
+            && printed >= limit
+        {
+            break;
+        }
+    }
+
+    hooks.drain(HOOK_DRAIN_TIMEOUT);
+    Ok(0)
+}
+
+/// The permission prompt at the bottom of an agent's screen: the question (the last cue line, or
+/// the question just above it, e.g. "Do you want ...?" above a "2. Yes, and allow ..." menu), the
+/// non-blank lines right above it (the command or edit being asked about, up to 3), and what
+/// follows (the choices), at most 20 lines. Without a cue: the last 8 non-empty lines.
+pub(crate) fn extract_prompt(screen: &str) -> String {
+    let mut lines: Vec<&str> = screen.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let lower: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let hit = lower
+        .iter()
+        .rposition(|l| ALL_CUES.iter().any(|cue| l.contains(cue)));
+    let Some(hit) = hit else {
+        let non_empty: Vec<&str> = lines.into_iter().filter(|l| !l.trim().is_empty()).collect();
+        let start = non_empty.len().saturating_sub(PROMPT_NO_CUE_LINES);
+        return non_empty[start..].join("\n");
+    };
+    let floor = hit.saturating_sub(PROMPT_SEARCH_UP);
+    let question = (floor..=hit)
+        .find(|&i| lines[i].trim_end().ends_with('?') || lower[i].contains("do you want"))
+        .unwrap_or(hit);
+    let mut start = question;
+    while start > 0
+        && question - start < PROMPT_CONTEXT_LINES
+        && !lines[start - 1].trim().is_empty()
+    {
+        start -= 1;
+    }
+    let end = lines.len().min(start + PROMPT_MAX_LINES);
+    lines[start..end].join("\n")
+}
+
+/// Collect waiting agent panes with their extracted permission prompts (shared with `mcp.rs`).
+pub(crate) fn pending(ctx: &Ctx) -> Result<Vec<Value>> {
+    let mut conn = ctx.connect()?;
+    let st = conn.call("state.get", json!({}))?;
+    let mut items = Vec::new();
+    for (id, p) in sorted_panes(&st) {
+        if !is_agent_pane(p) {
+            continue;
+        }
+        let (state, reason, since) = pane_status_fields(p);
+        if state != "waiting" {
+            continue;
+        }
+        let cap = match conn.call("pane.capture", json!({ "target": id, "lines": 40 })) {
+            Ok(v) => v,
+            Err(e)
+                if e.downcast_ref::<ServerError>()
+                    .is_some_and(|se| se.code == "not_found") =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let prompt = extract_prompt(str_of(&cap, "text"));
+        items.push(json!({
+            "pane": id,
+            "label": p.get("label").cloned().unwrap_or(Value::Null),
+            "agent": p.get("agent").cloned().unwrap_or(Value::Null),
+            "reason": reason,
+            "since": since,
+            "prompt": prompt,
+        }));
+    }
+    Ok(items)
+}
+
+fn cmd_pending(ctx: &Ctx) -> Result<i32> {
+    let items = pending(ctx)?;
+    let payload = json!({ "pending": items });
+    ctx.out(&payload, || {
+        if items.is_empty() {
+            return "no agent is waiting".to_string();
+        }
+        let mut out = String::new();
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(str_of(item, "pane"));
+            let label = str_of(item, "label");
+            if !label.is_empty() {
+                out.push(' ');
+                out.push_str(label);
+            }
+            let agent = str_of(item, "agent");
+            if !agent.is_empty() {
+                out.push(' ');
+                out.push_str(agent);
+            }
+            let reason = str_of(item, "reason");
+            if !reason.is_empty() {
+                out.push_str(&format!("  ({reason})"));
+            }
+            out.push('\n');
+            for line in str_of(item, "prompt").lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    out.push_str("  ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    })?;
+    Ok(0)
+}
+
+fn find_pane<'a>(state: &'a Value, target: &str) -> Option<(&'a str, &'a Value)> {
+    let map = state.get("panes").and_then(Value::as_object)?;
+    if let Some((k, v)) = map.get_key_value(target) {
+        return Some((k.as_str(), v));
+    }
+    map.iter()
+        .find(|(_, p)| p.get("label").and_then(Value::as_str) == Some(target))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
+fn answer(
+    ctx: &Ctx,
+    target: String,
+    keys: String,
+    enter: bool,
+    raw: bool,
+    force: bool,
+) -> Result<i32> {
+    let st = ctx.connect()?.call("state.get", json!({}))?;
+    let (pane_id, pane) =
+        find_pane(&st, &target).ok_or_else(|| anyhow!("no such pane: {target}"))?;
+    let pane_id = pane_id.to_string();
+    let (state, _, _) = pane_status_fields(pane);
+    if !force && state != "waiting" {
+        bail!("{pane_id} is {state}, not waiting; pass --force to send anyway");
+    }
+    let mut bytes = if raw {
+        keys.into_bytes()
+    } else {
+        text::unescape(&keys)
+    };
+    if enter {
+        bytes.push(b'\r');
+    }
+    let n = bytes.len();
+    send_bytes(ctx, &pane_id, bytes)?;
+    ctx.out(&json!({ "sent": n, "pane": pane_id }), || {
+        format!("sent {n} bytes to {pane_id}")
+    })?;
+    Ok(0)
+}
+
+fn is_timeout_err(e: &anyhow::Error) -> bool {
+    if let Some(io) = e.downcast_ref::<std::io::Error>() {
+        return matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock);
+    }
+    if let Some(te) = e.downcast_ref::<tungstenite::Error>() {
+        return matches!(
+            te,
+            tungstenite::Error::Io(io)
+                if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+        );
+    }
+    false
+}
+
+fn emit_wait_result(ctx: &Ctx, pane_id: &str, state: &str, reason: Option<&str>) -> Result<i32> {
+    let v = json!({
+        "pane": pane_id,
+        "state": state,
+        "reason": reason,
+    });
+    ctx.out(&v, || state.to_string())?;
+    Ok(0)
+}
+
+fn wait(ctx: &Ctx, target: String, states: Vec<String>, timeout: Option<f64>) -> Result<i32> {
+    let wanted: Vec<String> = states
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        bail!("--state needs at least one state");
+    }
+    if let Some(bad) = wanted.iter().find(|s| {
+        !matches!(
+            s.as_str(),
+            "idle" | "working" | "waiting" | "done" | "failed"
+        )
+    }) {
+        bail!("unknown state {bad:?}: use idle, working, waiting, done or failed");
+    }
+    let deadline = match timeout {
+        Some(t) if t.is_nan() => bail!("invalid timeout"),
+        Some(t) if t <= 0.0 => Some(Instant::now()),
+        Some(t) => Some(Instant::now() + Duration::from_secs_f64(t.min(1e7))),
+        None => None,
+    };
+
+    // Subscribe FIRST, then read current state so no transition can slip between the two.
+    let mut sub = ctx.connect()?;
+    sub.call(
+        "events.subscribe",
+        json!({ "kinds": ["pane.status", "state.changed"] }),
+    )?;
+    let st = sub.call("state.get", json!({}))?;
+    let (pane_id, pane) = match find_pane(&st, &target) {
+        Some((id, p)) => (id.to_string(), p),
+        None => {
+            eprintln!("lb: no such pane: {target}");
+            return Ok(1);
+        }
+    };
+    let (cur_state, cur_reason, _) = pane_status_fields(pane);
+    if wanted.iter().any(|w| w == cur_state) {
+        return emit_wait_result(ctx, &pane_id, cur_state, cur_reason.as_deref());
+    }
+
+    loop {
+        if let Some(dl) = deadline {
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                eprintln!("lb: timed out waiting for {pane_id}");
+                return Ok(124);
+            };
+            if rem.is_zero() {
+                eprintln!("lb: timed out waiting for {pane_id}");
+                return Ok(124);
+            }
+            let _ = sub.set_read_timeout(Some(rem));
+        }
+
+        let msg = match sub.recv() {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                eprintln!("lb: server closed the connection while waiting for {pane_id}");
+                return Ok(1);
+            }
+            Err(e) if is_timeout_err(&e) => {
+                eprintln!("lb: timed out waiting for {pane_id}");
+                return Ok(124);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let Incoming::Json(v) = msg else {
+            continue;
+        };
+        let event = v.get("event").and_then(Value::as_str);
+        let Some(data) = v.get("data") else {
+            continue;
+        };
+        match event {
+            Some("pane.status") if str_of(data, "pane") == pane_id => {
+                let s = data
+                    .pointer("/status/state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let r = data.pointer("/status/reason").and_then(Value::as_str);
+                if wanted.iter().any(|w| w == s) {
+                    return emit_wait_result(ctx, &pane_id, s, r);
+                }
+            }
+            Some("state.changed") => match data.get("panes").and_then(|ps| ps.get(&pane_id)) {
+                None => {
+                    eprintln!("lb: {pane_id} closed");
+                    return Ok(1);
+                }
+                Some(p) => {
+                    let (s, r, _) = pane_status_fields(p);
+                    if wanted.iter().any(|w| w == s) {
+                        return emit_wait_result(ctx, &pane_id, s, r.as_deref());
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_all_kinds_without_prompt() {
+        let cases = [
+            (
+                Kind::Claude,
+                &["claude"][..],
+                &["claude", "--continue"][..],
+                "claude",
+            ),
+            (
+                Kind::Codex,
+                &["codex"][..],
+                &["codex", "resume", "--last"][..],
+                "codex",
+            ),
+            (
+                Kind::Gemini,
+                &["gemini"][..],
+                &["gemini", "--resume", "latest"][..],
+                "gemini",
+            ),
+            (
+                Kind::Agy,
+                &["agy"][..],
+                &["agy", "--continue"][..],
+                "gemini",
+            ),
+        ];
+        for (kind, exp_cmd, exp_res, exp_agent) in cases {
+            let (cmd, res, agent) = build_spawn_cmd(kind, None, &[], None);
+            assert_eq!(cmd, exp_cmd, "cmd for {kind:?}");
+            assert_eq!(res, exp_res, "resume for {kind:?}");
+            assert_eq!(agent, exp_agent, "agent for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn rules_all_kinds_with_prompt_and_extra_args() {
+        let extra = vec!["--model".to_string(), "opus".to_string()];
+
+        let (cmd, res, agent) = build_spawn_cmd(Kind::Claude, None, &extra, Some("fix tests"));
+        assert_eq!(cmd, ["claude", "--model", "opus", "fix tests"]);
+        assert_eq!(res, ["claude", "--model", "opus", "--continue"]);
+        assert_eq!(agent, "claude");
+
+        let (cmd, res, agent) = build_spawn_cmd(Kind::Codex, None, &extra, Some("fix tests"));
+        assert_eq!(cmd, ["codex", "--model", "opus", "fix tests"]);
+        assert_eq!(res, ["codex", "--model", "opus", "resume", "--last"]);
+        assert_eq!(agent, "codex");
+
+        let (cmd, res, agent) = build_spawn_cmd(Kind::Gemini, None, &extra, Some("fix tests"));
+        assert_eq!(cmd, ["gemini", "--model", "opus", "-i", "fix tests"]);
+        assert_eq!(res, ["gemini", "--model", "opus", "--resume", "latest"]);
+        assert_eq!(agent, "gemini");
+
+        let (cmd, res, agent) = build_spawn_cmd(Kind::Agy, Some("/opt/my-agy"), &extra, Some("go"));
+        assert_eq!(cmd, ["/opt/my-agy", "--model", "opus", "-i", "go"]);
+        assert_eq!(res, ["/opt/my-agy", "--model", "opus", "--continue"]);
+        assert_eq!(agent, "gemini");
+    }
+
+    #[test]
+    fn extract_prompt_claude_style() {
+        let screen = "\
+Working on src/main.rs
+Reading file...
+
+Edit src/main.rs
+  - old
+  + new
+
+Do you want to make this edit to src/main.rs?
+❯ 1. Yes
+  2. Yes, and don't ask again
+  3. No
+
+   
+";
+        assert_eq!(
+            extract_prompt(screen),
+            "Do you want to make this edit to src/main.rs?\n❯ 1. Yes\n  2. Yes, and don't ask again\n  3. No"
+        );
+    }
+
+    #[test]
+    fn extract_prompt_codex_style() {
+        let screen = "\
+Running build check
+Command: cargo test
+Allow command? [y/n]
+";
+        assert_eq!(
+            extract_prompt(screen),
+            "Running build check\nCommand: cargo test\nAllow command? [y/n]"
+        );
+        // A menu whose options contain cue words starts at the question above them.
+        let claude = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n\u{276f} 1. Yes\n  2. Yes, and allow all edits\n  3. No\n";
+        assert_eq!(
+            extract_prompt(claude),
+            "Do you want to proceed?\n\u{276f} 1. Yes\n  2. Yes, and allow all edits\n  3. No"
+        );
+        let ctx = "Bash command\n  rm -rf build\nDo you want to proceed?\n  1. Yes\n";
+        assert_eq!(
+            extract_prompt(ctx),
+            "Bash command\n  rm -rf build\nDo you want to proceed?\n  1. Yes"
+        );
+    }
+
+    #[test]
+    fn extract_prompt_no_cue_last_8_non_empty() {
+        let screen = "\
+line 1
+line 2
+
+line 3
+line 4
+line 5
+line 6
+line 7
+line 8
+line 9
+line 10
+
+";
+        assert_eq!(
+            extract_prompt(screen),
+            "line 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10"
+        );
+    }
+
+    #[test]
+    fn extract_prompt_caps_at_20_lines() {
+        let mut lines = vec!["Do you want to run this command?".to_string()];
+        for i in 1..=25 {
+            lines.push(format!("detail {i}"));
+        }
+        let screen = lines.join("\n");
+        let out = extract_prompt(&screen);
+        assert_eq!(out.lines().count(), 20);
+        assert!(out.starts_with("Do you want to run this command?"));
+    }
+
+    #[test]
+    fn age_formatting() {
+        assert_eq!(format_age(100, 0), "-");
+        assert_eq!(format_age(100, 100), "0s");
+        assert_eq!(format_age(112, 100), "12s");
+        assert_eq!(format_age(159, 100), "59s");
+        assert_eq!(format_age(160, 100), "1m");
+        assert_eq!(format_age(280, 100), "3m");
+        assert_eq!(format_age(3700, 100), "1h");
+        assert_eq!(format_age(7300, 100), "2h");
+        assert_eq!(format_age(172900, 100), "2d");
+        assert_eq!(format_age(50, 100), "0s");
+    }
+
+    #[test]
+    fn utc_clock_and_cwd_shorten() {
+        assert_eq!(utc_hms(0), "00:00:00");
+        assert_eq!(utc_hms(3661), "01:01:01");
+        assert_eq!(utc_hms(86400 + 45296), "12:34:56");
+        assert_eq!(shorten_cwd("/Users/alice", Some("/Users/alice")), "~");
+        assert_eq!(
+            shorten_cwd("/Users/alice/work", Some("/Users/alice")),
+            "~/work"
+        );
+        assert_eq!(
+            shorten_cwd("/Users/alice2/work", Some("/Users/alice")),
+            "/Users/alice2/work"
+        );
+        assert_eq!(shorten_cwd("/tmp/x", None), "/tmp/x");
+    }
+}

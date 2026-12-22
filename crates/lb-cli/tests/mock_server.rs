@@ -32,7 +32,7 @@ fn send(s: &mut UnixStream, v: &Value) {
 fn respond(method: &str, params: &Value) -> Result<Value, (&'static str, String)> {
     Ok(match method {
         "server.info" => {
-            json!({"version":"0.1.0","pid":std::process::id(),"hostname":"mock","home":"/x","started_at":0,"uptime_s":5})
+            json!({"version":"0.2.0","pid":std::process::id(),"hostname":"mock","home":"/x","started_at":0,"uptime_s":5})
         }
         "state.get" => json!({
             "sessions":[{"id":"s1","name":"main","active_tab":"t1","created_at":0,"tabs":[
@@ -337,7 +337,7 @@ fn not_running_status_and_fast_roundtrip() {
     assert_eq!(o.status.code(), Some(3));
     assert_eq!(stdout(&o).trim(), "not running");
     let o = lb(&home, &["version"]);
-    assert!(stdout(&o).starts_with("lb 0.1.0"));
+    assert!(stdout(&o).starts_with("lb 0.2.0"));
     let _ = std::fs::remove_dir_all(&home);
 
     // A local round trip (process start + connect + request + print) should be a few ms.

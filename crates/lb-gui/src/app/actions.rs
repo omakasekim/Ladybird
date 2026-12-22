@@ -34,11 +34,26 @@ fn regex_escape(s: &str) -> String {
 impl App {
     pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
         let base = ev.key_without_modifiers();
-        let press = crate::term::keys::translate(ev, &base, None, self.mods);
+        let mut press = crate::term::keys::translate(ev, &base, None, self.mods);
         let now = Instant::now();
         self.last_input = now;
         self.blink_on = true;
         self.blink_at = now;
+        // A Hangul commit can swallow the press of the key that ended it (app/ime.rs):
+        // replay its release as the press.
+        let replayed = self.ime_fix.on_key(
+            ev.physical_key,
+            &ev.logical_key,
+            ev.state == winit::event::ElementState::Pressed,
+            &korean_input_source,
+        );
+        let replay_text = if replayed {
+            press.action = KeyAction::Press;
+            super::ime::replay_text(&ev.logical_key)
+        } else {
+            None
+        };
+        let ev_text: Option<&str> = ev.text.as_deref().or(replay_text.as_deref());
         let pressed = press.action != KeyAction::Release;
         // Hint mode eats letters.
         if pressed && self.hints.is_some() {
@@ -78,7 +93,7 @@ impl App {
                 }
                 if !self.mods.super_key()
                     && !self.mods.control_key()
-                    && let Some(t) = &ev.text
+                    && let Some(t) = ev_text
                     && !t.chars().any(|c| c.is_control())
                 {
                     self.ui_in.text.push_str(t);
@@ -101,7 +116,7 @@ impl App {
             return;
         }
         let Some(key) = press.key else { return };
-        let text = ev.text.as_deref();
+        let text = ev_text;
         let tev = TKeyEvent {
             key,
             mods: press.mods,
@@ -187,9 +202,23 @@ impl App {
                     "up" => "above",
                     _ => "below",
                 };
+                // Held or repeated keys accelerate; `args.amount` (e.g. the resize mode's
+                // alt+arrow fine steps) is used as given.
+                let now = Instant::now();
+                let streak = match &self.resize_streak {
+                    Some((t, a, n)) if a == name && now.duration_since(*t).as_millis() < 250 => {
+                        n + 1
+                    }
+                    _ => 0,
+                };
+                self.resize_streak = Some((now, name.to_string(), streak));
+                let amount = args
+                    .get("amount")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| resize_step(streak));
                 self.call_focus(
                     "pane.resize_split",
-                    json!({ "direction": dir, "amount": 0.05 }),
+                    json!({ "direction": dir, "amount": amount }),
                 );
             }
             "tab.new" => {
@@ -308,6 +337,22 @@ impl App {
             "context.copy" => self.state.context = Some(ContextPick::Copy),
             "context.send" => self.state.context = Some(ContextPick::Send),
             "app.quit" => {}
+            "config.reload" => {
+                let server = focus
+                    .as_ref()
+                    .map(|f| f.server.clone())
+                    .unwrap_or_else(|| super::LOCAL.to_string());
+                self.call(&server, "config.reload", json!({}));
+            }
+            "config.edit" => {
+                // Never rewrites init.lua: creates an empty one only if it does not exist yet.
+                let path = self.home.join("init.lua");
+                if !path.exists() {
+                    let _ = std::fs::write(&path, "-- Ladybird config. See docs/config.md.\n");
+                }
+                let p = path.to_string_lossy().into_owned();
+                self.open_file(&p, None, None);
+            }
             _ => {
                 // Custom (Lua) action: runs in the server.
                 let server = focus
@@ -338,6 +383,32 @@ impl App {
             Overlay::Settings => &mut o.settings,
         };
         *slot = !*slot;
+        if matches!(which, Overlay::Picker) && self.state.overlays.picker {
+            self.refresh_previews();
+        }
+    }
+
+    /// Ask every online server for the last lines of each pane (session picker previews).
+    /// Runs once per picker open; answers arrive as `Pending::Preview`.
+    fn refresh_previews(&mut self) {
+        self.state.previews.clear();
+        let mut want = Vec::new();
+        for sv in self.state.servers.values() {
+            if sv.conn != crate::model::Conn::Online {
+                continue;
+            }
+            for id in sv.panes.keys() {
+                want.push((sv.id.clone(), id.clone()));
+            }
+        }
+        for (server, pane) in want.into_iter().take(256) {
+            let id = self.net.call(
+                &server,
+                "pane.capture",
+                json!({ "target": pane, "lines": 12 }),
+            );
+            self.calls.insert(id, Pending::Preview((server, pane)));
+        }
     }
 
     pub(crate) fn intent(&mut self, i: Intent) {
@@ -380,11 +451,15 @@ impl App {
             }
             Intent::SetOverlay { which, open } => {
                 let o = &mut self.state.overlays;
+                let was = o.picker;
                 match which {
                     Overlay::Palette => o.palette = open,
                     Overlay::Picker => o.picker = open,
                     Overlay::Activity => o.activity = open,
                     Overlay::Settings => o.settings = open,
+                }
+                if !was && self.state.overlays.picker {
+                    self.refresh_previews();
                 }
             }
             Intent::ToggleSidebar => self.state.sidebar_open = !self.state.sidebar_open,
@@ -409,7 +484,12 @@ impl App {
                     self.reload_fonts();
                 }
             }
-            Intent::AddServer { name, url, token } => self.add_remote(name, url, token, true),
+            Intent::AddServer {
+                name,
+                url,
+                token,
+                fingerprint,
+            } => self.add_remote(name, url, token, fingerprint, true),
             Intent::RemoveServer(id) => {
                 self.net.disconnect(&id);
                 if let Some(sv) = self.state.servers.remove(&id) {
@@ -512,11 +592,16 @@ impl App {
         let mut out = Vec::with_capacity(bytes.len() + 16);
         match (raw, modes) {
             (false, Some(m)) => lb_term::input::encode_paste(bytes, &m, &mut out),
-            (false, None) => {
-                out.extend_from_slice(b"\x1b[200~");
-                out.extend_from_slice(bytes);
-                out.extend_from_slice(b"\x1b[201~");
-            }
+            // Unknown modes: bracket anyway, through the encoder so an embedded end marker
+            // (`ESC[201~`) cannot close the bracket early and run the rest as typed commands.
+            (false, None) => lb_term::input::encode_paste(
+                bytes,
+                &lb_term::Modes {
+                    bracketed_paste: true,
+                    ..Default::default()
+                },
+                &mut out,
+            ),
             (true, _) => out.extend_from_slice(bytes),
         }
         if out.is_empty() {
@@ -814,7 +899,19 @@ impl App {
         let t = self.resolve_target(k, &t);
         let local = k.0 == super::LOCAL;
         match t {
-            Target::Url(u) => spawn_detached(&["open".to_string(), u]),
+            // Program output picks link targets: only safe schemes reach the opener.
+            Target::Url(u) => match open::url_action(&u) {
+                open::UrlAction::Open(u) => spawn_detached(&open_url_argv(u)),
+                open::UrlAction::File(path) => self.open_target(
+                    k,
+                    Target::File {
+                        path,
+                        line: None,
+                        col: None,
+                    },
+                ),
+                open::UrlAction::Copy(u) => self.set_clipboard(&u, false),
+            },
             Target::File { path, line, col } => {
                 if !local {
                     self.set_clipboard(&path, false);
@@ -856,7 +953,20 @@ impl App {
                     std::env::var("EDITOR").ok().as_deref(),
                 )
             });
-        if let Some(argv) = open::expand(&tpl, path, line, col) {
+        if tpl.trim() == "open {file}" {
+            // The system opener runs apps and scripts: open those as text or reveal them.
+            let meta = std::fs::metadata(path).ok();
+            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            #[cfg(unix)]
+            let exec = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.as_ref()
+                    .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            };
+            #[cfg(not(unix))]
+            let exec = false;
+            spawn_detached(&open::system_open_argv(path, is_dir, exec));
+        } else if let Some(argv) = open::expand(&tpl, &open::not_an_option(path), line, col) {
             spawn_detached(&argv);
         }
     }
@@ -959,88 +1069,16 @@ impl App {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn install_menu(&self) {
-        use super::macos::{KeyEquiv, MenuItem, MenuSection, install_menu};
+        use super::macos::{chord_equiv, install_menu, menu_spec};
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
-        let item = |title: &str, action: &str| {
-            let key = self
-                .keys
-                .keys_for(action)
-                .filter(|s| s.len() == 1)
-                .map(|s| {
-                    let c = &s[0];
-                    let key = match c.key.as_str() {
-                        "enter" => "\r".to_string(),
-                        "left" => "\u{f702}".to_string(),
-                        "right" => "\u{f703}".to_string(),
-                        "up" => "\u{f700}".to_string(),
-                        "down" => "\u{f701}".to_string(),
-                        "tab" => "\t".to_string(),
-                        k => k.to_string(),
-                    };
-                    KeyEquiv {
-                        key,
-                        cmd: c.cmd,
-                        shift: c.shift,
-                        alt: c.alt,
-                        ctrl: c.ctrl,
-                    }
-                });
-            Some(MenuItem {
-                title: title.into(),
-                action: action.into(),
-                key,
-            })
+        let keys = |action: &str| {
+            let seq = self.keys.keys_for(action)?;
+            let [c] = seq else { return None };
+            chord_equiv(&c.key, c.cmd, c.ctrl, c.alt, c.shift)
         };
-        let sections = vec![
-            MenuSection {
-                title: "Shell".into(),
-                items: vec![
-                    item("New Tab", "tab.new"),
-                    item("New Session", "session.new"),
-                    None,
-                    item("Split Right", "split.right"),
-                    item("Split Down", "split.below"),
-                    item("Fork Pane", "pane.fork"),
-                    item("Restart Pane", "pane.restart"),
-                    None,
-                    item("Close Pane", "pane.close"),
-                    item("Close Tab", "tab.close"),
-                ],
-            },
-            MenuSection {
-                title: "Edit".into(),
-                items: vec![
-                    item("Copy", "copy"),
-                    item("Paste", "paste"),
-                    item("Copy Context…", "context.copy"),
-                    None,
-                    item("Find…", "search.open"),
-                    item("Open Link…", "hints.open"),
-                    item("Clear", "clear"),
-                ],
-            },
-            MenuSection {
-                title: "View".into(),
-                items: vec![
-                    item("Command Palette", "palette.open"),
-                    item("Sessions", "session.picker"),
-                    item("Sidebar", "sidebar.toggle"),
-                    item("Activity", "activity.toggle"),
-                    None,
-                    item("Zoom Pane", "pane.zoom"),
-                    item("Bigger", "font.bigger"),
-                    item("Smaller", "font.smaller"),
-                    item("Actual Size", "font.reset"),
-                    None,
-                    item("Previous Command", "block.prev"),
-                    item("Next Command", "block.next"),
-                    item("Next Tab", "tab.next"),
-                    item("Previous Tab", "tab.prev"),
-                ],
-            },
-        ];
+        let sections = menu_spec(&keys);
         let proxy = self.proxy.clone();
         install_menu(
             mtm,
@@ -1050,6 +1088,54 @@ impl App {
             }),
         );
     }
+
+    /// A menu item was chosen. Menu key equivalents fire before the key engine sees the key,
+    /// so copy/paste are routed to a focused overlay field the same way the key engine does.
+    pub(crate) fn menu_action(&mut self, name: &str) {
+        if self.chrome.wants_keyboard(&self.state) && (name == "paste" || name == "copy") {
+            if name == "paste"
+                && let Some(t) = self.get_clipboard()
+            {
+                self.ui_in.text.push_str(&t);
+            }
+            self.redraw();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let args = super::macos::menu_args(name);
+        #[cfg(not(target_os = "macos"))]
+        let args = Value::Null;
+        self.run_action(name, args);
+    }
+}
+
+/// The platform's "open this URL with the default app" command.
+fn open_url_argv(url: String) -> Vec<String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return super::linux::open_url_argv(&url);
+    #[cfg(windows)]
+    return super::windows::open_url_argv(&url);
+    #[cfg(target_os = "macos")]
+    vec!["open".to_string(), url]
+}
+
+/// Is a Korean input method selected? (Only macOS needs the Hangul commit-key replay.)
+fn korean_input_source() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        objc2::MainThreadMarker::new().is_some_and(super::macos::korean_input_source)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Keyboard resize step (fraction of the split) for the `streak`th repeat of the same key:
+/// 2 % for a single press, growing by 1 % every 3 repeats up to 6 %, so a tap is precise and a
+/// held key covers ground quickly.
+pub(crate) fn resize_step(streak: u32) -> f64 {
+    (0.02 + 0.01 * f64::from(streak / 3)).min(0.06)
 }
 
 fn spawn_detached(argv: &[String]) {
@@ -1071,6 +1157,16 @@ fn spawn_detached(argv: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::regex_escape;
+
+    #[test]
+    fn resize_steps_accelerate_and_cap() {
+        use super::resize_step;
+        assert_eq!(resize_step(0), 0.02);
+        assert_eq!(resize_step(2), 0.02);
+        assert!((resize_step(3) - 0.03).abs() < 1e-9);
+        assert!((resize_step(12) - 0.06).abs() < 1e-9);
+        assert!((resize_step(1000) - 0.06).abs() < 1e-9);
+    }
 
     #[test]
     fn escapes() {

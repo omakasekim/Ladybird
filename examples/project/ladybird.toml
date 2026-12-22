@@ -1,0 +1,22 @@
+# ladybird.toml: this repo's standard layout (read by recipes.project and recipes.dev-stack).
+# Ladybird runs it only after you trust it; any edit asks again.
+name = "shop"
+layout = "grid"          # grid | columns | rows
+
+[[pane]]
+label = "server"
+command = "npm run dev"
+
+[[pane]]
+label = "watch"
+command = "npm run build -- --watch"
+
+[[pane]]
+label = "tests"
+command = "npm test -- --watch"
+cwd = "web"              # relative to the repo root
+
+[[pane]]
+label = "logs"
+command = "tail -F log/development.log"
+env = { FORCE_COLOR = "1" }

@@ -1,0 +1,1 @@
+{"id": 5, "method": "run", "params": {"command": ["echo", "hello"], "label": "job", "split": "right", "env": {"FOO": "bar"}}}

@@ -1,6 +1,6 @@
 ---
 name: ladybird
-description: Control Ladybird terminal multiplexer panes, run commands, capture output, report status, and orchestrate other coding agents via the lb CLI. Use when running inside Ladybird (LADYBIRD_PANE is set) or when the user asks to use Ladybird panes or orchestrate agents in Ladybird.
+description: Control Ladybird terminal multiplexer panes, run commands, capture output, report status, and orchestrate other coding agents via the lb CLI or its MCP server (lb mcp), including spawning agents, answering their permission prompts and forking sessions. Use when running inside Ladybird (LADYBIRD_PANE is set) or when the user asks to use Ladybird panes or orchestrate agents in Ladybird.
 ---
 
 # Ladybird (`lb`)
@@ -93,26 +93,39 @@ printf '\033]7711;label=my-worker\007'
 
 Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored.
 
+## MCP (if your client has the `ladybird` MCP server)
+
+`lb mcp` exposes the same control as tools: `list_panes`, `run` (with `wait: true` for output), `wait` (optionally `states: ["waiting","done","failed"]`), `capture`, `send`, `set_status`, `notify`, `fork_pane`, `session_tree`, `pending_prompts`. Prefer the tools when they are available; `set_status`/`notify`/`fork_pane` default to your own pane. Setup for Claude Code, Codex, Gemini CLI and agy: docs/mcp.md (`claude mcp add --scope user ladybird -- lb mcp`).
+
 ## Orchestrating Another Agent
 
-1. Launch the agent in a labelled split (for example `claude`, `codex`, `gemini`, `agy`, or `aider`):
+1. Spawn the agent (`claude`, `codex`, `gemini` or `agy`) in a labelled pane with its first prompt. `lb agent spawn` sets the right resume rule (so it comes back after a server restart) and records your pane as its parent in the session tree:
 
 ```bash
-lb run --label worker-1 --split right --cwd "${PWD}" -- claude
+lb agent spawn claude --label worker-1 --split right --cwd "${PWD}" \
+  --prompt 'Fix the bug in parser.rs. When finished run: lb status done --reason "<summary>"'
+lb agent spawn codex --label worker-2 --prompt-file task.md -- --model o4-mini   # extra args after --
 ```
 
-2. Send it a prompt with `--enter`:
+(`lb run --label worker-1 -- claude` plus `lb send worker-1 '...' --enter` also works.)
+
+2. Monitor:
 
 ```bash
-lb send worker-1 'Fix the bug in parser.rs and print git diff when finished.' --enter
+lb agent ls                                   # agents with state, age, reason
+lb agent wait worker-1 --state waiting,done,failed --timeout 1800   # exit 124 on timeout
+lb agent watch --on-waiting 'lb notify "$LB_LABEL needs you" "$LB_REASON"'   # hooks per state change
+lb events --kind pane.status                  # raw JSON events
 ```
 
-3. Monitor status by polling `lb ls --json` or streaming events:
+3. Permission prompts: an agent asking for approval shows up as `waiting`.
 
 ```bash
-lb ls --json | jq -r '.panes[] | select(.label=="worker-1") | .status.state'
-lb events --kind pane.status
+lb agent pending            # each waiting agent with the prompt text from its screen
+lb agent answer worker-1 1  # SENDS KEYSTROKES: "1" picks the first option; "y" for [y/n]
 ```
+
+`answer` refuses unless the pane is `waiting` (`--force` overrides); `--enter` adds enter. Only approve what you have read in `pending`, and only for agents you started or the user asked you to manage.
 
 `lb events` prints JSON lines; pass `-k, --kind <KIND>` (repeatable) and optionally `--session <SESSION>`.
 
@@ -130,11 +143,23 @@ lb diff diff-1                                  # just the unified diff from tha
    - Coordinator: `lb wait NAME --timeout N` (returns when the pane is done or failed, or its process exits), then `lb capture NAME -n N`, `git diff` in a shell pane plus `lb diff`, review, and `lb close NAME` for panes it spawned.
    - `lb wait` returns immediately if the pane is already done. Send the prompt first, then wait; if in doubt, check `lb ls --json` for `.status.state == "working"` before waiting.
 
+## Session Tree and Session Files
+
+```bash
+lb branch [PANE] --label try-cache   # fork: same cwd, resumes the program (claude: --continue --fork-session); records parent + fork block
+lb tree                              # fork tree per session (--json for machine use)
+lb session export main -o main.lbsession     # layout, commands, cwd, labels, lineage, scrollback; JSON + zstd, mode 0600
+lb session import main.lbsession --name copy  # commands do NOT run unless --run; scrollback is sanitized
+```
+
+Use `lb branch` to try alternatives side by side (one branch per approach), then compare their output with `lb capture`.
+
 Other useful pane commands: `lb label TARGET [LABEL]`, `lb fork [TARGET] [-d DIRECTION]`, `lb restart [TARGET]`, `lb close [TARGET]`, `lb focus TARGET`, `lb zoom [TARGET]`, `lb open [FILE] [--browser]`.
 
 ## Safety
 
-- Do not send input to panes you did not create unless the user explicitly asks.
+- Do not send input to panes you did not create unless the user explicitly asks. `lb send`, `lb agent answer` and the MCP `send`/`run` tools all type into real terminals.
+- Never import a session file with `--run` unless the user trusts where it came from.
 - Never run `lb kill-server` or `lb server stop` unless asked.
 - Labels are unique per server; pick distinct labels and check `lb ls --json` before reusing a name.
 - Always prefer `--json` when scripting or parsing output.

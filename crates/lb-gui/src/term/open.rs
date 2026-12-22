@@ -329,7 +329,8 @@ pub fn is_url(s: &str) -> bool {
 /// `[A-Za-z0-9_./:@%+=,-]`; otherwise wraps it in single quotes, escaping any
 /// embedded `'` as `'\''`.
 pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.bytes().all(is_shell_safe) {
+    // A leading `=` is zsh's `=cmd` path expansion, so such words are quoted too.
+    if !s.is_empty() && !s.starts_with('=') && s.bytes().all(is_shell_safe) {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len() + 2);
@@ -351,6 +352,261 @@ fn is_shell_safe(b: u8) -> bool {
             b,
             b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'=' | b',' | b'-'
         )
+}
+
+/// What clicking a URL may do (docs/SECURITY.md, "Links"). Program output chooses OSC 8 targets,
+/// so only `http`, `https` and `mailto` reach the system opener; `file://` becomes a local path
+/// (and goes through [`launches_code`]); a bare `www.` link gets `https://`. Every other scheme
+/// (custom app schemes, `javascript:`, `smb:`, `ssh:`, `ftp:`, ...) is only copied.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UrlAction {
+    Open(String),
+    File(String),
+    Copy(String),
+}
+
+pub fn url_action(u: &str) -> UrlAction {
+    let u = u.trim();
+    if u.len() > 4 && u[..4].eq_ignore_ascii_case("www.") {
+        return UrlAction::Open(format!("https://{u}"));
+    }
+    let Some((scheme, rest)) = u.split_once(':') else {
+        return UrlAction::Copy(u.to_string());
+    };
+    let safe = !u.bytes().any(|b| b.is_ascii_control() || b == b' ');
+    // Bare `host:port[/path]` (lb_term link detection reports these as URLs): http.
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if safe
+        && !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && (scheme.contains('.') || scheme.eq_ignore_ascii_case("localhost"))
+        && (1..=5).contains(&digits)
+        && rest[..digits]
+            .parse::<u32>()
+            .is_ok_and(|p| (1..=65535).contains(&p))
+        && rest[digits..]
+            .bytes()
+            .next()
+            .is_none_or(|b| matches!(b, b'/' | b'?' | b'#'))
+    {
+        return UrlAction::Open(format!("http://{u}"));
+    }
+    if safe
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && rest.starts_with("//")
+        && rest.len() > 2
+    {
+        return UrlAction::Open(u.to_string());
+    }
+    if safe && scheme.eq_ignore_ascii_case("mailto") && !rest.is_empty() {
+        return UrlAction::Open(u.to_string());
+    }
+    if scheme.eq_ignore_ascii_case("file")
+        && let Some(after) = rest.strip_prefix("//")
+        && let Some(i) = after.find('/')
+    {
+        return UrlAction::File(after[i..].to_string());
+    }
+    UrlAction::Copy(u.to_string())
+}
+
+/// True when the system opener would run, install or load this file rather than show it:
+/// app bundles, scripts the system executes (`.command`, `.tool`, Python Launcher, AppleScript,
+/// Automator), installers, plug-ins, Internet location files, and any file with an execute bit
+/// (macOS `open` runs those in a terminal). Such files are revealed in Finder instead.
+pub fn launches_code(path: &str, executable_file: bool) -> bool {
+    const EXT: &[&str] = &[
+        "app",
+        "command",
+        "tool",
+        "terminal",
+        "workflow",
+        "action",
+        "pkg",
+        "mpkg",
+        "scpt",
+        "scptd",
+        "applescript",
+        "jar",
+        "prefpane",
+        "saver",
+        "webloc",
+        "inetloc",
+        "fileloc",
+        "url",
+        "shortcut",
+        "osax",
+        "kext",
+        "plugin",
+        "bundle",
+        "py",
+        "pyw",
+        "pyc",
+        "sh",
+        "zsh",
+        "bash",
+        "csh",
+        "ksh",
+        "pl",
+        "rb",
+        "php",
+        "js",
+        "jxa",
+        "mobileconfig",
+        "dylib",
+        "qlgenerator",
+        "mdimporter",
+        "service",
+        "wflow",
+        "xpc",
+        "systemextension",
+        "appex",
+        "dext",
+        "ipa",
+    ];
+    if executable_file {
+        return true;
+    }
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path);
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| EXT.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+}
+
+/// argv for the system opener (`open`) on a local path: code-launching files open as text
+/// (`open -t`, never executed), bundles are revealed in Finder (`open -R`), anything else opens
+/// normally. The path never reads as an option.
+pub fn system_open_argv(path: &str, is_dir: bool, executable_file: bool) -> Vec<String> {
+    let p = not_an_option(path);
+    let risky = launches_code(path, executable_file && !is_dir);
+    let mut v = vec!["open".to_string()];
+    match (risky, is_dir) {
+        (true, true) => v.push("-R".into()),
+        (true, false) => v.push("-t".into()),
+        _ => {}
+    }
+    v.push(p);
+    v
+}
+
+/// A path that cannot be read as an option by the opener (`-a` → `./-a`).
+pub fn not_an_option(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_string()
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn url_actions() {
+        use UrlAction::*;
+        assert_eq!(url_action("https://a.b/c"), Open("https://a.b/c".into()));
+        assert_eq!(url_action("HTTP://a.b"), Open("HTTP://a.b".into()));
+        assert_eq!(url_action("mailto:me@x.y"), Open("mailto:me@x.y".into()));
+        assert_eq!(
+            url_action("www.rust-lang.org"),
+            Open("https://www.rust-lang.org".into())
+        );
+        assert_eq!(
+            url_action("file://host/tmp/x.txt"),
+            File("/tmp/x.txt".into())
+        );
+        assert_eq!(url_action("file:///tmp/x"), File("/tmp/x".into()));
+        assert_eq!(
+            url_action("example.com:443"),
+            Open("http://example.com:443".into())
+        );
+        assert_eq!(
+            url_action("localhost:8080/api"),
+            Open("http://localhost:8080/api".into())
+        );
+        assert_eq!(url_action("a.b:99999"), Copy("a.b:99999".into()));
+        for bad in [
+            "javascript:alert(1)",
+            "x-apple.systempreferences:com.apple.preference.security",
+            "smb://evil/share",
+            "ssh://h",
+            "ftp://h/x",
+            "vscode://file/etc/passwd",
+            "-a Calculator",
+            "https:",
+            "https://",
+            "https://a.b/\nx\x1b",
+            "mailto:",
+            "file:relative",
+            "data:text/html,x",
+        ] {
+            assert!(matches!(url_action(bad), Copy(_)), "{bad}");
+        }
+        assert!(matches!(url_action("https://a b"), Copy(_)));
+        assert!(matches!(url_action("https://a.b/\u{7}"), Copy(_)));
+    }
+
+    #[test]
+    fn code_launching_files() {
+        for p in [
+            "/Applications/Calculator.app",
+            "/Applications/Calculator.app/",
+            "/tmp/run.command",
+            "/tmp/x.PY",
+            "/tmp/i.pkg",
+            "/tmp/a.webloc",
+            "/tmp/s.scpt",
+            "/tmp/x.sh",
+        ] {
+            assert!(launches_code(p, false), "{p}");
+        }
+        for p in [
+            "/tmp/a.txt",
+            "/tmp/main.rs",
+            "/tmp/README",
+            "/tmp/dir.d/file",
+            "/tmp/a.png",
+        ] {
+            assert!(!launches_code(p, false), "{p}");
+        }
+        assert!(launches_code("/tmp/plain", true));
+        assert_eq!(not_an_option("-a"), "./-a");
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            system_open_argv("/A.app", true, true),
+            v(&["open", "-R", "/A.app"])
+        );
+        assert_eq!(
+            system_open_argv("/x.command", false, false),
+            v(&["open", "-t", "/x.command"])
+        );
+        assert_eq!(
+            system_open_argv("/bin/tool", false, true),
+            v(&["open", "-t", "/bin/tool"])
+        );
+        assert_eq!(
+            system_open_argv("/a.txt", false, false),
+            v(&["open", "/a.txt"])
+        );
+        assert_eq!(system_open_argv("/dir", true, true), v(&["open", "/dir"]));
+        assert_eq!(
+            system_open_argv("-x.txt", false, false),
+            v(&["open", "./-x.txt"])
+        );
+        assert_eq!(not_an_option("/x"), "/x");
+    }
+
+    #[test]
+    fn quoting_blocks_zsh_equals_expansion() {
+        assert_eq!(shell_quote("=ls"), "'=ls'");
+        assert_eq!(shell_quote("/a=b"), "/a=b");
+    }
 }
 
 #[cfg(test)]

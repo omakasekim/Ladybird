@@ -44,7 +44,13 @@ pub fn find_links(text: &str) -> Vec<Link> {
             }
         } else {
             match char_at(text, i) {
-                Some(ch) if ch.is_alphabetic() => {}
+                Some(ch) if is_cjk_letter(ch) => {
+                    if let Err(j) = cjk_run_start(text, i) {
+                        i = j;
+                        continue;
+                    }
+                }
+                Some(ch) if is_path_unicode_char(ch) => {}
                 Some(ch) => {
                     i += ch.len_utf8();
                     continue;
@@ -71,6 +77,14 @@ pub fn find_links(text: &str) -> Vec<Link> {
             continue;
         }
         let run_end = scan_run(text, i);
+        if let Some(end) = bare_host_port_at(text, i, run_end) {
+            out.push(Link {
+                range: i..end,
+                kind: LinkKind::Url,
+            });
+            i = end;
+            continue;
+        }
         i = file_link(text, i, run_end, &mut out).max(i + 1);
     }
     out
@@ -104,20 +118,124 @@ fn char_at(text: &str, i: usize) -> Option<char> {
     text.get(i..).and_then(|s| s.chars().next())
 }
 
+/// True for CJK, Hangul, Kana, and fullwidth characters (letters and punctuation alike).
+#[inline]
+fn is_cjk_or_fullwidth(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}' // Hangul Jamo
+        | '\u{2E80}'..='\u{2EFF}' // CJK Radicals Supplement
+        | '\u{2F00}'..='\u{2FDF}' // Kangxi Radicals
+        | '\u{3000}'..='\u{303F}' // CJK Symbols and Punctuation
+        | '\u{3040}'..='\u{309F}' // Hiragana
+        | '\u{30A0}'..='\u{30FF}' // Katakana
+        | '\u{3100}'..='\u{312F}' // Bopomofo
+        | '\u{3130}'..='\u{318F}' // Hangul Compatibility Jamo
+        | '\u{31A0}'..='\u{31BF}' // Bopomofo Extended
+        | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+        | '\u{3200}'..='\u{32FF}' // Enclosed CJK Letters and Months
+        | '\u{3300}'..='\u{33FF}' // CJK Compatibility
+        | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+        | '\u{A960}'..='\u{A97F}' // Hangul Jamo Extended-A
+        | '\u{AC00}'..='\u{D7FF}' // Hangul Syllables + Jamo Extended-B
+        | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{FF00}'..='\u{FFEF}' // Halfwidth and Fullwidth Forms
+        | '\u{20000}'..='\u{2FFFF}' // CJK Extensions B-F & Compatibility Supplement
+        | '\u{30000}'..='\u{323AF}' // CJK Extensions G-I
+    )
+}
+
+/// CJK and fullwidth punctuation (`「」『』【】（）、。・` and the whole CJK Symbols and
+/// Halfwidth/Fullwidth Forms blocks): always ends a path and is never part of one.
+/// `々` (U+3005, the ideographic iteration mark, as in `佐々木`) is a letter, not punctuation.
+#[inline]
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{3004}'
+            | '\u{3006}'..='\u{303F}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{FE10}'..='\u{FE1F}' // Vertical Forms
+            | '\u{FE30}'..='\u{FE6F}' // CJK Compatibility Forms, Small Form Variants
+            | '\u{30A0}' // Katakana-Hiragana double hyphen
+            | '\u{30FB}' // Katakana middle dot `・`
+    )
+}
+
+/// Non-ASCII characters allowed inside a file path: letters such as `é`, and CJK, Hangul
+/// and Kana letters (whose placement [`scan_run`] restricts), but never CJK punctuation.
+#[inline]
+fn is_path_unicode_char(ch: char) -> bool {
+    ch.is_alphabetic() && !is_cjk_punct(ch)
+}
+
+/// A CJK, Hangul or Kana letter that may form a path component.
+#[inline]
+fn is_cjk_letter(ch: char) -> bool {
+    is_cjk_or_fullwidth(ch) && is_path_unicode_char(ch)
+}
+
+/// Where a run of path characters may start, given a CJK letter at `i`.
+///
+/// CJK text glued to an ASCII path (`파일src/main.rs`, `路径/tmp/a.txt`) is prose, so the
+/// path starts after the CJK word: returns `Err(end_of_cjk_word)`. A run that begins with
+/// a whole CJK component (`文書/メモ.md`) or a CJK name with an extension (`メモ.md`)
+/// starts at `i`: returns `Ok(())`.
+fn cjk_run_start(text: &str, i: usize) -> Result<(), usize> {
+    let mut j = i;
+    while let Some(ch) = char_at(text, j).filter(|&ch| is_cjk_letter(ch)) {
+        j += ch.len_utf8();
+    }
+    let b = text.as_bytes();
+    match b.get(j) {
+        // `メモ.md`: a CJK name with an ASCII extension.
+        Some(b'.') if b.get(j + 1).is_some_and(u8::is_ascii_alphanumeric) => Ok(()),
+        // `文書/メモ.md`: the next component is CJK too. Otherwise (`路径/tmp`) the `/`
+        // starts an absolute path of its own.
+        Some(b'/') if char_at(text, j + 1).is_some_and(is_cjk_letter) => Ok(()),
+        _ => Err(j),
+    }
+}
+
+/// Class of the previous character while scanning a run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    /// Run start or right after a `/`: a new component begins.
+    Sep,
+    /// A CJK, Hangul or Kana letter.
+    Cjk,
+    /// Any other path character (ASCII or non-CJK letters such as `é`).
+    Other,
+}
+
 /// End of the run of path characters starting at `s`.
+///
+/// Inside one component, a CJK letter after a non-CJK path character ends the run
+/// (`a.txtです`), and a non-CJK character after a CJK letter ends it too, except for `.`
+/// (an extension: `メモ.md`) and `/` (a new component: `文書/メモ.md`).
 fn scan_run(text: &str, s: usize) -> usize {
     let b = text.as_bytes();
     let mut e = s;
+    let mut prev = Prev::Sep;
     while e < b.len() {
         let c = b[e];
         if c < 0x80 {
-            if !is_path_byte(c) {
+            if !is_path_byte(c) || (prev == Prev::Cjk && c != b'.' && c != b'/') {
                 break;
             }
+            prev = if c == b'/' { Prev::Sep } else { Prev::Other };
             e += 1;
         } else {
             match char_at(text, e) {
-                Some(ch) if ch.is_alphabetic() => e += ch.len_utf8(),
+                Some(ch) if is_path_unicode_char(ch) => {
+                    let cjk = is_cjk_letter(ch);
+                    if cjk && prev == Prev::Other || !cjk && prev == Prev::Cjk {
+                        break;
+                    }
+                    prev = if cjk { Prev::Cjk } else { Prev::Other };
+                    e += ch.len_utf8();
+                }
                 _ => break,
             }
         }
@@ -137,28 +255,10 @@ fn is_wide_punct(ch: char) -> bool {
         || matches!(ch, '\u{FF3B}'..='\u{FF40}' | '\u{FF5B}'..='\u{FF65}')
 }
 
-/// If a URL starts at `s`, return its (trimmed) end.
-fn url_at(text: &str, s: usize) -> Option<usize> {
+/// Scan a URL body starting at `body` and trim trailing punctuation / unbalanced closers.
+/// `min_end` is the minimum valid end offset (equals `body` for normal URLs).
+fn scan_url_tail(text: &str, body: usize, min_end: usize) -> usize {
     let b = text.as_bytes();
-    let rest = &b[s..];
-    const SCHEMES: [&[u8]; 6] = [
-        b"https://",
-        b"http://",
-        b"file://",
-        b"ftp://",
-        b"ssh://",
-        b"mailto:",
-    ];
-    let mut www = false;
-    let prefix = match SCHEMES.iter().find(|p| starts_with_ci(rest, p)) {
-        Some(p) => p.len(),
-        None if starts_with_ci(rest, b"www.") => {
-            www = true;
-            4
-        }
-        None => return None,
-    };
-    let body = s + prefix;
     let mut end = body;
     // Bracket balance: (open, close) counts for (), [], {}.
     let mut bal = [(0usize, 0usize); 3];
@@ -185,7 +285,7 @@ fn url_at(text: &str, s: usize) -> Option<usize> {
             }
         }
     }
-    while end > body {
+    while end > min_end {
         let k = match b[end - 1] {
             b'.' | b',' | b';' | b':' | b'!' | b'?' => {
                 end -= 1;
@@ -203,6 +303,32 @@ fn url_at(text: &str, s: usize) -> Option<usize> {
             break;
         }
     }
+    end
+}
+
+/// If a URL starts at `s`, return its (trimmed) end.
+fn url_at(text: &str, s: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let rest = &b[s..];
+    const SCHEMES: [&[u8]; 6] = [
+        b"https://",
+        b"http://",
+        b"file://",
+        b"ftp://",
+        b"ssh://",
+        b"mailto:",
+    ];
+    let mut www = false;
+    let prefix = match SCHEMES.iter().find(|p| starts_with_ci(rest, p)) {
+        Some(p) => p.len(),
+        None if starts_with_ci(rest, b"www.") => {
+            www = true;
+            4
+        }
+        None => return None,
+    };
+    let body = s + prefix;
+    let end = scan_url_tail(text, body, body);
     if end == body {
         return None;
     }
@@ -210,6 +336,258 @@ fn url_at(text: &str, s: usize) -> Option<usize> {
         return None;
     }
     Some(end)
+}
+
+/// Known source, config, and data extensions so `foo.rs:42` stays a file rather than a host.
+fn is_known_source_ext(ext: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(ext) else {
+        return false;
+    };
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "pyi"
+            | "pyw"
+            | "pyx"
+            | "go"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "mts"
+            | "cts"
+            | "tsx"
+            | "c"
+            | "h"
+            | "cc"
+            | "hh"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hxx"
+            | "m"
+            | "mm"
+            | "md"
+            | "mdx"
+            | "markdown"
+            | "txt"
+            | "text"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "jsonl"
+            | "ndjson"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "lock"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "rb"
+            | "erb"
+            | "rake"
+            | "pl"
+            | "pm"
+            | "php"
+            | "lua"
+            | "luau"
+            | "java"
+            | "kt"
+            | "kts"
+            | "scala"
+            | "groovy"
+            | "clj"
+            | "cljs"
+            | "cljc"
+            | "cs"
+            | "fs"
+            | "fsx"
+            | "vb"
+            | "swift"
+            | "dart"
+            | "hs"
+            | "lhs"
+            | "ml"
+            | "mli"
+            | "erl"
+            | "hrl"
+            | "ex"
+            | "exs"
+            | "elm"
+            | "gleam"
+            | "zig"
+            | "nim"
+            | "jl"
+            | "cr"
+            | "odin"
+            | "ada"
+            | "asm"
+            | "f90"
+            | "r"
+            | "rmd"
+            | "sql"
+            | "sol"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "htm"
+            | "xml"
+            | "xsl"
+            | "xslt"
+            | "svg"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "wasm"
+            | "wat"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "nix"
+            | "mk"
+            | "cmake"
+            | "gradle"
+            | "sbt"
+            | "bzl"
+            | "star"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "env"
+            | "properties"
+            | "plist"
+            | "csv"
+            | "tsv"
+            | "log"
+            | "rst"
+            | "adoc"
+            | "tex"
+            | "bib"
+            | "sty"
+            | "cls"
+            | "diff"
+            | "patch"
+            | "sum"
+            | "mod"
+            | "ron"
+            | "edn"
+            | "map"
+            | "snap"
+            | "dts"
+            | "dtsi"
+            | "ld"
+            | "rc"
+            | "po"
+            | "pot"
+            | "cu"
+            | "cuh"
+            | "wgsl"
+            | "glsl"
+            | "hlsl"
+            | "vert"
+            | "frag"
+            | "metal"
+            | "awk"
+            | "sed"
+            | "hbs"
+            | "ejs"
+            | "pug"
+            | "haml"
+            | "slim"
+            | "twig"
+            | "liquid"
+            | "tpl"
+            | "tmpl"
+            | "jinja"
+            | "j2"
+    )
+}
+
+/// True if `host` is a valid dotted-quad IPv4 address (each octet 0..=255).
+fn is_ipv4(host: &[u8]) -> bool {
+    let mut parts = 0usize;
+    for part in host.split(|&b| b == b'.') {
+        if part.is_empty() || part.len() > 3 || !part.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        let Ok(s) = std::str::from_utf8(part) else {
+            return false;
+        };
+        if s.parse::<u8>().is_err() {
+            return false;
+        }
+        parts += 1;
+    }
+    parts == 4
+}
+
+/// True if `host` looks like a bare hostname (`localhost`, IPv4, or dotted name with TLD).
+fn is_host(host: &[u8]) -> bool {
+    if host.is_empty() || host.contains(&b'/') || host.contains(&b'@') {
+        return false;
+    }
+    if host.eq_ignore_ascii_case(b"localhost") {
+        return true;
+    }
+    if is_ipv4(host) {
+        return true;
+    }
+    if host[0] == b'.' || host[host.len() - 1] == b'.' || !host.contains(&b'.') {
+        return false;
+    }
+    let mut last: &[u8] = &[];
+    for label in host.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label[0] == b'-'
+            || label[label.len() - 1] == b'-'
+            || !label
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return false;
+        }
+        last = label;
+    }
+    (2..=24).contains(&last.len())
+        && last.iter().all(u8::is_ascii_alphabetic)
+        && !is_known_source_ext(last)
+}
+
+/// If a bare `host:port[/path]` URL starts at `s` with host `[s, run_end)`, return its end.
+fn bare_host_port_at(text: &str, s: usize, run_end: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    if s >= 5 && &b[s - 5..s] == b"node:" {
+        return None;
+    }
+    if b.get(run_end) != Some(&b':') {
+        return None;
+    }
+    let host = &b[s..run_end];
+    if !is_host(host) {
+        return None;
+    }
+    let (port, pe) = parse_num(b, run_end + 1)?;
+    if port > u32::from(u16::MAX) {
+        return None;
+    }
+    match b.get(pe) {
+        Some(b'/' | b'?' | b'#') => Some(scan_url_tail(text, pe, pe)),
+        Some(&c) if c.is_ascii_alphanumeric() || c == b'_' => None,
+        _ => Some(pe),
+    }
 }
 
 /// After `www.`: a host with at least one more dot between non-empty labels.
@@ -331,9 +709,37 @@ fn path_base_ok(p: &str) -> bool {
         && p.chars().any(char::is_alphanumeric)
 }
 
-/// May carry a `:line` suffix: needs a `/` or a `.ext`.
+/// Well-known extensionless filenames that may carry a `:line` suffix.
+fn is_known_extensionless_file(p: &str) -> bool {
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "dockerfile"
+            | "containerfile"
+            | "jenkinsfile"
+            | "rakefile"
+            | "gemfile"
+            | "procfile"
+            | "justfile"
+            | "vagrantfile"
+            | "brewfile"
+            | "snakefile"
+            | "earthfile"
+            | "tiltfile"
+            | "sconstruct"
+            | "sconscript"
+            | "codeowners"
+            | "owners"
+            | "readme"
+            | "license"
+            | "changelog"
+    )
+}
+
+/// May carry a `:line` suffix: needs a `/`, a `.ext`, or a well-known extensionless name.
 fn positioned_ok(p: &str) -> bool {
-    path_base_ok(p) && (p.contains('/') || has_ext(p))
+    path_base_ok(p) && (p.contains('/') || has_ext(p) || is_known_extensionless_file(p))
 }
 
 /// Without a position: must clearly look like a path.
@@ -364,6 +770,9 @@ fn file_link(text: &str, s: usize, run_end: usize, out: &mut Vec<Link>) -> usize
     let Some(path) = text.get(s..pe) else {
         return run_end;
     };
+    if is_host(path.as_bytes()) {
+        return run_end;
+    }
     if pe == run_end
         && positioned_ok(path)
         && let Some((line, col, end)) = position_suffix(b, run_end)
@@ -723,13 +1132,88 @@ mod tests {
         none("version 1.2.3");
         none("v1.2.3:4");
         none("at 12:30:45");
-        none("listening on 127.0.0.1:8080");
-        none("http server at localhost:3000");
         none("hello world");
         none("a:b");
         none("key:value pairs");
         none("std::io::Result<()>");
         none("ratio 3:2");
+    }
+
+    #[test]
+    fn bare_host_port_urls() {
+        for (t, want) in [
+            ("example.com:443", "example.com:443"),
+            ("localhost:8080", "localhost:8080"),
+            ("Localhost:3000", "Localhost:3000"),
+            ("api.example.co.uk:8443/path", "api.example.co.uk:8443/path"),
+            ("127.0.0.1:3000", "127.0.0.1:3000"),
+            ("listening on 127.0.0.1:8080", "127.0.0.1:8080"),
+            ("http server at localhost:3000", "localhost:3000"),
+            (
+                "api.example.co.uk:8443/path?a=1&b=2#frag",
+                "api.example.co.uk:8443/path?a=1&b=2#frag",
+            ),
+            (
+                "api.example.co.uk:8443/wiki/Rust_(lang)",
+                "api.example.co.uk:8443/wiki/Rust_(lang)",
+            ),
+            ("(example.com:443)", "example.com:443"),
+            (
+                "(api.example.co.uk:8443/path)",
+                "api.example.co.uk:8443/path",
+            ),
+            (
+                "(api.example.co.uk:8443/wiki/Rust_(lang))",
+                "api.example.co.uk:8443/wiki/Rust_(lang)",
+            ),
+            ("see example.com:443.", "example.com:443"),
+            (
+                "see api.example.co.uk:8443/path, ok?",
+                "api.example.co.uk:8443/path",
+            ),
+            ("see localhost:8080: something", "localhost:8080"),
+            ("example.com:65535", "example.com:65535"),
+            ("127.0.0.1:3000/", "127.0.0.1:3000/"),
+            ("見てexample.com:443。", "example.com:443"),
+            ("파일localhost:8080을", "localhost:8080"),
+            ("open http://example.com:443/x", "http://example.com:443/x"),
+        ] {
+            one(t, url(t, want));
+        }
+        none("example.com:0");
+        none("example.com:99999");
+        none("999.999.999.999:80");
+        none("1.2.3:80");
+        none("localhost:3000abc");
+        none("example.com");
+    }
+
+    #[test]
+    fn files_with_line_not_confused_with_hosts() {
+        for (t, path, line, col) in [
+            ("src/main.rs:42", "src/main.rs", Some(42), None),
+            ("Makefile:12", "Makefile", Some(12), None),
+            ("foo.py:3:5", "foo.py", Some(3), Some(5)),
+            ("./a.b:10", "./a.b", Some(10), None),
+            ("foo.rs:42:9", "foo.rs", Some(42), Some(9)),
+            ("script.sh:2", "script.sh", Some(2), None),
+            ("data.json:10", "data.json", Some(10), None),
+            ("config.toml:1", "config.toml", Some(1), None),
+            ("config.yaml:3", "config.yaml", Some(3), None),
+            ("config.yml:3", "config.yml", Some(3), None),
+            ("Cargo.lock:99", "Cargo.lock", Some(99), None),
+            ("README.md:5", "README.md", Some(5), None),
+            ("notes.txt:1", "notes.txt", Some(1), None),
+            ("a.c:4", "a.c", Some(4), None),
+            ("a.h:4", "a.h", Some(4), None),
+            ("a.go:7", "a.go", Some(7), None),
+            ("a.js:12", "a.js", Some(12), None),
+            ("a.ts:12", "a.ts", Some(12), None),
+            ("src/example.com:42", "src/example.com", Some(42), None),
+            ("./example.com:42", "./example.com", Some(42), None),
+        ] {
+            one(t, fp(t, t, path, line, col));
+        }
     }
 
     #[test]
@@ -768,6 +1252,152 @@ mod tests {
         one(t, fp(t, "~/文書/メモ.md", "~/文書/メモ.md", None, None));
         let t = "링크 https://example.com/경로。다음";
         one(t, url(t, "https://example.com/경로"));
+    }
+
+    #[test]
+    fn cjk_glued_to_paths() {
+        let t = "파일src/main.rs:10을";
+        one(t, fp(t, "src/main.rs:10", "src/main.rs", Some(10), None));
+        let t = "見てsrc/lib.rs:5です";
+        one(t, fp(t, "src/lib.rs:5", "src/lib.rs", Some(5), None));
+        let t = "路径/tmp/a.txt。";
+        one(t, fp(t, "/tmp/a.txt", "/tmp/a.txt", None, None));
+        let t = "src/main.rs을";
+        one(t, fp(t, "src/main.rs", "src/main.rs", None, None));
+        let t = "src/lib.rsです";
+        one(t, fp(t, "src/lib.rs", "src/lib.rs", None, None));
+        let t = "src/lib.rsの解説";
+        one(t, fp(t, "src/lib.rs", "src/lib.rs", None, None));
+        let t = "「/tmp/a.txt」";
+        one(t, fp(t, "/tmp/a.txt", "/tmp/a.txt", None, None));
+        let t = "ａｂｃsrc/main.rs:10ｚ";
+        one(t, fp(t, "src/main.rs:10", "src/main.rs", Some(10), None));
+        let t = "파일/tmp/a.txt！";
+        one(t, fp(t, "/tmp/a.txt", "/tmp/a.txt", None, None));
+    }
+
+    #[test]
+    fn cjk_path_components() {
+        for (t, whole, path, line) in [
+            (
+                "파일src/main.rs:10을",
+                "src/main.rs:10",
+                "src/main.rs",
+                Some(10),
+            ),
+            (
+                "見てsrc/lib.rs:5です",
+                "src/lib.rs:5",
+                "src/lib.rs",
+                Some(5),
+            ),
+            ("路径/tmp/a.txt。", "/tmp/a.txt", "/tmp/a.txt", None),
+            (
+                "ファイル「~/文書/メモ.md」",
+                "~/文書/メモ.md",
+                "~/文書/メモ.md",
+                None,
+            ),
+            (
+                "「./資料/a.png」を見て",
+                "./資料/a.png",
+                "./資料/a.png",
+                None,
+            ),
+            ("/tmp/a.txtです", "/tmp/a.txt", "/tmp/a.txt", None),
+            ("/tmp/café.txt", "/tmp/café.txt", "/tmp/café.txt", None),
+            ("文書/メモ.md", "文書/メモ.md", "文書/メモ.md", None),
+            (
+                "~/문서/메모.md:3을",
+                "~/문서/메모.md:3",
+                "~/문서/메모.md",
+                Some(3),
+            ),
+            ("見て 文書/メモ.md を", "文書/メモ.md", "文書/メモ.md", None),
+            (
+                "/home/佐々木/a.rs:2",
+                "/home/佐々木/a.rs:2",
+                "/home/佐々木/a.rs",
+                Some(2),
+            ),
+            (
+                "src/main.rs:10을",
+                "src/main.rs:10",
+                "src/main.rs",
+                Some(10),
+            ),
+            (
+                "./資料/图片/a.png、次",
+                "./資料/图片/a.png",
+                "./資料/图片/a.png",
+                None,
+            ),
+            (
+                "~/文書/src/a.rs:1",
+                "~/文書/src/a.rs:1",
+                "~/文書/src/a.rs",
+                Some(1),
+            ),
+        ] {
+            one(t, fp(t, whole, path, line, None));
+        }
+        // Fullwidth punctuation is never part of a path.
+        none("~/文書・メモ.md");
+        let t = "【./a/b.rs:4】";
+        one(t, fp(t, "./a/b.rs:4", "./a/b.rs", Some(4), None));
+        // CJK glued to ASCII within one component ends the path.
+        let t = "./a/b文書.md";
+        one(t, fp(t, "./a/b", "./a/b", None, None));
+        none("文書");
+        none("文書/");
+    }
+
+    #[test]
+    fn char_range_with_cjk_components() {
+        let t = "ファイル「~/文書/メモ.md」";
+        let l = &find_links(t)[0];
+        assert_eq!(&t[l.range.clone()], "~/文書/メモ.md");
+        assert_eq!(char_range(t, &l.range), 5..15);
+        let t = "「./資料/a.png」を見て";
+        let l = &find_links(t)[0];
+        assert_eq!(char_range(t, &l.range), 1..11);
+    }
+
+    #[test]
+    fn latin_non_ascii_paths_preserved() {
+        let t = "/tmp/café.txt";
+        one(t, fp(t, "/tmp/café.txt", "/tmp/café.txt", None, None));
+        let t = "at /tmp/café.txt:12 here";
+        one(
+            t,
+            fp(t, "/tmp/café.txt:12", "/tmp/café.txt", Some(12), None),
+        );
+        let t = "src/naïve.rs:3";
+        one(t, fp(t, "src/naïve.rs:3", "src/naïve.rs", Some(3), None));
+        let t = "über/straße.py:7";
+        one(
+            t,
+            fp(t, "über/straße.py:7", "über/straße.py", Some(7), None),
+        );
+    }
+
+    #[test]
+    fn char_range_with_wide_cjk_glued() {
+        let t = "파일src/main.rs:10을";
+        let l = &find_links(t)[0];
+        assert_eq!(&t[l.range.clone()], "src/main.rs:10");
+        assert_eq!(char_range(t, &l.range), 2..16);
+        // Display columns (2 cells per Hangul char): "파일" occupies cols 0..4.
+        let mut col = 0usize;
+        let mut cols = Vec::new();
+        for ch in t.chars() {
+            for _ in 0..ch.len_utf8() {
+                cols.push(col);
+            }
+            col += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        }
+        assert_eq!(cols[l.range.start], 4);
+        assert_eq!(cols[l.range.end - 1], 17);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Shell integration (OSC 133 + OSC 7) for zsh, bash and fish, injected without editing user files.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 
 const ZSH_ENV_SCRIPT: &str = r#"# Ladybird shell integration for zsh
 if (( ${+LADYBIRD_ORIG_ZDOTDIR} )); then
@@ -237,16 +237,10 @@ fn ensure_dir_private(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomic (temp + rename), so a shell starting during a server restart never sources a
+/// half-written script, and a symlink at `path` is replaced rather than followed.
 fn write_file_private(path: &Path, content: &str) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(content.as_bytes())?;
-    file.flush()
+    crate::server::write_atomic(path, content.as_bytes(), 0o600)
 }
 
 /// Write the integration scripts under `home/shell/` (zsh/.zshenv, bash/ladybird.bash, fish/fish/vendor_conf.d/ladybird.fish). Overwrites every start; dirs 0700, files 0600.
@@ -369,6 +363,7 @@ pub fn inject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};

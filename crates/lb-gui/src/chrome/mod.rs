@@ -11,6 +11,7 @@ pub mod dialogs;
 pub mod finder;
 pub mod fuzzy;
 pub mod hints;
+pub mod recents;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
@@ -18,8 +19,11 @@ pub mod statusbar;
 pub mod style;
 pub mod tabbar;
 pub mod text;
+pub mod toast;
 pub mod widgets;
 
+#[cfg(test)]
+pub(crate) mod png;
 #[cfg(test)]
 pub mod testing;
 
@@ -144,6 +148,7 @@ pub struct Chrome {
     pub activity: activity::ActivityView,
     pub settings: settings::SettingsView,
     pub search: search::SearchField,
+    pub toast: toast::Toast,
 }
 
 impl Chrome {
@@ -272,6 +277,11 @@ impl Chrome {
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
             }
         }
+
+        // The config toast floats over everything and always sees the mouse.
+        cx.input = input;
+        let bottom = l.statusbar.map_or(window.bottom(), |s| s.y);
+        self.toast.draw(&mut cx, bottom);
 
         if let Some(s) = cx.redraw_in {
             out.push(Intent::RedrawIn(s));

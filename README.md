@@ -91,7 +91,8 @@ cwd, OSC 8 links, OSC 52 clipboard, `file:line:col` links that open in your edit
 
 **Modern terminal**<br>
 Full kitty keyboard protocol, synchronized output (mode 2026), regex scrollback search,
-Hangul/CJK and emoji fallback, IME preedit at the cursor.
+Hangul/CJK and emoji fallback, IME preedit at the cursor. Images through the kitty graphics
+protocol, Sixel and iTerm2 inline images ([`docs/graphics.md`](docs/graphics.md)).
 
 </td>
 </tr>
@@ -99,15 +100,16 @@ Hangul/CJK and emoji fallback, IME preedit at the cursor.
 <td valign="top">
 
 **Remote**<br>
-Opt-in `--listen 0.0.0.0` with a token for phones on your LAN or Tailscale; the GUI shows
+Opt-in `--listen` with a token, over TLS with pinned certificates or an SSH tunnel
+(`lb connect`); the GUI shows
 sessions from several servers side by side, with clipboard sync and file drops.
 
 </td>
 <td valign="top">
 
 **Lua config**<br>
-One `init.lua`: keybindings, key sequences, modes, themes, custom actions with pickers,
-event hooks and resume rules.
+One `init.lua`, hot reloaded on save: keybindings, modes, themes, actions with pickers,
+event hooks, timers and built-in recipes ([`docs/recipes.md`](docs/recipes.md)).
 
 </td>
 <td valign="top">
@@ -117,11 +119,35 @@ No telemetry, no accounts, no network calls except to servers you configure.
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+**For agents**<br>
+`lb mcp` is an MCP server for Claude Code, Codex, Gemini CLI and Antigravity. Forked panes
+form a session tree, and `lb agent` routes permission prompts ([`docs/mcp.md`](docs/mcp.md)).
+
+</td>
+<td valign="top">
+
+**Keyboard first**<br>
+A full macOS menu bar, a palette that ranks recent commands, a keyboard-driven settings panel,
+resize modes, and light or dark themes that follow the system.
+
+</td>
+<td valign="top">
+
+**Cross platform**<br>
+macOS first. Linux (Wayland and X11) builds, and FreeBSD and Windows type-check
+([`docs/platforms.md`](docs/platforms.md)).
+
+</td>
+</tr>
 </table>
 
 ## Quickstart
 
-Requirements: macOS 13+, a Rust toolchain (stable).
+Requirements: macOS 13+, a Rust toolchain (stable). For Linux, see
+[`docs/platforms.md`](docs/platforms.md).
 
 ```sh
 git clone git@github.com:omakasekim/Ladybird.git ladybird && cd ladybird
@@ -129,6 +155,17 @@ scripts/bundle-macos.sh          # builds dist/Ladybird.app (release, ad-hoc sig
 open dist/Ladybird.app
 scripts/install.sh               # optional: symlinks `lb` into ~/.local/bin (asks first)
 ```
+
+Linux (x86_64 or aarch64, glibc 2.28+): build a tarball with
+[`packaging/linux/make-tarball.sh`](packaging/linux/make-tarball.sh), then install it into
+`~/.local` (no sudo; `--prefix DIR` and `--uninstall` also work):
+
+```sh
+packaging/linux/make-tarball.sh            # dist/ladybird-<ver>-<arch>-linux.tar.gz (+ .sha256)
+tar xzf dist/ladybird-*-linux.tar.gz && cd ladybird-*/ && ./install.sh
+```
+
+See [`docs/platforms.md`](docs/platforms.md) for the support matrix and what was verified.
 
 From source without bundling:
 
@@ -188,7 +225,10 @@ permission prompt means *waiting*, quiet after work means *done*, a non-zero exi
 
 ## Configuration
 
-`~/.ladybird/init.lua` (reloaded with `lb reload` or from the palette):
+`~/.ladybird/init.lua` is reloaded automatically on save. Errors appear in a small toast
+with the file and line, and the last good config stays active. Changes made in the Settings panel
+go to `~/.ladybird/settings.lua`, which loads after `init.lua`. Ladybird never rewrites your
+`init.lua`.
 
 ```lua
 local lb = ladybird
@@ -212,6 +252,15 @@ end)
 
 lb.resume_rule("claude", { "claude", "--continue" })
 ```
+
+```sh
+lb config check                  # offline: errors with file:line, "did you mean" for typos
+lb config set font.size 14       # writes settings.lua and reloads
+lb config docs                   # the full reference, also in docs/config.md
+```
+
+Every setting, action and default key is listed in [`docs/config.md`](docs/config.md), which is
+generated from the code.
 
 There is no plugin runtime. Customization is Lua config plus the `lb` CLI and shell hooks,
 nothing else: no embedded Node, Python or WASM host, no extension marketplace.
@@ -243,6 +292,16 @@ and the GUI's idle-timer fix. The end-to-end table above was not re-measured aft
 the throughput and idle rows as the last measured values; they have not been re-checked. Method, machine load, raw data and what was not measured:
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
+### 0.2.0 changes
+
+Measured for 0.2.0 (see [`docs/agents/perf-v2.md`](docs/agents/perf-v2.md)); the end-to-end
+table above was not re-run.
+
+- Server threads with 50 panes: 206 → 11.
+- 6 flooding panes: 16.3-17.2 → 13.4-13.9 s CPU.
+- Offscreen GUI paced feed: 164 MiB/s, so rendering is not the bottleneck.
+- Warm GPU init: 8-9 → 1.3-2.3 ms.
+
 ## Architecture
 
 ```
@@ -269,7 +328,9 @@ the throughput and idle rows as the last measured values; they have not been re-
 | `lb-config` | Lua config, keybindings, modes, actions, themes |
 | `lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events |
 | `lb-gui` | `ladybird`: the native window, renderer and chrome |
-| `lb-cli` | `lb` |
+| `lb-cli` | `lb`, including `lb mcp` and `lb agent` |
+| `lb-remote` | TLS pins, the server registry and SSH tunnels for remote servers |
+| `fuzz` | Mutation fuzz targets for the parsers and protocol (`lbfuzz`) |
 
 The full protocol is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 

@@ -1,0 +1,4 @@
+GET /ws?token=ÿþ HTTP/1.1
+Host: localhost:7711
+X-€: í €
+

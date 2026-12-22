@@ -37,7 +37,19 @@ pub fn cwd_of(pid: i32) -> Option<String> {
         .and_then(|p| p.to_str().map(String::from))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// FreeBSD: sysctl KERN_PROC_CWD (lb_term::process has the implementation).
+#[cfg(target_os = "freebsd")]
+pub fn cwd_of(pid: i32) -> Option<String> {
+    lb_term::process::process_cwd(pid)
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn cmdline_of(pid: i32) -> Option<Vec<String>> {
+    let argv = lb_term::process::process_info(pid)?.argv;
+    (!argv.is_empty()).then_some(argv)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn cwd_of(_pid: i32) -> Option<String> {
     None
 }
@@ -88,11 +100,31 @@ pub fn cmdline_of(pid: i32) -> Option<Vec<String>> {
     (!args.is_empty()).then_some(args)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn cmdline_of(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
+#[cfg(windows)]
+pub fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
+}
+
+/// Windows: no umask (files inherit the profile directory's ACL).
+#[cfg(windows)]
+pub fn umask(_mask: u32) -> u32 {
+    0
+}
+
+/// Windows: run `git` at below-normal priority.
+#[cfg(windows)]
+pub fn renice_cmd(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+}
+
+#[cfg(unix)]
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: buffer is valid and writable for its full length.
@@ -105,12 +137,14 @@ pub fn hostname() -> String {
 }
 
 /// Set the process umask, returning the previous one.
+#[cfg(unix)]
 pub fn umask(mask: u32) -> u32 {
     // SAFETY: umask has no memory-safety preconditions.
     unsafe { libc::umask(mask as libc::mode_t) as u32 }
 }
 
 /// Lower our own scheduling priority for the calling thread's children (used before `git`).
+#[cfg(unix)]
 pub fn renice_cmd(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     // SAFETY: the closure runs in the forked child before exec and only calls the

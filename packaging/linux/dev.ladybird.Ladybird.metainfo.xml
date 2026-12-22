@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.ladybird.Ladybird</id>
+  <name>Ladybird</name>
+  <summary>Fast terminal multiplexer for coding agents and shells</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <launchable type="desktop-id">dev.ladybird.Ladybird.desktop</launchable>
+  <provides>
+    <binary>ladybird</binary>
+    <binary>ladybirdd</binary>
+    <binary>lb</binary>
+  </provides>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <description>
+    <p>A long-lived server owns every terminal; GUI windows, browsers and the lb CLI attach,
+    detach and reattach without killing anything.</p>
+  </description>
+</component>

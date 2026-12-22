@@ -1,0 +1,798 @@
+//! Integration tests for `lb agent`, `lb tree`, `lb branch`, and `lb session export|import`.
+//!
+//! Uses only fake agent shell scripts via `common::FAKE_AGENT`; never invokes real agents.
+
+mod common;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use common::{Server, path_str};
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+#[test]
+#[ignore]
+fn __serve() {
+    common::serve_if_asked()
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let t = Instant::now();
+        loop {
+            if let Some(status) = self.as_mut().try_wait().unwrap() {
+                self.0 = None;
+                return status;
+            }
+            if t.elapsed() >= timeout {
+                let mut c = self.0.take().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+                panic!("child process did not exit within {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn str_vec(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap_or_else(|| panic!("expected JSON array, got {v}"))
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .unwrap_or_else(|| panic!("expected string element in {v}"))
+                .to_string()
+        })
+        .collect()
+}
+
+fn wait_for_capture(srv: &Server, target: &str, needle: &str) -> String {
+    srv.until(
+        10,
+        &format!("capture of {target} to contain {needle:?}"),
+        || {
+            let text = srv.capture(target);
+            text.contains(needle).then_some(text)
+        },
+    )
+}
+
+fn wait_for_state(srv: &Server, id: &str, want: &str) {
+    srv.until(10, &format!("pane {id} state == {want}"), || {
+        let pane = srv.pane(id);
+        let state = pane["status"]["state"].as_str()?;
+        (state == want).then_some(())
+    });
+}
+
+fn list_items<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
+    if let Some(a) = v.as_array() {
+        return a;
+    }
+    for k in keys {
+        if let Some(a) = v.get(*k).and_then(Value::as_array) {
+            return a;
+        }
+    }
+    panic!("expected array or one of {keys:?} in {v}")
+}
+
+fn entry_matches(entry: &Value, id: &str, label: &str) -> bool {
+    let matches_field = |k: &str| {
+        matches!(
+            entry.get(k).and_then(Value::as_str),
+            Some(s) if s == id || s == label
+        )
+    };
+    matches_field("pane") || matches_field("id") || matches_field("label")
+}
+
+fn entry_state(entry: &Value) -> Option<&str> {
+    entry
+        .pointer("/status/state")
+        .or_else(|| entry.get("status"))
+        .or_else(|| entry.get("state"))
+        .and_then(Value::as_str)
+}
+
+fn find_tree_node<'a>(nodes: &'a [Value], id: &str) -> Option<&'a Value> {
+    for n in nodes {
+        if n["pane"].as_str() == Some(id) {
+            return Some(n);
+        }
+        if let Some(children) = n["children"].as_array()
+            && let Some(found) = find_tree_node(children, id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn tree_roots(tree: &Value) -> &[Value] {
+    let sessions = tree["sessions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected sessions array in tree: {tree}"));
+    sessions
+        .first()
+        .unwrap_or_else(|| panic!("expected at least one session in tree: {tree}"))["roots"]
+        .as_array()
+        .unwrap_or_else(|| panic!("expected roots array in tree: {tree}"))
+}
+
+#[test]
+fn spawn_claude_prompt_and_prompt_file() {
+    let srv = Server::start("spcl");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let b = path_str(&claude);
+
+    let res = srv.json(&[
+        "agent",
+        "spawn",
+        "claude",
+        "--bin",
+        b,
+        "--label",
+        "a1",
+        "--prompt",
+        "fix the bug",
+    ]);
+    let id1 = res["pane"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("spawn missing pane.id: {res}"));
+    let p1 = srv.pane(id1);
+    assert_eq!(p1["agent"], "claude", "pane meta: {p1}");
+    assert_eq!(str_vec(&p1["resume"]), vec![b, "--continue"]);
+    assert_eq!(str_vec(&p1["command"]), vec![b, "fix the bug"]);
+    wait_for_capture(&srv, id1, "fake-agent argv: [fix the bug]");
+
+    let prompt_path = srv.home.join("prompt.txt");
+    std::fs::write(&prompt_path, "from prompt file").unwrap();
+    let res2 = srv.json(&[
+        "agent",
+        "spawn",
+        "claude",
+        "--bin",
+        b,
+        "--label",
+        "a2",
+        "--prompt-file",
+        path_str(&prompt_path),
+    ]);
+    let id2 = res2["pane"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("spawn missing pane.id: {res2}"));
+    let p2 = srv.pane(id2);
+    assert_eq!(p2["agent"], "claude", "pane meta: {p2}");
+    assert_eq!(str_vec(&p2["resume"]), vec![b, "--continue"]);
+    assert_eq!(str_vec(&p2["command"]), vec![b, "from prompt file"]);
+    wait_for_capture(&srv, id2, "fake-agent argv: [from prompt file]");
+
+    let res3 = srv.json(&[
+        "agent",
+        "spawn",
+        "claude",
+        "--bin",
+        b,
+        "--label",
+        "a3",
+        "--prompt",
+        "do it",
+        "--",
+        "--model",
+        "opus",
+        "--verbose",
+    ]);
+    let id3 = res3["pane"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("spawn missing pane.id: {res3}"));
+    let p3 = srv.pane(id3);
+    assert_eq!(
+        str_vec(&p3["command"]),
+        vec![b, "--model", "opus", "--verbose", "do it"]
+    );
+    assert_eq!(
+        str_vec(&p3["resume"]),
+        vec![b, "--model", "opus", "--verbose", "--continue"]
+    );
+    wait_for_capture(
+        &srv,
+        id3,
+        "fake-agent argv: [--model] [opus] [--verbose] [do it]",
+    );
+}
+
+#[test]
+fn spawn_gemini_and_codex_rules() {
+    let srv = Server::start("spgc");
+    let gemini = srv.script("gemini", common::FAKE_AGENT);
+    let codex = srv.script("codex", common::FAKE_AGENT);
+    let gb = path_str(&gemini);
+    let cb = path_str(&codex);
+
+    let gres = srv.json(&[
+        "agent",
+        "spawn",
+        "gemini",
+        "--bin",
+        gb,
+        "--label",
+        "g1",
+        "--prompt",
+        "hello gemini",
+    ]);
+    let gid = gres["pane"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("spawn missing pane.id: {gres}"));
+    let gp = srv.pane(gid);
+    assert_eq!(gp["agent"], "gemini", "pane meta: {gp}");
+    assert_eq!(str_vec(&gp["command"]), vec![gb, "-i", "hello gemini"]);
+    assert_eq!(str_vec(&gp["resume"]), vec![gb, "--resume", "latest"]);
+    wait_for_capture(&srv, gid, "fake-agent argv: [-i] [hello gemini]");
+
+    let cres = srv.json(&[
+        "agent",
+        "spawn",
+        "codex",
+        "--bin",
+        cb,
+        "--label",
+        "c1",
+        "--prompt",
+        "hello codex",
+        "--",
+        "--full-auto",
+    ]);
+    let cid = cres["pane"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("spawn missing pane.id: {cres}"));
+    let cp = srv.pane(cid);
+    assert_eq!(cp["agent"], "codex", "pane meta: {cp}");
+    assert_eq!(
+        str_vec(&cp["resume"]),
+        vec![cb, "--full-auto", "resume", "--last"]
+    );
+    let ccmd = str_vec(&cp["command"]);
+    assert_eq!(ccmd[0], cb);
+    assert_eq!(ccmd[1], "--full-auto");
+    assert!(ccmd.contains(&"hello codex".to_string()), "cmd: {ccmd:?}");
+    wait_for_capture(&srv, cid, "fake-agent argv: [--full-auto] [hello codex]");
+}
+
+#[test]
+fn agent_ls_filters_plain_panes() {
+    let srv = Server::start("als");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let b = path_str(&claude);
+
+    let plain = srv.call("run", json!({ "command": ["sleep", "100"] }));
+    let plain_id = plain["pane"]["id"].as_str().unwrap();
+
+    let spawned = srv.json(&[
+        "agent", "spawn", "claude", "--bin", b, "--label", "a1", "--prompt", "hi",
+    ]);
+    let agent_id = spawned["pane"]["id"].as_str().unwrap();
+    wait_for_state(&srv, agent_id, "waiting");
+
+    let ls_json = srv.json(&["agent", "ls"]);
+    let items = list_items(&ls_json, &["agents", "panes", "items"]);
+    let a1 = items
+        .iter()
+        .find(|e| entry_matches(e, agent_id, "a1"))
+        .unwrap_or_else(|| panic!("a1 missing from agent ls: {ls_json}"));
+    assert_eq!(entry_state(a1), Some("waiting"), "agent entry: {a1}");
+    assert!(
+        !items.iter().any(|e| entry_matches(e, plain_id, plain_id)),
+        "plain pane should be hidden without --all: {ls_json}"
+    );
+
+    let ls_all = srv.json(&["agent", "ls", "--all"]);
+    let all_items = list_items(&ls_all, &["agents", "panes", "items"]);
+    assert!(
+        all_items
+            .iter()
+            .any(|e| entry_matches(e, plain_id, plain_id)),
+        "plain pane should appear with --all: {ls_all}"
+    );
+
+    let human = srv.lb(&["agent", "ls"]);
+    assert!(
+        human.status.success(),
+        "lb agent ls failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("a1"), "human output missing a1: {text:?}");
+    assert!(
+        text.contains("waiting"),
+        "human output missing state: {text:?}"
+    );
+    assert!(
+        !text.contains(plain_id),
+        "human output should hide plain pane {plain_id}: {text:?}"
+    );
+}
+
+#[test]
+fn approval_routing_pending_answer_and_wait() {
+    let srv = Server::start("aprv");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let b = path_str(&claude);
+
+    let spawned = srv.json(&[
+        "agent", "spawn", "claude", "--bin", b, "--label", "a1", "--prompt", "edit",
+    ]);
+    let id = spawned["pane"]["id"].as_str().unwrap();
+
+    let wait_ok = srv.lb(&[
+        "agent",
+        "wait",
+        "a1",
+        "--state",
+        "waiting",
+        "--timeout",
+        "10",
+    ]);
+    assert!(
+        wait_ok.status.success(),
+        "wait waiting failed: {}{}",
+        String::from_utf8_lossy(&wait_ok.stdout),
+        String::from_utf8_lossy(&wait_ok.stderr)
+    );
+
+    let pending = srv.json(&["agent", "pending"]);
+    let pitems = list_items(&pending, &["pending", "agents", "panes", "items"]);
+    let entry = pitems
+        .iter()
+        .find(|e| entry_matches(e, id, "a1"))
+        .unwrap_or_else(|| panic!("a1 missing from agent pending: {pending}"));
+    let entry_text = entry.to_string();
+    assert!(
+        entry_text.contains("Do you want to make this edit"),
+        "pending entry missing prompt line: {entry}"
+    );
+    assert!(
+        entry_text.contains("1. Yes"),
+        "pending entry missing option line: {entry}"
+    );
+
+    let ans = srv.lb(&["agent", "answer", "a1", "1"]);
+    assert!(
+        ans.status.success(),
+        "answer failed: {}{}",
+        String::from_utf8_lossy(&ans.stdout),
+        String::from_utf8_lossy(&ans.stderr)
+    );
+    wait_for_capture(&srv, id, "answered: 1");
+    wait_for_state(&srv, id, "done");
+
+    let refused = srv.lb(&["agent", "answer", "a1", "x"]);
+    assert!(
+        !refused.status.success(),
+        "answer without --force on done agent should fail"
+    );
+
+    let forced = srv.lb(&["agent", "answer", "a1", "x", "--force"]);
+    assert!(
+        forced.status.success(),
+        "answer with --force should succeed: {}{}",
+        String::from_utf8_lossy(&forced.stdout),
+        String::from_utf8_lossy(&forced.stderr)
+    );
+
+    let wait_to = srv.lb(&["agent", "wait", "a1", "--state", "failed", "--timeout", "1"]);
+    assert_eq!(
+        wait_to.status.code(),
+        Some(124),
+        "expected exit 124 on wait timeout, got {:?}: {}{}",
+        wait_to.status.code(),
+        String::from_utf8_lossy(&wait_to.stdout),
+        String::from_utf8_lossy(&wait_to.stderr)
+    );
+}
+
+#[test]
+fn watch_on_waiting_exits_after_count() {
+    let srv = Server::start("wtch");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let b = path_str(&claude);
+    let hook_file = srv.home.join("watch.log");
+    let hook_cmd = format!(
+        "echo \"$LB_PANE $LB_STATE $LB_LABEL\" >> {}",
+        path_str(&hook_file)
+    );
+
+    let mut watch = ChildGuard::new(
+        srv.lb_cmd()
+            .args(["agent", "watch", "--count", "2", "--on-waiting", &hook_cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let spawned = srv.json(&[
+        "agent", "spawn", "claude", "--bin", b, "--label", "a1", "--prompt", "watch me",
+    ]);
+    let id = spawned["pane"]["id"].as_str().unwrap();
+
+    let expected = format!("{id} waiting a1");
+    srv.until(10, "on-waiting hook output", || {
+        let s = std::fs::read_to_string(&hook_file).ok()?;
+        s.contains(&expected).then_some(())
+    });
+
+    // If working->waiting was only one observed change, answer to emit done as the second.
+    if watch.as_mut().try_wait().unwrap().is_none() {
+        let _ = srv.lb(&["agent", "answer", "a1", "1"]);
+    }
+
+    let status = watch.wait_exit(Duration::from_secs(15));
+    assert!(status.success(), "lb agent watch exited with {status}");
+}
+
+#[test]
+fn watch_on_failed_hook() {
+    let srv = Server::start("wfai");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let fail_script = format!(
+        "#!/bin/bash\nexport FAKE_FAIL=1\nexec {} \"$@\"\n",
+        path_str(&claude)
+    );
+    let failing = srv.script("claude-fail", &fail_script);
+    let fb = path_str(&failing);
+
+    let hook_file = srv.home.join("failed.log");
+    let hook_cmd = format!(
+        "echo \"$LB_PANE $LB_STATE $LB_LABEL\" >> {}",
+        path_str(&hook_file)
+    );
+
+    let mut watch = ChildGuard::new(
+        srv.lb_cmd()
+            .args(["agent", "watch", "--count", "3", "--on-failed", &hook_cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let spawned = srv.json(&[
+        "agent",
+        "spawn",
+        "claude",
+        "--bin",
+        fb,
+        "--label",
+        "f1",
+        "--prompt",
+        "fail please",
+    ]);
+    let id = spawned["pane"]["id"].as_str().unwrap();
+
+    wait_for_state(&srv, id, "waiting");
+    let ans = srv.lb(&["agent", "answer", "f1", "1"]);
+    assert!(
+        ans.status.success(),
+        "answer failed: {}{}",
+        String::from_utf8_lossy(&ans.stdout),
+        String::from_utf8_lossy(&ans.stderr)
+    );
+
+    let expected = format!("{id} failed f1");
+    srv.until(10, "on-failed hook output", || {
+        let s = std::fs::read_to_string(&hook_file).ok()?;
+        s.contains(&expected).then_some(())
+    });
+
+    if watch.as_mut().try_wait().unwrap().is_none() {
+        let _ = watch.as_mut().kill();
+        let _ = watch.as_mut().wait();
+    }
+}
+
+#[test]
+fn lineage_from_inside_pane_and_no_lineage() {
+    let srv = Server::start("lin");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let b = path_str(&claude);
+
+    let parent = srv.call(
+        "run",
+        json!({ "command": ["sleep", "100"], "label": "parent" }),
+    );
+    let parent_id = parent["pane"]["id"].as_str().unwrap();
+
+    let out = srv.lb_env(
+        &[
+            "--json", "agent", "spawn", "claude", "--bin", b, "--label", "child",
+        ],
+        &[("LADYBIRD_PANE", parent_id)],
+    );
+    assert!(
+        out.status.success(),
+        "spawn with LADYBIRD_PANE failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let child_res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let child_id = child_res["pane"]["id"].as_str().unwrap();
+    let child_pane = srv.pane(child_id);
+    assert_eq!(
+        child_pane["lineage"]["parent"].as_str(),
+        Some(parent_id),
+        "child lineage: {child_pane}"
+    );
+
+    let out_no = srv.lb_env(
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "claude",
+            "--bin",
+            b,
+            "--label",
+            "orphan",
+            "--no-lineage",
+        ],
+        &[("LADYBIRD_PANE", parent_id)],
+    );
+    assert!(
+        out_no.status.success(),
+        "spawn with --no-lineage failed: {}{}",
+        String::from_utf8_lossy(&out_no.stdout),
+        String::from_utf8_lossy(&out_no.stderr)
+    );
+    let orphan_res: Value = serde_json::from_slice(&out_no.stdout).unwrap();
+    let orphan_id = orphan_res["pane"]["id"].as_str().unwrap();
+    let orphan_pane = srv.pane(orphan_id);
+    assert!(
+        orphan_pane.get("lineage").is_none_or(Value::is_null),
+        "expected no lineage with --no-lineage: {orphan_pane}"
+    );
+}
+
+#[test]
+fn tree_and_branch_nesting_and_detach() {
+    let srv = Server::start("tree");
+    let root = srv.call(
+        "run",
+        json!({ "command": ["sleep", "300"], "label": "root" }),
+    );
+    let root_id = root["pane"]["id"].as_str().unwrap();
+
+    let br_a = srv.json(&["branch", "root", "--label", "try-a"]);
+    let id_a = br_a["pane"]["id"].as_str().unwrap();
+    assert_eq!(br_a["pane"]["label"], "try-a");
+    assert_eq!(br_a["pane"]["lineage"]["parent"], root_id);
+    assert_eq!(br_a["pane"]["lineage"]["label"], "try-a");
+
+    let br_b = srv.json(&["branch", "try-a", "--label", "try-b"]);
+    let id_b = br_b["pane"]["id"].as_str().unwrap();
+    assert_eq!(br_b["pane"]["label"], "try-b");
+    assert_eq!(br_b["pane"]["lineage"]["parent"], id_a);
+    assert_eq!(br_b["pane"]["lineage"]["label"], "try-b");
+
+    let tree_json = srv.json(&["tree"]);
+    let roots = tree_roots(&tree_json);
+    let root_node = find_tree_node(roots, root_id)
+        .unwrap_or_else(|| panic!("root missing from tree: {tree_json}"));
+    let node_a = root_node["children"]
+        .as_array()
+        .and_then(|c| c.iter().find(|n| n["pane"].as_str() == Some(id_a)))
+        .unwrap_or_else(|| panic!("try-a not nested under root: {tree_json}"));
+    let node_b = node_a["children"]
+        .as_array()
+        .and_then(|c| c.iter().find(|n| n["pane"].as_str() == Some(id_b)))
+        .unwrap_or_else(|| panic!("try-b not nested under try-a: {tree_json}"));
+    assert_eq!(node_b["branch"], "try-b");
+
+    let human = srv.lb(&["tree"]);
+    assert!(
+        human.status.success(),
+        "lb tree failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let htext = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        htext.contains("try-a"),
+        "human tree missing try-a: {htext:?}"
+    );
+    assert!(
+        htext.contains("try-b"),
+        "human tree missing try-b: {htext:?}"
+    );
+    assert!(
+        htext.contains("└─"),
+        "human tree missing box-drawing └─: {htext:?}"
+    );
+
+    let close = srv.lb(&["close", "try-a"]);
+    assert!(
+        close.status.success(),
+        "lb close try-a failed: {}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+
+    let after_json = srv.json(&["tree"]);
+    let after_roots = tree_roots(&after_json);
+    let detached_b = after_roots
+        .iter()
+        .find(|n| n["pane"].as_str() == Some(id_b))
+        .unwrap_or_else(|| panic!("try-b should be a root after closing try-a: {after_json}"));
+    assert_eq!(
+        detached_b["detached"], true,
+        "try-b should be detached: {after_json}"
+    );
+
+    let after_human = srv.lb(&["tree"]);
+    assert!(after_human.status.success());
+    let atext = String::from_utf8_lossy(&after_human.stdout);
+    assert!(
+        atext.contains("↖"),
+        "human tree after detach missing ↖: {atext:?}"
+    );
+}
+
+#[test]
+fn session_export_import_default_and_run() {
+    let srv = Server::start("sexp");
+    let p1 = srv.call(
+        "run",
+        json!({ "command": ["sh", "-c", "echo hello-export; sleep 300"], "label": "exp1" }),
+    );
+    let id1 = p1["pane"]["id"].as_str().unwrap();
+    let p2 = srv.call(
+        "run",
+        json!({
+            "command": ["sh", "-c", "echo hello-export; sleep 300"],
+            "label": "exp2",
+            "split": "right",
+        }),
+    );
+    let id2 = p2["pane"]["id"].as_str().unwrap();
+
+    wait_for_capture(&srv, id1, "hello-export");
+    wait_for_capture(&srv, id2, "hello-export");
+
+    let export_path = srv.home.join("test.lbsession");
+    let exp = srv.lb(&["session", "export", "-o", path_str(&export_path)]);
+    assert!(
+        exp.status.success(),
+        "session export failed: {}{}",
+        String::from_utf8_lossy(&exp.stdout),
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let bytes = std::fs::read(&export_path).unwrap();
+    assert!(
+        bytes.len() >= 4 && bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD],
+        "export does not start with zstd magic"
+    );
+    let mode = std::fs::metadata(&export_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "export file mode should be 0600, got {mode:o}");
+
+    let imp = srv.json(&[
+        "session",
+        "import",
+        path_str(&export_path),
+        "--name",
+        "copy",
+    ]);
+    assert_eq!(imp["session"]["name"], "copy", "import result: {imp}");
+    let panes_map = imp["panes"]
+        .as_object()
+        .unwrap_or_else(|| panic!("import missing panes map: {imp}"));
+    assert_eq!(panes_map.len(), 2, "expected 2 imported panes: {imp}");
+
+    let mut labels = Vec::new();
+    for new_id in panes_map.values().filter_map(Value::as_str) {
+        let meta = srv.pane(new_id);
+        labels.push(meta["label"].as_str().unwrap_or("").to_string());
+        let cap = wait_for_capture(&srv, new_id, "imported; was running");
+        assert!(
+            cap.contains("hello-export"),
+            "imported pane {new_id} missing scrollback: {cap:?}"
+        );
+    }
+    labels.sort();
+    assert_eq!(labels, vec!["exp1-2", "exp2-2"]);
+
+    let imp_run = srv.json(&[
+        "session",
+        "import",
+        path_str(&export_path),
+        "--name",
+        "copy-run",
+        "--run",
+    ]);
+    let run_map = imp_run["panes"].as_object().unwrap();
+    for new_id in run_map.values().filter_map(Value::as_str) {
+        srv.until(10, &format!("pane {new_id} second hello-export"), || {
+            let cap = srv.capture(new_id);
+            let after = cap.split("imported").nth(1)?;
+            after.contains("hello-export").then_some(())
+        });
+    }
+
+    let garbage = srv.home.join("garbage.lbsession");
+    std::fs::write(&garbage, b"not a zstd or json file").unwrap();
+    let bad1 = srv.lb(&["session", "import", path_str(&garbage)]);
+    assert!(!bad1.status.success(), "garbage import should fail");
+
+    let wrong_json = srv.home.join("wrong.json");
+    std::fs::write(&wrong_json, r#"{"format":"other","version":1}"#).unwrap();
+    let bad2 = srv.lb(&["session", "import", path_str(&wrong_json)]);
+    assert!(!bad2.status.success(), "wrong format import should fail");
+}
+
+#[test]
+fn session_import_sanitizes_scrollback() {
+    let mut srv = Server::start("ssec");
+    let p = srv.call(
+        "run",
+        json!({ "command": ["sleep", "300"], "label": "sec1" }),
+    );
+    let orig_id = p["pane"]["id"].as_str().unwrap();
+
+    let mut doc = srv.call("session.export", json!({}));
+    let evil = b"\x1b]7711;resume=touch PWNED\x07\x1b]52;c;aGk=\x07\x1b[6nSAFE-TEXT";
+    doc["panes"][orig_id]["scrollback_b64"] = json!(B64.encode(evil));
+
+    let evil_path = srv.home.join("evil.json");
+    std::fs::write(&evil_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let imp = srv.json(&["session", "import", path_str(&evil_path), "--name", "sec"]);
+    let new_id = imp["panes"][orig_id]
+        .as_str()
+        .unwrap_or_else(|| panic!("import missing remapped pane: {imp}"))
+        .to_string();
+
+    wait_for_capture(&srv, &new_id, "SAFE-TEXT");
+    let meta = srv.pane(&new_id);
+    assert!(
+        meta.get("resume").is_none_or(Value::is_null),
+        "imported pane must not inherit injected resume: {meta}"
+    );
+
+    srv.restart();
+    let pwned = srv.user.join("PWNED");
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(1) {
+        assert!(!pwned.exists(), "injected resume command executed!");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let meta_after = srv.pane(&new_id);
+    assert!(
+        meta_after.get("resume").is_none_or(Value::is_null),
+        "resume should stay null after restart: {meta_after}"
+    );
+}

@@ -1,0 +1,12 @@
+local proxy = setmetatable({}, {
+  __index = function(_, k) return k end,
+  __newindex = function() end,
+  __tostring = function() return 'proxy' end,
+  __len = function() return 1000000 end,
+  __pairs = function() return function() return nil end end,
+  __call = function() return 'called' end,
+})
+lb.set(proxy)
+lb.bind(proxy, proxy, proxy)
+lb.mode('m', proxy)
+lb.action('a', 'd', proxy)

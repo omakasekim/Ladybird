@@ -104,6 +104,28 @@ pub struct Pane {
     /// Read-only git metadata of the pane's cwd (Addendum 1). Absent when not in a repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<GitInfo>,
+    /// Where this pane was forked from (session tree, v0.2). Absent for panes that were not forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Lineage>,
+}
+
+/// A pane's place in the session tree: the pane it was forked from and the fork point.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Lineage {
+    /// Parent pane id (`p3`). It may be closed by now; on another server when `origin` is set.
+    pub parent: String,
+    /// The parent's last finished command block at the fork (OSC 133), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
+    /// Branch name given at the fork (not necessarily unique, unlike pane labels).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Hostname of the parent's server when the parent lives on another server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub forked_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]

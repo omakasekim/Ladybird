@@ -4,7 +4,10 @@
 pub mod atlas;
 pub mod boxdraw;
 pub mod glyphs;
+pub mod image;
 pub mod painter;
+#[cfg(test)]
+mod strict_test;
 pub mod text;
 
 use std::sync::Arc;
@@ -22,6 +25,8 @@ pub const K_MASK: f32 = 3.0;
 pub const K_COLOR: f32 = 4.0;
 pub const K_CURL: f32 = 5.0;
 pub const K_LINE: f32 = 6.0;
+/// Terminal image: `uv` is a texel rect in the image atlas (bilinear, clamped to the rect).
+pub const K_IMAGE: f32 = 7.0;
 
 pub const NO_CLIP: [f32; 4] = [-1e9, -1e9, 1e9, 1e9];
 
@@ -125,7 +130,7 @@ impl Batch {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct Globals {
     size: [f32; 2],
     gamma: [f32; 2],
@@ -137,8 +142,37 @@ pub struct FrameStats {
     pub instances: usize,
 }
 
+enum Target {
+    Surface(wgpu::Surface<'static>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Offscreen(wgpu::Texture),
+}
+
+#[cfg(test)]
+pub(crate) struct OffscreenTimings {
+    pub instance_ms: f64,
+    pub adapter_ms: f64,
+    pub device_ms: f64,
+    pub pipeline_ms: f64,
+    pub atlas_ms: f64,
+    pub total_ms: f64,
+}
+
+struct GpuResources {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    bind: wgpu::BindGroup,
+    globals: wgpu::Buffer,
+    mask_tex: wgpu::Texture,
+    color_tex: wgpu::Texture,
+    image_tex: wgpu::Texture,
+    sampler: wgpu::Sampler,
+    glyphs: GlyphCache,
+    images: image::ImageAtlas,
+}
+
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -148,9 +182,113 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     mask_tex: wgpu::Texture,
     color_tex: wgpu::Texture,
+    image_tex: wgpu::Texture,
+    sampler: wgpu::Sampler,
     pub glyphs: GlyphCache,
+    /// Terminal images (kitty graphics, sixel, iTerm2), see `image.rs`.
+    pub images: image::ImageAtlas,
     pub present_mode: wgpu::PresentMode,
     pub gamma: [f32; 2],
+    /// Globals last written to the GPU: rewritten only when they change (perf).
+    sent_globals: Option<Globals>,
+}
+
+/// No validation/debug layers. On Metal, `STRICT_WEBGPU_COMPLIANCE` also turns off wgpu 31's
+/// indirect-command-buffer lowering, which we never use (plain instanced draws) but which
+/// otherwise costs a probe draw with readback, extra compute pipelines and a second compile of
+/// every render pipeline at device creation (perf; measured in perfbench `startup_offscreen`).
+/// `LB_WGPU_STRICT=0` restores the old flags.
+fn instance_flags() -> wgpu::InstanceFlags {
+    #[cfg(test)]
+    if let Some(f) = strict_test::FLAGS.with(|f| f.get()) {
+        return f;
+    }
+    let strict =
+        cfg!(target_os = "macos") && std::env::var_os("LB_WGPU_STRICT").is_none_or(|v| v != "0");
+    if strict {
+        wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE
+    } else {
+        wgpu::InstanceFlags::empty()
+    }
+}
+
+fn make_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::PRIMARY
+    };
+    desc.flags = instance_flags();
+    wgpu::Instance::new(desc)
+}
+
+/// Backends to try in order. macOS: Metal. Elsewhere the primary ones (Vulkan, DX12) first,
+/// then OpenGL/GLES (EGL on Wayland/X11, WGL on Windows) for machines without a working
+/// Vulkan driver (VMs, old GPUs, some containers). `WGPU_BACKEND=gl|vulkan|dx12` overrides.
+fn backend_order() -> &'static [wgpu::Backends] {
+    if cfg!(target_os = "macos") {
+        &[wgpu::Backends::METAL]
+    } else {
+        &[wgpu::Backends::PRIMARY, wgpu::Backends::GL]
+    }
+}
+
+/// Window surface plus a compatible adapter, falling back through `backend_order()`.
+fn surface_adapter(window: Arc<Window>) -> anyhow::Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+    let mut last: Option<anyhow::Error> = None;
+    for &backends in backend_order() {
+        let mut desc = if cfg!(target_os = "macos") {
+            wgpu::InstanceDescriptor::new_without_display_handle()
+        } else {
+            // GLES needs the display (EGL on Wayland) to create a surface.
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(window.clone()))
+        };
+        desc.backends = backends.with_env();
+        desc.flags = instance_flags();
+        let instance = wgpu::Instance::new(desc);
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                last = Some(e.into());
+                continue;
+            }
+        };
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        })) {
+            Ok(a) => return Ok((surface, a)),
+            Err(e) => last = Some(e.into()),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no GPU adapter")))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn make_offscreen_tex(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
 }
 
 fn make_tex(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -174,11 +312,139 @@ fn make_tex(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> wg
 }
 
 impl Renderer {
+    fn build_resources(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        max_tex: u32,
+        glyphs_fonts: text::Fonts,
+        lap: &mut dyn FnMut(&str),
+    ) -> GpuResources {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ladybird"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("quads"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Inst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        lap("pipeline");
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glyphs = GlyphCache::new(glyphs_fonts, 1024, max_tex, 512, max_tex.min(4096));
+        let mask_tex = make_tex(device, glyphs.mask_size(), wgpu::TextureFormat::R8Unorm);
+        let color_tex = make_tex(device, glyphs.color_size(), wgpu::TextureFormat::Rgba8Unorm);
+        let images = image::ImageAtlas::new(512, max_tex);
+        let image_tex = make_tex(device, images.size(), wgpu::TextureFormat::Rgba8Unorm);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("images"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind = Self::make_bind(
+            device, &layout, &globals, &mask_tex, &color_tex, &image_tex, &sampler,
+        );
+        lap("atlas");
+        GpuResources {
+            pipeline,
+            layout,
+            bind,
+            globals,
+            mask_tex,
+            color_tex,
+            image_tex,
+            sampler,
+            glyphs,
+            images,
+        }
+    }
+
     pub fn new(window: Arc<Window>, glyphs_fonts: text::Fonts) -> anyhow::Result<Renderer> {
         let size = window.inner_size();
         let tr = std::env::var_os("LADYBIRD_STARTUP").is_some();
         let t = Instant::now();
-        let lap = |what: &str| {
+        let mut lap = |what: &str| {
             if tr {
                 eprintln!(
                     "lb-trace   gpu.{what} {:.1} ms",
@@ -186,23 +452,8 @@ impl Renderer {
                 );
             }
         };
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = if cfg!(target_os = "macos") {
-            wgpu::Backends::METAL
-        } else {
-            wgpu::Backends::PRIMARY
-        };
-        desc.flags = wgpu::InstanceFlags::empty();
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance.create_surface(window)?;
-        lap("instance+surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))?;
-        lap("adapter");
+        let (surface, adapter) = surface_adapter(window)?;
+        lap("instance+surface+adapter");
         let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         let max_tex = limits.max_texture_dimension_2d.min(8192);
         let (device, queue) =
@@ -270,105 +521,140 @@ impl Renderer {
         surface.configure(&device, &config);
 
         lap("configure");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ladybird"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
-        });
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                tex_entry(1),
-                tex_entry(2),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("quads"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Inst>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        lap("pipeline");
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let glyphs = GlyphCache::new(glyphs_fonts, 1024, max_tex, 512, max_tex.min(4096));
-        let mask_tex = make_tex(&device, glyphs.mask_size(), wgpu::TextureFormat::R8Unorm);
-        let color_tex = make_tex(
-            &device,
-            glyphs.color_size(),
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        let bind = Self::make_bind(&device, &layout, &globals, &mask_tex, &color_tex);
+        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, &mut lap);
         Ok(Renderer {
-            surface,
+            target: Target::Surface(surface),
             device,
             queue,
             config,
-            pipeline,
-            layout,
-            bind,
-            globals,
-            mask_tex,
-            color_tex,
-            glyphs,
+            pipeline: res.pipeline,
+            layout: res.layout,
+            bind: res.bind,
+            globals: res.globals,
+            mask_tex: res.mask_tex,
+            color_tex: res.color_tex,
+            image_tex: res.image_tex,
+            sampler: res.sampler,
+            glyphs: res.glyphs,
+            images: res.images,
             present_mode,
             gamma: [0.82, 1.12],
+            sent_globals: None,
         })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new_offscreen(
+        width: u32,
+        height: u32,
+        glyphs_fonts: text::Fonts,
+    ) -> anyhow::Result<Renderer> {
+        let mut _lap = |_what: &str| {};
+        Self::new_offscreen_with_lap(width, height, glyphs_fonts, &mut _lap)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_offscreen_timed(
+        width: u32,
+        height: u32,
+        glyphs_fonts: text::Fonts,
+    ) -> anyhow::Result<(Renderer, OffscreenTimings)> {
+        let t0 = Instant::now();
+        let mut prev = t0;
+        let mut timings = OffscreenTimings {
+            instance_ms: 0.0,
+            adapter_ms: 0.0,
+            device_ms: 0.0,
+            pipeline_ms: 0.0,
+            atlas_ms: 0.0,
+            total_ms: 0.0,
+        };
+        let mut lap = |what: &str| {
+            let now = Instant::now();
+            let dt = now.duration_since(prev).as_secs_f64() * 1e3;
+            prev = now;
+            match what {
+                "instance" => timings.instance_ms = dt,
+                "adapter" => timings.adapter_ms = dt,
+                "device" => timings.device_ms = dt,
+                "pipeline" => timings.pipeline_ms = dt,
+                "atlas" => timings.atlas_ms = dt,
+                _ => {}
+            }
+        };
+        let r = Self::new_offscreen_with_lap(width, height, glyphs_fonts, &mut lap)?;
+        timings.total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok((r, timings))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new_offscreen_with_lap(
+        width: u32,
+        height: u32,
+        glyphs_fonts: text::Fonts,
+        lap: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Renderer> {
+        let instance = make_instance();
+        lap("instance");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))?;
+        lap("adapter");
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        let max_tex = limits.max_texture_dimension_2d.min(8192);
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ladybird"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }))?;
+        lap("device");
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let width = width.max(1);
+        let height = height.max(1);
+        let tex = make_offscreen_tex(&device, width, height, format);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let res = Self::build_resources(&device, format, max_tex, glyphs_fonts, lap);
+        let present_mode = config.present_mode;
+        Ok(Renderer {
+            target: Target::Offscreen(tex),
+            device,
+            queue,
+            config,
+            pipeline: res.pipeline,
+            layout: res.layout,
+            bind: res.bind,
+            globals: res.globals,
+            mask_tex: res.mask_tex,
+            color_tex: res.color_tex,
+            image_tex: res.image_tex,
+            sampler: res.sampler,
+            glyphs: res.glyphs,
+            images: res.images,
+            present_mode,
+            gamma: [0.82, 1.12],
+            sent_globals: None,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
     fn make_bind(
@@ -377,9 +663,12 @@ impl Renderer {
         globals: &wgpu::Buffer,
         mask: &wgpu::Texture,
         color: &wgpu::Texture,
+        image: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         let mv = mask.create_view(&Default::default());
         let cv = color.create_view(&Default::default());
+        let iv = image.create_view(&Default::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout,
@@ -396,6 +685,14 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&cv),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&iv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
             ],
         })
     }
@@ -409,7 +706,12 @@ impl Renderer {
         if (w, h) != (self.config.width, self.config.height) {
             self.config.width = w;
             self.config.height = h;
-            self.surface.configure(&self.device, &self.config);
+            match &mut self.target {
+                Target::Surface(s) => s.configure(&self.device, &self.config),
+                Target::Offscreen(t) => {
+                    *t = make_offscreen_tex(&self.device, w, h, self.config.format);
+                }
+            }
         }
     }
 
@@ -425,6 +727,10 @@ impl Renderer {
             self.color_tex = self.grow_tex(&self.color_tex, n, wgpu::TextureFormat::Rgba8Unorm);
             rebind = true;
         }
+        if let Some(n) = self.images.take_grow() {
+            self.image_tex = self.grow_tex(&self.image_tex, n, wgpu::TextureFormat::Rgba8Unorm);
+            rebind = true;
+        }
         if rebind {
             self.bind = Self::make_bind(
                 &self.device,
@@ -432,7 +738,38 @@ impl Renderer {
                 &self.globals,
                 &self.mask_tex,
                 &self.color_tex,
+                &self.image_tex,
+                &self.sampler,
             );
+        }
+        for up in self.images.take_uploads() {
+            if up.w == 0 || up.h == 0 {
+                continue;
+            }
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.image_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: up.x,
+                        y: up.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &up.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(up.w * 4),
+                    rows_per_image: Some(up.h),
+                },
+                wgpu::Extent3d {
+                    width: up.w,
+                    height: up.h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            sent += up.data.len();
         }
         for up in self.glyphs.take_uploads() {
             let (tex, bpp) = if up.color {
@@ -496,33 +833,43 @@ impl Renderer {
             size: [self.config.width as f32, self.config.height as f32],
             gamma: self.gamma,
         };
-        self.queue
-            .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        if self.sent_globals != Some(g) {
+            self.queue
+                .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+            self.sent_globals = Some(g);
+        }
         let mut instances = 0;
         for b in batches.iter_mut() {
             uploaded += b.upload(&self.device, &self.queue);
             instances += b.insts.len();
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return FrameStats {
-                    cpu_us: 0,
-                    uploaded_bytes: uploaded,
-                    instances,
-                };
-            }
-            _ => {
-                return FrameStats {
-                    cpu_us: 0,
-                    uploaded_bytes: uploaded,
-                    instances,
-                };
-            }
+        let frame = match &self.target {
+            Target::Surface(surface) => match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    surface.configure(&self.device, &self.config);
+                    return FrameStats {
+                        cpu_us: 0,
+                        uploaded_bytes: uploaded,
+                        instances,
+                    };
+                }
+                _ => {
+                    return FrameStats {
+                        cpu_us: 0,
+                        uploaded_bytes: uploaded,
+                        instances,
+                    };
+                }
+            },
+            Target::Offscreen(_) => None,
         };
-        let view = frame.texture.create_view(&Default::default());
+        let view = match (&frame, &self.target) {
+            (Some(f), _) => f.texture.create_view(&Default::default()),
+            (None, Target::Offscreen(tex)) => tex.create_view(&Default::default()),
+            (None, Target::Surface(_)) => unreachable!(),
+        };
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -575,7 +922,9 @@ impl Renderer {
         }
         self.queue.submit([enc.finish()]);
         let cpu_us = t0.elapsed().as_micros() as u64;
-        self.queue.present(frame);
+        if let Some(frame) = frame {
+            self.queue.present(frame);
+        }
         // Reclaim finished submissions now (freed buffers, staging chunks) instead of at the
         // next frame, which may be minutes away when idle.
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -584,5 +933,69 @@ impl Renderer {
             uploaded_bytes: uploaded,
             instances,
         }
+    }
+
+    /// Offscreen renderers only: the last frame's pixels as RGBA8 rows of `width * 4` bytes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn read_pixels(&self) -> anyhow::Result<Vec<u8>> {
+        let Target::Offscreen(tex) = &self.target else {
+            anyhow::bail!("not an offscreen renderer");
+        };
+        let (w, h) = (self.config.width, self.config.height);
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow::anyhow!("poll: {e:?}"))?;
+        rx.recv()?.map_err(|e| anyhow::anyhow!("map: {e:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| anyhow::anyhow!("map range: {e:?}"))?;
+        let bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            let start = y * row as usize;
+            for px in data[start..start + w as usize * 4].as_chunks::<4>().0 {
+                if bgra {
+                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                } else {
+                    out.extend_from_slice(px);
+                }
+            }
+        }
+        drop(data);
+        buf.unmap();
+        Ok(out)
     }
 }

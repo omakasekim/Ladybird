@@ -17,10 +17,16 @@
 //! - [`Lua::spawn`]: run Lua on its own thread with a [`Host`] (the server) so actions and `on`
 //!   handlers can call back into the server. The server's async runtime never blocks on Lua.
 
+pub mod check;
 pub mod defaults;
 pub mod keys;
+pub mod overrides;
+pub mod recipes;
+pub mod reference;
 mod runtime;
 pub mod themes;
+mod timers;
+pub mod trust;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,7 +56,10 @@ pub fn default_settings() -> Map<String, Value> {
         "notifications": true,
         "bold_is_bright": false,
         "theme_light": themes::DEFAULT_LIGHT,
+        "theme_dark": themes::DEFAULT_DARK,
         "follow_system_appearance": false,
+        "font_fallback": [],
+        "font_ligatures": false,
         "padding": 8,
         "line_height": 1.2,
     });
@@ -173,5 +182,7 @@ fn default_font_family() -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod recipe_tests;
 #[cfg(test)]
 mod tests;

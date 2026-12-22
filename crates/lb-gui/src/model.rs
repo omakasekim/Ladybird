@@ -42,6 +42,8 @@ pub struct ActivityItem {
     pub body: String,
     pub status: Option<Status>,
     pub read: bool,
+    /// 0..=1 while something (an upload) is in flight: drawn as a slim bar under the row.
+    pub progress: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -90,6 +92,8 @@ pub struct AppState {
     pub context: Option<ContextPick>,
     /// Focused pane rect, logical px (search field placement).
     pub focused_pane_rect: Option<crate::ui::Rect>,
+    /// Last non-empty text lines (up to 3) per pane, keyed by `"<server>/<pane id>"`.
+    pub previews: std::collections::HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -151,6 +155,8 @@ pub enum Intent {
         name: String,
         url: String,
         token: String,
+        /// Expected `sha256:` certificate fingerprint for wss:// (None = trust on first use).
+        fingerprint: Option<String>,
     },
     RemoveServer(ServerId),
     UiRespond {

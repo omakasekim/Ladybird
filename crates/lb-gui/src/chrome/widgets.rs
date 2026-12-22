@@ -572,8 +572,6 @@ pub fn icon_button_sized(
 }
 
 /// Switch (e.g. 28x16). Returns true when clicked (the caller flips the value).
-/// Part of the widget kit; no surface needs one yet.
-#[allow(dead_code)]
 pub fn toggle(p: &mut dyn Painter, input: &Input, r: Rect, on: bool, t: &Resolved) -> bool {
     let h = hit(input, r);
     let track = if on {

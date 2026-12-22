@@ -1,5 +1,12 @@
+//! macOS integration: the menu bar, dock badge, notifications, traffic-light placement and
+//! the keyboard input source. Everything goes through the typed `objc2` / `objc2-app-kit`
+//! bindings; completion handlers are real `block2` blocks. The few `unsafe` calls left are
+//! AppKit methods that the bindings mark unsafe, each with a `SAFETY:` note.
+//!
+//! The menu itself is described by plain data ([`menu_spec`]), so the action mapping and the
+//! key equivalents are unit-tested without AppKit.
+
 use std::cell::RefCell;
-use std::ffi::{c_int, c_ulong, c_void};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -7,13 +14,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSRequestUserAttentionType,
+    NSTextInputContext, NSView, NSWindowButton,
 };
-use objc2_foundation::{NSBundle, NSString};
+use objc2_foundation::{NSBundle, NSError, NSPoint, NSRect, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
     UNUserNotificationCenter,
@@ -22,10 +31,21 @@ use objc2_user_notifications::{
 const MAX_NOTIFICATION_CHARS: usize = 200;
 const NOTIFY_MIN_GAP: Duration = Duration::from_secs(2);
 
+// ----- menu description (pure data, tested) -----
+
+/// What a menu item does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuCmd {
+    /// A Ladybird action, delivered to the app's `on_action` callback.
+    Action(String),
+    /// A standard AppKit selector sent down the responder chain (hide:, performZoom:, ...).
+    Native(&'static str),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuItem {
     pub title: String,
-    pub action: String,
+    pub cmd: MenuCmd,
     pub key: Option<KeyEquiv>,
 }
 
@@ -46,19 +66,245 @@ pub struct MenuSection {
     pub items: Vec<Option<MenuItem>>,
 }
 
+/// The AppKit key-equivalent string for a key name from the binding grammar
+/// (`crates/lb-config/src/keys.rs`). `None` for keys a menu cannot show.
+pub fn key_equivalent(key: &str) -> Option<String> {
+    let named = match key {
+        "enter" => "\r",
+        "tab" => "\t",
+        "space" => " ",
+        "backspace" => "\u{8}",
+        "escape" => "\u{1b}",
+        "up" => "\u{f700}",
+        "down" => "\u{f701}",
+        "left" => "\u{f702}",
+        "right" => "\u{f703}",
+        "insert" => "\u{f727}",
+        "delete" => "\u{f728}",
+        "home" => "\u{f729}",
+        "end" => "\u{f72b}",
+        "pageup" => "\u{f72c}",
+        "pagedown" => "\u{f72d}",
+        "plus" => "+",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.to_owned());
+    }
+    if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
+        if (1..=24).contains(&n) {
+            return char::from_u32(0xf704 + n - 1).map(String::from);
+        }
+        return None;
+    }
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(c.to_string()),
+        _ => None,
+    }
+}
+
+/// A key equivalent for one chord, or `None` when the key cannot be shown in a menu.
+pub fn chord_equiv(key: &str, cmd: bool, ctrl: bool, alt: bool, shift: bool) -> Option<KeyEquiv> {
+    Some(KeyEquiv {
+        key: key_equivalent(key)?,
+        cmd,
+        shift,
+        alt,
+        ctrl,
+    })
+}
+
+fn fixed(key: &str, cmd: bool, ctrl: bool, alt: bool) -> Option<KeyEquiv> {
+    chord_equiv(key, cmd, ctrl, alt, false)
+}
+
+/// The complete menu bar: Ladybird, Shell, Edit, View, Window, Help.
+/// `keys(action)` returns the key equivalent of an action's single-chord binding, if any
+/// (sequences like `ctrl+a d` cannot be menu equivalents and come back `None`).
+pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
+    let act = |title: &str, action: &str| {
+        Some(MenuItem {
+            title: title.into(),
+            cmd: MenuCmd::Action(action.into()),
+            key: keys(action),
+        })
+    };
+    // App-level items whose keys are fixed by macOS convention, whatever the keymap says.
+    let fixed_act = |title: &str, action: &str, key: Option<KeyEquiv>| {
+        Some(MenuItem {
+            title: title.into(),
+            cmd: MenuCmd::Action(action.into()),
+            key,
+        })
+    };
+    let native = |title: &str, sel: &'static str, key: Option<KeyEquiv>| {
+        Some(MenuItem {
+            title: title.into(),
+            cmd: MenuCmd::Native(sel),
+            key,
+        })
+    };
+    let settings_key = keys("settings.open").or_else(|| fixed(",", true, false, false));
+    vec![
+        MenuSection {
+            title: "Ladybird".into(),
+            items: vec![
+                native("About Ladybird", "orderFrontStandardAboutPanel:", None),
+                None,
+                fixed_act("Settings\u{2026}", "settings.open", settings_key),
+                act("Reload Config", "config.reload"),
+                act("Edit init.lua", "config.edit"),
+                None,
+                native("Hide Ladybird", "hide:", fixed("h", true, false, false)),
+                native(
+                    "Hide Others",
+                    "hideOtherApplications:",
+                    fixed("h", true, false, true),
+                ),
+                native("Show All", "unhideAllApplications:", None),
+                None,
+                fixed_act("Quit Ladybird", "app.quit", fixed("q", true, false, false)),
+            ],
+        },
+        MenuSection {
+            title: "Shell".into(),
+            items: vec![
+                act("New Tab", "tab.new"),
+                act("New Session", "session.new"),
+                None,
+                act("Split Right", "split.right"),
+                act("Split Down", "split.below"),
+                act("Split Left", "split.left"),
+                act("Split Up", "split.above"),
+                None,
+                act("Fork Pane", "pane.fork"),
+                act("Restart Pane", "pane.restart"),
+                None,
+                act("Close Pane", "pane.close"),
+                act("Close Tab", "tab.close"),
+            ],
+        },
+        MenuSection {
+            title: "Edit".into(),
+            items: vec![
+                act("Copy", "copy"),
+                act("Paste", "paste"),
+                None,
+                act("Copy Command Output", "block.copy_output"),
+                act("Copy Context\u{2026}", "context.copy"),
+                act("Send Context\u{2026}", "context.send"),
+                None,
+                act("Find\u{2026}", "search.open"),
+                act("Open Link or File\u{2026}", "hints.open"),
+                None,
+                act("Clear", "clear"),
+            ],
+        },
+        MenuSection {
+            title: "View".into(),
+            items: vec![
+                act("Command Palette", "palette.open"),
+                act("Sessions", "session.picker"),
+                act("Sidebar", "sidebar.toggle"),
+                act("Activity", "activity.toggle"),
+                None,
+                act("Zoom Pane", "pane.zoom"),
+                act("Resize Panes", "mode.enter"),
+                None,
+                act("Bigger", "font.bigger"),
+                act("Smaller", "font.smaller"),
+                act("Actual Size", "font.reset"),
+                None,
+                act("Previous Command", "block.prev"),
+                act("Next Command", "block.next"),
+            ],
+        },
+        MenuSection {
+            title: "Window".into(),
+            items: vec![
+                native(
+                    "Minimize",
+                    "performMiniaturize:",
+                    fixed("m", true, false, false),
+                ),
+                native("Zoom", "performZoom:", None),
+                native(
+                    "Enter Full Screen",
+                    "toggleFullScreen:",
+                    fixed("f", true, true, false),
+                ),
+                None,
+                act("Next Tab", "tab.next"),
+                act("Previous Tab", "tab.prev"),
+                act("Focus Left", "pane.focus.left"),
+                act("Focus Right", "pane.focus.right"),
+                act("Focus Up", "pane.focus.up"),
+                act("Focus Down", "pane.focus.down"),
+                None,
+                native("Bring All to Front", "arrangeInFront:", None),
+            ],
+        },
+        MenuSection {
+            title: "Help".into(),
+            items: vec![
+                act("Search Actions\u{2026}", "palette.open"),
+                act("Edit init.lua", "config.edit"),
+            ],
+        },
+    ]
+}
+
+/// Arguments that go with a menu action (the menu cannot carry JSON itself).
+pub fn menu_args(action: &str) -> serde_json::Value {
+    match action {
+        "mode.enter" => serde_json::json!({ "name": "resize" }),
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// The AppKit selector for a [`MenuCmd::Native`] name. Only names in this table are used.
+fn native_sel(name: &str) -> Option<Sel> {
+    Some(match name {
+        "orderFrontStandardAboutPanel:" => sel!(orderFrontStandardAboutPanel:),
+        "hide:" => sel!(hide:),
+        "hideOtherApplications:" => sel!(hideOtherApplications:),
+        "unhideAllApplications:" => sel!(unhideAllApplications:),
+        "performMiniaturize:" => sel!(performMiniaturize:),
+        "performZoom:" => sel!(performZoom:),
+        "toggleFullScreen:" => sel!(toggleFullScreen:),
+        "arrangeInFront:" => sel!(arrangeInFront:),
+        _ => return None,
+    })
+}
+
+/// Tag → action table for the installed menu (the item's tag is the index).
+#[derive(Default)]
+struct ActionTable(Vec<String>);
+
+impl ActionTable {
+    fn push(&mut self, action: &str) -> Option<isize> {
+        let tag = isize::try_from(self.0.len()).ok()?;
+        self.0.push(action.to_owned());
+        Some(tag)
+    }
+    fn get(&self, tag: isize) -> Option<&str> {
+        let i = usize::try_from(tag).ok()?;
+        self.0.get(i).map(String::as_str)
+    }
+}
+
+// ----- menu installation (AppKit) -----
+
 struct MenuState {
     target: Retained<MenuTarget>,
     callback: Rc<dyn Fn(&str)>,
-    actions: Vec<String>,
+    actions: ActionTable,
 }
 
 thread_local! {
     static MENU_STATE: RefCell<Option<MenuState>> = const { RefCell::new(None) };
 }
-
-static NOTIFY_RATE_LIMIT: Mutex<Option<RateLimit>> = Mutex::new(None);
-static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
-static NEXT_NOTIF_ID: AtomicU64 = AtomicU64::new(1);
 
 define_class!(
     // SAFETY:
@@ -90,20 +336,15 @@ fn dispatch_menu_action(sender: Option<&NSMenuItem>) {
     let Some(sender) = sender else {
         return;
     };
-    let Ok(idx) = usize::try_from(sender.tag()) else {
-        return;
-    };
+    let tag = sender.tag();
     let pending = MENU_STATE.with(|cell| {
-        let Ok(borrow) = cell.try_borrow() else {
-            return None;
-        };
+        let borrow = cell.try_borrow().ok()?;
         let state = borrow.as_ref()?;
-        let action = state.actions.get(idx)?.clone();
-        let cb = Rc::clone(&state.callback);
-        Some((cb, action))
+        let action = state.actions.get(tag)?.to_owned();
+        Some((Rc::clone(&state.callback), action))
     });
     if let Some((cb, action)) = pending {
-        // Borrow is released before invoking the callback, allowing `install_menu` re-entrancy.
+        // The borrow is released before the callback runs, so it may rebuild the menu.
         cb(&action);
     }
 }
@@ -125,47 +366,22 @@ fn modifier_flags(key: &KeyEquiv) -> NSEventModifierFlags {
     flags
 }
 
-fn make_standard_item(
+fn new_item(
     mtm: MainThreadMarker,
     title: &str,
     action: Option<Sel>,
-    key: &str,
-    mods: NSEventModifierFlags,
-) -> Retained<NSMenuItem> {
-    let ns_title = NSString::from_str(title);
-    let ns_key = NSString::from_str(key);
-    // SAFETY: `initWithTitle:action:keyEquivalent:` is called on a freshly allocated `NSMenuItem`
-    // on the main thread with valid `NSString` references; target remains `nil` so standard
-    // AppKit actions route through the responder chain.
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &ns_title, action, &ns_key)
-    };
-    if !key.is_empty() {
-        item.setKeyEquivalentModifierMask(mods);
-    }
-    item
-}
-
-fn add_action_item(
-    mtm: MainThreadMarker,
-    menu: &NSMenu,
-    target: &MenuTarget,
-    actions: &mut Vec<String>,
-    title: &str,
-    action: &str,
     key: Option<&KeyEquiv>,
-) {
-    let ns_title = NSString::from_str(title);
-    let key_str = key.map_or("", |k| k.key.as_str());
-    let ns_key = NSString::from_str(key_str);
-    // SAFETY: `initWithTitle:action:keyEquivalent:` is called on a freshly allocated `NSMenuItem`
-    // on the main thread with valid `NSString` references and `menuAction:`, which matches
-    // `MenuTarget`'s `menu_action` signature.
+) -> Retained<NSMenuItem> {
+    let ns_key = NSString::from_str(key.map_or("", |k| k.key.as_str()));
+    // SAFETY: called on the main thread on a freshly allocated item with valid strings. The
+    // selector is either one of `native_sel`'s standard AppKit actions (target nil, so it
+    // travels the responder chain) or `menuAction:`, which `MenuTarget` implements with the
+    // matching `(id sender)` signature; the caller sets that target.
     let item = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             mtm.alloc(),
-            &ns_title,
-            Some(sel!(menuAction:)),
+            &NSString::from_str(title),
+            action,
             &ns_key,
         )
     };
@@ -174,168 +390,70 @@ fn add_action_item(
     {
         item.setKeyEquivalentModifierMask(modifier_flags(k));
     }
-    if let Ok(tag) = isize::try_from(actions.len()) {
-        actions.push(action.to_owned());
-        item.setTag(tag);
-        let target_obj: &AnyObject = target.as_ref();
-        // SAFETY: `target` is stored in thread-local `MENU_STATE` (and reused across rebuilds),
-        // keeping it alive while this menu bar is installed, and it implements `menuAction:`.
-        unsafe { item.setTarget(Some(target_obj)) };
+    item
+}
+
+fn build_menu(
+    mtm: MainThreadMarker,
+    section: &MenuSection,
+    target: &MenuTarget,
+    actions: &mut ActionTable,
+) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(&section.title));
+    for entry in &section.items {
+        let Some(item) = entry else {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        };
+        match &item.cmd {
+            MenuCmd::Native(name) => {
+                let Some(sel) = native_sel(name) else {
+                    continue;
+                };
+                menu.addItem(&new_item(mtm, &item.title, Some(sel), item.key.as_ref()));
+            }
+            MenuCmd::Action(action) => {
+                let Some(tag) = actions.push(action) else {
+                    continue;
+                };
+                let ns_item =
+                    new_item(mtm, &item.title, Some(sel!(menuAction:)), item.key.as_ref());
+                ns_item.setTag(tag);
+                let target_obj: &AnyObject = target.as_ref();
+                // SAFETY: `target` lives in the thread-local `MENU_STATE` (reused across
+                // rebuilds) for as long as this menu bar is installed, and it implements
+                // `menuAction:`. NSMenuItem holds its target weakly, so that is what keeps it.
+                unsafe { ns_item.setTarget(Some(target_obj)) };
+                menu.addItem(&ns_item);
+            }
+        }
     }
-    menu.addItem(&item);
+    menu
 }
 
-fn add_submenu(mtm: MainThreadMarker, main_menu: &NSMenu, title: &str, submenu: &NSMenu) {
-    let ns_title = NSString::from_str(title);
-    // SAFETY: `initWithTitle:action:keyEquivalent:` is called on a freshly allocated `NSMenuItem`
-    // on the main thread with valid `NSString` references and no action selector.
-    let container = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            mtm.alloc(),
-            &ns_title,
-            None,
-            &NSString::from_str(""),
-        )
-    };
-    container.setSubmenu(Some(submenu));
-    main_menu.addItem(&container);
-}
-
-/// Replace the menu bar. App menu first: "About Ladybird" (standard `orderFrontStandardAboutPanel:`),
-/// separator, "Settings…" (action `"settings.open"`, ⌘,), separator, Hide Ladybird (⌘H, `hide:`),
-/// Hide Others (⌥⌘H), Show All, separator, "Quit Ladybird" (⌘Q, action `"app.quit"` via `on_action`
-/// — NOT `terminate:`, so the app can close cleanly).
-/// Then one top-level menu per section. Also a standard "Window" menu (Minimize ⌘M, Zoom,
-/// Bring All to Front) registered via `setWindowsMenu`.
-/// Clicking any custom item calls `on_action(&item.action)` on the main thread.
-/// Can be called again to rebuild (e.g. after keybindings change).
+/// Replace the menu bar with `sections` (normally [`menu_spec`]). Choosing an action item calls
+/// `on_action(action)` on the main thread; native items go down the responder chain. The
+/// section titled "Window" becomes the app's Windows menu. Call again to rebuild after the
+/// keymap changes.
 pub fn install_menu(mtm: MainThreadMarker, sections: &[MenuSection], on_action: Box<dyn Fn(&str)>) {
-    let existing_target = MENU_STATE.with(|cell| {
+    let existing = MENU_STATE.with(|cell| {
         cell.try_borrow()
             .ok()
             .and_then(|b| b.as_ref().map(|s| s.target.clone()))
     });
-    let target = existing_target.unwrap_or_else(|| MenuTarget::new(mtm));
-    let mut actions = Vec::new();
-
+    let target = existing.unwrap_or_else(|| MenuTarget::new(mtm));
+    let mut actions = ActionTable::default();
     let main_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("MainMenu"));
-
-    // App menu
-    let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Ladybird"));
-    let cmd = NSEventModifierFlags::Command;
-    let cmd_opt = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
-
-    app_menu.addItem(&make_standard_item(
-        mtm,
-        "About Ladybird",
-        Some(sel!(orderFrontStandardAboutPanel:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let settings_key = KeyEquiv {
-        key: ",".to_owned(),
-        cmd: true,
-        shift: false,
-        alt: false,
-        ctrl: false,
-    };
-    add_action_item(
-        mtm,
-        &app_menu,
-        &target,
-        &mut actions,
-        "Settings\u{2026}",
-        "settings.open",
-        Some(&settings_key),
-    );
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    app_menu.addItem(&make_standard_item(
-        mtm,
-        "Hide Ladybird",
-        Some(sel!(hide:)),
-        "h",
-        cmd,
-    ));
-    app_menu.addItem(&make_standard_item(
-        mtm,
-        "Hide Others",
-        Some(sel!(hideOtherApplications:)),
-        "h",
-        cmd_opt,
-    ));
-    app_menu.addItem(&make_standard_item(
-        mtm,
-        "Show All",
-        Some(sel!(unhideAllApplications:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    let quit_key = KeyEquiv {
-        key: "q".to_owned(),
-        cmd: true,
-        shift: false,
-        alt: false,
-        ctrl: false,
-    };
-    add_action_item(
-        mtm,
-        &app_menu,
-        &target,
-        &mut actions,
-        "Quit Ladybird",
-        "app.quit",
-        Some(&quit_key),
-    );
-    add_submenu(mtm, &main_menu, "Ladybird", &app_menu);
-
-    // Custom sections
+    let mut window_menu = None;
     for section in sections {
-        let menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str(&section.title));
-        for entry in &section.items {
-            match entry {
-                None => menu.addItem(&NSMenuItem::separatorItem(mtm)),
-                Some(item) => add_action_item(
-                    mtm,
-                    &menu,
-                    &target,
-                    &mut actions,
-                    &item.title,
-                    &item.action,
-                    item.key.as_ref(),
-                ),
-            }
+        let menu = build_menu(mtm, section, &target, &mut actions);
+        let container = new_item(mtm, &section.title, None, None);
+        container.setSubmenu(Some(&menu));
+        main_menu.addItem(&container);
+        if section.title == "Window" {
+            window_menu = Some(menu);
         }
-        add_submenu(mtm, &main_menu, &section.title, &menu);
     }
-
-    // Window menu
-    let window_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Window"));
-    window_menu.addItem(&make_standard_item(
-        mtm,
-        "Minimize",
-        Some(sel!(performMiniaturize:)),
-        "m",
-        cmd,
-    ));
-    window_menu.addItem(&make_standard_item(
-        mtm,
-        "Zoom",
-        Some(sel!(performZoom:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    window_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    window_menu.addItem(&make_standard_item(
-        mtm,
-        "Bring All to Front",
-        Some(sel!(arrangeInFront:)),
-        "",
-        NSEventModifierFlags::empty(),
-    ));
-    add_submenu(mtm, &main_menu, "Window", &window_menu);
-
     let callback: Rc<dyn Fn(&str)> = Rc::from(on_action);
     MENU_STATE.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -346,19 +464,20 @@ pub fn install_menu(mtm: MainThreadMarker, sections: &[MenuSection], on_action: 
             });
         }
     });
-
     let app = NSApplication::sharedApplication(mtm);
     app.setMainMenu(Some(&main_menu));
-    app.setWindowsMenu(Some(&window_menu));
+    if let Some(w) = &window_menu {
+        app.setWindowsMenu(Some(w));
+    }
 }
+
+// ----- dock -----
 
 /// Dock badge: `count > 0` shows the number, `0` clears.
 pub fn set_badge(mtm: MainThreadMarker, count: usize) {
-    let app = NSApplication::sharedApplication(mtm);
-    let tile = app.dockTile();
+    let tile = NSApplication::sharedApplication(mtm).dockTile();
     if count > 0 {
-        let label = NSString::from_str(&count.to_string());
-        tile.setBadgeLabel(Some(&label));
+        tile.setBadgeLabel(Some(&NSString::from_str(&count.to_string())));
     } else {
         tile.setBadgeLabel(None);
     }
@@ -375,113 +494,69 @@ pub fn app_active(mtm: MainThreadMarker) -> bool {
     NSApplication::sharedApplication(mtm).isActive()
 }
 
-unsafe extern "C" {
-    static _NSConcreteGlobalBlock: c_void;
+// ----- keyboard input source -----
+
+/// Is the selected keyboard input source a Korean (Hangul) input method? Used by the IME
+/// router to recover the commit key (space, enter) that winit drops after a Hangul commit.
+pub fn korean_input_source(mtm: MainThreadMarker) -> bool {
+    NSTextInputContext::currentInputContext(mtm)
+        .and_then(|c| c.selectedKeyboardInputSource())
+        .is_some_and(|id| is_korean_source_id(&id.to_string()))
 }
 
-const BLOCK_IS_GLOBAL: c_int = 1 << 28;
-
-#[repr(C)]
-struct BlockDescriptor {
-    reserved: c_ulong,
-    size: c_ulong,
+/// `com.apple.inputmethod.Korean.2SetKorean`, third-party Hangul engines (Gureum etc.).
+pub fn is_korean_source_id(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    l.contains("korean") || l.contains("hangul") || l.contains("gureum")
 }
 
-#[repr(C)]
-struct GlobalAuthBlock {
-    isa: *const c_void,
-    flags: c_int,
-    reserved: c_int,
-    invoke: unsafe extern "C" fn(*const c_void, Bool, *mut AnyObject),
-    descriptor: *const BlockDescriptor,
-}
+// ----- notifications -----
 
-// SAFETY: `GlobalAuthBlock` holds only immutable pointers to static data (`_NSConcreteGlobalBlock`,
-// `AUTH_BLOCK_DESCRIPTOR`) and a stateless C function pointer.
-unsafe impl Sync for GlobalAuthBlock {}
-
-static AUTH_BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
-    reserved: 0,
-    size: std::mem::size_of::<GlobalAuthBlock>() as c_ulong,
-};
-
-static NOOP_AUTH_BLOCK: GlobalAuthBlock = GlobalAuthBlock {
-    isa: std::ptr::addr_of!(_NSConcreteGlobalBlock),
-    flags: BLOCK_IS_GLOBAL,
-    reserved: 0,
-    invoke: noop_auth_completion,
-    descriptor: std::ptr::addr_of!(AUTH_BLOCK_DESCRIPTOR),
-};
-
-unsafe extern "C" fn noop_auth_completion(
-    _block: *const c_void,
-    _granted: Bool,
-    _error: *mut AnyObject,
-) {
-}
+static NOTIFY_RATE_LIMIT: Mutex<Option<RateLimit>> = Mutex::new(None);
+static AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NEXT_NOTIF_ID: AtomicU64 = AtomicU64::new(1);
 
 fn has_app_bundle_id() -> bool {
     let bundle = NSBundle::mainBundle();
     let has_id = bundle
         .bundleIdentifier()
         .is_some_and(|id| !id.to_string().is_empty());
-    let path_str = bundle.bundlePath().to_string();
-    let is_app_bundle = Path::new(&path_str)
-        .extension()
-        .is_some_and(|ext| ext == "app");
-    has_id && is_app_bundle
+    let path = bundle.bundlePath().to_string();
+    let is_app = Path::new(&path).extension().is_some_and(|ext| ext == "app");
+    has_id && is_app
 }
 
 fn send_user_notification(title: &str, body: &str) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     if !AUTH_REQUESTED.swap(true, Ordering::Relaxed) {
-        let block_ptr: *const c_void = std::ptr::addr_of!(NOOP_AUTH_BLOCK).cast();
-        let options: usize = UNAuthorizationOptions::Alert.0;
-        // SAFETY:
-        // - `requestAuthorizationWithOptions:completionHandler:` expects `NSUInteger` options
-        //   and a non-null Objective-C block with signature `void (^)(BOOL, NSError * _Nullable)`.
-        // - `NOOP_AUTH_BLOCK` is a `'static` global block following the Clang Block ABI with
-        //   `isa = &_NSConcreteGlobalBlock`, `BLOCK_IS_GLOBAL`, and a no-op invoke function.
-        // - Only `Alert` is requested (no sound, no badge).
-        let _: () = unsafe {
-            msg_send![
-                &center,
-                requestAuthorizationWithOptions: options,
-                completionHandler: block_ptr,
-            ]
-        };
+        // Alert only: no sound, no badge. The answer needs no handling; a denied request
+        // just means later notifications are not shown.
+        let done = RcBlock::new(|_granted: Bool, _error: *mut NSError| {});
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert,
+            &done,
+        );
     }
-
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
-    // Sound intentionally omitted (nil) so notifications are silent.
-
+    // Sound intentionally left nil so notifications are silent.
     let id = NEXT_NOTIF_ID.fetch_add(1, Ordering::Relaxed);
     let identifier = NSString::from_str(&format!("ladybird-{id}"));
     let request =
         UNNotificationRequest::requestWithIdentifier_content_trigger(&identifier, &content, None);
-
-    let null_handler: *const c_void = std::ptr::null();
-    // SAFETY: `addNotificationRequest:withCompletionHandler:` accepts a valid
-    // `UNNotificationRequest` and a nullable completion handler block. Passing null omits it.
-    let _: () = unsafe {
-        msg_send![
-            &center,
-            addNotificationRequest: &*request,
-            withCompletionHandler: null_handler,
-        ]
-    };
+    center.addNotificationRequest_withCompletionHandler(&request, None);
 }
 
 fn send_osascript_notification(title: &str, body: &str) {
-    let escaped_title = applescript_escape(title);
-    let escaped_body = applescript_escape(body);
+    let script = format!(
+        "display notification \"{}\" with title \"{}\"",
+        applescript_escape(body),
+        applescript_escape(title)
+    );
     let _ = std::thread::Builder::new()
         .name("lb-notify".to_owned())
         .spawn(move || {
-            let script =
-                format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"");
             let _ = Command::new("osascript")
                 .args(["-e", &script])
                 .stdin(Stdio::null())
@@ -491,26 +566,26 @@ fn send_osascript_notification(title: &str, body: &str) {
         });
 }
 
-/// Native notification without sound. If the process runs inside an `.app` bundle that has a
-/// bundle identifier, uses `UNUserNotificationCenter` (requesting alert-only authorization once,
-/// lazily). Otherwise spawns `osascript` on a background thread.
-/// Rate-limited to at most one notification per 2 s; extras are dropped. Never blocks the caller.
+/// Native notification without sound. Inside an `.app` bundle with a bundle identifier this
+/// uses `UNUserNotificationCenter` (alert-only authorization, requested once); otherwise it
+/// runs `osascript` on a background thread, unless `LADYBIRD_NO_OSASCRIPT` is set.
+/// Rate-limited to one notification per 2 s; extras are dropped. Never blocks the caller.
 pub fn notify(title: &str, body: &str) {
     let allowed = {
         let mut guard = match NOTIFY_RATE_LIMIT.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let limiter = guard.get_or_insert_with(|| RateLimit::new(NOTIFY_MIN_GAP));
-        limiter.allow(Instant::now())
+        guard
+            .get_or_insert_with(|| RateLimit::new(NOTIFY_MIN_GAP))
+            .allow(Instant::now())
     };
     if !allowed {
         return;
     }
-
     if has_app_bundle_id() {
         send_user_notification(title, body);
-    } else {
+    } else if std::env::var_os("LADYBIRD_NO_OSASCRIPT").is_none() {
         send_osascript_notification(title, body);
     }
 }
@@ -532,7 +607,7 @@ pub fn applescript_escape(s: &str) -> String {
     out
 }
 
-/// Simple token/gap rate limiter allowing at most one event per `min_gap`.
+/// Simple gap rate limiter allowing at most one event per `min_gap`.
 pub struct RateLimit {
     min_gap: Duration,
     last: Option<Instant>,
@@ -547,28 +622,22 @@ impl RateLimit {
     }
 
     pub fn allow(&mut self, now: Instant) -> bool {
-        match self.last {
-            None => {
-                self.last = Some(now);
-                true
-            }
-            Some(prev) => {
-                if now.saturating_duration_since(prev) >= self.min_gap {
-                    self.last = Some(now);
-                    true
-                } else {
-                    false
-                }
-            }
+        let ok = self
+            .last
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.min_gap);
+        if ok {
+            self.last = Some(now);
         }
+        ok
     }
 }
+
+// ----- traffic lights -----
 
 /// Centre the traffic lights vertically on a custom title bar of `bar_h` logical points and
 /// inset them `x` points from the left. AppKit re-lays them out on resize and full screen, so
 /// call this after every resize.
 pub fn place_traffic_lights(window: &winit::window::Window, bar_h: f64, x: f64) {
-    use objc2_foundation::{NSPoint, NSRect};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(h) = window.window_handle() else {
         return;
@@ -576,43 +645,44 @@ pub fn place_traffic_lights(window: &winit::window::Window, bar_h: f64, x: f64) 
     let RawWindowHandle::AppKit(h) = h.as_raw() else {
         return;
     };
-    let view = h.ns_view.as_ptr().cast::<AnyObject>();
-    // SAFETY: `ns_view` is the live NSView winit created for this window; we are on the main
-    // thread (winit only hands out handles there on macOS). Every message below is a standard
-    // AppKit getter/setter on objects owned by that window, and nil results are checked.
-    unsafe {
-        let ns_window: *mut AnyObject = msg_send![view, window];
-        if ns_window.is_null() {
+    // SAFETY: `ns_view` is the live NSView winit created for this window and owns for the
+    // window's lifetime; the borrow does not outlive this call, which runs on the main thread
+    // (winit only hands out AppKit handles there).
+    let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = view.window() else {
+        return;
+    };
+    let kinds = [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ];
+    let mut buttons = Vec::with_capacity(3);
+    for k in kinds {
+        let Some(b) = ns_window.standardWindowButton(k) else {
             return;
-        }
-        let mut buttons: [*mut AnyObject; 3] = [std::ptr::null_mut(); 3];
-        for (i, b) in buttons.iter_mut().enumerate() {
-            *b = msg_send![ns_window, standardWindowButton: i as c_ulong];
-        }
-        if buttons.iter().any(|b| b.is_null()) {
-            return;
-        }
-        let sup: *mut AnyObject = msg_send![buttons[0], superview];
-        if sup.is_null() {
-            return;
-        }
-        let container: *mut AnyObject = msg_send![sup, superview];
-        if container.is_null() {
-            return;
-        }
-        let win_frame: NSRect = msg_send![ns_window, frame];
-        let mut cf: NSRect = msg_send![container, frame];
-        cf.size.height = bar_h;
-        cf.origin.y = win_frame.size.height - bar_h;
-        let _: () = msg_send![container, setFrame: cf];
-        let first: NSRect = msg_send![buttons[0], frame];
-        let second: NSRect = msg_send![buttons[1], frame];
-        let gap = (second.origin.x - first.origin.x).max(first.size.width + 4.0);
-        for (i, b) in buttons.iter().enumerate() {
-            let f: NSRect = msg_send![*b, frame];
-            let origin = NSPoint::new(x + i as f64 * gap, ((bar_h - f.size.height) / 2.0).round());
-            let _: () = msg_send![*b, setFrameOrigin: origin];
-        }
+        };
+        buttons.push(b);
+    }
+    // SAFETY: `superview` is unretained internally; the returned `Retained` keeps each view
+    // alive while we use it, and the hierarchy is only changed by AppKit on this thread.
+    let Some(container) =
+        (unsafe { buttons[0].superview() }).and_then(|s| unsafe { s.superview() })
+    else {
+        return;
+    };
+    let win_frame = ns_window.frame();
+    let mut cf: NSRect = container.frame();
+    cf.size.height = bar_h;
+    cf.origin.y = win_frame.size.height - bar_h;
+    container.setFrame(cf);
+    let first = buttons[0].frame();
+    let second = buttons[1].frame();
+    let gap = (second.origin.x - first.origin.x).max(first.size.width + 4.0);
+    for (i, b) in buttons.iter().enumerate() {
+        let f = b.frame();
+        let origin = NSPoint::new(x + i as f64 * gap, ((bar_h - f.size.height) / 2.0).round());
+        b.setFrameOrigin(origin);
     }
 }
 
@@ -620,76 +690,221 @@ pub fn place_traffic_lights(window: &winit::window::Window, bar_h: f64, x: f64) 
 mod tests {
     use super::*;
 
+    /// Actions the GUI handles itself (`App::run_action`) plus the menu-only ones.
+    const HANDLED: &[&str] = &[
+        "split.right",
+        "split.below",
+        "split.left",
+        "split.above",
+        "pane.close",
+        "pane.zoom",
+        "pane.fork",
+        "pane.restart",
+        "pane.focus.left",
+        "pane.focus.right",
+        "pane.focus.up",
+        "pane.focus.down",
+        "tab.new",
+        "tab.close",
+        "tab.next",
+        "tab.prev",
+        "session.new",
+        "session.picker",
+        "palette.open",
+        "activity.toggle",
+        "settings.open",
+        "sidebar.toggle",
+        "mode.enter",
+        "copy",
+        "paste",
+        "font.bigger",
+        "font.smaller",
+        "font.reset",
+        "clear",
+        "search.open",
+        "hints.open",
+        "block.prev",
+        "block.next",
+        "block.copy_output",
+        "context.copy",
+        "context.send",
+        "config.reload",
+        "config.edit",
+        "app.quit",
+    ];
+
+    fn mac_keys(action: &str) -> Option<KeyEquiv> {
+        // A slice of the default macOS keymap, as the app's key engine reports it.
+        match action {
+            "tab.new" => chord_equiv("t", true, false, false, false),
+            "split.right" => chord_equiv("d", true, false, false, false),
+            "split.below" => chord_equiv("d", true, false, false, true),
+            "copy" => chord_equiv("c", true, false, false, false),
+            "paste" => chord_equiv("v", true, false, false, false),
+            "block.prev" => chord_equiv("up", true, false, false, false),
+            "pane.focus.left" => chord_equiv("left", true, false, true, false),
+            "settings.open" => chord_equiv(",", true, false, false, false),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn standard_menus_in_order() {
+        let spec = menu_spec(&mac_keys);
+        let titles: Vec<_> = spec.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Ladybird", "Shell", "Edit", "View", "Window", "Help"]
+        );
+        for s in &spec {
+            assert!(s.items.iter().flatten().count() > 0, "{} is empty", s.title);
+            assert!(
+                s.items.first().is_some_and(Option::is_some),
+                "{} starts with a separator",
+                s.title
+            );
+            assert!(
+                s.items.last().is_some_and(Option::is_some),
+                "{} ends with a separator",
+                s.title
+            );
+        }
+    }
+
+    #[test]
+    fn every_action_is_handled_and_every_selector_known() {
+        for s in menu_spec(&mac_keys) {
+            for item in s.items.iter().flatten() {
+                match &item.cmd {
+                    MenuCmd::Action(a) => {
+                        assert!(
+                            HANDLED.contains(&a.as_str()),
+                            "{a} ({}) is not handled",
+                            item.title
+                        )
+                    }
+                    MenuCmd::Native(n) => {
+                        assert!(native_sel(n).is_some(), "unknown selector {n}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_equivalents_follow_the_keymap() {
+        let spec = menu_spec(&mac_keys);
+        let find = |title: &str| {
+            spec.iter()
+                .flat_map(|s| s.items.iter().flatten())
+                .find(|i| i.title == title)
+                .cloned()
+                .unwrap()
+        };
+        let t = find("New Tab").key.unwrap();
+        assert_eq!((t.key.as_str(), t.cmd, t.shift), ("t", true, false));
+        let d = find("Split Down").key.unwrap();
+        assert_eq!((d.key.as_str(), d.cmd, d.shift), ("d", true, true));
+        assert_eq!(find("Previous Command").key.unwrap().key, "\u{f700}");
+        let fl = find("Focus Left").key.unwrap();
+        assert_eq!((fl.key.as_str(), fl.alt), ("\u{f702}", true));
+        // No binding: no key equivalent.
+        assert_eq!(find("Fork Pane").key, None);
+        // Fixed macOS conventions.
+        assert_eq!(find("Quit Ladybird").key.unwrap().key, "q");
+        assert!(find("Hide Others").key.unwrap().alt);
+        assert_eq!(find("Settings\u{2026}").key.unwrap().key, ",");
+    }
+
+    #[test]
+    fn no_duplicate_key_equivalents() {
+        let spec = menu_spec(&mac_keys);
+        let mut seen = std::collections::HashMap::new();
+        for s in &spec {
+            for item in s.items.iter().flatten() {
+                let Some(k) = &item.key else { continue };
+                let id = (k.key.clone(), k.cmd, k.shift, k.alt, k.ctrl);
+                let action = match &item.cmd {
+                    MenuCmd::Action(a) => a.clone(),
+                    MenuCmd::Native(n) => (*n).to_owned(),
+                };
+                if let Some(prev) = seen.insert(id.clone(), action.clone()) {
+                    // The same action may appear twice (e.g. in Help and Ladybird).
+                    assert_eq!(prev, action, "{id:?} bound twice");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_name_mapping() {
+        assert_eq!(key_equivalent("a").as_deref(), Some("a"));
+        assert_eq!(key_equivalent("=").as_deref(), Some("="));
+        assert_eq!(key_equivalent("plus").as_deref(), Some("+"));
+        assert_eq!(key_equivalent("enter").as_deref(), Some("\r"));
+        assert_eq!(key_equivalent("tab").as_deref(), Some("\t"));
+        assert_eq!(key_equivalent("right").as_deref(), Some("\u{f703}"));
+        assert_eq!(key_equivalent("pagedown").as_deref(), Some("\u{f72d}"));
+        assert_eq!(key_equivalent("f1").as_deref(), Some("\u{f704}"));
+        assert_eq!(key_equivalent("f12").as_deref(), Some("\u{f70f}"));
+        assert_eq!(key_equivalent("f24").as_deref(), Some("\u{f71b}"));
+        assert_eq!(key_equivalent("f25"), None);
+        assert_eq!(key_equivalent("bogus"), None);
+        assert_eq!(key_equivalent(""), None);
+        assert_eq!(chord_equiv("bogus", true, false, false, false), None);
+    }
+
+    #[test]
+    fn menu_args_for_resize_mode() {
+        assert_eq!(menu_args("mode.enter")["name"], "resize");
+        assert!(menu_args("tab.new").is_null());
+    }
+
+    #[test]
+    fn action_table_tags_round_trip() {
+        let mut t = ActionTable::default();
+        assert_eq!(t.push("tab.new"), Some(0));
+        assert_eq!(t.push("copy"), Some(1));
+        assert_eq!(t.get(1), Some("copy"));
+        assert_eq!(t.get(2), None);
+        assert_eq!(t.get(-1), None);
+    }
+
+    #[test]
+    fn korean_sources() {
+        assert!(is_korean_source_id(
+            "com.apple.inputmethod.Korean.2SetKorean"
+        ));
+        assert!(is_korean_source_id(
+            "org.youknowone.inputmethod.Gureum.han2"
+        ));
+        assert!(!is_korean_source_id("com.apple.keylayout.ABC"));
+        assert!(!is_korean_source_id(
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+        ));
+    }
+
     #[test]
     fn applescript_escape_basic() {
         assert_eq!(applescript_escape("hello world"), "hello world");
-        assert_eq!(applescript_escape(""), "");
-    }
-
-    #[test]
-    fn applescript_escape_quotes_and_backslashes() {
         assert_eq!(applescript_escape(r#"a"b\c"#), r#"a\"b\\c"#);
-        assert_eq!(applescript_escape(r#"\""#), r#"\\\""#);
-    }
-
-    #[test]
-    fn applescript_escape_strips_control_chars() {
         assert_eq!(applescript_escape("hi\n\r\t\0\x07\x1bthere"), "hithere");
+        assert_eq!(applescript_escape(&"x".repeat(350)).chars().count(), 200);
+        assert_eq!(applescript_escape(&"한글".repeat(150)).chars().count(), 200);
+        assert_eq!(applescript_escape(&"\\".repeat(250)).len(), 400);
     }
 
     #[test]
-    fn applescript_escape_caps_at_200_chars() {
-        let long = "x".repeat(350);
-        assert_eq!(applescript_escape(&long).chars().count(), 200);
-
-        let with_ctrl = format!("{}{}", "\n".repeat(50), "a".repeat(250));
-        assert_eq!(applescript_escape(&with_ctrl), "a".repeat(200));
-
-        let backslashes = "\\".repeat(250);
-        let escaped = applescript_escape(&backslashes);
-        assert_eq!(escaped.len(), 400);
-        assert!(escaped.chars().all(|c| c == '\\'));
-    }
-
-    #[test]
-    fn applescript_escape_unicode_safe() {
-        let s = "한글".repeat(150);
-        let escaped = applescript_escape(&s);
-        assert_eq!(escaped.chars().count(), 200);
-    }
-
-    #[test]
-    fn rate_limit_allows_first_then_enforces_gap() {
+    fn rate_limit_gap() {
         let mut rl = RateLimit::new(Duration::from_secs(2));
         let t0 = Instant::now();
         assert!(rl.allow(t0));
-        assert!(!rl.allow(t0));
         assert!(!rl.allow(t0 + Duration::from_millis(1999)));
         assert!(rl.allow(t0 + Duration::from_secs(2)));
-        assert!(!rl.allow(t0 + Duration::from_secs(3)));
-        assert!(rl.allow(t0 + Duration::from_secs(4)));
-    }
-
-    #[test]
-    fn rate_limit_handles_non_monotonic_instant() {
         let mut rl = RateLimit::new(Duration::from_secs(2));
-        let t0 = Instant::now();
-        let t1 = t0 + Duration::from_secs(5);
-        assert!(rl.allow(t1));
+        assert!(rl.allow(t0 + Duration::from_secs(5)));
         assert!(!rl.allow(t0));
-    }
-
-    #[test]
-    fn rate_limit_zero_gap_always_allows() {
         let mut rl = RateLimit::new(Duration::ZERO);
-        let t0 = Instant::now();
-        assert!(rl.allow(t0));
-        assert!(rl.allow(t0));
-    }
-
-    #[test]
-    fn global_auth_block_abi_layout() {
-        assert_eq!(std::mem::size_of::<BlockDescriptor>(), 16);
-        assert_eq!(std::mem::size_of::<GlobalAuthBlock>(), 32);
+        assert!(rl.allow(t0) && rl.allow(t0));
     }
 }

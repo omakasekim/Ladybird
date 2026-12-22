@@ -1,6 +1,6 @@
 # lb-config: Ladybird's Lua config
 
-`$LADYBIRD_HOME/init.lua` (default `~/.ladybird/init.lua`) is optional. Without it, Ladybird uses the defaults below. Run `config.reload` (palette: "Reload config") to apply edits. Errors are shown with the file and line, for example `init.lua:12: unknown key "banana"`. A broken file never takes the server down; the previous config stays active.
+`$LADYBIRD_HOME/init.lua` (default `~/.ladybird/init.lua`) is optional. Without it, Ladybird uses the defaults below. `$LADYBIRD_HOME/settings.lua` is written by the GUI Settings panel and loaded immediately after `init.lua`, so its values override `init.lua` without ever modifying it. Run `config.reload` (palette: "Reload config") to apply edits, or `lb config check` to validate your config. Errors are shown with the file and line, for example `init.lua:12: unknown key "banana"` or `settings.lua:4: ...`. A broken file never takes the server down; the previous config stays active.
 
 The Lua is Lua 5.4, compiled into Ladybird, so you don't need to install it.
 
@@ -48,9 +48,13 @@ lb.resume_rule("claude", { "claude", "--continue" })
 | `resume_rule(program, argv)` | Sets how to restart `program` after a restore. |
 | `state()` | Returns the full `state.get` result. |
 | `call(method, params)` | Calls any server method (see `lb api`). |
-| `platform`, `home`, `version` | Read-only values. |
+| `after(s, fn)`, `every(s, fn)`, `cancel(id)` | Timers on the Lua thread (10 ms to 30 days, 30 s watchdog per run). |
+| `reload()` | Re-reads init.lua once the current action, handler or timer returns. |
+| `trust.read/allow/forget/list`, `sha256(s)` | Trust-on-first-use for project files (`trusted.json`); see docs/recipes.md. |
+| `platform`, `home`, `version`, `recipes` | Read-only values (`recipes` lists the built-in recipe names). |
 
 `require("name")` loads `name.lua`, `name/init.lua` or `lua/name.lua` from the Ladybird home folder.
+`require("recipes.<name>")` loads a built-in recipe (agent-grid, review-loop, dev-stack, project, git-flow, notify-on-wait, ssh-hosts, theme-schedule, scratchpad, broadcast-input) unless `recipes/<name>.lua` exists in the home folder. See docs/recipes.md and examples/init.lua.
 
 ## Keys
 
@@ -82,7 +86,14 @@ The default keymap is cmd-based on macOS and ctrl+shift-based on Linux, so plain
 
 ## Settings
 
-These are the defaults:
+See [`docs/config.md`](../../docs/config.md) for the generated reference of all settings, built-in actions, default keymaps and modes.
+
+Modules:
+- `overrides`: `read(home)` / `set(home, key, value)` for atomic updates to `settings.lua` (never touches `init.lua`).
+- `check`: `check(home) -> CheckReport` validates `init.lua`, `settings.lua`, setting types/ranges, unknown keys (with suggestions) and themes.
+- `reference`: `SETTINGS` schema and `markdown()` generator for `docs/config.md`.
+
+Defaults (also `font.fallback = {}`, `font.ligatures = false` stored as `settings.font_fallback` / `settings.font_ligatures`):
 
 ```
 scrollback_lines = 10000
@@ -98,6 +109,7 @@ cursor_blink = false
 notifications = true
 bold_is_bright = false
 theme_light = "Ladybird Day"
+theme_dark = "Ladybird Night"
 follow_system_appearance = false
 padding = 8
 line_height = 1.2

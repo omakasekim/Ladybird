@@ -17,8 +17,13 @@ pub struct ConfigState {
 
 impl ConfigState {
     fn from(cfg: lb_config::Config, error: Option<String>) -> ConfigState {
+        let mut result = cfg.to_result();
+        // The GUI shows this in a toast after a (hot) reload; absent when the config loaded.
+        if let (Some(e), Some(o)) = (&error, result.settings.as_object_mut()) {
+            o.insert("config_error".into(), Value::String(e.clone()));
+        }
         ConfigState {
-            result: cfg.to_result(),
+            result,
             resume_rules: cfg.resume_rules.clone(),
             error,
         }

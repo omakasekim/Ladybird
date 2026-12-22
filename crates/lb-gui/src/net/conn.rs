@@ -21,12 +21,65 @@ const BACKOFF_START_MS: u64 = 100;
 const BACKOFF_MAX_MS: u64 = 5000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsStream = tokio_tungstenite::WebSocketStream<NetIo>;
+
+/// Plain TCP or TLS (pinned, see lb_remote::pin) under the WebSocket.
+pub(crate) enum NetIo {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<lb_remote::pin::TokioTls>),
+}
+
+impl AsyncRead for NetIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            NetIo::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            NetIo::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for NetIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            NetIo::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            NetIo::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            NetIo::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            NetIo::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            NetIo::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            NetIo::Tls(s) => std::pin::Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
 
 enum Transport {
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    Pipe(tokio::net::windows::named_pipe::NamedPipeClient),
     Ws(Box<WsStream>),
 }
 
@@ -51,7 +104,13 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
         }
         let attempt = match &ep {
             Endpoint::Local { home, spawn } => connect_local(&shared, home, *spawn).await,
-            Endpoint::Remote { url, token } => connect_ws(url, token).await,
+            Endpoint::Remote {
+                url,
+                token,
+                home,
+                fingerprint,
+            } => connect_ws(url, token, home, fingerprint.as_deref()).await,
+            Endpoint::Ssh { socket, spec } => connect_ssh(&shared, socket, spec).await,
         };
         let reason = match attempt {
             Err(e) => e,
@@ -81,6 +140,11 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                     #[cfg(unix)]
                     Transport::Unix(s) => {
                         let (rd, wr) = s.into_split();
+                        session_framed(rd, wr, rx, &mut ctx).await
+                    }
+                    #[cfg(windows)]
+                    Transport::Pipe(p) => {
+                        let (rd, wr) = tokio::io::split(p);
                         session_framed(rd, wr, rx, &mut ctx).await
                     }
                     Transport::Ws(ws) => session_ws(*ws, rx, &mut ctx).await,
@@ -123,18 +187,26 @@ impl Ctx<'_> {
     fn json(&mut self, text: &[u8]) {
         match serde_json::from_slice::<lb_proto::ServerMessage>(text) {
             Ok(lb_proto::ServerMessage::Response { id, result, error }) => {
+                let mut res = Some(match error {
+                    Some(e) => Err(e),
+                    None => Ok(result.unwrap_or(serde_json::Value::Null)),
+                });
+                if self
+                    .shared
+                    .take_internal(self.server, self.gen_id, id, &mut res)
+                {
+                    return;
+                }
                 if !self.shared.take_pending(self.server, self.gen_id, id) {
                     return;
                 }
-                let result = match error {
-                    Some(e) => Err(e),
-                    None => Ok(result.unwrap_or(serde_json::Value::Null)),
-                };
-                self.batch.push(NetEvent::Response {
-                    server: self.server.to_string(),
-                    id,
-                    result,
-                });
+                if let Some(result) = res {
+                    self.batch.push(NetEvent::Response {
+                        server: self.server.to_string(),
+                        id,
+                        result,
+                    });
+                }
             }
             Ok(lb_proto::ServerMessage::Event { event, data }) => {
                 self.batch.push(NetEvent::Event {
@@ -237,7 +309,37 @@ async fn connect_local(
     }
 }
 
-#[cfg(not(unix))]
+/// Windows: the server's named pipe (same J/B framing as the Unix socket).
+#[cfg(windows)]
+async fn connect_local(
+    shared: &Shared,
+    home: &std::path::Path,
+    spawn: bool,
+) -> Result<Transport, String> {
+    use super::windows::{open_pipe, spawn_daemon};
+    let first = match open_pipe(home).await {
+        Ok(p) => return Ok(Transport::Pipe(p)),
+        Err(e) => e,
+    };
+    if !spawn || !shared.may_spawn(home) {
+        return Err(first);
+    }
+    spawn_daemon(home).map_err(|e| format!("{first}; cannot start ladybirdd: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(p) = open_pipe(home).await {
+            return Ok(Transport::Pipe(p));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "{first}; started ladybirdd but it did not come up within 3 s"
+            ));
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn connect_local(
     _shared: &Shared,
     _home: &std::path::Path,
@@ -363,7 +465,8 @@ fn encode_framed(m: Outgoing, out: &mut Vec<u8>) {
 
 // ---------------------------------------------------------------- WebSocket
 
-/// Percent-encode everything but RFC 3986 unreserved characters.
+/// Percent-encode everything but RFC 3986 unreserved characters (the mock server checks tokens with it).
+#[cfg(test)]
 pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -376,20 +479,95 @@ pub(crate) fn url_encode(s: &str) -> String {
     out
 }
 
-async fn connect_ws(url: &str, token: &str) -> Result<Transport, String> {
-    let sep = if url.contains('?') { '&' } else { '?' };
-    let full = format!("{url}{sep}token={}", url_encode(token));
+async fn connect_ws(
+    url: &str,
+    token: &str,
+    home: &std::path::Path,
+    fingerprint: Option<&str>,
+) -> Result<Transport, String> {
+    use lb_remote::url::WsUrl;
+    let u = WsUrl::parse(url, lb_proto::DEFAULT_PORT).map_err(|e| e.to_string())?;
+    let token = (!token.is_empty()).then_some(token);
+    // Never put a token on the wire in clear text to another machine.
+    u.check_token_policy(token.is_some())
+        .map_err(|e| e.to_string())?;
+    let host_port = u.host_port();
+    let tcp = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect(host_port.as_str()),
+    )
+    .await
+    {
+        Err(_) => return Err("connect timed out".into()),
+        Ok(Err(e)) => return Err(format!("{host_port}: {e}")),
+        Ok(Ok(s)) => s,
+    };
+    let _ = tcp.set_nodelay(true);
+    let io = if u.tls {
+        let plan = lb_remote::pin::plan(home, &u.host, &host_port, fingerprint)
+            .map_err(|e| format!("{e:#}"))?;
+        match tokio::time::timeout(CONNECT_TIMEOUT, lb_remote::pin::connect_tokio(&plan, tcp)).await
+        {
+            Err(_) => return Err("TLS handshake timed out".into()),
+            Ok(Err(e)) => return Err(format!("{e:#}")),
+            Ok(Ok(s)) => NetIo::Tls(Box::new(s)),
+        }
+    } else {
+        NetIo::Plain(tcp)
+    };
     let limit = frame::MAX_FRAME + 64;
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit));
-    let fut = tokio_tungstenite::connect_async_with_config(full, Some(cfg), true);
+    let fut = tokio_tungstenite::client_async_with_config(u.with_token(token), io, Some(cfg));
     match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
-        Err(_) => Err("connect timed out".into()),
+        Err(_) => Err("websocket handshake timed out".into()),
+        Ok(Err(tungstenite::Error::Http(resp))) if resp.status() == 401 => {
+            Err("http 401: unauthorized (wrong token)".into())
+        }
         Ok(Err(tungstenite::Error::Http(resp))) => Err(format!("http {}", resp.status())),
         Ok(Err(e)) => Err(e.to_string()),
         Ok(Ok((ws, _))) => Ok(Transport::Ws(Box::new(ws))),
     }
+}
+
+/// `lb connect ssh` servers: the forwarded socket, re-establishing the tunnel (never prompting) when
+/// it does not answer.
+#[cfg(unix)]
+async fn connect_ssh(
+    shared: &Shared,
+    socket: &std::path::Path,
+    spec: &lb_remote::ssh::SshSpec,
+) -> Result<Transport, String> {
+    let first = match tokio::net::UnixStream::connect(socket).await {
+        Ok(s) => return Ok(Transport::Unix(s)),
+        Err(e) => format!("{}: {e}", socket.display()),
+    };
+    // Unit tests never run a real ssh.
+    if cfg!(test) && std::env::var_os("LADYBIRD_SSH").is_none() {
+        return Err(first);
+    }
+    if !shared.may_spawn(socket) {
+        return Err(first);
+    }
+    let (spec, sock) = (spec.clone(), socket.to_path_buf());
+    tokio::task::spawn_blocking(move || lb_remote::ssh::establish(&spec, &sock, false))
+        .await
+        .map_err(|e| format!("{first}; ssh: {e}"))?
+        .map_err(|e| format!("{first}; ssh: {e:#}"))?;
+    tokio::net::UnixStream::connect(socket)
+        .await
+        .map(Transport::Unix)
+        .map_err(|e| format!("{}: {e} (after re-establishing ssh)", socket.display()))
+}
+
+#[cfg(not(unix))]
+async fn connect_ssh(
+    _shared: &Shared,
+    _socket: &std::path::Path,
+    _spec: &lb_remote::ssh::SshSpec,
+) -> Result<Transport, String> {
+    Err("ssh servers need Unix sockets".into())
 }
 
 async fn session_ws(

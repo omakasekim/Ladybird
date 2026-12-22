@@ -1,0 +1,3 @@
+Error: boom
+    at handler (/app/src/server.js:10:5)
+    at src/main.go:88:12

@@ -1,0 +1,8 @@
+local lb = ladybird
+lb.on("pane.status", function(ev)
+  if ev.status.state == "failed" then
+    lb.notify { title = "Failed", body = ev.pane }
+  end
+end)
+lb.resume_rule("claude", { "claude", "--continue" })
+lb.resume_rule("codex", { "codex", "resume", "--last" })

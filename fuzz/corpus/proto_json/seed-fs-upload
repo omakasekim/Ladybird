@@ -1,0 +1,1 @@
+{"id": 7, "method": "fs.upload", "params": {"name": "note.txt", "data_b64": "aGVsbG8gd29ybGQ="}}

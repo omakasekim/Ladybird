@@ -1,4 +1,5 @@
-//! Foreground process of a PTY, its command line and cwd (macOS: libproc/sysctl, Linux: /proc).
+//! Foreground process of a PTY, its command line and cwd (macOS: libproc/sysctl, Linux: /proc,
+//! FreeBSD: sysctl KERN_PROC).
 //! Safe wrappers; every `unsafe` block is a plain OS call with a checked buffer.
 
 /// A process as seen by the agent detection.
@@ -12,10 +13,17 @@ pub struct ProcInfo {
 }
 
 /// Process group in the foreground of the terminal whose master (or slave) fd is `fd`.
+#[cfg(unix)]
 pub fn foreground_pgid(fd: i32) -> Option<i32> {
     // SAFETY: tcgetpgrp only reads the fd's terminal state; an invalid fd returns -1.
     let pgid = unsafe { libc::tcgetpgrp(fd) };
     (pgid > 0).then_some(pgid)
+}
+
+/// No tty process groups on Windows (ConPTY has no foreground pgid).
+#[cfg(not(unix))]
+pub fn foreground_pgid(_fd: i32) -> Option<i32> {
+    None
 }
 
 /// The foreground process of the PTY `fd` (its process-group leader).
@@ -151,17 +159,24 @@ pub fn process_cwd(pid: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::process_cwd;
+#[cfg(target_os = "freebsd")]
+use freebsd::{process_argv, process_name};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 fn process_name(_pid: i32) -> Option<String> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 fn process_argv(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd")))]
 pub fn process_cwd(_pid: i32) -> Option<String> {
     None
 }

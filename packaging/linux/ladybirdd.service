@@ -1,0 +1,14 @@
+# systemd user unit (optional): keep ladybirdd running across GUI restarts and logouts.
+#   install -Dm644 ladybirdd.service ~/.config/systemd/user/ladybirdd.service
+#   systemctl --user enable --now ladybirdd
+[Unit]
+Description=Ladybird terminal server
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ladybirdd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

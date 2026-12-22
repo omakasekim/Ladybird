@@ -1,5 +1,13 @@
-//! Settings overlay: theme (live preview), terminal font size, servers (list, remove, add) and
-//! a config reload. One centred panel; the body scrolls when the window is too short.
+//! Settings overlay: theme (live preview), terminal font size, options, servers (list,
+//! remove, add) and a config reload. One centred panel; the body scrolls when the window is
+//! too short.
+//!
+//! Every change is applied at once and persisted with the server's `config.set`, which writes
+//! `$LADYBIRD_HOME/settings.lua` (the user's init.lua is never touched).
+//!
+//! Keyboard: Tab / Shift+Tab move through the theme list, the font stepper, the three option
+//! switches and the add-server fields. In the theme list Up/Down pick and Enter or Space
+//! applies; on the stepper Left/Right (or -/+) change the size; Space or Enter flips a switch.
 
 use super::Ctx;
 use super::style::*;
@@ -27,19 +35,80 @@ const NAME: usize = 0;
 const URL: usize = 1;
 const TOKEN: usize = 2;
 const FIELDS: usize = 3;
+// Non-text focus stops.
+const THEMES: usize = 3;
+const FONT_STEP: usize = 4;
+const OPT0: usize = 5;
+/// Optional certificate fingerprint, shown only for wss:// URLs.
+const FP: usize = 8;
+/// Tab order, top to bottom as drawn.
+const ORDER: [usize; 9] = [
+    THEMES,
+    FONT_STEP,
+    OPT0,
+    OPT0 + 1,
+    OPT0 + 2,
+    NAME,
+    URL,
+    TOKEN,
+    FP,
+];
+
+/// The option switches: (label, `config.set` key, `config.get` settings key).
+const OPTIONS: [(&str, &str, &str); 3] = [
+    (
+        "Follow system appearance",
+        "follow_system_appearance",
+        "follow_system_appearance",
+    ),
+    ("Font ligatures", "font.ligatures", "font_ligatures"),
+    ("Status bar", "status_bar", "status_bar"),
+];
+const HINT_H: f32 = 20.0;
+const TOGGLE_W: f32 = 28.0;
+const TOGGLE_H: f32 = 16.0;
 
 const ERR_REQUIRED: &str = "Name and URL are required";
 const ERR_SCHEME: &str = "URL must start with ws://, wss:// or unix://";
+const ERR_FP: &str = "Fingerprint must be sha256: followed by 64 hex digits";
+const FP_PLACEHOLDER: &str = "Certificate fingerprint, optional (sha256:...)";
+
+/// A pin-mismatch connection error (lb_remote::pin::TlsPlan::explain): the `host:port` to forget.
+pub(crate) fn pin_mismatch(msg: &str) -> Option<&str> {
+    if !msg.contains("does NOT match") {
+        return None;
+    }
+    let hp = msg
+        .rsplit("lb known forget ")
+        .next()?
+        .split_whitespace()
+        .next()?;
+    (!hp.is_empty()).then_some(hp)
+}
+
+/// Rows a server takes in the list: one, plus two for a pin-mismatch warning.
+fn server_rows_h(st: &crate::model::AppState) -> f32 {
+    st.servers
+        .values()
+        .map(|s| match &s.conn {
+            Conn::Offline(m) if pin_mismatch(m).is_some() => ROW + 2.0 * ERR_H,
+            _ => ROW,
+        })
+        .sum()
+}
 
 #[derive(Default)]
 pub struct SettingsView {
     name: TextInput,
     url: TextInput,
     token: TextInput,
+    fp: TextInput,
     /// What is drawn for the token: one '•' per char, caret mapped. The real token never
     /// reaches the painter.
     mask: TextInput,
     focus: Option<usize>,
+    /// Keyboard cursor in the theme list.
+    theme_cursor: usize,
     error: Option<&'static str>,
     scroll: f32,
     /// Fallback when the server has not sent `themes.list` yet.
@@ -51,11 +120,58 @@ pub struct SettingsView {
 }
 
 /// Height of everything below the header.
-fn body_h(themes: usize, servers: usize, error: bool) -> f32 {
-    let theme = TITLE_H + themes as f32 * ROW;
+/// `servers_h` is [`server_rows_h`]; `wss` adds the fingerprint row under the form.
+fn body_h(themes: usize, servers_h: f32, error: bool, follow: bool, wss: bool) -> f32 {
+    let theme = TITLE_H + themes as f32 * ROW + if follow { HINT_H } else { 0.0 };
     let font = TITLE_H + ROW;
-    let srv = TITLE_H + servers as f32 * ROW + FORM_GAP + ROW + if error { ERR_H } else { 0.0 };
-    theme + GAP + font + GAP + srv + GAP + ROW
+    let opts = TITLE_H + OPTIONS.len() as f32 * ROW;
+    let srv = TITLE_H
+        + servers_h
+        + FORM_GAP
+        + ROW
+        + if wss { ROW } else { 0.0 }
+        + if error { ERR_H } else { 0.0 };
+    theme + GAP + font + GAP + opts + GAP + srv + GAP + ROW
+}
+
+fn setting_bool(st: &crate::model::AppState, key: &str) -> bool {
+    st.config
+        .as_ref()
+        .and_then(|c| c.settings.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn setting_str<'a>(st: &'a crate::model::AppState, key: &str) -> Option<&'a str> {
+    st.config
+        .as_ref()
+        .and_then(|c| c.settings.get(key))
+        .and_then(|v| v.as_str())
+}
+
+/// The server whose settings.lua the panel writes: the local one, else the focused one.
+fn config_server(st: &crate::model::AppState) -> Option<String> {
+    super::data::servers(st)
+        .find(|s| super::data::is_local(s))
+        .map(|s| s.id.clone())
+        .or_else(|| st.focus.as_ref().map(|f| f.server.clone()))
+        .or_else(|| st.servers.keys().next().cloned())
+}
+
+/// Persist one setting (settings.lua via `config.set`).
+fn persist(cx: &mut Ctx, key: &str, value: serde_json::Value) {
+    if let Some(server) = config_server(cx.state) {
+        cx.out.push(Intent::Call {
+            server,
+            method: "config.set".into(),
+            params: serde_json::json!({ "key": key, "value": value }),
+        });
+    }
+}
+
+fn set_font(cx: &mut Ctx, v: f32) {
+    cx.out.push(Intent::SetFontSize(v));
+    persist(cx, "font.size", serde_json::json!(v));
 }
 
 /// Panel rect for a window and content height.
@@ -98,8 +214,10 @@ impl SettingsView {
         self.name.clear();
         self.url.clear();
         self.token.clear();
+        self.fp.clear();
         self.mask.clear();
         self.focus = None;
+        self.theme_cursor = 0;
         self.error = None;
         self.scroll = 0.0;
     }
@@ -108,8 +226,13 @@ impl SettingsView {
         match i {
             NAME => &mut self.name,
             URL => &mut self.url,
+            FP => &mut self.fp,
             _ => &mut self.token,
         }
+    }
+
+    fn wss(&self) -> bool {
+        self.url.text.trim_start().starts_with("wss://")
     }
 
     fn submit(&mut self, cx: &mut Ctx) {
@@ -123,70 +246,172 @@ impl SettingsView {
             self.error = Some(ERR_SCHEME);
             return;
         }
+        let fp = self.fp.text.trim();
+        let fingerprint = if url.starts_with("wss://") && !fp.is_empty() {
+            match lb_remote::pin::normalize(fp) {
+                Some(f) => Some(f),
+                None => {
+                    self.error = Some(ERR_FP);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         cx.out.push(Intent::AddServer {
             name: name.to_string(),
             url: url.to_string(),
             token: self.token.text.clone(),
+            fingerprint,
         });
         self.name.clear();
         self.url.clear();
         self.token.clear();
+        self.fp.clear();
         self.mask.clear();
         self.error = None;
         self.focus = Some(NAME);
     }
 
-    /// Keyboard: Tab cycling, then the focused field. Returns true on Enter.
-    fn handle_keys(&mut self, cx: &mut Ctx) -> bool {
+    /// Keyboard: Tab cycling, then the focused stop. Returns true on Enter in a text field.
+    fn handle_keys(&mut self, cx: &mut Ctx, themes: &[lb_proto::Theme]) -> bool {
         if !cx.keys {
             return false;
         }
         let input = cx.input;
         let tabs = input.keys.iter().filter(|k| **k == Key::Tab).count();
+        // The fingerprint field exists only for wss:// URLs.
+        let n = if self.wss() {
+            ORDER.len()
+        } else {
+            ORDER.len() - 1
+        };
         for _ in 0..tabs {
-            self.focus = Some(match (self.focus, input.mods.shift) {
-                (None, false) => NAME,
-                (None, true) => TOKEN,
-                (Some(i), false) => (i + 1) % FIELDS,
-                (Some(i), true) => (i + FIELDS - 1) % FIELDS,
-            });
+            let pos = self
+                .focus
+                .and_then(|f| ORDER[..n].iter().position(|o| *o == f));
+            let next = match (pos, input.mods.shift) {
+                (None, false) => 0,
+                (None, true) => n - 1,
+                (Some(i), false) => (i + 1) % n,
+                (Some(i), true) => (i + n - 1) % n,
+            };
+            self.focus = Some(ORDER[next]);
+            if ORDER[next] == THEMES {
+                self.theme_cursor = themes
+                    .iter()
+                    .position(|t| t.name == cx.state.theme.name)
+                    .unwrap_or(0);
+            }
         }
         let Some(f) = self.focus else {
             return false;
         };
-        match self.field(f).handle(input) {
-            Edit::Submit => true,
-            Edit::Changed => {
-                self.error = None;
+        let activate = input.keys.contains(&Key::Enter) || input.text == " ";
+        match f {
+            THEMES => {
+                let n = themes.len();
+                if n == 0 {
+                    return false;
+                }
+                for k in &input.keys {
+                    match k {
+                        Key::Up => self.theme_cursor = (self.theme_cursor + n - 1) % n,
+                        Key::Down => self.theme_cursor = (self.theme_cursor + 1) % n,
+                        Key::Home => self.theme_cursor = 0,
+                        Key::End => self.theme_cursor = n - 1,
+                        _ => {}
+                    }
+                }
+                self.theme_cursor = self.theme_cursor.min(n - 1);
+                if activate {
+                    let name = themes[self.theme_cursor].name.clone();
+                    cx.out.push(Intent::SetTheme(name.clone()));
+                    persist(cx, "theme", serde_json::json!(name));
+                }
                 false
             }
-            _ => false,
+            FONT_STEP => {
+                let fs = cx.state.font_size;
+                let mut v = fs;
+                for k in &input.keys {
+                    match k {
+                        Key::Left | Key::Down => v -= 1.0,
+                        Key::Right | Key::Up => v += 1.0,
+                        _ => {}
+                    }
+                }
+                for c in input.text.chars() {
+                    match c {
+                        '-' => v -= 1.0,
+                        '+' | '=' => v += 1.0,
+                        _ => {}
+                    }
+                }
+                let v = v.clamp(FONT_MIN, FONT_MAX);
+                if v != fs {
+                    set_font(cx, v);
+                }
+                false
+            }
+            o if (OPT0..OPT0 + OPTIONS.len()).contains(&o) => {
+                if activate {
+                    let (_, key, read) = OPTIONS[o - OPT0];
+                    let on = setting_bool(cx.state, read);
+                    persist(cx, key, serde_json::json!(!on));
+                }
+                false
+            }
+            _ => match self.field(f).handle(input) {
+                Edit::Submit => true,
+                Edit::Changed => {
+                    self.error = None;
+                    false
+                }
+                _ => false,
+            },
         }
     }
 
     pub fn draw(&mut self, cx: &mut Ctx, opened: bool) {
-        if opened {
-            self.reset();
-        }
         if self.fallback.is_empty() && cx.state.themes.is_empty() {
             self.fallback = crate::theme::builtin();
+        }
+        let fallback = std::mem::take(&mut self.fallback);
+        self.draw_inner(cx, opened, &fallback);
+        self.fallback = fallback;
+    }
+
+    fn draw_inner(&mut self, cx: &mut Ctx, opened: bool, fallback: &[lb_proto::Theme]) {
+        if opened {
+            self.reset();
         }
         if cx.escape() {
             cx.close(Overlay::Settings);
             return;
         }
-        if self.handle_keys(cx) {
-            self.submit(cx);
-        }
-
         let st = cx.state;
-        let t = cx.t;
         let themes: &[lb_proto::Theme] = if st.themes.is_empty() {
-            &self.fallback
+            fallback
         } else {
             &st.themes
         };
-        let body = body_h(themes.len(), st.servers.len(), self.error.is_some());
+        if self.handle_keys(cx, themes) {
+            self.submit(cx);
+        }
+        let t = cx.t;
+        let follow = setting_bool(st, "follow_system_appearance");
+        if self.focus == Some(FP) && !self.wss() {
+            self.focus = Some(URL);
+        }
+        let wss = self.wss();
+        let body = body_h(
+            themes.len(),
+            server_rows_h(st),
+            self.error.is_some(),
+            follow,
+            wss,
+        );
         let pr = panel_rect(cx.window, body);
         let input = cx.input;
 
@@ -246,11 +471,17 @@ impl SettingsView {
         // Theme.
         cx.p.text(inner.x, y, "Theme", FONT_SM, Weight::Medium, t.text_muted);
         y += TITLE_H;
-        for th in themes {
+        let light = setting_str(st, "theme_light");
+        let dark = setting_str(st, "theme_dark");
+        for (i, th) in themes.iter().enumerate() {
             let r = row_rect(inner, y);
             let h = widgets::hit(bi, r);
             if h.hover {
                 cx.p.rect(r, RADIUS_SM, t.hover);
+            }
+            if self.focus == Some(THEMES) && i == self.theme_cursor {
+                cx.p.rect(r, RADIUS_SM, t.selected);
+                cx.p.border(r, RADIUS_SM, HAIRLINE, t.focus_ring);
             }
             let sw = Rect::new(inner.x, r.center_v(SWATCH), SWATCH, SWATCH);
             cx.p.rect(sw, 4.0, parse_hex(&th.background).unwrap_or(t.surface2));
@@ -265,6 +496,30 @@ impl SettingsView {
             );
             let current = th.name == st.theme.name;
             let tx = sw.right() + 12.0;
+            // With appearance following, mark the light and dark picks.
+            let tag = if !follow {
+                None
+            } else if Some(th.name.as_str()) == dark {
+                Some("Dark")
+            } else if Some(th.name.as_str()) == light {
+                Some("Light")
+            } else {
+                None
+            };
+            let mut right = inner.right() - ICON - 12.0;
+            if let Some(tag) = tag {
+                let w = cx.m.width(cx.p, tag, FONT_XS, Weight::Regular);
+                right -= w + 8.0;
+                let lh_xs = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
+                cx.p.text(
+                    right + 8.0,
+                    r.center_v(lh_xs),
+                    tag,
+                    FONT_XS,
+                    Weight::Regular,
+                    t.text_faint,
+                );
+            }
             cx.m.draw_fit(
                 cx.p,
                 tx,
@@ -273,7 +528,7 @@ impl SettingsView {
                 FONT,
                 Weight::Regular,
                 t.text,
-                inner.right() - ICON - 12.0 - tx,
+                right - tx,
             );
             if current {
                 cx.p.icon(
@@ -282,10 +537,33 @@ impl SettingsView {
                     t.text_muted,
                 );
             }
-            if h.clicked && !current {
-                cx.out.push(Intent::SetTheme(th.name.clone()));
+            if h.clicked {
+                self.theme_cursor = i;
+                let name = serde_json::json!(th.name);
+                if follow && input.mods.shift {
+                    persist(cx, "theme_light", name);
+                } else if follow && input.mods.alt {
+                    persist(cx, "theme_dark", name);
+                } else if !current {
+                    cx.out.push(Intent::SetTheme(th.name.clone()));
+                    persist(cx, "theme", name);
+                }
             }
             y += ROW;
+        }
+        if follow {
+            let lh_xs = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
+            cx.m.draw_fit(
+                cx.p,
+                inner.x,
+                y + (HINT_H - lh_xs) * 0.5,
+                "Shift-click: light theme. Option-click: dark theme.",
+                FONT_XS,
+                Weight::Regular,
+                t.text_faint,
+                inner.w,
+            );
+            y += HINT_H;
         }
         y += GAP;
 
@@ -313,10 +591,19 @@ impl SettingsView {
             let val = Rect::new(plus.x - 40.0, r.y, 40.0, ROW);
             let minus = Rect::new(val.x - STEP, plus.y, STEP, STEP);
             let fs = st.font_size;
+            if self.focus == Some(FONT_STEP) {
+                let ring = Rect::new(
+                    minus.x - 4.0,
+                    minus.y - 4.0,
+                    plus.right() - minus.x + 8.0,
+                    STEP + 8.0,
+                );
+                cx.p.border(ring, RADIUS_SM, HAIRLINE, t.focus_ring);
+            }
             if widgets::button(cx.p, cx.m, bi, minus, "−", ButtonKind::Secondary, t) {
                 let v = (fs - 1.0).clamp(FONT_MIN, FONT_MAX);
                 if v != fs {
-                    cx.out.push(Intent::SetFontSize(v));
+                    set_font(cx, v);
                 }
             }
             if self.font_label_for != Some(fs) {
@@ -335,11 +622,49 @@ impl SettingsView {
             if widgets::button(cx.p, cx.m, bi, plus, "+", ButtonKind::Secondary, t) {
                 let v = (fs + 1.0).clamp(FONT_MIN, FONT_MAX);
                 if v != fs {
-                    cx.out.push(Intent::SetFontSize(v));
+                    set_font(cx, v);
                 }
             }
         }
         y += ROW + GAP;
+
+        // Options.
+        cx.p.text(inner.x, y, "Options", FONT_SM, Weight::Medium, t.text_muted);
+        y += TITLE_H;
+        for (i, (label, key, read)) in OPTIONS.iter().enumerate() {
+            let r = Rect::new(inner.x, y, inner.w, ROW);
+            cx.m.draw_fit(
+                cx.p,
+                inner.x,
+                r.center_v(lh),
+                label,
+                FONT,
+                Weight::Regular,
+                t.text,
+                inner.w - TOGGLE_W - 12.0,
+            );
+            let sw = Rect::new(
+                inner.right() - TOGGLE_W,
+                r.center_v(TOGGLE_H),
+                TOGGLE_W,
+                TOGGLE_H,
+            );
+            if self.focus == Some(OPT0 + i) {
+                cx.p.border(
+                    sw.inset(-3.0, -3.0),
+                    RADIUS_SM + 3.0,
+                    HAIRLINE,
+                    t.focus_ring,
+                );
+            }
+            let on = setting_bool(st, read);
+            if widgets::toggle(cx.p, bi, sw, on, t) {
+                self.focus = Some(OPT0 + i);
+                persist(cx, key, serde_json::json!(!on));
+            }
+            y += ROW;
+        }
+        y += GAP;
 
         // Servers.
         cx.p.text(inner.x, y, "Servers", FONT_SM, Weight::Medium, t.text_muted);
@@ -387,6 +712,34 @@ impl SettingsView {
                 right - ux,
             );
             y += ROW;
+            if let Conn::Offline(msg) = &s.conn
+                && let Some(hp) = pin_mismatch(msg)
+            {
+                // Pin mismatch: say so plainly, with the one command that clears it.
+                cx.m.draw_fit(
+                    cx.p,
+                    nx,
+                    y + (ERR_H - lh_xs) * 0.5,
+                    "Certificate does not match the pinned fingerprint",
+                    FONT_SM,
+                    Weight::Regular,
+                    t.failed,
+                    inner.right() - nx,
+                );
+                y += ERR_H;
+                let hint = format!("If the change is expected, run: lb known forget {hp}");
+                cx.m.draw_fit(
+                    cx.p,
+                    nx,
+                    y + (ERR_H - lh_xs) * 0.5,
+                    &hint,
+                    FONT_SM,
+                    Weight::Regular,
+                    t.text_muted,
+                    inner.right() - nx,
+                );
+                y += ERR_H;
+            }
         }
         y += FORM_GAP;
 
@@ -450,6 +803,19 @@ impl SettingsView {
             }
             submit = widgets::button(cx.p, cx.m, bi, add, "Add", ButtonKind::Primary, t);
             y += ROW;
+            if wss {
+                let r = Rect::new(
+                    inner.x,
+                    y + (ROW - FIELD_H) * 0.5,
+                    rects[TOKEN].right() - inner.x,
+                    FIELD_H,
+                );
+                let focused = self.focus == Some(FP);
+                if widgets::input_box(cx.p, cx.m, bi, r, &mut self.fp, t, FP_PLACEHOLDER, focused) {
+                    self.focus = Some(FP);
+                }
+                y += ROW;
+            }
             if let Some(e) = self.error {
                 cx.m.draw_fit(
                     cx.p,
@@ -700,7 +1066,7 @@ mod tests {
         assert!(!rec.has_text(secret));
         assert!(
             out.iter()
-                .any(|i| matches!(i, Intent::AddServer { name, url, token }
+                .any(|i| matches!(i, Intent::AddServer { name, url, token, .. }
                 if name == "box" && url == "ws://box:7711/ws" && token == secret)),
             "{out:?}"
         );
@@ -718,8 +1084,8 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false); // Name
-        frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // Token
+        frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false); // Theme list
+        frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // wraps to Token
         frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // URL
         frame(&mut v, &st, &typed("wss://x/ws"), false);
         frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // Name
@@ -727,10 +1093,90 @@ mod tests {
         let out = click_text(&mut v, &st, "Add");
         assert!(
             out.iter()
-                .any(|i| matches!(i, Intent::AddServer { name, url, token }
+                .any(|i| matches!(i, Intent::AddServer { name, url, token, .. }
                 if name == "x" && url == "wss://x/ws" && token.is_empty())),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn wss_url_shows_fingerprint_field_and_validates_it() {
+        let st = fixture();
+        let mut v = SettingsView::default();
+        frame(&mut v, &st, &Input::default(), true);
+        let (rec, _) = frame(&mut v, &st, &Input::default(), false);
+        assert!(!rec.has_text(FP_PLACEHOLDER), "hidden for an empty URL");
+        click_text(&mut v, &st, "Name");
+        frame(&mut v, &st, &typed("box"), false);
+        frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false);
+        frame(&mut v, &st, &typed("wss://box:7711/ws"), false);
+        let (rec, _) = frame(&mut v, &st, &Input::default(), false);
+        assert!(rec.has_text(FP_PLACEHOLDER), "{}", rec.dump());
+        // URL -> Token -> Fingerprint by keyboard.
+        frame(
+            &mut v,
+            &st,
+            &keys(&[Key::Tab, Key::Tab], Mods::default()),
+            false,
+        );
+        assert_eq!(v.focus, Some(FP));
+        frame(&mut v, &st, &typed("sha256:nope"), false);
+        let (_, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
+        assert!(out.is_empty(), "{out:?}");
+        let (rec, _) = frame(&mut v, &st, &Input::default(), false);
+        assert!(rec.has_text(ERR_FP), "{}", rec.dump());
+        v.fp.clear();
+        let hex = "AB".repeat(32);
+        frame(&mut v, &st, &typed(&hex), false);
+        let (_, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
+        let want = format!("sha256:{}", "ab".repeat(32));
+        assert!(
+            out.iter().any(
+                |i| matches!(i, Intent::AddServer { url, fingerprint: Some(f), .. }
+                if url == "wss://box:7711/ws" && *f == want)
+            ),
+            "{out:?}"
+        );
+        // A ws:// URL never carries a fingerprint and skips the field.
+        frame(&mut v, &st, &typed("b"), false);
+        frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false);
+        frame(&mut v, &st, &typed("ws://b/ws"), false);
+        frame(
+            &mut v,
+            &st,
+            &keys(&[Key::Tab, Key::Tab], Mods::default()),
+            false,
+        );
+        assert_eq!(v.focus, Some(THEMES), "wraps past the hidden field");
+    }
+
+    #[test]
+    fn pin_mismatch_shows_inline_with_forget_hint() {
+        let mut st = fixture();
+        let msg = "TLS certificate of build:7711 does NOT match the pinned in /h/known_servers.json \
+                   fingerprint.\n  expected: sha256:aa\n  presented: sha256:bb\nSomeone may be \
+                   intercepting this connection.\nCheck the fingerprint on the server, then if the \
+                   change is expected run: lb known forget build:7711";
+        assert_eq!(pin_mismatch(msg), Some("build:7711"));
+        assert_eq!(pin_mismatch("connect timed out"), None);
+        let id = st.servers.keys().find(|k| *k != "local").cloned();
+        let id = id.unwrap_or_else(|| {
+            let mut s = st.servers["local"].clone();
+            s.id = "r1".into();
+            s.name = "build".into();
+            st.servers.insert("r1".into(), s);
+            "r1".into()
+        });
+        st.servers.get_mut(&id).unwrap().conn = Conn::Offline(msg.into());
+        let mut v = SettingsView::default();
+        frame(&mut v, &st, &Input::default(), true);
+        let (rec, _) = frame(&mut v, &st, &Input::default(), false);
+        assert!(
+            rec.has_text("Certificate does not match the pinned fingerprint"),
+            "{}",
+            rec.dump()
+        );
+        assert!(rec.has_text("If the change is expected, run: lb known forget build:7711"));
     }
 
     #[test]
@@ -796,7 +1242,10 @@ mod tests {
         let out = {
             let (rec, _) = frame(&mut v, &st, &Input::default(), false);
             let _ = rec;
-            let pr = panel_rect(WIN, body_h(st.themes.len(), st.servers.len(), false));
+            let pr = panel_rect(
+                WIN,
+                body_h(st.themes.len(), server_rows_h(&st), false, false, false),
+            );
             let close = Rect::new(pr.right() - PAD - HEADER_H, pr.y + PAD, HEADER_H, HEADER_H);
             frame(
                 &mut v,
@@ -812,7 +1261,10 @@ mod tests {
     #[test]
     fn settings_panel_geometry_and_short_window() {
         let st = fixture();
-        let pr = panel_rect(WIN, body_h(st.themes.len(), st.servers.len(), false));
+        let pr = panel_rect(
+            WIN,
+            body_h(st.themes.len(), server_rows_h(&st), false, false, false),
+        );
         assert_eq!(pr.w, SETTINGS_W);
         assert!(pr.y >= 64.0);
         let small = panel_rect(Rect::new(0.0, 0.0, 400.0, 300.0), 1000.0);
@@ -843,5 +1295,156 @@ mod tests {
         v.draw(&mut cx, true);
         assert!(v.scroll > 0.0);
         assert_eq!(rec.clip_depth, 0);
+    }
+
+    fn config_sets(out: &[Intent]) -> Vec<(String, serde_json::Value)> {
+        out.iter()
+            .filter_map(|i| match i {
+                Intent::Call { method, params, .. } if method == "config.set" => Some((
+                    params["key"].as_str().unwrap_or_default().to_string(),
+                    params["value"].clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn with_settings(v: serde_json::Value) -> AppState {
+        let mut st = fixture();
+        if let Some(c) = &mut st.config {
+            c.settings = v;
+        }
+        st
+    }
+
+    #[test]
+    fn theme_click_applies_and_persists() {
+        let st = fixture();
+        let mut v = SettingsView::default();
+        frame(&mut v, &st, &Input::default(), true);
+        let out = click_text(&mut v, &st, "Ladybird Day");
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::SetTheme(n) if n == "Ladybird Day"))
+        );
+        assert_eq!(
+            config_sets(&out),
+            [("theme".to_string(), serde_json::json!("Ladybird Day"))]
+        );
+        // Persisted to the local server's settings.lua.
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Call { server, .. } if server == "local"))
+        );
+    }
+
+    #[test]
+    fn font_stepper_persists() {
+        let st = fixture();
+        let mut v = SettingsView::default();
+        frame(&mut v, &st, &Input::default(), true);
+        let out = click_text(&mut v, &st, "+");
+        assert_eq!(
+            config_sets(&out),
+            [("font.size".to_string(), serde_json::json!(14.0))]
+        );
+    }
+
+    #[test]
+    fn option_switches_flip_and_persist() {
+        let st = with_settings(serde_json::json!({ "status_bar": true }));
+        let mut v = SettingsView::default();
+        let (rec, _) = frame(&mut v, &st, &Input::default(), true);
+        for (label, ..) in OPTIONS {
+            assert!(rec.has_text(label), "{label}");
+        }
+        // Click the switch at the right end of the "Status bar" row.
+        let (_, y) = rec.text_pos("Status bar").unwrap();
+        let inner_right = panel_rect(WIN, 0.0).right() - PAD;
+        let out = frame(&mut v, &st, &click_at((inner_right - 20.0, y)), false).1;
+        assert_eq!(
+            config_sets(&out),
+            [("status_bar".to_string(), serde_json::json!(false))]
+        );
+    }
+
+    #[test]
+    fn keyboard_reaches_every_control() {
+        let st = fixture();
+        let mut v = SettingsView::default();
+        frame(&mut v, &st, &Input::default(), true);
+        let tab = keys(&[Key::Tab], Mods::default());
+        // Theme list: Down then Enter applies the next theme.
+        frame(&mut v, &st, &tab, false);
+        assert_eq!(v.focus, Some(THEMES));
+        frame(&mut v, &st, &keys(&[Key::Down], Mods::default()), false);
+        let out = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false).1;
+        let applied = config_sets(&out);
+        assert_eq!(applied.len(), 1, "{out:?}");
+        assert_eq!(applied[0].0, "theme");
+        assert_ne!(
+            applied[0].1,
+            serde_json::json!(st.theme.name),
+            "moved off the current theme"
+        );
+        // Font stepper: Right = bigger.
+        frame(&mut v, &st, &tab, false);
+        let out = frame(&mut v, &st, &keys(&[Key::Right], Mods::default()), false).1;
+        assert_eq!(
+            config_sets(&out),
+            [("font.size".to_string(), serde_json::json!(14.0))]
+        );
+        // Three switches: Space flips each.
+        for (_, key, _) in OPTIONS {
+            frame(&mut v, &st, &tab, false);
+            let out = frame(&mut v, &st, &typed(" "), false).1;
+            assert_eq!(
+                config_sets(&out),
+                [(key.to_string(), serde_json::json!(true))]
+            );
+        }
+        // Then the add-server fields, in order.
+        frame(&mut v, &st, &tab, false);
+        assert_eq!(v.focus, Some(NAME));
+        // A focus ring is drawn for the focused switch.
+        let mut v2 = SettingsView::default();
+        frame(&mut v2, &st, &Input::default(), true);
+        for _ in 0..3 {
+            frame(&mut v2, &st, &tab, false);
+        }
+        let (rec, _) = frame(&mut v2, &st, &Input::default(), false);
+        let t = Resolved::default();
+        assert!(rec.ops.iter().any(
+            |o| matches!(o, crate::chrome::testing::Op::Border(_, _, _, c) if *c == t.focus_ring)
+        ));
+    }
+
+    #[test]
+    fn follow_appearance_marks_and_modifier_clicks() {
+        let st = with_settings(serde_json::json!({
+            "follow_system_appearance": true,
+            "theme_light": "Ladybird Day",
+            "theme_dark": "Ladybird Night",
+        }));
+        let mut v = SettingsView::default();
+        let (rec, _) = frame(&mut v, &st, &Input::default(), true);
+        assert!(
+            rec.has_text("Light") && rec.has_text("Dark"),
+            "{}",
+            rec.dump()
+        );
+        assert!(rec.has_text("Shift-click"));
+        let (x, y) = rec.text_pos("Ladybird Night").unwrap();
+        let mut shift_click = click_at((x, y));
+        shift_click.mods.shift = true;
+        let out = frame(&mut v, &st, &shift_click, false).1;
+        assert_eq!(
+            config_sets(&out),
+            [(
+                "theme_light".to_string(),
+                serde_json::json!("Ladybird Night")
+            )]
+        );
+        assert!(!out.iter().any(|i| matches!(i, Intent::SetTheme(_))));
     }
 }

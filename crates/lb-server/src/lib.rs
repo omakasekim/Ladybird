@@ -11,16 +11,24 @@ pub mod procinfo;
 pub mod pty;
 pub mod server;
 pub mod shellint;
+pub mod tcpfwd;
 pub mod term;
+pub mod tls;
+pub mod tree;
 pub mod upload;
+pub mod watch;
+#[cfg(windows)]
+pub mod windows;
 
 use lb_proto::ServerFile;
 use server::{Options, Server};
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 
 pub fn log(msg: &str) {
@@ -37,10 +45,20 @@ pub fn default_home() -> PathBuf {
 
 fn random_token() -> std::io::Result<String> {
     let mut b = [0u8; 32];
+    #[cfg(unix)]
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    #[cfg(windows)]
+    windows::random_bytes(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
+/// Windows: the profile directory's ACL already limits access to the user.
+#[cfg(windows)]
+fn make_private_dir(p: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(p)
+}
+
+#[cfg(unix)]
 fn make_private_dir(p: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -85,6 +103,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         log(&format!("shell integration files: {e}"));
     }
     server::spawn_lua(&srv);
+    watch::spawn(&srv);
     {
         let weak = Arc::downgrade(&srv);
         let worker = git::GitWorker::spawn(Box::new(move |pane, info| {
@@ -96,11 +115,17 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
 
     // Unix socket, created 0600.
-    let _ = std::fs::remove_file(&srv.socket);
-    let old = procinfo::umask(0o077);
-    let unix = tokio::net::UnixListener::bind(&srv.socket);
-    procinfo::umask(old);
-    let unix = unix?;
+    #[cfg(unix)]
+    let unix = {
+        let _ = std::fs::remove_file(&srv.socket);
+        let old = procinfo::umask(0o077);
+        let unix = tokio::net::UnixListener::bind(&srv.socket);
+        procinfo::umask(old);
+        unix?
+    };
+    // Windows: a named pipe (first instance, so a second server for this home fails here).
+    #[cfg(windows)]
+    let pipe = windows::bind(&srv.socket.to_string_lossy())?;
 
     let tcp = match opts.port {
         Some(p) => tokio::net::TcpListener::bind((opts.listen.as_str(), p)).await?,
@@ -113,6 +138,14 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     };
     let port = tcp.local_addr()?.port();
     srv.port.store(port as u32, Ordering::Relaxed);
+    // TLS whenever the port is reachable from the network (or on request).
+    let tls = if opts.tls || !lb_remote::url::is_loopback_host(&opts.listen) {
+        let t = tls::load_or_create(&home, &opts.listen)?;
+        log(&format!("TLS on; certificate {}", t.fingerprint));
+        Some(Arc::new(t))
+    } else {
+        None
+    };
 
     let sf = ServerFile {
         pid: std::process::id(),
@@ -120,6 +153,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         token: srv.token.clone(),
         socket: srv.socket.to_string_lossy().into_owned(),
         version: lb_proto::VERSION.into(),
+        tls: tls.is_some(),
+        fingerprint: tls.as_ref().map(|t| t.fingerprint.clone()),
     };
     server::write_atomic(
         &home.join("server.json"),
@@ -132,8 +167,15 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || s.restore()).await?;
     }
 
+    #[cfg(unix)]
     tokio::spawn(net::unix_accept(srv.clone(), unix));
-    tokio::spawn(net::tcp_accept(srv.clone(), tcp));
+    #[cfg(windows)]
+    tokio::spawn(windows::pipe_accept(
+        srv.clone(),
+        srv.socket.to_string_lossy().into_owned(),
+        pipe,
+    ));
+    tokio::spawn(net::tcp_accept(srv.clone(), tcp, tls));
     tokio::spawn(server::state_broadcaster(srv.clone()));
     tokio::spawn(server::persister(srv.clone()));
     tokio::spawn(server::scroll_flusher(srv.clone()));
@@ -153,15 +195,26 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         opts.listen
     ));
 
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let mut hup = signal(SignalKind::hangup())?;
-    loop {
+    #[cfg(unix)]
+    {
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut hup = signal(SignalKind::hangup())?;
+        loop {
+            tokio::select! {
+                _ = srv.shutdown.notified() => break,
+                _ = term.recv() => break,
+                _ = int.recv() => break,
+                _ = hup.recv() => continue,
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let stop = windows::stop_signal();
         tokio::select! {
-            _ = srv.shutdown.notified() => break,
-            _ = term.recv() => break,
-            _ = int.recv() => break,
-            _ = hup.recv() => continue,
+            _ = srv.shutdown.notified() => {}
+            r = stop => r?,
         }
     }
     let s = srv.clone();

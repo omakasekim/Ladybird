@@ -1,0 +1,3 @@
+lb.bind(1, 2)
+lb.bind({}, nil, 'bad')
+lb.unbind(123)

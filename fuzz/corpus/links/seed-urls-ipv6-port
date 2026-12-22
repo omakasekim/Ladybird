@@ -1,0 +1,2 @@
+ws: http://[::1]:7711/ws?token=0123456789abcdef
+https://user:pass@sub.example.com:8443/path%20name

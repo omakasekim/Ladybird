@@ -7,8 +7,8 @@ use super::style::*;
 use super::widgets::{self, Edit, TextInput, hit, state_fill};
 use super::{ChromeLayout, Ctx};
 use crate::model::{Intent, Overlay};
-use crate::theme::mix;
-use crate::ui::{Icon, Rect, Weight};
+use crate::theme::{mix, with_alpha};
+use crate::ui::{Icon, Painter, Rect, Rgba, Weight};
 use lb_proto::model::StatusState;
 use serde_json::json;
 
@@ -16,6 +16,14 @@ const DRAG_SLOP: f32 = 4.0;
 const TOOLTIP_DELAY: f64 = 0.6;
 const PULSE_PERIOD: f64 = 1.6;
 const GAP: f32 = 4.0;
+/// Overflowing tabs keep this width and the strip scrolls (wide enough for "build 12" plus
+/// the dot and close button).
+const TAB_MIN_W: f32 = 120.0;
+const FADE_STEPS: usize = 6;
+const FADE_STRIP_W: f32 = 4.0;
+const FADE_W: f32 = FADE_STEPS as f32 * FADE_STRIP_W;
+const EDGE_SCROLL_ZONE: f32 = 32.0;
+const EDGE_SCROLL_SPEED: f32 = 360.0;
 
 #[derive(Debug)]
 struct Drag {
@@ -24,6 +32,7 @@ struct Drag {
     from: usize,
     press_x: f32,
     grab_dx: f32,
+    last_time: f64,
     active: bool,
 }
 
@@ -41,6 +50,14 @@ pub struct TabBar {
     /// A move we sent that the server has not reflected yet: (tab id, index, sent at).
     pending: Option<(String, usize, f64)>,
     hover: Option<(usize, f64)>,
+    /// Horizontal scroll offset of the tab strip in logical px (>= 0).
+    scroll: f32,
+    /// Accumulated fractional wheel / edge-drag scroll delta (snapped to `GRID`).
+    scroll_acc: f32,
+    /// Last active tab id observed (reused buffer; scrolled into view when it changes).
+    last_active: String,
+    /// Last session id observed (reused buffer; resets scroll when switching sessions).
+    last_session: String,
     /// Slot rects, reused per frame.
     rects: Vec<Rect>,
     /// Display order (indices into the session's tabs), reused per frame.
@@ -58,6 +75,38 @@ fn slot_at(x: f32, left: f32, tw: f32, n: usize) -> usize {
     (((x - left) + (tw + GAP) * 0.5) / (tw + GAP))
         .floor()
         .clamp(0.0, n.saturating_sub(1) as f32) as usize
+}
+
+/// Horizontally clips `r` to `strip`, returning `None` if there is no overlap.
+fn clip_x(r: Rect, strip: Rect) -> Option<Rect> {
+    let x0 = r.x.max(strip.x);
+    let x1 = r.right().min(strip.right());
+    (x1 > x0).then(|| Rect::new(x0, r.y, x1 - x0, r.h))
+}
+
+/// Normalized edge auto-scroll direction (-1..=1) while dragging near the strip edges.
+fn edge_scroll_dir(mx: f32, strip: Rect) -> f32 {
+    if mx < strip.x + EDGE_SCROLL_ZONE {
+        -((strip.x + EDGE_SCROLL_ZONE - mx) / EDGE_SCROLL_ZONE).clamp(0.0, 1.0)
+    } else if mx > strip.right() - EDGE_SCROLL_ZONE {
+        ((mx - (strip.right() - EDGE_SCROLL_ZONE)) / EDGE_SCROLL_ZONE).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Approximates a horizontal edge fade from `bg` to transparent using 6 strips of 4 px.
+fn draw_edge_fade(p: &mut dyn Painter, x: f32, y: f32, h: f32, bg: Rgba, from_left: bool) {
+    for i in 0..FADE_STEPS {
+        let sx = x + i as f32 * FADE_STRIP_W;
+        let dist = if from_left { i } else { FADE_STEPS - 1 - i };
+        let alpha = (FADE_STEPS - dist) as f32 / FADE_STEPS as f32;
+        p.rect(
+            Rect::new(sx, y, FADE_STRIP_W, h),
+            0.0,
+            with_alpha(bg, alpha),
+        );
+    }
 }
 
 impl TabBar {
@@ -98,6 +147,10 @@ impl TabBar {
         let tabs_right = right - plus_w - GAP;
 
         let Some((sv, session)) = data::focused_session(cx.state) else {
+            self.scroll = 0.0;
+            self.scroll_acc = 0.0;
+            self.last_active.clear();
+            self.last_session.clear();
             let r = Rect::new(left, cy - 14.0, plus_w, 28.0);
             self.hot.push(r);
             self.rects.clear();
@@ -112,22 +165,20 @@ impl TabBar {
         let n = session.tabs.len();
 
         let avail = (tabs_right - left).max(0.0);
+        let strip = Rect::new(left, bar.y, avail, bar.h);
         let tw = if n == 0 {
             0.0
         } else {
             ((avail - GAP * (n as f32 - 1.0)) / n as f32)
-                .clamp(56.0, TAB_MAX_W)
+                .clamp(TAB_MIN_W, TAB_MAX_W)
                 .floor()
         };
-        self.rects.clear();
-        for i in 0..n {
-            self.rects.push(Rect::new(
-                left + i as f32 * (tw + GAP),
-                bar.y + ((bar.h - TAB_H) * 0.5).floor(),
-                tw,
-                TAB_H,
-            ));
-        }
+        let content_w = if n == 0 {
+            0.0
+        } else {
+            n as f32 * tw + (n as f32 - 1.0) * GAP
+        };
+        let max_scroll = (content_w - avail).max(0.0);
 
         // Display order: the server's order, adjusted by an in-flight move or an active drag.
         self.order.clear();
@@ -141,41 +192,136 @@ impl TabBar {
                 _ => self.pending = None,
             }
         }
-        if let Some(d) = &mut self.drag
-            && !d.active
-            && input.down
-            && (input.mouse.0 - d.press_x).abs() > DRAG_SLOP
-        {
-            d.active = true;
+
+        // Reset scroll when switching sessions.
+        if self.last_session != session.id {
+            self.scroll = 0.0;
+            self.scroll_acc = 0.0;
+            self.last_session.clear();
+            self.last_session.push_str(&session.id);
+            self.last_active.clear();
         }
+
+        // Horizontal scroll via mouse wheel over the strip, snapped to the 4 px grid.
+        if max_scroll > 0.0 && input.scroll != 0.0 && strip.contains(input.mouse) {
+            self.scroll_acc += wheel_px(input.scroll);
+            let steps = (self.scroll_acc / GRID).trunc();
+            if steps != 0.0 {
+                self.scroll_acc -= steps * GRID;
+                self.scroll += steps * GRID;
+            }
+        }
+
+        if let Some(d) = &mut self.drag {
+            if !d.active && input.down && (input.mouse.0 - d.press_x).abs() > DRAG_SLOP {
+                d.active = true;
+            }
+            if d.active && input.down && max_scroll > 0.0 {
+                let dt = (input.time - d.last_time).clamp(0.0, 0.05) as f32;
+                let dir = edge_scroll_dir(input.mouse.0, strip);
+                if dir != 0.0 && dt > 0.0 {
+                    self.scroll_acc += dir * EDGE_SCROLL_SPEED * dt;
+                    let steps = (self.scroll_acc / GRID).trunc();
+                    if steps != 0.0 {
+                        self.scroll_acc -= steps * GRID;
+                        self.scroll += steps * GRID;
+                    }
+                }
+            }
+            d.last_time = input.time;
+        }
+
+        // Scroll the newly active tab fully into view when focus changes.
+        let active = cx.state.focus.as_ref().map(|f| f.tab.as_str());
+        if let Some(active_id) = active {
+            if self.last_active != active_id {
+                if let Some(pos) = session
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == active_id)
+                    .and_then(|ti| self.order.iter().position(|&o| o == ti))
+                {
+                    let tab_left = pos as f32 * (tw + GAP);
+                    let tab_right = tab_left + tw;
+                    if tab_left < self.scroll {
+                        self.scroll = tab_left;
+                    } else if tab_right > self.scroll + avail {
+                        self.scroll = (tab_right - avail).ceil().min(tab_left);
+                    }
+                }
+                self.last_active.clear();
+                self.last_active.push_str(active_id);
+            }
+        } else {
+            self.last_active.clear();
+        }
+
+        let clamped = self.scroll.clamp(0.0, max_scroll);
+        if clamped != self.scroll {
+            self.scroll = clamped;
+            self.scroll_acc = 0.0;
+        }
+
         let mut dragged = None;
         if let Some(d) = self.drag.as_ref().filter(|d| d.active)
             && let Some(from) = session.tabs.iter().position(|t| t.id == d.tab)
         {
             dragged = Some(from);
-            let slot = slot_at(input.mouse.0 - d.grab_dx, left, tw, n);
+            let slot = slot_at(input.mouse.0 - d.grab_dx + self.scroll, left, tw, n);
             self.order.clear();
             self.order.extend((0..n).filter(|&i| i != from));
             self.order.insert(slot.min(self.order.len()), from);
         }
 
-        let active = cx.state.focus.as_ref().map(|f| f.tab.as_str());
+        let content_left = (left - self.scroll).round();
+        let tab_y = bar.y + ((bar.h - TAB_H) * 0.5).floor();
+        self.rects.clear();
+        for i in 0..n {
+            self.rects.push(Rect::new(
+                content_left + i as f32 * (tw + GAP),
+                tab_y,
+                tw,
+                TAB_H,
+            ));
+        }
+
         let mut any_working = false;
         let mut hovered_now = None;
         // (tab id, new title); an empty tab id means cancelled.
         let mut finish_rename: Option<(String, String)> = None;
 
+        cx.p.push_clip(strip);
         for pos in 0..self.order.len() {
             let ti = self.order[pos];
             let tab = &session.tabs[ti];
             let mut r = self.rects[pos];
             let is_dragged = dragged == Some(ti);
             if is_dragged && let Some(d) = &self.drag {
-                r.x = (input.mouse.0 - d.grab_dx).clamp(left, (tabs_right - tw).max(left));
+                r.x = (input.mouse.0 - d.grab_dx).clamp(strip.x, (strip.right() - tw).max(strip.x));
             }
-            self.hot.push(r);
+            let editing_this = self
+                .rename
+                .as_ref()
+                .is_some_and(|e| e.tab == tab.id && e.server == sv.id);
+            let Some(vis_r) = clip_x(r, strip) else {
+                // Keep rename keyboard handling alive even if the renamed tab is scrolled out.
+                if editing_this
+                    && cx.keys
+                    && let Some(e) = &mut self.rename
+                {
+                    match e.field.handle(input) {
+                        Edit::Submit => {
+                            finish_rename = Some((tab.id.clone(), e.field.text.clone()))
+                        }
+                        Edit::Cancel => finish_rename = Some((String::new(), String::new())),
+                        _ => {}
+                    }
+                }
+                continue;
+            };
+            self.hot.push(vis_r);
             let is_active = active == Some(tab.id.as_str());
-            let h = hit(input, r);
+            let h = hit(input, vis_r);
             let free = self.drag.as_ref().is_none_or(|d| !d.active);
             if h.hover && free {
                 hovered_now = Some(ti);
@@ -198,10 +344,6 @@ impl TabBar {
             }
 
             let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
-            let editing_this = self
-                .rename
-                .as_ref()
-                .is_some_and(|e| e.tab == tab.id && e.server == sv.id);
 
             if editing_this {
                 let field_r = Rect::new(x - 4.0, r.y + 4.0, r.right() - x, r.h - 8.0);
@@ -286,11 +428,28 @@ impl TabBar {
                         from: ti,
                         press_x: input.mouse.0,
                         grab_dx: input.mouse.0 - r.x,
+                        last_time: input.time,
                         active: false,
                     });
                 }
             }
         }
+
+        let fade_h = (bar.h - HAIRLINE).max(0.0);
+        if self.scroll > 0.0 {
+            draw_edge_fade(cx.p, strip.x, bar.y, fade_h, t.chrome_bg, true);
+        }
+        if self.scroll < max_scroll {
+            draw_edge_fade(
+                cx.p,
+                strip.right() - FADE_W,
+                bar.y,
+                fade_h,
+                t.chrome_bg,
+                false,
+            );
+        }
+        cx.p.pop_clip();
 
         // A press anywhere else commits the inline rename.
         if finish_rename.is_none()
@@ -302,7 +461,9 @@ impl TabBar {
                 .iter()
                 .position(|t| t.id == e.tab)
                 .and_then(|i| self.order.iter().position(|&o| o == i));
-            if !pos.is_some_and(|p| self.rects[p].contains(input.mouse)) {
+            if !pos.is_some_and(|p| {
+                clip_x(self.rects[p], strip).is_some_and(|vr| vr.contains(input.mouse))
+            }) {
                 finish_rename = Some((e.tab.clone(), e.field.text.clone()));
             }
         }
@@ -331,7 +492,7 @@ impl TabBar {
             && let Some(d) = self.drag.take()
             && d.active
         {
-            let to = slot_at(input.mouse.0 - d.grab_dx, left, tw, n);
+            let to = slot_at(input.mouse.0 - d.grab_dx + self.scroll, left, tw, n);
             if to != d.from {
                 cx.out.push(Intent::Call {
                     server: d.server,
@@ -345,12 +506,12 @@ impl TabBar {
             cx.want_redraw_in(0.0);
         }
 
-        // "+" right after the last tab.
-        let after = self
-            .rects
-            .last()
-            .map_or(left, |r| r.right() + GAP)
-            .min(tabs_right + GAP);
+        // "+" right after the last tab (pinned at the strip's right edge when overflowing).
+        let after = if n == 0 {
+            left
+        } else {
+            (left + content_w + GAP).min(strip.right() + GAP)
+        };
         let plus = Rect::new(after, cy - 14.0, plus_w, 28.0);
         self.hot.push(plus);
         if widgets::icon_button(cx.p, input, plus, Icon::Plus, t.text_muted, t) {
@@ -389,8 +550,9 @@ impl TabBar {
                         self.scratch.push_str(" · ");
                         self.scratch.push_str(b);
                     }
+                    let anchor = clip_x(self.rects[pos], strip).unwrap_or(self.rects[pos]);
                     let s = std::mem::take(&mut self.scratch);
-                    draw_tooltip(cx, self.rects[pos], &s, g.dirty);
+                    draw_tooltip(cx, anchor, &s, g.dirty);
                     self.scratch = s;
                 }
             }
@@ -515,15 +677,21 @@ mod tests {
         m: Measurer,
         t: Resolved,
         l: ChromeLayout,
+        window: Rect,
     }
 
     impl H {
         fn new(st: &AppState) -> H {
+            Self::new_sized(st, 1000.0, 700.0)
+        }
+        fn new_sized(st: &AppState, w: f32, h: f32) -> H {
+            let window = Rect::new(0.0, 0.0, w, h);
             H {
                 bar: TabBar::default(),
                 m: Measurer::default(),
                 t: Resolved::default(),
-                l: chrome::layout(Rect::new(0.0, 0.0, 1000.0, 700.0), st),
+                l: chrome::layout(window, st),
+                window,
             }
         }
         fn frame(&mut self, st: &AppState, input: &Input) -> (Recorder, Vec<Intent>) {
@@ -537,7 +705,7 @@ mod tests {
                 t: &self.t,
                 out: &mut out,
                 keys: true,
-                window: Rect::new(0.0, 0.0, 1000.0, 700.0),
+                window: self.window,
                 redraw_in: None,
             };
             self.bar.draw(&mut cx, &self.l);
@@ -850,5 +1018,286 @@ mod tests {
         let (p, _) = h.frame(&st, &Input::default());
         assert!(h.bar.rects.iter().all(|r| r.w >= 56.0));
         assert_eq!(p.clip_depth, 0);
+    }
+
+    fn many_tabs_state(count: usize, active_idx: usize) -> AppState {
+        let mut st = fixture();
+        let sv = st.servers.get_mut("local").unwrap();
+        sv.sessions[0].tabs.clear();
+        for i in 0..count {
+            let id = format!("t{i}");
+            let title = format!("tab-{i:02}");
+            sv.sessions[0].tabs.push(tab(&id, &title, &["p5"]));
+        }
+        let active_id = format!("t{active_idx}");
+        sv.sessions[0].active_tab = Some(active_id.clone());
+        st.focus.as_mut().unwrap().tab = active_id;
+        st
+    }
+
+    fn strip_clip(p: &Recorder) -> Rect {
+        p.ops
+            .iter()
+            .find_map(|o| match o {
+                Op::PushClip(r) => Some(*r),
+                _ => None,
+            })
+            .expect("tab strip push_clip")
+    }
+
+    fn fade_rects(p: &Recorder, bg: Rgba, x_start: f32, x_end: f32) -> Vec<(Rect, f32)> {
+        p.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Rect(r, rad, c)
+                    if *rad == 0.0
+                        && (r.w - FADE_STRIP_W).abs() < 0.01
+                        && r.x >= x_start - 0.01
+                        && r.right() <= x_end + 0.01
+                        && (c.0[0] - bg.0[0]).abs() < 1e-4
+                        && (c.0[1] - bg.0[1]).abs() < 1e-4
+                        && (c.0[2] - bg.0[2]).abs() < 1e-4 =>
+                {
+                    Some((*r, c.0[3]))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn overflow_clips_scrolls_active_into_view_and_fades_left() {
+        let st = many_tabs_state(30, 25);
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p, _) = h.frame(&st, &Input::default());
+        assert_eq!(p.clip_depth, 0);
+        assert!(h.bar.rects.iter().all(|r| r.w >= TAB_MIN_W));
+        assert!(h.bar.scroll > 0.0);
+
+        let strip = strip_clip(&p);
+        assert!(strip.x >= h.l.titlebar_inset);
+
+        // Active tab 25 is fully inside the visible strip.
+        let r25 = h.bar.rects[25];
+        assert!(
+            r25.x >= strip.x && r25.right() <= strip.right(),
+            "active tab {r25:?} must fit inside strip {strip:?}"
+        );
+
+        // Every tab text drawn is strictly inside the PushClip(strip)..PopClip scope,
+        // and no completely off-screen tab emits text.
+        let mut in_clip = false;
+        for op in &p.ops {
+            match op {
+                Op::PushClip(r) if *r == strip => in_clip = true,
+                Op::PopClip => in_clip = false,
+                Op::Text(_, _, s, ..) if s.starts_with("tab-") => {
+                    assert!(in_clip, "tab text {s:?} drawn outside strip clip");
+                    let idx: usize = s.trim_start_matches("tab-").parse().unwrap();
+                    let tr = h.bar.rects[idx];
+                    assert!(
+                        tr.right() > strip.x && tr.x < strip.right(),
+                        "off-screen tab {s:?} ({tr:?}) should not be drawn outside {strip:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(p.has_text("tab-25"));
+        assert!(!p.has_text("tab-00"));
+
+        // Left edge fade appears with 6 strips of 4 px and decreasing alpha.
+        let left_fade = fade_rects(&p, h.t.chrome_bg, strip.x, strip.x + FADE_W);
+        assert_eq!(left_fade.len(), FADE_STEPS, "{left_fade:?}");
+        for w in left_fade.windows(2) {
+            assert!(w[0].1 > w[1].1, "left fade alpha must decrease inward");
+        }
+        // Tabs 26..29 are still to the right, so right fade also appears.
+        let right_fade = fade_rects(&p, h.t.chrome_bg, strip.right() - FADE_W, strip.right());
+        assert_eq!(right_fade.len(), FADE_STEPS, "{right_fade:?}");
+        for w in right_fade.windows(2) {
+            assert!(w[0].1 < w[1].1, "right fade alpha must increase outward");
+        }
+
+        // "+" button stays visible pinned right after the strip.
+        let plus = *h.bar.hot.last().unwrap();
+        assert_eq!(plus.x, strip.right() + GAP);
+        assert!(plus.right() <= 900.0);
+        assert!(p.icons().contains(&Icon::Plus));
+    }
+
+    #[test]
+    fn three_tabs_have_no_fade_and_no_scroll() {
+        let st = fixture();
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p, _) = h.frame(&st, &Input::default());
+        assert_eq!(h.bar.scroll, 0.0);
+        let strip = strip_clip(&p);
+        assert!(fade_rects(&p, h.t.chrome_bg, strip.x, strip.x + FADE_W).is_empty());
+        assert!(fade_rects(&p, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).is_empty());
+    }
+
+    #[test]
+    fn wheel_scroll_shifts_visible_tabs_on_grid_and_click_focuses_right_tab() {
+        let st = many_tabs_state(30, 0);
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p0, _) = h.frame(&st, &Input::default());
+        let strip = strip_clip(&p0);
+        assert!(p0.has_text("tab-00"));
+        assert!(!p0.has_text("tab-12"));
+        assert!(fade_rects(&p0, h.t.chrome_bg, strip.x, strip.x + FADE_W).is_empty());
+        assert_eq!(
+            fade_rects(&p0, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).len(),
+            FADE_STEPS
+        );
+
+        // Scroll right by 1002 px -> snapped to 1000 px (multiple of GRID = 4).
+        let (p1, _) = h.frame(
+            &st,
+            &Input {
+                mouse: (strip.x + 100.0, strip.y + 16.0),
+                scroll: -1002.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.bar.scroll, 1000.0);
+        assert_eq!(h.bar.scroll % GRID, 0.0);
+        assert!(!p1.has_text("tab-00"));
+        assert!(p1.has_text("tab-12"));
+
+        // Click a visible tab after scrolling -> emits Focus for tab 12.
+        let r12 = h.bar.rects[12];
+        assert!(r12.x >= strip.x && r12.right() <= strip.right());
+        let (_, out) = h.frame(&st, &press((r12.x + 20.0, r12.y + 14.0)));
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Focus(f) if f.tab == "t12")),
+            "{out:?}"
+        );
+        h.frame(
+            &st,
+            &Input {
+                released: true,
+                ..at((r12.x + 20.0, r12.y + 14.0))
+            },
+        );
+
+        // Active tab didn't change from t0 while scrolling, so scroll persists across frames.
+        let _ = h.frame(&st, &Input::default());
+        assert_eq!(h.bar.scroll, 1000.0);
+
+        // Overscrolling clamps to [0, max_scroll].
+        let _ = h.frame(
+            &st,
+            &Input {
+                mouse: (strip.x + 100.0, strip.y + 16.0),
+                scroll: -99999.0,
+                ..Default::default()
+            },
+        );
+        let max_scroll = h.bar.scroll;
+        assert!(max_scroll > 1000.0);
+        let (pend, _) = h.frame(&st, &Input::default());
+        assert!(fade_rects(&pend, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).is_empty());
+        assert_eq!(
+            fade_rects(&pend, h.t.chrome_bg, strip.x, strip.x + FADE_W).len(),
+            FADE_STEPS
+        );
+
+        let _ = h.frame(
+            &st,
+            &Input {
+                mouse: (strip.x + 100.0, strip.y + 16.0),
+                scroll: 99999.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.bar.scroll, 0.0);
+    }
+
+    #[test]
+    fn active_tab_change_scrolls_into_view() {
+        let mut st = many_tabs_state(30, 0);
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p0, _) = h.frame(&st, &Input::default());
+        let strip = strip_clip(&p0);
+        assert_eq!(h.bar.scroll, 0.0);
+
+        st.focus.as_mut().unwrap().tab = "t28".into();
+        let _ = h.frame(&st, &Input::default());
+        let r28 = h.bar.rects[28];
+        assert!(r28.x >= strip.x && r28.right() <= strip.right());
+
+        st.focus.as_mut().unwrap().tab = "t2".into();
+        let _ = h.frame(&st, &Input::default());
+        let r2 = h.bar.rects[2];
+        assert!(r2.x >= strip.x && r2.right() <= strip.right());
+    }
+
+    #[test]
+    fn drag_near_edge_auto_scrolls() {
+        let st = many_tabs_state(30, 0);
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p0, _) = h.frame(&st, &Input::default());
+        let strip = strip_clip(&p0);
+        let start = h.tab_center(1);
+        h.frame(
+            &st,
+            &Input {
+                time: 1.0,
+                ..press(start)
+            },
+        );
+
+        // Drag to the right edge zone over multiple frames.
+        let edge_x = strip.right() - 4.0;
+        let mut saw_redraw = false;
+        for step in 1..=6 {
+            let (_, out) = h.frame(
+                &st,
+                &Input {
+                    down: true,
+                    time: 1.0 + step as f64 * 0.05,
+                    ..at((edge_x, start.1))
+                },
+            );
+            saw_redraw |= out
+                .iter()
+                .any(|i| matches!(i, Intent::RedrawIn(s) if *s == 0.0));
+        }
+        assert!(saw_redraw, "active drag requests immediate redraw");
+        assert!(h.bar.scroll > 0.0, "dragging near right edge auto-scrolls");
+    }
+
+    #[test]
+    fn clipped_tab_outside_strip_ignores_clicks() {
+        let st = many_tabs_state(30, 25);
+        let mut h = H::new_sized(&st, 900.0, 600.0);
+        let (p, _) = h.frame(&st, &Input::default());
+        let mut strip = strip_clip(&p);
+        // Scroll until a tab is partially clipped off the left edge (r.x < strip.x < r.right()).
+        let mut found = None;
+        for _ in 0..40 {
+            found = h
+                .bar
+                .rects
+                .iter()
+                .position(|r| r.x < strip.x && r.right() > strip.x + 4.0);
+            if found.is_some() {
+                break;
+            }
+            h.bar.scroll -= 12.0;
+            let (p, _) = h.frame(&st, &Input::default());
+            strip = strip_clip(&p);
+        }
+        let clipped_idx = found.expect("expected a partially clipped tab on left edge");
+        let r = h.bar.rects[clipped_idx];
+        let outside_x = r.x.max(0.0) + 1.0;
+        assert!(outside_x < strip.x);
+        let (_, out) = h.frame(&st, &press((outside_x, r.y + r.h * 0.5)));
+        assert!(
+            !out.iter().any(|i| matches!(i, Intent::Focus(_))),
+            "click outside strip over clipped tab must not focus"
+        );
     }
 }

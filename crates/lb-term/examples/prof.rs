@@ -8,6 +8,9 @@ fn main() {
     let mut best = f64::MAX;
     for _ in 0..reps {
         let mut t = lb_term::Terminal::new(cols as u16, rows as u16, sb);
+        if std::env::var_os("LB_NO_GRAPHEMES").is_some() {
+            t.set_grapheme_clusters(false);
+        }
         let s = Instant::now();
         for c in data.chunks(65536) {
             std::hint::black_box(t.feed(c));

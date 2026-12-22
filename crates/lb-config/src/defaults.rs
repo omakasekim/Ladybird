@@ -164,12 +164,18 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
     v
 }
 
-/// Default modes: `resize` (arrows / hjkl resize, shift = focus, escape / enter leaves).
+/// Default modes: `resize` (arrows / hjkl resize and accelerate while held, alt = fine 0.5 %
+/// steps, shift = focus, escape / enter leaves).
 pub fn default_modes() -> Vec<(String, Vec<Binding>)> {
     let mut resize = Vec::new();
     for (d, vi) in [("left", "h"), ("right", "l"), ("up", "k"), ("down", "j")] {
         resize.push(b(d, &format!("pane.resize.{d}")));
         resize.push(b(vi, &format!("pane.resize.{d}")));
+        resize.push(ba(
+            &format!("alt+{d}"),
+            &format!("pane.resize.{d}"),
+            json!({ "amount": 0.005 }),
+        ));
         resize.push(b(&format!("shift+{d}"), &format!("pane.focus.{d}")));
     }
     resize.push(b("escape", "mode.exit"));

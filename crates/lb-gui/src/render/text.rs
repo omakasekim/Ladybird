@@ -8,8 +8,202 @@ use std::sync::Arc;
 
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::shape::ShapeContext;
+use swash::text::cluster::{CharCluster, Parser, Token};
+use swash::text::{Codepoint, Script};
 use swash::zeno::{Format, Transform, Vector};
 use swash::{CacheKey, FontRef};
+
+/// Maximum entries cached in `Fonts::lig_cache` before clearing.
+const LIG_CACHE_MAX: usize = 4096;
+
+/// Maximum pixel dimension allowed when compositing a multi-glyph cluster raster.
+const MAX_CLUSTER_PX: u32 = 512;
+
+/// True for code points that select emoji/ZWJ/modifier sequences inside a grapheme cluster.
+fn is_emoji_modifier(c: char) -> bool {
+    matches!(
+        c,
+        '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}'
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+/// Should a grapheme cluster `(base, zerowidth)` prefer a colour emoji face?
+fn cluster_prefers_color(base: char, zerowidth: &[char]) -> bool {
+    if zerowidth.contains(&'\u{FE0F}') {
+        return true;
+    }
+    if zerowidth.contains(&'\u{FE0E}') {
+        return false;
+    }
+    if zerowidth
+        .iter()
+        .any(|&c| is_emoji_modifier(c) || is_regional_indicator(c))
+    {
+        return true;
+    }
+    base > '\u{007F}' && base.properties().is_emoji()
+}
+
+fn cluster_script(base: char, zerowidth: &[char]) -> Script {
+    let s = base.properties().script();
+    if matches!(s, Script::Common | Script::Inherited | Script::Unknown) {
+        zerowidth
+            .iter()
+            .map(|c| c.properties().script())
+            .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+            .unwrap_or(Script::Common)
+    } else {
+        s
+    }
+}
+
+struct ShapedGlyphPiece {
+    left: i32,
+    top: i32,
+    w: u32,
+    h: u32,
+    color: bool,
+    data: Vec<u8>,
+}
+
+fn collapse_subpixel(data: Vec<u8>) -> Vec<u8> {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| c[0].max(c[1]).max(c[2]))
+        .collect()
+}
+
+fn premultiply_rgba(data: &mut [u8]) {
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u32;
+        px[0] = (px[0] as u32 * a / 255) as u8;
+        px[1] = (px[1] as u32 * a / 255) as u8;
+        px[2] = (px[2] as u32 * a / 255) as u8;
+    }
+}
+
+/// Composite shaped glyph pieces into a single mask or premultiplied RGBA raster.
+fn composite_pieces(pieces: &[ShapedGlyphPiece]) -> Option<Raster> {
+    let first = pieces.first()?;
+    let mut min_left = first.left;
+    let mut max_right = first.left + first.w as i32;
+    let mut max_top = first.top;
+    let mut min_bottom = first.top - first.h as i32;
+    let mut out_color = first.color;
+    for p in &pieces[1..] {
+        min_left = min_left.min(p.left);
+        max_right = max_right.max(p.left + p.w as i32);
+        max_top = max_top.max(p.top);
+        min_bottom = min_bottom.min(p.top - p.h as i32);
+        out_color |= p.color;
+    }
+    let out_w = (max_right - min_left).max(0) as u32;
+    let out_h = (max_top - min_bottom).max(0) as u32;
+    if out_w == 0 || out_h == 0 || out_w > MAX_CLUSTER_PX || out_h > MAX_CLUSTER_PX {
+        return None;
+    }
+    if out_color {
+        let mut data = vec![0u8; out_w as usize * out_h as usize * 4];
+        for p in pieces {
+            let dx = (p.left - min_left) as usize;
+            let dy = (max_top - p.top) as usize;
+            for sy in 0..p.h as usize {
+                let dst_row = (dy + sy) * out_w as usize;
+                for sx in 0..p.w as usize {
+                    let (sr, sg, sb, sa) = if p.color {
+                        let si = (sy * p.w as usize + sx) * 4;
+                        (
+                            p.data[si] as u32,
+                            p.data[si + 1] as u32,
+                            p.data[si + 2] as u32,
+                            p.data[si + 3] as u32,
+                        )
+                    } else {
+                        let a = p.data[sy * p.w as usize + sx] as u32;
+                        (a, a, a, a)
+                    };
+                    if sa == 0 {
+                        continue;
+                    }
+                    let di = (dst_row + dx + sx) * 4;
+                    let inv = 255 - sa;
+                    data[di] = (sr + (data[di] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 1] = (sg + (data[di + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 2] = (sb + (data[di + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                    data[di + 3] = (sa + (data[di + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        Some(Raster {
+            left: min_left,
+            top: max_top,
+            w: out_w,
+            h: out_h,
+            color: true,
+            data,
+        })
+    } else {
+        let mut data = vec![0u8; out_w as usize * out_h as usize];
+        for p in pieces {
+            let dx = (p.left - min_left) as usize;
+            let dy = (max_top - p.top) as usize;
+            for sy in 0..p.h as usize {
+                let dst_row = (dy + sy) * out_w as usize + dx;
+                let src_row = sy * p.w as usize;
+                for sx in 0..p.w as usize {
+                    let s = p.data[src_row + sx] as u32;
+                    if s == 0 {
+                        continue;
+                    }
+                    let d = data[dst_row + sx] as u32;
+                    data[dst_row + sx] = (d + s - (d * s + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        Some(Raster {
+            left: min_left,
+            top: max_top,
+            w: out_w,
+            h: out_h,
+            color: false,
+            data,
+        })
+    }
+}
+
+/// A shaped ligature run where one glyph covers two or more consecutive characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ligature {
+    /// Starting char index within the shaped run slice.
+    pub start: usize,
+    /// Number of consecutive chars/cells covered by this glyph (>= 2).
+    pub cells: usize,
+    /// Glyph ID in `face`.
+    pub glyph: u16,
+    /// Index into `Fonts::faces`.
+    pub face: usize,
+}
+
+fn hash_chars(text: &[char]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.len().to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &c in text {
+        for b in (c as u32).to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
 
 /// Bytes of a font file: memory-mapped, so unused tables never touch RAM.
 #[derive(Clone)]
@@ -98,7 +292,15 @@ const FALLBACK_FILES: &[&str] = &[
     "/System/Library/Fonts/Apple Symbols.ttf",
     "/System/Library/Fonts/SFNS.ttf",
 ];
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux::{FALLBACK_FILES, MONO_SETS, UI_FONT};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::{FALLBACK_FILES, MONO_SETS, UI_FONT};
+#[cfg(not(any(unix, windows)))]
 const FALLBACK_FILES: &[&str] = &[];
 
 #[cfg(target_os = "macos")]
@@ -106,7 +308,7 @@ const UI_FONT: &[&str] = &[
     "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
 ];
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(unix, windows)))]
 const UI_FONT: &[&str] = &[];
 
 const DEFAULT_MONO: &[&str] = &[
@@ -114,6 +316,9 @@ const DEFAULT_MONO: &[&str] = &[
     "SF Mono",
     "Menlo",
     "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Cascadia Mono",
     "Consolas",
     "monospace",
 ];
@@ -122,6 +327,10 @@ pub struct Fonts {
     pub faces: Vec<Face>,
     /// regular, bold, italic, bold italic; plus whether bold/italic must be synthesized.
     mono: [(usize, bool, bool); 4],
+    /// User-configured fallback families (kept so `set_db`/`reload` re-resolve them).
+    fallback_families: Vec<String>,
+    /// Resolved user fallback face indices, tried in order before `fallback`.
+    user_fallback: Vec<usize>,
     fallback: Vec<usize>,
     ui: [Option<usize>; 3],
     db: Option<Arc<fontdb::Database>>,
@@ -130,6 +339,10 @@ pub struct Fonts {
     char_face: HashMap<(char, Style), Option<(usize, u16)>>,
     ui_glyph: HashMap<(char, UiWeight), Option<(usize, u16)>>,
     ctx: ScaleContext,
+    shape_ctx: ShapeContext,
+    lig_cache: HashMap<(u64, Style), Vec<Ligature>>,
+    #[cfg(test)]
+    shape_calls: usize,
     pub size: f32,
     pub cell: CellMetrics,
     pub family: String,
@@ -153,6 +366,8 @@ impl Fonts {
         let mut f = Fonts {
             faces: Vec::new(),
             mono: [(0, false, false); 4],
+            fallback_families: Vec::new(),
+            user_fallback: Vec::new(),
             fallback: Vec::new(),
             ui: [None; 3],
             db,
@@ -160,6 +375,10 @@ impl Fonts {
             char_face: HashMap::new(),
             ui_glyph: HashMap::new(),
             ctx: ScaleContext::new(),
+            shape_ctx: ShapeContext::new(),
+            lig_cache: HashMap::new(),
+            #[cfg(test)]
+            shape_calls: 0,
             size,
             cell: CellMetrics {
                 w: 8.0,
@@ -283,6 +502,26 @@ impl Fonts {
                 self.family = "Menlo".into();
             }
         }
+        // Elsewhere: the first known monospace family whose regular face exists.
+        #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+        for (name, files) in MONO_SETS {
+            let Some(r) = self.load_path(Path::new(files[0]), 0, &[]) else {
+                continue;
+            };
+            for (si, file) in files.iter().enumerate() {
+                let got = if si == 0 {
+                    Some(r)
+                } else {
+                    self.load_path(Path::new(file), 0, &[])
+                };
+                self.mono[si] = match got {
+                    Some(i) => (i, false, false),
+                    None => (r, si & 1 == 1, si & 2 == 2),
+                };
+            }
+            self.family = (*name).into();
+            break;
+        }
     }
 
     fn load_db_face(&mut self, db: &fontdb::Database, id: fontdb::ID) -> Option<usize> {
@@ -327,10 +566,56 @@ impl Fonts {
         self.reload(&fam, self.size);
     }
 
+    /// Set user-configured fallback font families, resolved via `fontdb` and tried in order
+    /// after the primary face and before the built-in fallback list and full system scan.
+    /// Unknown family names are ignored and returned so the caller can warn. Clears the glyph
+    /// resolve cache so subsequent lookups use the new list.
+    pub fn set_fallback_families(&mut self, families: &[String]) -> Vec<String> {
+        let mut unresolved = Vec::new();
+        let mut resolved = Vec::new();
+        let fams: Vec<String> = families.iter().map(|s| s.trim().to_string()).collect();
+        if let Some(db) = self.db.clone() {
+            for fam in &fams {
+                if fam.is_empty() {
+                    continue;
+                }
+                let q = fontdb::Query {
+                    families: &[fontdb::Family::Name(fam.as_str())],
+                    weight: fontdb::Weight::NORMAL,
+                    stretch: fontdb::Stretch::Normal,
+                    style: fontdb::Style::Normal,
+                };
+                match db.query(&q).and_then(|id| self.load_db_face(&db, id)) {
+                    Some(fi) => {
+                        if !resolved.contains(&fi) {
+                            resolved.push(fi);
+                        }
+                    }
+                    None => unresolved.push(fam.clone()),
+                }
+            }
+        } else {
+            for fam in &fams {
+                if !fam.is_empty() {
+                    unresolved.push(fam.clone());
+                }
+            }
+        }
+        self.fallback_families = fams;
+        self.user_fallback = resolved;
+        self.char_face.clear();
+        self.ui_glyph.clear();
+        unresolved
+    }
+
     /// Change family or size. Clears caches; the caller must clear its atlas.
     pub fn reload(&mut self, family: &str, size: f32) {
         let db = self.db.clone();
+        let ff = self.fallback_families.clone();
         *self = Fonts::new(family, size, db);
+        if !ff.is_empty() {
+            self.set_fallback_families(&ff);
+        }
     }
 
     fn compute_metrics(&mut self) {
@@ -385,6 +670,15 @@ impl Fonts {
             r = Some((mi, g));
         }
         if r.is_none() {
+            for &fi in &self.user_fallback {
+                let g = self.face_has(fi, c);
+                if g != 0 {
+                    r = Some((fi, g));
+                    break;
+                }
+            }
+        }
+        if r.is_none() {
             for &fi in &self.fallback {
                 let g = self.face_has(fi, c);
                 if g != 0 {
@@ -398,6 +692,198 @@ impl Fonts {
         }
         self.char_face.insert((c, style), r);
         r
+    }
+
+    /// Resolve a face for a grapheme cluster `(base, zerowidth)`. Prefers a colour emoji face
+    /// when the base or modifiers indicate emoji presentation; otherwise uses `resolve`.
+    fn resolve_cluster_face(
+        &mut self,
+        base: char,
+        zerowidth: &[char],
+        style: Style,
+    ) -> Option<(usize, u16)> {
+        if cluster_prefers_color(base, zerowidth) {
+            let (mi, _, _) = self.mono[style_index(style)];
+            if self.faces.get(mi).is_some_and(|f| f.color) {
+                let g = self.face_has(mi, base);
+                if g != 0 {
+                    return Some((mi, g));
+                }
+            }
+            for &fi in self.user_fallback.iter().chain(self.fallback.iter()) {
+                if self.faces.get(fi).is_some_and(|f| f.color) {
+                    let g = self.face_has(fi, base);
+                    if g != 0 {
+                        return Some((fi, g));
+                    }
+                }
+            }
+            if !self.faces.iter().any(|f| f.color)
+                && let Some(r) = self.search_db_color(base)
+            {
+                return Some(r);
+            }
+        }
+        self.resolve(base, style)
+    }
+
+    /// Search the system DB for a colour emoji face containing `c`.
+    fn search_db_color(&mut self, c: char) -> Option<(usize, u16)> {
+        let db = self.db.clone()?;
+        for info in db.faces() {
+            let path = match &info.source {
+                fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) => p.clone(),
+                fontdb::Source::Binary(_) => continue,
+            };
+            let key = (path.clone(), info.index);
+            let fi = match self.tried.get(&key) {
+                Some(Some(fi)) => *fi,
+                Some(None) => continue,
+                None => {
+                    let r = self.load_path(&path, info.index, &[]);
+                    self.tried.insert(key, r);
+                    match r {
+                        Some(fi) => fi,
+                        None => continue,
+                    }
+                }
+            };
+            if self.faces.get(fi).is_some_and(|f| f.color) {
+                let g = self.face_has(fi, c);
+                if g != 0 {
+                    self.fallback.push(fi);
+                    return Some((fi, g));
+                }
+            }
+        }
+        None
+    }
+
+    /// Shape and rasterize a grapheme cluster (`base` + `zerowidth`) into a single `Raster`.
+    /// - Single shaped glyph (ligature: ZWJ emoji, flags, keycaps, skin tones, NFC `ccmp`):
+    ///   delegates directly to `raster_cell`.
+    /// - Multiple shaped glyphs (base + combining marks with GPOS/offset positioning):
+    ///   composites them into one raster using the shaper's advances and offsets.
+    ///
+    /// Returns `None` if shaping fails or no face has `base`.
+    pub fn raster_cluster(
+        &mut self,
+        base: char,
+        zerowidth: &[char],
+        style: Style,
+        cells: u32,
+    ) -> Option<Raster> {
+        let cells = cells.max(1);
+        let (face, _) = self.resolve_cluster_face(base, zerowidth, style)?;
+        let (_, synth_b, synth_i) = self.mono[style_index(style)];
+        let is_mono_face = self.mono.iter().any(|m| m.0 == face);
+        let size = self.size;
+        let cell = self.cell;
+        let mut text = String::with_capacity(base.len_utf8() + zerowidth.len() * 4);
+        text.push(base);
+        for &z in zerowidth {
+            text.push(z);
+        }
+        let script = cluster_script(base, zerowidth);
+        let f = self.faces.get(face)?;
+        let font = f.font();
+        let color = f.color;
+        let size_px = if color {
+            (cell.h * 0.92).min(cell.w * cells as f32 * 0.92)
+        } else {
+            size
+        };
+        let mut shaper = self
+            .shape_ctx
+            .builder(font)
+            .script(script)
+            .size(size_px)
+            .normalized_coords(&f.coords)
+            .build();
+        shaper.add_str(&text);
+        let mut shaped: Vec<swash::shape::cluster::Glyph> = Vec::new();
+        shaper.shape_with(|gc| {
+            shaped.extend_from_slice(gc.glyphs);
+        });
+        if shaped.is_empty() || shaped.iter().any(|g| g.id == 0) {
+            return None;
+        }
+        if shaped.len() == 1 {
+            return self.raster_cell(face, shaped[0].id, style, cells);
+        }
+        let f = self.faces.get(face)?;
+        let font = f.font();
+        let mut scaler = self
+            .ctx
+            .builder(font)
+            .size(size_px)
+            .hint(false)
+            .normalized_coords(&f.coords)
+            .build();
+        let bold = style.bold && (synth_b || !is_mono_face);
+        let italic = style.italic && (synth_i || !is_mono_face);
+        let mut pen_x = 0.0f32;
+        let mut pieces = Vec::with_capacity(shaped.len());
+        for g in &shaped {
+            let gx = pen_x + g.x;
+            let gy = g.y;
+            pen_x += g.advance;
+            let ix = gx.round() as i32;
+            let iy = gy.round() as i32;
+            let mut render = Render::new(&[
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::ColorOutline(0),
+                Source::Outline,
+            ]);
+            render.format(Format::Alpha);
+            if bold && !color {
+                render.embolden((size / 24.0).max(0.5));
+            }
+            if italic && !color {
+                render.transform(Some(Transform::skew(
+                    swash::zeno::Angle::from_degrees(12.0),
+                    swash::zeno::Angle::ZERO,
+                )));
+            }
+            render.offset(Vector::new(gx - ix as f32, gy - iy as f32));
+            let Some(img) = render.render(&mut scaler, g.id) else {
+                continue;
+            };
+            let p = img.placement;
+            if p.width == 0 || p.height == 0 {
+                continue;
+            }
+            let (is_color, data) = match img.content {
+                Content::Mask => (false, img.data),
+                Content::SubpixelMask => (false, collapse_subpixel(img.data)),
+                Content::Color => {
+                    let mut d = img.data;
+                    premultiply_rgba(&mut d);
+                    (true, d)
+                }
+            };
+            pieces.push(ShapedGlyphPiece {
+                left: ix + p.left,
+                top: iy + p.top,
+                w: p.width,
+                h: p.height,
+                color: is_color,
+                data,
+            });
+        }
+        let mut r = composite_pieces(&pieces)?;
+        if r.color {
+            let target_h = (cell.h * 0.92).min(cell.w * cells as f32 * 0.92);
+            if r.h as f32 > target_h * 1.05 && r.h > 0 {
+                r = scale_rgba(&r, target_h / r.h as f32);
+            }
+            let span = cell.w * cells as f32;
+            r.left = ((span - r.w as f32) / 2.0).round() as i32;
+            r.top = (cell.baseline - (cell.h - r.h as f32) / 2.0).round() as i32;
+        } else if cells >= 2 && pen_x > 0.0 {
+            r.left += ((cell.w * cells as f32 - pen_x) / 2.0).round() as i32;
+        }
+        Some(r)
     }
 
     /// Last resort: walk the system database for any face with this char. Each face is loaded
@@ -430,6 +916,128 @@ impl Fonts {
             }
         }
         None
+    }
+
+    /// Shape `text` with the primary face (`liga` and `calt` enabled) and return only clusters
+    /// where a single glyph covers 2 or more consecutive characters (e.g. `->`, `=>`, `!=`, `===`
+    /// in ligature fonts such as JetBrains Mono or Fira Code). Results are cached by
+    /// `(text hash, style)` in a bounded cache (`LIG_CACHE_MAX`, cleared when full) so
+    /// steady-state frames perform no shaping.
+    ///
+    /// How `PaneView::build_row` (in `crates/lb-gui/src/term/mod.rs`) should call this:
+    /// - Only when the `font_ligatures` setting is `true`.
+    /// - Only for maximal contiguous runs of plain-text cells (not spacer, not wide, not hidden,
+    ///   not `has_extra`, not `' '`/`'\0'`, and not box-drawing chars) that share the same
+    ///   `Style` (and foreground color `fgf`).
+    /// - Split runs around the cursor cell when the cursor is on the current row, so shaping
+    ///   never spans across the cursor cell.
+    /// - For each run starting at `run_start` with chars `run_chars: &[char]`, call:
+    ///   `let ligs = glyphs.fonts.ligature_runs(&run_chars, style);`
+    /// - Walk `col_off` from `0..run_chars.len()`: if a `Ligature` starts at `col_off`, draw it
+    ///   with `glyphs.ligature(lig.face, lig.glyph, style, lig.cells as u32)` at
+    ///   `x0 + (run_start + lig.start) as f32 * cell.w` and `y + cell.baseline`, then skip the
+    ///   per-cell glyph draws for the `lig.cells` covered cells (still emit underlines,
+    ///   strikethroughs, and hover underlines per cell as before).
+    pub fn ligature_runs(&mut self, text: &[char], style: Style) -> Vec<Ligature> {
+        if text.len() < 2 {
+            return Vec::new();
+        }
+        let key = (hash_chars(text), style);
+        if let Some(cached) = self.lig_cache.get(&key) {
+            return cached.clone();
+        }
+        let (face_idx, _, _) = self.mono[style_index(style)];
+        let Some(f) = self.faces.get(face_idx) else {
+            return Vec::new();
+        };
+        #[cfg(test)]
+        {
+            self.shape_calls += 1;
+        }
+        let font = f.font();
+        let charmap = font.charmap();
+        let mut shaper = self
+            .shape_ctx
+            .builder(font)
+            .script(Script::Latin)
+            .size(self.size)
+            .normalized_coords(&f.coords)
+            .features([("liga", 1u16), ("calt", 1u16)])
+            .build();
+        let mut cluster = CharCluster::new();
+        let mut parser = Parser::new(
+            Script::Latin,
+            text.iter().enumerate().map(|(i, &ch)| Token {
+                ch,
+                offset: i as u32,
+                len: 1,
+                info: ch.properties().into(),
+                data: 0,
+            }),
+        );
+        while parser.next(&mut cluster) {
+            cluster.map(|ch| charmap.map(ch));
+            shaper.add_cluster(&cluster);
+        }
+        let mut out = Vec::new();
+        shaper.shape_with(|gc| {
+            let start = gc.source.start as usize;
+            let cells = (gc.source.end as usize).saturating_sub(start);
+            if gc.glyphs.len() == 1 && gc.is_ligature() && cells >= 2 {
+                let g = gc.glyphs[0].id;
+                if g != 0 {
+                    out.push(Ligature {
+                        start,
+                        cells,
+                        glyph: g,
+                        face: face_idx,
+                    });
+                }
+            }
+        });
+        if self.lig_cache.len() >= LIG_CACHE_MAX {
+            self.lig_cache.clear();
+        }
+        self.lig_cache.insert(key, out.clone());
+        out
+    }
+
+    /// Rasterize a ligature glyph spanning `cells` cells with the same metrics and baseline as
+    /// `raster_cell`, padded horizontally to `cells * cell.w` (preserving any overhang pixels).
+    pub fn raster_ligature(
+        &mut self,
+        face: usize,
+        glyph: u16,
+        style: Style,
+        cells: u32,
+    ) -> Option<Raster> {
+        if cells == 0 || glyph == 0 {
+            return None;
+        }
+        let mut r = self.raster_cell(face, glyph, style, cells)?;
+        if r.w == 0 || r.h == 0 {
+            return None;
+        }
+        let target_w = (self.cell.w * cells as f32).round().max(1.0) as u32;
+        let min_x = r.left.min(0);
+        let max_x = (r.left + r.w as i32).max(target_w as i32);
+        let out_w = (max_x - min_x) as u32;
+        if out_w != r.w || min_x != r.left {
+            let bpp = if r.color { 4 } else { 1 };
+            let mut out = vec![0u8; out_w as usize * r.h as usize * bpp];
+            let x_off = (r.left - min_x) as usize * bpp;
+            let row_bytes = r.w as usize * bpp;
+            let stride = out_w as usize * bpp;
+            for y in 0..r.h as usize {
+                let src = y * row_bytes;
+                let dst = y * stride + x_off;
+                out[dst..dst + row_bytes].copy_from_slice(&r.data[src..src + row_bytes]);
+            }
+            r.left = min_x;
+            r.w = out_w;
+            r.data = out;
+        }
+        Some(r)
     }
 
     /// Rasterize a terminal glyph. `cells` = 1 or 2 (wide). Offsets are relative to the cell's
@@ -493,30 +1101,19 @@ impl Fonts {
             .scale(size_px)
             .advance_width(glyph);
         match img.content {
-            Content::Mask if cells == 2 && adv > 0.0 => {
-                // Centre wide (CJK) glyphs in their two cells.
-                r.left += ((cell.w * 2.0 - adv) / 2.0).round() as i32;
+            Content::Mask if cells >= 2 && adv > 0.0 => {
+                // Centre wide (CJK) / multi-cell glyphs in their cell span.
+                r.left += ((cell.w * cells as f32 - adv) / 2.0).round() as i32;
             }
             Content::Mask => {}
             Content::SubpixelMask => {
                 // Collapse RGBA subpixel to alpha.
-                r.data = r
-                    .data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| c[0].max(c[1]).max(c[2]))
-                    .collect();
+                r.data = collapse_subpixel(r.data);
             }
             Content::Color => {
                 r.color = true;
                 // swash gives straight alpha; premultiply. Scale bitmaps that came out at a strike size.
-                for px in r.data.as_chunks_mut::<4>().0 {
-                    let a = px[3] as u32;
-                    px[0] = (px[0] as u32 * a / 255) as u8;
-                    px[1] = (px[1] as u32 * a / 255) as u8;
-                    px[2] = (px[2] as u32 * a / 255) as u8;
-                }
+                premultiply_rgba(&mut r.data);
                 let target_h = (cell.h * 0.92).min(cell.w * cells as f32 * 0.92);
                 if r.h as f32 > target_h * 1.05 && r.h > 0 {
                     r = scale_rgba(&r, target_h / r.h as f32);
@@ -612,20 +1209,10 @@ impl Fonts {
         let color = matches!(img.content, Content::Color);
         let mut data = img.data;
         if matches!(img.content, Content::SubpixelMask) {
-            data = data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| c[0].max(c[1]).max(c[2]))
-                .collect();
+            data = collapse_subpixel(data);
         }
         if color {
-            for px in data.as_chunks_mut::<4>().0 {
-                let a = px[3] as u32;
-                px[0] = (px[0] as u32 * a / 255) as u8;
-                px[1] = (px[1] as u32 * a / 255) as u8;
-                px[2] = (px[2] as u32 * a / 255) as u8;
-            }
+            premultiply_rgba(&mut data);
         }
         let mut r = Raster {
             left: p.left,
@@ -679,5 +1266,332 @@ fn scale_rgba(r: &Raster, s: f32) -> Raster {
         h: nh,
         color: true,
         data: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGULAR: Style = Style {
+        bold: false,
+        italic: false,
+    };
+
+    fn has_family(db: &fontdb::Database, fam: &str) -> bool {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(fam)],
+            weight: fontdb::Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+        })
+        .is_some()
+    }
+
+    fn face_family(fonts: &Fonts, fi: usize) -> Option<String> {
+        fonts.faces.get(fi).and_then(|f| {
+            f.font()
+                .localized_strings()
+                .find_by_id(swash::StringId::Family, None)
+                .map(|s| s.to_string())
+        })
+    }
+
+    #[test]
+    fn fallback_order_and_cache_clear() {
+        let db = system_db();
+        if !has_family(&db, "Menlo") || !has_family(&db, "Apple SD Gothic Neo") {
+            eprintln!(
+                "skipping fallback_order_and_cache_clear: Menlo or Apple SD Gothic Neo missing"
+            );
+            return;
+        }
+        let alt = if has_family(&db, "Hiragino Sans GB") {
+            "Hiragino Sans GB"
+        } else {
+            eprintln!("skipping fallback_order_and_cache_clear: Hiragino Sans GB missing");
+            return;
+        };
+
+        let mut fonts = Fonts::new("Menlo", 14.0, Some(db));
+        let (primary_a, _) = fonts.resolve('A', REGULAR).expect("Menlo should have 'A'");
+        assert_eq!(primary_a, fonts.mono[0].0);
+
+        // First: alt before Apple SD Gothic Neo.
+        let unresolved =
+            fonts.set_fallback_families(&[alt.to_string(), "Apple SD Gothic Neo".to_string()]);
+        assert!(
+            unresolved.is_empty(),
+            "unexpected unresolved: {unresolved:?}"
+        );
+        let (f_first, _) = fonts.resolve('日', REGULAR).expect("'日' should resolve");
+        assert_eq!(face_family(&fonts, f_first).as_deref(), Some(alt));
+
+        // Flip order: resolve cache must clear so '日' now resolves to Apple SD Gothic Neo.
+        let unresolved =
+            fonts.set_fallback_families(&["Apple SD Gothic Neo".to_string(), alt.to_string()]);
+        assert!(
+            unresolved.is_empty(),
+            "unexpected unresolved: {unresolved:?}"
+        );
+        let (f_second, _) = fonts.resolve('日', REGULAR).expect("'日' should resolve");
+        assert_ne!(f_first, f_second);
+        assert_eq!(
+            face_family(&fonts, f_second).as_deref(),
+            Some("Apple SD Gothic Neo")
+        );
+
+        // Primary face still wins for chars it contains.
+        let (after_a, _) = fonts
+            .resolve('A', REGULAR)
+            .expect("Menlo should still have 'A'");
+        assert_eq!(after_a, fonts.mono[0].0);
+    }
+
+    #[test]
+    fn fallback_reports_unresolved_names() {
+        let db = system_db();
+        let has_menlo = has_family(&db, "Menlo");
+        let mut fonts = Fonts::new("Menlo", 14.0, Some(db));
+        let unresolved = fonts.set_fallback_families(&[
+            "NoSuchLadybirdFontXYZ".to_string(),
+            "Menlo".to_string(),
+            "AnotherMissingFontABC".to_string(),
+        ]);
+        if has_menlo {
+            assert_eq!(
+                unresolved,
+                vec![
+                    "NoSuchLadybirdFontXYZ".to_string(),
+                    "AnotherMissingFontABC".to_string(),
+                ]
+            );
+            assert_eq!(fonts.user_fallback.len(), 1);
+        } else {
+            assert_eq!(unresolved.len(), 3);
+        }
+    }
+
+    #[test]
+    fn fallback_preserved_across_reload() {
+        let db = system_db();
+        if !has_family(&db, "Menlo") || !has_family(&db, "Apple SD Gothic Neo") {
+            eprintln!("skipping fallback_preserved_across_reload: required fonts missing");
+            return;
+        }
+        let mut fonts = Fonts::new("Menlo", 14.0, Some(db));
+        let unresolved = fonts.set_fallback_families(&["Apple SD Gothic Neo".to_string()]);
+        assert!(unresolved.is_empty());
+        fonts.reload("Menlo", 16.0);
+        let (fi, _) = fonts
+            .resolve('한', REGULAR)
+            .expect("'한' should resolve after reload");
+        assert_eq!(
+            face_family(&fonts, fi).as_deref(),
+            Some("Apple SD Gothic Neo")
+        );
+    }
+
+    #[test]
+    fn ligature_runs_empty_for_menlo() {
+        let db = system_db();
+        if !has_family(&db, "Menlo") {
+            eprintln!("skipping ligature_runs_empty_for_menlo: Menlo missing");
+            return;
+        }
+        let mut fonts = Fonts::new("Menlo", 14.0, Some(db));
+        let sample: Vec<char> = "a -> b != c === d => e".chars().collect();
+        let ligs = fonts.ligature_runs(&sample, REGULAR);
+        assert!(ligs.is_empty(), "Menlo should have no ligatures: {ligs:?}");
+    }
+
+    #[test]
+    fn ligature_runs_for_installed_ligature_font() {
+        let db = system_db();
+        let candidates = ["JetBrains Mono", "Fira Code", "Cascadia Code"];
+        let Some(fam) = candidates.into_iter().find(|f| has_family(&db, f)) else {
+            eprintln!(
+                "skipping ligature_runs_for_installed_ligature_font: none of {candidates:?} installed"
+            );
+            return;
+        };
+        let mut fonts = Fonts::new(fam, 14.0, Some(db));
+        let sample: Vec<char> = "a -> b != c".chars().collect();
+        let ligs = fonts.ligature_runs(&sample, REGULAR);
+        assert!(
+            !ligs.is_empty(),
+            "expected ligatures from {fam} for \"a -> b != c\""
+        );
+        for lig in &ligs {
+            assert!(lig.cells >= 2);
+            assert!(
+                lig.start == 2 || lig.start == 7,
+                "unexpected ligature: {lig:?}"
+            );
+            assert_eq!(lig.cells, 2);
+            assert_ne!(lig.glyph, 0);
+            assert_eq!(lig.face, fonts.mono[0].0);
+        }
+    }
+
+    #[test]
+    fn ligature_runs_cache_hit_and_bound() {
+        let db = system_db();
+        let mut fonts = Fonts::new("Menlo", 14.0, Some(db));
+        let sample: Vec<char> = "a -> b != c".chars().collect();
+
+        // Short input skips shaping entirely.
+        assert!(fonts.ligature_runs(&['a'], REGULAR).is_empty());
+        assert_eq!(fonts.shape_calls, 0);
+
+        // First call shapes and caches; second call is a cache hit.
+        let _ = fonts.ligature_runs(&sample, REGULAR);
+        assert_eq!(fonts.shape_calls, 1);
+        let _ = fonts.ligature_runs(&sample, REGULAR);
+        assert_eq!(fonts.shape_calls, 1);
+
+        // Different style misses the cache.
+        let bold = Style {
+            bold: true,
+            italic: false,
+        };
+        let _ = fonts.ligature_runs(&sample, bold);
+        assert_eq!(fonts.shape_calls, 2);
+
+        // Cache clears cleanly when hitting LIG_CACHE_MAX.
+        for i in 0..LIG_CACHE_MAX {
+            let s: Vec<char> = format!("x{i:04}").chars().collect();
+            let _ = fonts.ligature_runs(&s, REGULAR);
+        }
+        assert!(fonts.lig_cache.len() <= LIG_CACHE_MAX);
+        assert!(fonts.lig_cache.len() < 10);
+    }
+
+    #[test]
+    fn cluster_family_emoji_is_single_color_raster_distinct_from_base() {
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        if !fonts.faces.iter().any(|f| f.color) {
+            eprintln!("skipping cluster_family_emoji: no colour emoji font installed");
+            return;
+        }
+        let zwj = ['\u{200d}', '👩', '\u{200d}', '👧'];
+        let (face, _) = fonts
+            .resolve_cluster_face('👨', &zwj, REGULAR)
+            .expect("family emoji face");
+        assert!(fonts.faces[face].color, "expected colour emoji face");
+
+        let fam = fonts
+            .raster_cluster('👨', &zwj, REGULAR, 2)
+            .expect("family emoji raster");
+        let man = fonts
+            .raster_cluster('👨', &[], REGULAR, 2)
+            .expect("man emoji raster");
+
+        assert!(fam.color);
+        assert!(man.color);
+        let cell_w = fonts.cell.w;
+        assert!(
+            (fam.w as f32) >= cell_w * 1.4 && (fam.w as f32) <= cell_w * 2.2,
+            "expected family emoji width ~2 cells ({}..{}), got {} (cell_w={cell_w})",
+            cell_w * 1.4,
+            cell_w * 2.2,
+            fam.w
+        );
+        assert_ne!(
+            fam.data, man.data,
+            "family ZWJ raster should differ from base '👨' raster"
+        );
+    }
+
+    #[test]
+    fn cluster_combining_acute_has_ink_above_base() {
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        let base_r = fonts
+            .raster_cluster('e', &[], REGULAR, 1)
+            .expect("'e' raster");
+        let acc_r = fonts
+            .raster_cluster('e', &['\u{0301}'], REGULAR, 1)
+            .expect("e+U+0301 raster");
+
+        assert!(!acc_r.color);
+        assert!(
+            acc_r.top > base_r.top,
+            "expected accent ink above 'e' (acc.top={} > base.top={})",
+            acc_r.top,
+            base_r.top
+        );
+        assert_ne!(acc_r.data, base_r.data);
+        // Confirm there is actual non-zero ink in the rows strictly above base_r.top.
+        let extra_rows = (acc_r.top - base_r.top) as usize;
+        let top_ink: u32 = acc_r.data[..extra_rows * acc_r.w as usize]
+            .iter()
+            .map(|&b| b as u32)
+            .sum();
+        assert!(
+            top_ink > 0,
+            "expected non-zero accent pixels above base 'e' top"
+        );
+    }
+
+    #[test]
+    fn cluster_flag_kr_shapes_to_single_glyph() {
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        if !fonts.faces.iter().any(|f| f.color) {
+            eprintln!("skipping cluster_flag_kr: no colour emoji font installed");
+            return;
+        }
+        let flag = ['\u{1f1f7}'];
+        let (face, _) = fonts
+            .resolve_cluster_face('\u{1f1f0}', &flag, REGULAR)
+            .expect("flag face");
+        let f = &fonts.faces[face];
+        let font = f.font();
+        let mut shaper = fonts
+            .shape_ctx
+            .builder(font)
+            .script(Script::Common)
+            .size(fonts.cell.h * 0.92)
+            .normalized_coords(&f.coords)
+            .build();
+        shaper.add_str("\u{1f1f0}\u{1f1f7}");
+        let mut count = 0usize;
+        let mut gid = 0u16;
+        shaper.shape_with(|gc| {
+            count += gc.glyphs.len();
+            if let Some(g) = gc.glyphs.first() {
+                gid = g.id;
+            }
+        });
+        assert_eq!(count, 1, "expected KR flag to shape to 1 glyph");
+        assert_ne!(gid, 0);
+
+        let r = fonts
+            .raster_cluster('\u{1f1f0}', &flag, REGULAR, 2)
+            .expect("KR flag raster");
+        assert!(r.color);
+        assert!(r.w > 0 && r.h > 0);
+    }
+
+    #[test]
+    fn cluster_skin_tone_and_keycap_shape_to_single_glyph() {
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        if !fonts.faces.iter().any(|f| f.color) {
+            eprintln!("skipping cluster_skin_tone_and_keycap: no colour emoji font installed");
+            return;
+        }
+        let wave_base = fonts
+            .raster_cluster('\u{1f44b}', &[], REGULAR, 2)
+            .expect("wave raster");
+        let wave_tone = fonts
+            .raster_cluster('\u{1f44b}', &['\u{1f3fd}'], REGULAR, 2)
+            .expect("wave+tone raster");
+        assert!(wave_tone.color);
+        assert_ne!(wave_tone.data, wave_base.data);
+
+        let keycap = fonts
+            .raster_cluster('1', &['\u{fe0f}', '\u{20e3}'], REGULAR, 2)
+            .expect("keycap 1 raster");
+        assert!(keycap.color);
+        assert!(keycap.w > 0 && keycap.h > 0);
     }
 }

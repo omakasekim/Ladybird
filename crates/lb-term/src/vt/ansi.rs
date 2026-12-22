@@ -35,6 +35,30 @@ pub(crate) trait RunHandler: Handler {
         (0, None)
     }
 
+    /// A complete APC string (kitty graphics `_G...`). Default: ignored, as in vte.
+    #[inline]
+    fn apc(&mut self, _data: &[u8]) {}
+
+    /// DCS start: first value of each parameter, intermediates and final char.
+    #[inline]
+    fn dcs_hook(&mut self, _params: &[u16], _intermediates: &[u8], _action: char) {}
+
+    /// DCS passthrough bytes.
+    #[inline]
+    fn dcs_put(&mut self, _bytes: &[u8]) {}
+
+    /// DCS end.
+    #[inline]
+    fn dcs_unhook(&mut self) {}
+
+    /// OSC 1337 (iTerm2), parameters after `1337` (split on `;`).
+    #[inline]
+    fn osc_1337(&mut self, _params: &[&[u8]]) {}
+
+    /// XTSMGRAPHICS `CSI ? Pi ; Pa S`. Default: no answer.
+    #[inline]
+    fn xtsmgraphics(&mut self, _item: u16, _action: u16) {}
+
     #[inline]
     fn input_run(&mut self, text: &str) {
         for c in text.chars() {
@@ -398,20 +422,39 @@ where
 
     #[inline]
     fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
-        debug!(
-            "[unhandled hook] params={:?}, ints: {:?}, ignore: {:?}, action: {:?}",
-            params, intermediates, ignore, action
-        );
+        if ignore {
+            return;
+        }
+        let mut vals = [0u16; 16];
+        let mut n = 0;
+        for p in params.iter() {
+            if n == vals.len() {
+                break;
+            }
+            vals[n] = p.first().copied().unwrap_or(0);
+            n += 1;
+        }
+        self.handler.dcs_hook(&vals[..n], intermediates, action);
     }
 
     #[inline]
     fn put(&mut self, byte: u8) {
-        debug!("[unhandled put] byte={:?}", byte);
+        self.handler.dcs_put(&[byte]);
+    }
+
+    #[inline]
+    fn put_slice(&mut self, bytes: &[u8]) {
+        self.handler.dcs_put(bytes);
     }
 
     #[inline]
     fn unhook(&mut self) {
-        debug!("[unhandled unhook]");
+        self.handler.dcs_unhook();
+    }
+
+    #[inline]
+    fn apc_dispatch(&mut self, data: &[u8]) {
+        self.handler.apc(data);
     }
 
     #[inline]
@@ -431,6 +474,11 @@ where
         }
 
         if params.is_empty() || params[0].is_empty() {
+            return;
+        }
+
+        if params[0] == b"1337" {
+            self.handler.osc_1337(&params[1..]);
             return;
         }
 
@@ -831,6 +879,12 @@ where
                 handler.set_scrolling_region(top, bottom);
             }
             ('S', []) => handler.scroll_up(next_param_or(1) as usize),
+            // XTSMGRAPHICS (sixel colour registers / geometry query), fork addition.
+            ('S', [b'?']) => {
+                let item = next_param_or(0);
+                let act = next_param_or(0);
+                handler.xtsmgraphics(item, act);
+            }
             ('s', []) => handler.save_cursor_position(),
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {

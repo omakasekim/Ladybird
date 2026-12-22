@@ -132,10 +132,17 @@ const UTF8: &[&str] = &[
     "😀",
     "👍🏽",
     "🇰🇷",
+    "🇺🇸",
+    "👨\u{200d}👩\u{200d}👧",
+    "❤\u{200d}🔥",
+    "❤\u{fe0f}",
+    "1\u{fe0f}\u{20e3}",
+    "⚕",
     "\u{301}",
     "e\u{301}",
     "\u{200d}",
     "\u{fe0f}",
+    "\u{fe0e}",
     "\u{3099}",
     "\u{a0}",
     "\u{ad}",
@@ -143,6 +150,10 @@ const UTF8: &[&str] = &[
     "\u{2028}",
     "\u{ff21}",
     "\u{1f600}\u{fe0f}",
+    "\u{1f3fd}",
+    "\u{1f1f0}",
+    "\u{1f1f7}",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
     "\u{0378}",
     "\u{e000}",
     "\u{fffd}",
@@ -413,8 +424,15 @@ impl Ids {
     }
 }
 
-fn compare(a: &mut Terminal, b: &mut Reference, bells_a: usize, ctx: &str) {
-    let (ta, tb) = (&mut a.term, &mut b.term);
+fn compare_terms(
+    ta: &mut Term<crate::Listener>,
+    tb: &mut Term<impl alacritty_terminal::event::EventListener>,
+    sync_a: bool,
+    sync_b: bool,
+    bells_a: usize,
+    bells_b: usize,
+    ctx: &str,
+) {
     let mut ids = Ids::default();
     assert_eq!(ta.mode(), tb.mode(), "{ctx}: modes");
     let (ga, gb) = (ta.grid(), tb.grid());
@@ -448,12 +466,22 @@ fn compare(a: &mut Terminal, b: &mut Reference, bells_a: usize, ctx: &str) {
         }
     }
     assert_eq!(damage_of(ta), damage_of(tb), "{ctx}: damage");
-    let bells_b = b.bells.0.lock().map_or(0, |n| *n);
     assert_eq!(bells_a, bells_b, "{ctx}: bell count");
-    assert_eq!(
-        a.in_sync_update(),
-        b.parser.sync_timeout().sync_timeout().is_some(),
-        "{ctx}: sync update"
+    assert_eq!(sync_a, sync_b, "{ctx}: sync update");
+}
+
+fn compare(a: &mut Terminal, b: &mut Reference, bells_a: usize, ctx: &str) {
+    let bells_b = b.bells.0.lock().map_or(0, |n| *n);
+    let sync_a = a.in_sync_update();
+    let sync_b = b.parser.sync_timeout().sync_timeout().is_some();
+    compare_terms(
+        &mut a.term,
+        &mut b.term,
+        sync_a,
+        sync_b,
+        bells_a,
+        bells_b,
+        ctx,
     );
 }
 
@@ -467,6 +495,8 @@ fn run_case(
     rng: &mut Rng,
 ) {
     let mut a = Terminal::new(cols as u16, rows as u16, scrollback);
+    // Unmodified alacritty does not cluster emoji graphemes.
+    a.set_grapheme_clusters(false);
     let mut b = Reference::new(cols, rows, scrollback);
     let mut bells = 0;
     let parts = chunks(rng, data);
@@ -519,6 +549,94 @@ fn differential_fast_path_vs_alacritty() {
         let scrollback = *rng.pick(&[0, 1, 5, 20, 100]);
         let data = gen_case(&mut rng, cols, rows);
         run_case(seed, case, cols, rows, scrollback, &data, &mut rng);
+    }
+}
+
+/// Differential test with grapheme clustering enabled: compares the bulk-print fast path against
+/// our own per-char slow path (`fast::DISABLE_FAST_PATH = true`).
+#[test]
+fn differential_fast_path_graphemes_on() {
+    let seed = 0x6E4A_9B1E_2026_0005u64;
+    let mut rng = Rng(seed);
+    for case in 0..3000 {
+        let (cols, rows) = if rng.chance(15) {
+            (rng.range(60, 200), rng.range(10, 50))
+        } else {
+            (rng.range(2, 24), rng.range(1, 10))
+        };
+        let scrollback = *rng.pick(&[0, 1, 5, 20, 100]);
+        let data = gen_case(&mut rng, cols, rows);
+        let parts = chunks(&mut rng, &data);
+        let check_at = rng.below(parts.len().max(1));
+        let mut fast = Terminal::new(cols as u16, rows as u16, scrollback);
+        let mut slow = Terminal::new(cols as u16, rows as u16, scrollback);
+        let (mut bells_fast, mut bells_slow) = (0, 0);
+        for (i, r) in parts.iter().enumerate() {
+            let chunk = &data[r.clone()];
+            bells_fast += fast
+                .feed(chunk)
+                .iter()
+                .filter(|e| matches!(e, TermEvent::Bell))
+                .count();
+            crate::fast::DISABLE_FAST_PATH.set(true);
+            let slow_events = slow.feed(chunk);
+            crate::fast::DISABLE_FAST_PATH.set(false);
+            bells_slow += slow_events
+                .iter()
+                .filter(|e| matches!(e, TermEvent::Bell))
+                .count();
+            if i == check_at {
+                let (sf, ss) = (fast.in_sync_update(), slow.in_sync_update());
+                compare_terms(
+                    &mut fast.term,
+                    &mut slow.term,
+                    sf,
+                    ss,
+                    bells_fast,
+                    bells_slow,
+                    &format!(
+                        "graphemes seed {seed:#x} case {case} chunk {i} ({cols}x{rows}, sb {scrollback})"
+                    ),
+                );
+            }
+        }
+        let ctx = format!(
+            "graphemes seed {seed:#x} case {case} end ({cols}x{rows}, sb {scrollback}), input {:?}",
+            String::from_utf8_lossy(&data)
+        );
+        let (sf, ss) = (fast.in_sync_update(), slow.in_sync_update());
+        compare_terms(
+            &mut fast.term,
+            &mut slow.term,
+            sf,
+            ss,
+            bells_fast,
+            bells_slow,
+            &ctx,
+        );
+        let tail = b"\x1b[?2026l\x1b[?1049l\x1b[0mtail\r\n";
+        bells_fast += fast
+            .feed(tail)
+            .iter()
+            .filter(|e| matches!(e, TermEvent::Bell))
+            .count();
+        crate::fast::DISABLE_FAST_PATH.set(true);
+        let slow_events = slow.feed(tail);
+        crate::fast::DISABLE_FAST_PATH.set(false);
+        bells_slow += slow_events
+            .iter()
+            .filter(|e| matches!(e, TermEvent::Bell))
+            .count();
+        let (sf, ss) = (fast.in_sync_update(), slow.in_sync_update());
+        compare_terms(
+            &mut fast.term,
+            &mut slow.term,
+            sf,
+            ss,
+            bells_fast,
+            bells_slow,
+            &ctx,
+        );
     }
 }
 

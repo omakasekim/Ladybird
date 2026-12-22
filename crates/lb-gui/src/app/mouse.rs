@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use lb_term::SelectionKind;
 use lb_term::input::{MouseAction, MouseButton as TButton};
 use serde_json::json;
@@ -411,27 +410,13 @@ impl App {
             self.paste_to(&k, q.as_bytes(), true);
             return;
         }
-        // Remote: upload, then paste the server-side path.
+        // Remote: chunked upload on the net thread (any size up to the server's cap, with progress in
+        // the activity list), then paste the server-side path.
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "upload".into());
-        let Ok(data) = std::fs::read(&path) else {
-            return;
-        };
-        // base64 in one JSON frame must stay under lb_proto MAX_FRAME (16 MiB): 8 MiB -> ~10.7 MiB.
-        if data.len() > 8 * 1024 * 1024 {
-            // Big files need the chunked upload; keep it simple and refuse here.
-            self.native_notify(
-                "Upload too large",
-                "Files over 8 MB are not uploaded by drag and drop yet.",
-            );
-            return;
-        }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
-        let id = self
-            .net
-            .call(&k.0, "fs.upload", json!({ "name": name, "data_b64": b64 }));
+        let id = self.net.upload(&k.0, path, name);
         self.calls.insert(id, Pending::Upload { pane: k });
     }
 }

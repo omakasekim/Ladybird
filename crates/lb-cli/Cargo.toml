@@ -11,14 +11,26 @@ path = "src/main.rs"
 
 [dependencies]
 lb_proto = { path = "../lb-proto" }
+lb_config = { path = "../lb-config" }
+lb_remote = { path = "../lb-remote", features = ["tokio"] }
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+# Session export files (zstd), pure Rust.
+ruzstd = "0.9"
+
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["termios", "process", "stdio"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# Integration tests run a real ladybirdd in-process-tree (see tests/common).
+lb_server = { path = "../lb-server" }
 base64.workspace = true

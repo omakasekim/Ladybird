@@ -16,8 +16,11 @@
 
 mod counting;
 mod fast;
+mod grapheme;
+pub mod graphics;
 pub mod input;
 pub mod links;
+mod modestate;
 mod osc;
 pub mod palette;
 pub mod process;
@@ -43,7 +46,7 @@ use vt::Processor;
 
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
-pub use osc::{shell_join, shell_split};
+pub use osc::{clean_text, shell_join, shell_split};
 
 /// Something the emulator saw that the host should act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -403,9 +406,14 @@ pub struct Terminal {
     cell_px: (u16, u16),
     replies: bool,
     extra: counting::Extra,
+    mode_state: modestate::ModeState,
     shell: Shell,
     marks: Vec<osc::Mark>,
+    gfx: graphics::Graphics,
 }
+
+/// Largest OSC 52 clipboard write accepted (decoded bytes); bigger ones are dropped.
+pub const MAX_CLIPBOARD_WRITE: usize = 1 << 20;
 
 impl Terminal {
     /// New terminal of `cols` x `rows` with up to `scrollback_lines` of history.
@@ -420,6 +428,7 @@ impl Terminal {
             cols: usize::from(cols.max(2)),
             rows: usize::from(rows.max(1)),
         };
+        let gfx_listener = listener.clone();
         Terminal {
             term: Term::new(config, &size, listener.clone()),
             parser: Processor::new(),
@@ -432,10 +441,13 @@ impl Terminal {
             replies: true,
             extra: counting::Extra {
                 limit: scrollback_lines,
+                graphemes: true,
                 ..Default::default()
             },
+            mode_state: modestate::ModeState::new(size.cols, size.rows),
             shell: Shell::default(),
             marks: Vec::new(),
+            gfx: graphics::Graphics::with_listener(gfx_listener),
         }
     }
 
@@ -445,6 +457,8 @@ impl Terminal {
         t.query_colors = self.query_colors;
         t.cell_px = self.cell_px;
         t.replies = self.replies;
+        t.extra.graphemes = self.extra.graphemes;
+        t.gfx.limits = self.gfx.limits;
         *self = t;
     }
 
@@ -492,6 +506,7 @@ impl Terminal {
             }
         }
         self.marks = marks;
+        self.after_graphics();
         if std::mem::take(&mut self.extra.mok_report) && self.replies {
             out.push(TermEvent::Reply(
                 format!("\x1b[>4;{}m", self.extra.modify_other_keys).into_bytes(),
@@ -500,11 +515,69 @@ impl Terminal {
         self.drain_events(out);
     }
 
+    /// Graphics pruning after a parse. Free when no image was ever sent.
+    #[inline]
+    fn after_graphics(&mut self) {
+        if !self.gfx.placements().is_empty() {
+            let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+            let first = self.first_abs_line();
+            self.gfx.prune(first, alt);
+        }
+    }
+
+    /// Images and placements (kitty graphics, sixel, iTerm2).
+    pub fn graphics(&self) -> &graphics::Graphics {
+        &self.gfx
+    }
+
+    /// Image placements visible in the viewport, lowest z first.
+    pub fn visible_images(&self) -> Vec<graphics::VisiblePlacement<'_>> {
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let top = if alt {
+            -(self.display_offset() as i64)
+        } else {
+            self.viewport_to_abs(0)
+        };
+        self.gfx.visible(top, self.rows(), alt)
+    }
+
+    /// Unicode-placeholder cells (kitty `U=1` images) of viewport row `row`.
+    pub fn placeholder_cells(&self, row: usize) -> Vec<graphics::placeholder::PlaceholderCell> {
+        let cells = self.row_cells(row);
+        if !cells
+            .iter()
+            .any(|c| c.c == graphics::placeholder::PLACEHOLDER)
+        {
+            return Vec::new();
+        }
+        graphics::placeholder::decode_row(cells.iter().map(|c| {
+            (
+                c.c,
+                c.zerowidth().unwrap_or(&[]),
+                Color::from_vte(c.fg),
+                c.underline_color().map(Color::from_vte),
+            )
+        }))
+    }
+
+    /// Grapheme clustering (default on): emoji ZWJ sequences, VS16, skin tones and flags join
+    /// into one cell cluster.
+    pub fn set_grapheme_clusters(&mut self, on: bool) {
+        self.extra.graphemes = on;
+    }
+
+    /// Graphics caps (memory, size, decode time).
+    pub fn set_graphics_limits(&mut self, limits: graphics::Limits) {
+        self.gfx.limits = limits;
+    }
+
     #[inline]
     fn advance(&mut self, bytes: &[u8]) {
         let mut h = counting::Counting {
             term: &mut self.term,
             extra: &mut self.extra,
+            mode: &mut self.mode_state,
+            gfx: &mut self.gfx,
         };
         self.parser.advance(&mut h, bytes);
         h.sync_history();
@@ -557,6 +630,8 @@ impl Terminal {
         for ev in events {
             match ev {
                 Event::Title(t) => {
+                    // Trimmed again after cleaning, as alacritty trims (a replayed title must match).
+                    let t = osc::clean_text(&t).trim().to_owned();
                     self.title.clone_from(&t);
                     out.push(TermEvent::Title(t));
                 }
@@ -565,7 +640,11 @@ impl Terminal {
                     out.push(TermEvent::ResetTitle);
                 }
                 Event::Bell => out.push(TermEvent::Bell),
-                Event::ClipboardStore(_, text) => out.push(TermEvent::ClipboardSet(text)),
+                // OSC 52 is write-only and capped (a pane must not flood every client's
+                // clipboard with megabytes; docs/SECURITY.md).
+                Event::ClipboardStore(_, text) if text.len() <= MAX_CLIPBOARD_WRITE => {
+                    out.push(TermEvent::ClipboardSet(text))
+                }
                 Event::PtyWrite(s) if self.replies => out.push(TermEvent::Reply(s.into_bytes())),
                 Event::ColorRequest(idx, fmt) if self.replies => {
                     let c = self.query_color(idx);
@@ -634,9 +713,12 @@ impl Terminal {
         let mut h = counting::Counting {
             term: &mut self.term,
             extra: &mut self.extra,
+            mode: &mut self.mode_state,
+            gfx: &mut self.gfx,
         };
         self.parser.stop_sync(&mut h);
         h.sync_history();
+        self.after_graphics();
         self.drain_events(&mut out);
         out
     }
@@ -647,6 +729,7 @@ impl Terminal {
             rows: usize::from(rows.max(1)),
         };
         self.term.resize(size);
+        self.mode_state.resize(size.cols, size.rows);
     }
 
     pub fn cols(&self) -> u16 {
@@ -1081,11 +1164,51 @@ impl Terminal {
     /// the primary screen while the alternate screen is active; visible state is unchanged.
     pub fn snapshot(&mut self) -> Vec<u8> {
         let sync = self.in_sync_update();
-        snapshot::snapshot(
+        // Images: transmitted first, placements re-created at their lines, virtual ones last.
+        let top = self.top_abs();
+        let mut prelude = Vec::new();
+        let mut trailer = Vec::new();
+        let (primary, alt): (Vec<i32>, Vec<i32>) = if self.gfx.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.gfx.snapshot_images(&mut prelude);
+            self.gfx.snapshot_virtual(&mut trailer);
+            (
+                self.gfx
+                    .placement_lines(false)
+                    .into_iter()
+                    .filter_map(|l| i32::try_from(l - top).ok())
+                    .collect(),
+                self.gfx
+                    .placement_lines(true)
+                    .into_iter()
+                    .filter_map(|l| i32::try_from(l).ok())
+                    .collect(),
+            )
+        };
+        let gfx = &self.gfx;
+        let at_line = move |line: i32, alt: bool, out: &mut Vec<u8>| {
+            let l = if alt {
+                i64::from(line)
+            } else {
+                top + i64::from(line)
+            };
+            gfx.snapshot_placements_at(l, alt, out);
+        };
+        let hooks = snapshot::GfxHooks {
+            prelude: &prelude,
+            primary_lines: &primary,
+            alt_lines: &alt,
+            at_line: &at_line,
+            trailer: &trailer,
+        };
+        snapshot::snapshot_with_mode(
             &mut self.term,
             &self.title,
             self.extra.modify_other_keys,
             sync,
+            &self.mode_state,
+            &hooks,
         )
     }
 }

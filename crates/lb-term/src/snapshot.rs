@@ -2,13 +2,48 @@
 
 use std::io::Write as _;
 
-use alacritty_terminal::grid::{Dimensions, Grid};
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::{Charsets, Cursor, Dimensions, Grid};
+use alacritty_terminal::index::Line;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color as VColor, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{
+    CharsetIndex, Color as VColor, CursorShape, NamedColor, StandardCharset,
+};
 
 use crate::Listener;
+use crate::modestate::ModeState;
+
+/// Graphics placement hooks invoked by [`snapshot`] / [`snapshot_with_mode`].
+pub(crate) struct GfxHooks<'a> {
+    /// Emitted right after the colour/title prelude, before any content.
+    pub prelude: &'a [u8],
+    /// Source grid lines (Line.0; negative = history) of the primary grid that carry image placements, sorted.
+    pub primary_lines: &'a [i32],
+    /// Screen rows of the alternate grid that carry image placements, sorted.
+    pub alt_lines: &'a [i32],
+    /// Writes the placement commands for one line. Called with the rebuilding terminal's cursor at
+    /// column 0 OF THAT LINE, no pending wrap, default scroll region, origin mode off. The bytes it
+    /// writes leave the cursor exactly there (they only use CUF, kitty APC with C=1, and CR).
+    pub at_line: &'a dyn Fn(i32, bool /* alt */, &mut Vec<u8>),
+    /// Emitted at the very end.
+    pub trailer: &'a [u8],
+}
+
+#[cfg(test)]
+fn noop_at_line(_line: i32, _alt: bool, _out: &mut Vec<u8>) {}
+
+#[cfg(test)]
+impl GfxHooks<'static> {
+    pub(crate) const fn none() -> Self {
+        GfxHooks {
+            prelude: &[],
+            primary_lines: &[],
+            alt_lines: &[],
+            at_line: &noop_at_line,
+            trailer: &[],
+        }
+    }
+}
 
 const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
 
@@ -282,6 +317,8 @@ struct Emitter {
     out: Vec<u8>,
     pen: Pen,
     link: Option<(String, String)>,
+    charsets: Charsets,
+    active_charset: CharsetIndex,
 }
 
 impl Emitter {
@@ -296,6 +333,40 @@ impl Emitter {
             None => self.out.extend_from_slice(b"\x1b]8;;\x1b\\"),
         }
         self.link = want;
+    }
+
+    fn set_charsets(&mut self, want: Charsets) {
+        for idx in [
+            CharsetIndex::G0,
+            CharsetIndex::G1,
+            CharsetIndex::G2,
+            CharsetIndex::G3,
+        ] {
+            if self.charsets[idx] != want[idx] {
+                emit_charset_designation(&mut self.out, idx, want[idx]);
+                self.charsets[idx] = want[idx];
+            }
+        }
+    }
+
+    fn set_active_charset(&mut self, want: CharsetIndex) {
+        if self.active_charset != want {
+            emit_active_charset(&mut self.out, want);
+            self.active_charset = want;
+        }
+    }
+
+    /// Ensure the active charset maps ASCII bytes literally before writing cell text.
+    fn ensure_ascii_active(&mut self) {
+        if self.charsets[self.active_charset] != StandardCharset::Ascii {
+            if self.charsets[CharsetIndex::G0] == StandardCharset::Ascii {
+                self.set_active_charset(CharsetIndex::G0);
+            } else {
+                self.set_active_charset(CharsetIndex::G0);
+                emit_charset_designation(&mut self.out, CharsetIndex::G0, StandardCharset::Ascii);
+                self.charsets[CharsetIndex::G0] = StandardCharset::Ascii;
+            }
+        }
     }
 
     fn cell_link(c: &Cell) -> Option<(String, String)> {
@@ -466,14 +537,95 @@ impl Emitter {
     }
 }
 
+/// Column to rewrite to recreate `input_needs_wrap` at the end of `row`, if representable.
+fn pending_wrap_cell(row: &[Cell]) -> Option<usize> {
+    let last = row.len().checked_sub(1)?;
+    let c = &row[last];
+    let wide_at = if c.flags.contains(Flags::WIDE_CHAR_SPACER) && last > 0 {
+        last - 1
+    } else {
+        last
+    };
+    let cell = &row[wide_at];
+    let ok = if wide_at == last {
+        !c.flags.intersects(SPACERS | Flags::WIDE_CHAR) && c.c != '\t'
+    } else {
+        cell.flags.contains(Flags::WIDE_CHAR)
+    };
+    ok.then_some(wide_at)
+}
+
+fn emit_charset_designation(out: &mut Vec<u8>, idx: CharsetIndex, cs: StandardCharset) {
+    let slot = match idx {
+        CharsetIndex::G0 => b'(',
+        CharsetIndex::G1 => b')',
+        CharsetIndex::G2 => b'*',
+        CharsetIndex::G3 => b'+',
+    };
+    let code = match cs {
+        StandardCharset::Ascii => b'B',
+        StandardCharset::SpecialCharacterAndLineDrawing => b'0',
+    };
+    out.extend_from_slice(&[0x1b, slot, code]);
+}
+
+fn emit_active_charset(out: &mut Vec<u8>, idx: CharsetIndex) {
+    match idx {
+        CharsetIndex::G0 => out.push(0x0f), // SI
+        CharsetIndex::G1 => out.push(0x0e), // SO
+        // vte 0.15 only parses SI (G0) and SO (G1); G2/G3 cannot be invoked via a byte stream.
+        CharsetIndex::G2 | CharsetIndex::G3 => {}
+    }
+}
+
+fn emit_tabs(out: &mut Vec<u8>, mode: &ModeState) {
+    if mode.has_default_tabs() {
+        return;
+    }
+    out.extend_from_slice(b"\x1b[3g");
+    let mut moved = false;
+    for (col, &set) in mode.tabs.iter().enumerate() {
+        if set {
+            let _ = write!(out, "\x1b[{}G\x1bH", col + 1);
+            moved = true;
+        }
+    }
+    if moved {
+        out.extend_from_slice(b"\x1b[1;1H");
+    }
+}
+
+fn emit_scroll_region(out: &mut Vec<u8>, mode: &ModeState) {
+    if mode.has_default_scroll_region() {
+        return;
+    }
+    let top = mode.scroll_region.start + 1;
+    let bot = if mode.scroll_region.end > mode.scroll_region.start {
+        mode.scroll_region.end
+    } else {
+        // Alacritty clamps both start and end to screen_lines when top > screen_lines.
+        top + 1
+    };
+    let _ = write!(out, "\x1b[{top};{bot}r");
+}
+
+fn cursor_is_default(c: &Cursor<Cell>) -> bool {
+    c.point.line.0 == 0
+        && c.point.column.0 == 0
+        && !c.input_needs_wrap
+        && c.charsets == Charsets::default()
+        && Pen::of(&c.template).is_default()
+        && Emitter::cell_link(&c.template).is_none()
+}
+
 /// Emit history + screen of `grid` (primary screen layout: rows flow, scrolling into history).
-fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>) {
+fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>, gfx: &GfxHooks<'_>) {
     let top = -(grid.history_size() as i32);
     let rows = grid.screen_lines() as i32;
     // Without history, trailing blank screen rows need not be written.
     let mut bottom = rows - 1;
     if grid.history_size() == 0 {
-        while bottom >= 0 && grid[Line(bottom)].is_clear() {
+        while bottom >= 0 && grid[Line(bottom)][..].iter().all(cell_is_blank) {
             bottom -= 1;
         }
         bottom = bottom.max(0);
@@ -481,6 +633,11 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>) {
         while bottom < rows - 1 && wraps(&grid[Line(bottom)][..]) {
             bottom += 1;
         }
+    }
+    let primary = gfx.primary_lines;
+    let mut gfx_idx = 0;
+    while gfx_idx < primary.len() && primary[gfx_idx] < top {
+        gfx_idx += 1;
     }
     let mut pending = false;
     let mut l = top;
@@ -492,14 +649,71 @@ fn emit_flow(e: &mut Emitter, grid: &Grid<Cell>) {
             l < bottom && starts_wide(&grid[Line(l + 1)][..]),
         );
         pending = wraps(row);
+        // Flush any image line that would scroll off the top of the screen when advancing to l+1
+        // (long soft-wrap chains or 1-row terminals).
+        if l != bottom && gfx_idx < primary.len() && (l + 1) - primary[gfx_idx] >= rows {
+            let cur_screen_row = ((l - top) as usize).min(rows as usize - 1);
+            let screen_top = l - cur_screen_row as i32;
+            let old_pen = e.pen.clone();
+            let old_link = e.link.clone();
+            while gfx_idx < primary.len() && (l + 1) - primary[gfx_idx] >= rows {
+                let p = primary[gfx_idx];
+                gfx_idx += 1;
+                if p < screen_top || p > l {
+                    continue;
+                }
+                let _ = write!(e.out, "\x1b[{};1H", p - screen_top + 1);
+                (gfx.at_line)(p, false, &mut e.out);
+            }
+            if pending {
+                if let Some(wide_at) = pending_wrap_cell(row) {
+                    let _ = write!(e.out, "\x1b[{};{}H", cur_screen_row + 1, wide_at + 1);
+                    e.put_cell(&row[wide_at].clone());
+                } else {
+                    let _ = write!(e.out, "\x1b[{};{}H", cur_screen_row + 1, row.len());
+                }
+                set_pen(&mut e.out, &mut e.pen, &old_pen);
+                e.set_link(old_link);
+            } else {
+                // Non-pending flush (rows == 1 or end of a long soft-wrap chain): return to column
+                // 0 of the line just written.
+                let _ = write!(e.out, "\x1b[{};1H", cur_screen_row + 1);
+            }
+        }
         if !pending && l != bottom {
             if !e.pen.is_default() && !(e.pen.bg == VColor::Named(NamedColor::Background)) {
                 // Avoid painting the next line with the bg colour on scroll (BCE).
                 set_pen(&mut e.out, &mut e.pen, &Pen::default_pen());
             }
             e.out.extend_from_slice(b"\r\n");
+            // Cursor is now at column 0 of fresh line l + 1 with no pending wrap.
+            while gfx_idx < primary.len() && primary[gfx_idx] <= l {
+                let p = primary[gfx_idx];
+                gfx_idx += 1;
+                let up = (l + 1) - p;
+                let _ = write!(e.out, "\x1b[{up}A");
+                (gfx.at_line)(p, false, &mut e.out);
+                let _ = write!(e.out, "\x1b[{up}B\r");
+            }
         }
         l += 1;
+    }
+    // Visit any remaining image lines still on the rebuilding terminal's screen.
+    if gfx_idx < primary.len() {
+        let total = bottom - top + 1;
+        let screen_origin = if total >= rows {
+            bottom - (rows - 1)
+        } else {
+            top
+        };
+        while gfx_idx < primary.len() {
+            let p = primary[gfx_idx];
+            gfx_idx += 1;
+            if p >= screen_origin && p < rows {
+                let _ = write!(e.out, "\x1b[{};1H", p - screen_origin + 1);
+                (gfx.at_line)(p, false, &mut e.out);
+            }
+        }
     }
 }
 
@@ -526,37 +740,121 @@ fn emit_screen(e: &mut Emitter, grid: &Grid<Cell>) {
     }
 }
 
-fn emit_cursor(e: &mut Emitter, grid: &Grid<Cell>) {
-    let p = grid.cursor.point;
+fn emit_cursor_state(
+    e: &mut Emitter,
+    grid: &Grid<Cell>,
+    cursor: &Cursor<Cell>,
+    origin_start: Option<usize>,
+) -> bool {
+    let p = cursor.point;
     let cols = grid.columns();
-    let tpl = &grid.cursor.template;
+    let rows = grid.screen_lines();
+    let tpl = &cursor.template;
+    let cup_row = if let Some(region_start) = origin_start {
+        (p.line.0.max(0) as usize).saturating_sub(region_start) + 1
+    } else {
+        p.line.0.max(0) as usize + 1
+    };
     let mut done = false;
-    if grid.cursor.input_needs_wrap && p.column.0 + 1 == cols {
-        // Rewrite the last cell (or the wide char ending there) so the next character wraps,
-        // as it would have.
-        let c = &grid[p];
-        let wide_at = if c.flags.contains(Flags::WIDE_CHAR_SPACER) && p.column.0 > 0 {
-            p.column.0 - 1
-        } else {
-            p.column.0
-        };
-        let cell = &grid[p.line][Column(wide_at)];
-        let ok = if wide_at == p.column.0 {
-            !c.flags.intersects(SPACERS | Flags::WIDE_CHAR) && c.c != '\t'
-        } else {
-            cell.flags.contains(Flags::WIDE_CHAR)
-        };
-        if ok {
-            let _ = write!(e.out, "\x1b[{};{}H", p.line.0 + 1, wide_at + 1);
-            e.put_cell(&cell.clone());
+    if cursor.input_needs_wrap
+        && p.column.0 + 1 == cols
+        && p.line.0 >= 0
+        && (p.line.0 as usize) < rows
+    {
+        let row = &grid[p.line][..];
+        if let Some(wide_at) = pending_wrap_cell(row) {
+            e.ensure_ascii_active();
+            let _ = write!(e.out, "\x1b[{cup_row};{}H", wide_at + 1);
+            e.put_cell(&row[wide_at].clone());
             done = true;
         }
     }
     if !done {
-        let _ = write!(e.out, "\x1b[{};{}H", p.line.0 + 1, p.column.0 + 1);
+        let _ = write!(e.out, "\x1b[{cup_row};{}H", p.column.0 + 1);
     }
     set_pen(&mut e.out, &mut e.pen, &Pen::of(tpl));
     e.set_link(Emitter::cell_link(tpl));
+    e.set_charsets(cursor.charsets);
+    done
+}
+
+/// Restore `cursor` when `ORIGIN` mode is active and `cursor.point.line` lies outside
+/// `scroll_region` (on the same side as `saved_cursor`). `CUP` would clamp to the region, so
+/// recall `saved_cursor` and step vertically with `LF`/`RI` and horizontally with `CR`/`CUF`.
+fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Cursor<Cell>) {
+    let saved = &grid.saved_cursor;
+    let saved_line = saved.point.line.0.max(0) as usize;
+    let cur_line = cursor.point.line.0.max(0) as usize;
+    e.out.extend_from_slice(b"\x1b8");
+    e.pen = Pen::of(&saved.template);
+    e.link = Emitter::cell_link(&saved.template);
+    e.charsets = saved.charsets;
+    if cur_line > saved_line {
+        for _ in 0..(cur_line - saved_line) {
+            e.out.push(b'\n');
+        }
+    } else if cur_line < saved_line {
+        for _ in 0..(saved_line - cur_line) {
+            e.out.extend_from_slice(b"\x1bM");
+        }
+    }
+    let cols = grid.columns();
+    let rows = grid.screen_lines();
+    let mut done = false;
+    if cursor.input_needs_wrap && cursor.point.column.0 + 1 == cols && cur_line < rows {
+        let row = &grid[cursor.point.line][..];
+        if let Some(wide_at) = pending_wrap_cell(row) {
+            e.ensure_ascii_active();
+            e.out.push(b'\r');
+            if wide_at > 0 {
+                let _ = write!(e.out, "\x1b[{wide_at}C");
+            }
+            e.put_cell(&row[wide_at].clone());
+            done = true;
+        }
+    }
+    if !done {
+        e.out.push(b'\r');
+        if cursor.point.column.0 > 0 {
+            let _ = write!(e.out, "\x1b[{}C", cursor.point.column.0);
+        }
+    }
+    set_pen(&mut e.out, &mut e.pen, &Pen::of(&cursor.template));
+    e.set_link(Emitter::cell_link(&cursor.template));
+    e.set_charsets(cursor.charsets);
+}
+
+fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>) {
+    if cursor_is_default(&grid.saved_cursor) {
+        return;
+    }
+    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, None);
+    e.out.extend_from_slice(b"\x1b7");
+    // Rewriting row[last] to set input_needs_wrap clears WRAPLINE; restore it if the row wrapped.
+    if rewrote_wrap {
+        let p = grid.saved_cursor.point;
+        let rows = grid.screen_lines() as i32;
+        if p.line.0 >= 0 && p.line.0 + 1 < rows && wraps(&grid[p.line][..]) {
+            let next_row = &grid[Line(p.line.0 + 1)][..];
+            if let Some(first) = next_row.first() {
+                let wide_ok = !first.flags.contains(Flags::WIDE_CHAR)
+                    || next_row
+                        .get(1)
+                        .is_some_and(|n| n.flags.contains(Flags::WIDE_CHAR_SPACER));
+                if wide_ok && !first.flags.intersects(SPACERS) {
+                    e.ensure_ascii_active();
+                    if first.c == '\t' {
+                        let mut blank = first.clone();
+                        blank.c = ' ';
+                        e.put_cell(&blank);
+                        e.out.extend_from_slice(b"\x1b[1G\t");
+                    } else {
+                        e.put_cell(first);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn emit_modes(out: &mut Vec<u8>, m: TermMode, mok: u8) {
@@ -612,11 +910,34 @@ fn emit_modes(out: &mut Vec<u8>, m: TermMode, mok: u8) {
     }
 }
 
-pub(crate) fn snapshot(term: &mut Term<Listener>, title: &str, mok: u8, in_sync: bool) -> Vec<u8> {
+/// Snapshot with default [`ModeState`] (for callers that only have `Term`).
+/// Callers with a tracked [`ModeState`] should prefer [`snapshot_with_mode`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn snapshot(
+    term: &mut Term<Listener>,
+    title: &str,
+    mok: u8,
+    in_sync: bool,
+    gfx: &GfxHooks<'_>,
+) -> Vec<u8> {
+    let mode = ModeState::new(term.columns(), term.screen_lines());
+    snapshot_with_mode(term, title, mok, in_sync, &mode, gfx)
+}
+
+pub(crate) fn snapshot_with_mode(
+    term: &mut Term<Listener>,
+    title: &str,
+    mok: u8,
+    in_sync: bool,
+    mode: &ModeState,
+    gfx: &GfxHooks<'_>,
+) -> Vec<u8> {
     let mut e = Emitter {
         out: Vec::with_capacity(4096),
         pen: Pen::default_pen(),
         link: None,
+        charsets: Charsets::default(),
+        active_charset: CharsetIndex::G0,
     };
     // Program colour overrides.
     {
@@ -646,24 +967,58 @@ pub(crate) fn snapshot(term: &mut Term<Listener>, title: &str, mok: u8, in_sync:
         let clean: String = title.chars().filter(|c| !c.is_control()).collect();
         let _ = write!(e.out, "\x1b]2;{clean}\x1b\\");
     }
+    e.out.extend_from_slice(gfx.prelude);
+    emit_tabs(&mut e.out, mode);
     let alt = term.mode().contains(TermMode::ALT_SCREEN);
     if alt {
         // Peek at the primary screen: swap, read, swap back and restore the alt grid.
         let alt_grid = term.grid().clone();
         let selection = term.selection.take();
         term.swap_alt();
-        emit_flow(&mut e, term.grid());
-        emit_cursor(&mut e, term.grid());
-        // The alternate screen starts with the primary cursor (and its pen), as on 1049h.
+        emit_flow(&mut e, term.grid(), gfx);
+        // 1049h saves the primary cursor (point, wrap, pen, charsets) into primary.saved_cursor.
+        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None);
         term.swap_alt();
         *term.grid_mut() = alt_grid;
         term.selection = selection;
         e.out.extend_from_slice(b"\x1b[?1049h");
+        // Ensure alt screen cells are written with ASCII active regardless of primary charsets.
+        e.ensure_ascii_active();
         emit_screen(&mut e, term.grid());
+        let rows = term.screen_lines() as i32;
+        for &row in gfx.alt_lines {
+            if row >= 0 && row < rows {
+                let _ = write!(e.out, "\x1b[{};1H", row + 1);
+                (gfx.at_line)(row, true, &mut e.out);
+            }
+        }
     } else {
-        emit_flow(&mut e, term.grid());
+        emit_flow(&mut e, term.grid(), gfx);
     }
-    emit_cursor(&mut e, term.grid());
+    emit_saved_cursor(&mut e, term.grid());
+    emit_scroll_region(&mut e.out, mode);
+    let origin = term.mode().contains(TermMode::ORIGIN);
+    if origin {
+        e.out.extend_from_slice(b"\x1b[?6h");
+        let cur_line = term.grid().cursor.point.line.0.max(0) as usize;
+        let saved_line = term.grid().saved_cursor.point.line.0.max(0) as usize;
+        let same_side = (cur_line < mode.scroll_region.start
+            && saved_line < mode.scroll_region.start)
+            || (cur_line >= mode.scroll_region.end && saved_line >= mode.scroll_region.end);
+        if !mode.scroll_region.contains(&cur_line) && same_side {
+            emit_cursor_outside_region(&mut e, term.grid(), &term.grid().cursor);
+        } else {
+            emit_cursor_state(
+                &mut e,
+                term.grid(),
+                &term.grid().cursor,
+                Some(mode.scroll_region.start),
+            );
+        }
+    } else {
+        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None);
+    }
+    e.set_active_charset(mode.active_charset);
     let style = term.cursor_style();
     if style != Default::default() {
         let n = match (style.shape, style.blinking) {
@@ -680,5 +1035,10 @@ pub(crate) fn snapshot(term: &mut Term<Listener>, title: &str, mok: u8, in_sync:
     if in_sync {
         e.out.extend_from_slice(b"\x1b[?2026h");
     }
+    e.out.extend_from_slice(gfx.trailer);
     e.out
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;

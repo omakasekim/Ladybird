@@ -35,6 +35,8 @@ fn write_server_json(home: &Path, socket: &Path) {
         token: "t".into(),
         socket: socket.display().to_string(),
         version: "mock".into(),
+        tls: false,
+        fingerprint: None,
     };
     std::fs::write(
         home.join("server.json"),
@@ -260,6 +262,8 @@ fn websocket() {
         Endpoint::Remote {
             url: mock.url.clone(),
             token: "wrong".into(),
+            home: PathBuf::from("/nonexistent-lb-home"),
+            fingerprint: None,
         },
     );
     let evs = wait_for(&net, "rejection", |e| {
@@ -282,6 +286,8 @@ fn websocket() {
         Endpoint::Remote {
             url: mock.url.clone(),
             token: "s3cret/+ x".into(),
+            home: PathBuf::from("/nonexistent-lb-home"),
+            fingerprint: None,
         },
     );
     wait_for(&net, "Connected", |e| {
@@ -301,6 +307,8 @@ fn flood(remote: bool) {
             Endpoint::Remote {
                 url: mock.url.clone(),
                 token: "t".into(),
+                home: PathBuf::from("/nonexistent-lb-home"),
+                fingerprint: None,
             },
         );
         wait_for(&net, "Connected", |e| {
@@ -422,4 +430,371 @@ fn replace_and_disconnect() {
 fn url_encoding() {
     assert_eq!(conn::url_encode("aZ09-._~"), "aZ09-._~");
     assert_eq!(conn::url_encode("a b/+&="), "a%20b%2F%2B%26%3D");
+}
+
+// ---------------------------------------------------------------- real servers (headless ladybirdd)
+
+/// A `ladybirdd` in a temp home (no window, LADYBIRD_NO_OSASCRIPT=1), killed on drop.
+struct RealServer {
+    child: std::process::Child,
+    dir: tempfile::TempDir,
+    sf: lb_proto::ServerFile,
+}
+
+fn ladybirdd_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        // The test binary lives somewhere under target/<profile>/; ladybirdd sits in target/<profile>/.
+        let find = || {
+            let exe = std::env::current_exe().ok()?;
+            exe.ancestors()
+                .skip(1)
+                .map(|d| d.join("ladybirdd"))
+                .find(|p| p.is_file())
+        };
+        if let Some(p) = find() {
+            return p;
+        }
+        let st = std::process::Command::new("nice")
+            .args([
+                "-n",
+                "15",
+                env!("CARGO"),
+                "build",
+                "-p",
+                "lb_server",
+                "--bin",
+                "ladybirdd",
+            ])
+            .env("CARGO_BUILD_JOBS", "4")
+            .status()
+            .unwrap();
+        assert!(st.success(), "building ladybirdd failed");
+        find().expect("ladybirdd built but not found next to the test binary")
+    })
+    .clone()
+}
+
+impl RealServer {
+    fn start(tls: bool) -> RealServer {
+        let dir = short_dir();
+        let home = dir.path().join("h");
+        std::fs::create_dir_all(dir.path().join("u")).unwrap();
+        let mut cmd = std::process::Command::new(ladybirdd_bin());
+        cmd.args([
+            "--home",
+            home.to_str().unwrap(),
+            "--port",
+            "0",
+            "--no-restore",
+        ]);
+        if tls {
+            cmd.arg("--tls");
+        }
+        let child = cmd
+            .env("HOME", dir.path().join("u"))
+            .env("SHELL", "/bin/sh")
+            .env("LADYBIRD_NO_OSASCRIPT", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawning {}: {e}", ladybirdd_bin().display()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sf = loop {
+            if let Ok(t) = std::fs::read_to_string(home.join("server.json"))
+                && let Ok(sf) = serde_json::from_str::<lb_proto::ServerFile>(&t)
+            {
+                break sf;
+            }
+            assert!(Instant::now() < deadline, "ladybirdd did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        RealServer { child, dir, sf }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("h")
+    }
+}
+
+impl Drop for RealServer {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn wait_connected(net: &Net, server: &str) {
+    wait_for(net, "connected", |e| {
+        if let NetEvent::Disconnected {
+            server: s, reason, ..
+        } = e
+            && s == server
+        {
+            panic!("{server} disconnected: {reason}");
+        }
+        matches!(e, NetEvent::Connected { server: s } if s == server)
+    });
+}
+
+#[test]
+fn real_wss_pins_first_use_and_refuses_mismatch() {
+    let srv = RealServer::start(true);
+    assert!(srv.sf.tls);
+    let fp = srv.sf.fingerprint.clone().unwrap();
+    let client = short_dir();
+    let url = format!("wss://127.0.0.1:{}/ws", srv.sf.port);
+    let (net, _) = start();
+    net.connect(
+        "a".into(),
+        Endpoint::Remote {
+            url: url.clone(),
+            token: srv.sf.token.clone(),
+            home: client.path().to_path_buf(),
+            fingerprint: None,
+        },
+    );
+    wait_connected(&net, "a");
+    let id = net.call("a", "server.info", json!({}));
+    let evs = wait_for(&net, "server.info", |e| is_response(e, id));
+    assert!(response(&evs, id).is_ok());
+    let known = lb_remote::pin::KnownServers::load(client.path()).unwrap();
+    assert_eq!(
+        known
+            .get(&format!("127.0.0.1:{}", srv.sf.port))
+            .map(|k| k.fingerprint.clone()),
+        Some(fp.clone()),
+        "pinned on first use"
+    );
+    // A different certificate than the pinned one is refused, with the SSH-style message.
+    let mut ks = lb_remote::pin::KnownServers::load(client.path()).unwrap();
+    ks.insert(
+        &format!("127.0.0.1:{}", srv.sf.port),
+        &format!("sha256:{}", "0".repeat(64)),
+    );
+    ks.save().unwrap();
+    net.connect(
+        "b".into(),
+        Endpoint::Remote {
+            url,
+            token: srv.sf.token.clone(),
+            home: client.path().to_path_buf(),
+            fingerprint: None,
+        },
+    );
+    let evs = wait_for(
+        &net,
+        "refusal",
+        |e| matches!(e, NetEvent::Disconnected { server, .. } if server == "b"),
+    );
+    let reason = evs
+        .iter()
+        .find_map(|e| match e {
+            NetEvent::Disconnected { server, reason, .. } if server == "b" => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reason.contains("does NOT match") && reason.contains(&fp),
+        "{reason}"
+    );
+    assert!(!net.is_connected("b"));
+}
+
+#[test]
+fn token_never_sent_in_clear_to_remote_hosts() {
+    let (net, _) = start();
+    let client = short_dir();
+    net.connect(
+        "x".into(),
+        Endpoint::Remote {
+            url: "ws://192.0.2.1:7711/ws".into(),
+            token: "secret".into(),
+            home: client.path().to_path_buf(),
+            fingerprint: None,
+        },
+    );
+    let t = Instant::now();
+    let evs = wait_for(&net, "refusal", |e| {
+        matches!(e, NetEvent::Disconnected { .. })
+    });
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "must not even try to connect"
+    );
+    assert!(
+        evs.iter().any(
+            |e| matches!(e, NetEvent::Disconnected { reason, .. } if reason.contains("clear text"))
+        ),
+        "{evs:?}"
+    );
+}
+
+#[test]
+fn real_chunked_upload_with_progress() {
+    let srv = RealServer::start(false);
+    let (net, _) = start();
+    net.connect(
+        "s".into(),
+        Endpoint::Local {
+            home: srv.home(),
+            spawn: false,
+        },
+    );
+    wait_connected(&net, "s");
+    // 13 MiB + a bit: over the old 8/12 MB drag-and-drop cap, not a multiple of the chunk size.
+    let src = short_dir();
+    let path = src.path().join("big file.bin");
+    let mut data = vec![0u8; 13 * 1024 * 1024 + 12345];
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    for b in data.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+    std::fs::write(&path, &data).unwrap();
+    let id = net.upload("s", path, "big file.bin".into());
+    let mut progress = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let result = 'outer: loop {
+        let mut evs = Vec::new();
+        net.drain(&mut evs);
+        for e in evs {
+            if let NetEvent::Upload {
+                id: i,
+                sent,
+                total,
+                result,
+                ..
+            } = e
+                && i == id
+            {
+                assert_eq!(total, data.len() as u64);
+                progress.push(sent);
+                if let Some(r) = result {
+                    break 'outer r;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "upload timed out: {progress:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stored = result.unwrap();
+    assert!(stored.contains("uploads"), "{stored}");
+    assert_eq!(
+        std::fs::read(&stored).unwrap(),
+        data,
+        "byte-identical on the server"
+    );
+    assert!(progress.windows(2).all(|w| w[0] <= w[1]), "{progress:?}");
+    assert_eq!(progress.last(), Some(&(data.len() as u64)));
+    // Missing file: an error result, not a hang.
+    let id = net.upload("s", src.path().join("nope"), "nope".into());
+    let evs = wait_for(
+        &net,
+        "upload error",
+        |e| matches!(e, NetEvent::Upload { id: i, result: Some(_), .. } if *i == id),
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, NetEvent::Upload { id: i, result: Some(Err(_)), .. } if *i == id))
+    );
+}
+
+/// Clipboard sync end to end: two real servers, the GUI's Net plus its `ClipSync` rule (exactly what
+/// app/events.rs runs), and another client setting the clipboard on one server.
+#[test]
+fn real_clipboard_sync_across_two_servers() {
+    use super::clip::ClipSync;
+    let a = RealServer::start(false);
+    let b = RealServer::start(false);
+    let (net, _) = start();
+    for (id, s) in [("A", &a), ("B", &b)] {
+        net.connect(
+            id.into(),
+            Endpoint::Local {
+                home: s.home(),
+                spawn: false,
+            },
+        );
+        wait_connected(&net, id);
+        let sub = net.call(id, "events.subscribe", json!({ "kinds": ["clipboard"] }));
+        wait_for(&net, "subscribe", |e| is_response(e, sub));
+    }
+    // Another client on A (e.g. `lb` in a pane over there) copies something.
+    let (other, _) = start();
+    other.connect(
+        "A".into(),
+        Endpoint::Local {
+            home: a.home(),
+            spawn: false,
+        },
+    );
+    wait_connected(&other, "A");
+    let mut clip = ClipSync::new();
+    let mut system_clipboard: Vec<String> = Vec::new();
+    let mut events = 0usize;
+    fn run(
+        net: &Net,
+        clip: &mut ClipSync,
+        system_clipboard: &mut Vec<String>,
+        events: &mut usize,
+        ms: u64,
+    ) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            let mut evs = Vec::new();
+            net.drain(&mut evs);
+            for e in evs {
+                if let NetEvent::Event {
+                    server,
+                    event,
+                    data,
+                } = e
+                    && event == "clipboard"
+                {
+                    *events += 1;
+                    if let Some(text) = clip.incoming(&data).map(str::to_string) {
+                        system_clipboard.push(text.clone());
+                        let to = if server == "A" { "B" } else { "A" };
+                        net.call(to, "clipboard.set", clip.params(&text));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    other.call("A", "clipboard.set", json!({ "text": "from A" }));
+    run(&net, &mut clip, &mut system_clipboard, &mut events, 800);
+    // A's event (mirrored to B) + B's echo of our mirror (dropped by source id). Nothing more.
+    assert_eq!(system_clipboard, vec!["from A".to_string()]);
+    assert_eq!(events, 2, "no echo storm");
+    // The reverse direction, through B.
+    other.connect(
+        "B".into(),
+        Endpoint::Local {
+            home: b.home(),
+            spawn: false,
+        },
+    );
+    wait_connected(&other, "B");
+    other.call("B", "clipboard.set", json!({ "text": "from B 한글" }));
+    run(&net, &mut clip, &mut system_clipboard, &mut events, 800);
+    assert_eq!(
+        system_clipboard,
+        vec!["from A".to_string(), "from B 한글".to_string()]
+    );
+    assert_eq!(events, 4);
 }

@@ -78,6 +78,7 @@ impl App {
                                 ),
                                 status: None,
                                 read: false,
+                                progress: None,
                             },
                         );
                         self.state.activity.truncate(200);
@@ -108,6 +109,7 @@ impl App {
                                         body: e.message,
                                         status: None,
                                         read: true,
+                                        progress: None,
                                     },
                                 );
                                 self.state.activity.truncate(200);
@@ -130,7 +132,88 @@ impl App {
                 self.trace.snapshots += 1;
                 self.output(&server, pane, &data, true)
             }
+            NetEvent::Upload {
+                server,
+                id,
+                name,
+                sent,
+                total,
+                result,
+            } => self.upload_event(&server, id, &name, sent, total, result),
         }
+    }
+
+    /// Drag-and-drop upload progress: one activity row per upload, updated in place; on success the
+    /// server-side path is pasted into the pane the file was dropped on.
+    fn upload_event(
+        &mut self,
+        server: &str,
+        id: u64,
+        name: &str,
+        sent: u64,
+        total: u64,
+        result: Option<Result<String, String>>,
+    ) {
+        let title = format!("Upload {name}");
+        let host = self
+            .state
+            .servers
+            .get(server)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| server.to_string());
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let body = match &result {
+            None => format!(
+                "to {host} · {:.1} of {:.1} MiB ({}%)",
+                mib(sent),
+                mib(total),
+                (sent * 100).checked_div(total).unwrap_or(0)
+            ),
+            Some(Ok(path)) => format!("to {host} · {:.1} MiB · {path}", mib(total)),
+            Some(Err(e)) => format!("to {host} failed: {e}"),
+        };
+        let progress = match result {
+            None if total > 0 => Some((sent as f64 / total as f64).clamp(0.0, 1.0) as f32),
+            None => Some(0.0),
+            Some(_) => None,
+        };
+        let pos = self.state.activity.iter().position(|a| {
+            a.server == server && a.title == title && a.pane.as_deref() == Some("upload")
+        });
+        match pos {
+            Some(i) => {
+                self.state.activity[i].body = body;
+                self.state.activity[i].progress = progress;
+            }
+            None => self.state.activity.insert(
+                0,
+                ActivityItem {
+                    at: self.state.now,
+                    server: server.to_string(),
+                    pane: Some("upload".into()),
+                    title,
+                    body,
+                    status: None,
+                    read: false,
+                    progress,
+                },
+            ),
+        }
+        self.state.activity.truncate(200);
+        match result {
+            Some(Ok(path)) => {
+                if let Some(Pending::Upload { pane }) = self.calls.remove(&id) {
+                    let q = format!("{} ", crate::term::open::shell_quote(&path));
+                    self.paste_to(&pane, q.as_bytes(), true);
+                }
+            }
+            Some(Err(e)) => {
+                self.calls.remove(&id);
+                self.native_notify("Upload failed", &format!("{name}: {e}"));
+            }
+            None => {}
+        }
+        self.redraw();
     }
 
     pub(crate) fn output(&mut self, server: &str, pane: u32, data: &[u8], reset: bool) {
@@ -236,6 +319,14 @@ impl App {
                     self.paste_to(&pane, q.as_bytes(), true);
                 }
             }
+            Pending::Preview(key) => {
+                let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                let lines = preview_lines(text);
+                self.state
+                    .previews
+                    .insert(format!("{}/{}", key.0, key.1), lines);
+                self.redraw();
+            }
             Pending::Ignore => {}
         }
     }
@@ -253,7 +344,9 @@ impl App {
 
     fn apply_config(&mut self, server: &str, c: ConfigResult) {
         // The local server's config drives the GUI; remote configs only add actions.
-        if server != super::LOCAL && self.config_from_server {
+        // Never adopt a remote server's config (open_handler, keymap, settings), even when it
+        // arrives before the local one or no local server exists (docs/SECURITY.md).
+        if server != super::LOCAL {
             return;
         }
         self.config_from_server = true;
@@ -267,11 +360,10 @@ impl App {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let size_changed = (c.font.size - self.base_font).abs() > 0.01;
-        let family_changed = self
-            .state
-            .config
-            .as_ref()
-            .is_none_or(|old| old.font.family != c.font.family);
+        let family_changed = self.state.config.as_ref().is_none_or(|old| {
+            old.font.family != c.font.family
+                || old.settings.get("font_fallback") != c.settings.get("font_fallback")
+        });
         let _ = Instant::now;
         if c.font.size > 0.0 {
             self.base_font = c.font.size;
@@ -294,7 +386,7 @@ impl App {
             .state
             .config
             .as_ref()
-            .map(|c| c.theme.clone())
+            .map(|c| crate::theme::effective_theme_name(c, self.system_dark))
             .unwrap_or_default();
         let found = self
             .state
@@ -379,6 +471,7 @@ impl App {
                                 body: body.clone(),
                                 status: Some(st.clone()),
                                 read: visible && self.focused_window,
+                                progress: None,
                             },
                         );
                         self.state.activity.truncate(200);
@@ -450,6 +543,7 @@ impl App {
                         body: body.clone(),
                         status: None,
                         read: false,
+                        progress: None,
                     },
                 );
                 self.state.activity.truncate(200);
@@ -457,9 +551,10 @@ impl App {
                 self.redraw();
             }
             "clipboard" => {
-                if let Some(text) = data.get("text").and_then(|t| t.as_str()) {
-                    let text = text.to_string();
-                    self.set_clipboard(&text, false);
+                // Our own mirrors come back tagged with our source id; those stop here (no loops).
+                if let Some(text) = self.last_clip.incoming(&data).map(str::to_string) {
+                    self.write_system_clipboard(&text);
+                    let params = self.last_clip.params(&text);
                     // Mirror to the other servers (not the origin).
                     let others: Vec<String> = self
                         .state
@@ -470,7 +565,7 @@ impl App {
                         .collect();
                     for s in others {
                         if self.server_online(&s) {
-                            let id = self.net.call(&s, "clipboard.set", json!({ "text": text }));
+                            let id = self.net.call(&s, "clipboard.set", params.clone());
                             self.calls.insert(id, Pending::Ignore);
                         }
                     }
@@ -552,22 +647,34 @@ impl App {
                 super::macos::request_attention(mtm);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        super::linux::notify(title, body);
+        #[cfg(windows)]
         let _ = (title, body);
+        #[cfg(not(target_os = "macos"))]
+        if !self.focused_window
+            && let Some(w) = &self.window
+        {
+            w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
     }
 
-    pub(crate) fn set_clipboard(&mut self, text: &str, broadcast: bool) {
-        if text == self.last_clip {
-            return;
-        }
-        self.last_clip = text.to_string();
+    fn write_system_clipboard(&mut self, text: &str) {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
         }
         if let Some(c) = &mut self.clipboard {
             let _ = c.set_text(text.to_string());
         }
+    }
+
+    pub(crate) fn set_clipboard(&mut self, text: &str, broadcast: bool) {
+        if !self.last_clip.local(text) {
+            return;
+        }
+        self.write_system_clipboard(text);
         if broadcast {
+            let params = self.last_clip.params(text);
             let servers: Vec<String> = self
                 .state
                 .servers
@@ -577,7 +684,7 @@ impl App {
                 .collect();
             for s in servers {
                 if self.server_online(&s) {
-                    let id = self.net.call(&s, "clipboard.set", json!({ "text": text }));
+                    let id = self.net.call(&s, "clipboard.set", params.clone());
                     self.calls.insert(id, Pending::Ignore);
                 }
             }
@@ -589,5 +696,30 @@ impl App {
             self.clipboard = arboard::Clipboard::new().ok();
         }
         self.clipboard.as_mut().and_then(|c| c.get_text().ok())
+    }
+}
+
+/// The last 3 non-empty lines of a pane capture, for the session picker (text only).
+pub(crate) fn preview_lines(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text
+        .lines()
+        .rev()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .map(|l| l.chars().filter(|c| !c.is_control()).take(400).collect())
+        .collect();
+    v.reverse();
+    v
+}
+
+#[cfg(test)]
+mod preview_tests {
+    #[test]
+    fn last_three_non_empty_lines() {
+        let t = "a\nb\n\nc  \n\x1b d\n\n\n";
+        assert_eq!(super::preview_lines(t), ["b", "c", " d"]);
+        assert!(super::preview_lines("").is_empty());
+        assert_eq!(super::preview_lines("only"), ["only"]);
     }
 }

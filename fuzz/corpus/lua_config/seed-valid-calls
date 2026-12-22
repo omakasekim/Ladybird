@@ -1,0 +1,5 @@
+local lb = ladybird
+local st = lb.state()
+lb.send("p1", "echo hi\n")
+local txt = lb.capture("p1", { scrollback = true, lines = 50 })
+lb.notify { title = "Note", body = tostring(txt) .. tostring(st) }

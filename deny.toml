@@ -1,0 +1,44 @@
+# Ladybird dependency policy (cargo-deny).
+#
+# Vendored code note:
+# - crates/lb-term/src/vt is a vendored fork of `vte` (MIT; notice kept in
+#   crates/lb-term/src/vt/LICENSE-MIT).
+# - `alacritty_terminal` is licensed under Apache-2.0.
+
+[graph]
+all-features = false
+
+[advisories]
+yanked = "warn"
+ignore = [
+    # ttf-parser is unmaintained (no fix exists); it comes in through fontdb in lb_gui and
+    # parses only local system fonts, never data from panes or the network. Revisit when
+    # fontdb moves to a maintained parser (docs/SECURITY.md, "Dependencies").
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained, no fix; parses local fonts only" },
+]
+
+[licenses]
+# Only licenses compatible with distributing a closed-source binary, trimmed to
+# those actually required by dependencies in the graph.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,15 +1,60 @@
-//! Blocking client connection: Unix socket (J/B frames) or WebSocket (text/binary frames).
+//! Blocking client connection: Unix socket (J/B frames) or WebSocket (text/binary frames, ws:// or wss://).
 //! No async runtime: a simple command is one connect, one write and one read.
 
 use anyhow::{Context, Result, anyhow, bail};
 use lb_proto::frame::{FRAME_BINARY, FRAME_JSON, decode_frame, encode_frame};
+use lb_remote::pin;
+use lb_remote::url::WsUrl;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+type LocalStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type LocalStream = std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 use tungstenite::{Message, WebSocket};
+
+/// Underlying byte stream for WebSocket connections (plain TCP or pinned TLS).
+pub enum NetStream {
+    Plain(TcpStream),
+    Tls(Box<pin::SyncTls>),
+}
+
+impl NetStream {
+    pub fn set_read_timeout(&mut self, d: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            NetStream::Plain(s) => s.set_read_timeout(d),
+            NetStream::Tls(s) => s.sock.set_read_timeout(d),
+        }
+    }
+}
+
+impl Read for NetStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            NetStream::Plain(s) => s.read(buf),
+            NetStream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for NetStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            NetStream::Plain(s) => s.write(buf),
+            NetStream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            NetStream::Plain(s) => s.flush(),
+            NetStream::Tls(s) => s.flush(),
+        }
+    }
+}
 
 /// One message from the server.
 pub enum Incoming {
@@ -95,10 +140,10 @@ impl FrameReader {
 
 pub enum Transport {
     Unix {
-        stream: UnixStream,
+        stream: LocalStream,
         reader: FrameReader,
     },
-    Ws(Box<WebSocket<TcpStream>>),
+    Ws(Box<WebSocket<NetStream>>),
 }
 
 pub struct Conn {
@@ -110,48 +155,64 @@ pub struct Conn {
 
 impl Conn {
     pub fn unix(path: &Path) -> std::io::Result<Conn> {
-        let stream = UnixStream::connect(path)?;
+        #[cfg(unix)]
+        let stream = LocalStream::connect(path)?;
+        #[cfg(windows)]
+        let stream = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
         Ok(Conn::from_transport(Transport::Unix {
             stream,
             reader: FrameReader::new(),
         }))
     }
 
-    /// `url` is `ws://host:port` (path `/ws` added when missing).
-    pub fn websocket(url: &str, token: Option<&str>) -> Result<Conn> {
-        if url.starts_with("wss://") {
-            bail!(
-                "wss:// is not supported by lb; tunnel the port (ssh -L, Tailscale) and use ws://"
-            );
-        }
-        let rest = url
-            .strip_prefix("ws://")
-            .or_else(|| url.strip_prefix("http://"))
-            .ok_or_else(|| anyhow!("--server must look like ws://host:port"))?;
-        let (hostport, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/ws"),
-        };
-        let path = if path == "/" { "/ws" } else { path };
-        let hostport = if hostport.contains(':') {
-            hostport.to_string()
+    /// Connect to a `ws://` or `wss://` endpoint (path `/ws` added when missing).
+    ///
+    /// Checks the clear-text token policy before touching the network. For `wss://`, verifies the
+    /// server certificate against `fingerprint` (if given) or `$home/known_servers.json` (trust on
+    /// first use).
+    /// `url` is `ws://` or `wss://host[:port][/path]`. wss pins the certificate (trust on first use).
+    pub fn websocket(
+        url: &str,
+        token: Option<&str>,
+        home: &Path,
+        fingerprint: Option<&str>,
+    ) -> Result<Conn> {
+        let u = WsUrl::parse(url, lb_proto::DEFAULT_PORT)?;
+        u.check_token_policy(token.is_some())?;
+        let hostport = u.host_port();
+        let stream = if u.tls {
+            let plan = pin::plan(home, &u.host, &hostport, fingerprint)?;
+            let prev = pin::KnownServers::load(home)?
+                .get(&hostport)
+                .map(|k| k.fingerprint.clone());
+            let tcp = tcp_connect(&hostport)?;
+            // Bound the handshake; normal reads block (attach sets its own timeouts).
+            tcp.set_read_timeout(Some(CONNECT_TIMEOUT)).ok();
+            let tls = pin::connect_sync(&plan, tcp)?;
+            tls.sock.set_read_timeout(None).ok();
+            if let Some(fp) = plan.verifier.seen()
+                && prev.as_deref() != Some(fp.as_str())
+            {
+                eprintln!("lb: pinned certificate for {hostport} {fp}");
+            }
+            NetStream::Tls(Box::new(tls))
         } else {
-            format!("{hostport}:{}", lb_proto::DEFAULT_PORT)
+            NetStream::Plain(tcp_connect(&hostport)?)
         };
-        let mut full = format!("ws://{hostport}{path}");
-        if let Some(t) = token {
-            full.push(if full.contains('?') { '&' } else { '?' });
-            full.push_str("token=");
-            full.push_str(&percent_encode(t));
-        }
-        let tcp =
-            TcpStream::connect(&hostport).with_context(|| format!("connecting to {hostport}"))?;
-        tcp.set_nodelay(true).ok();
-        let (ws, _resp) = tungstenite::client(full.as_str(), tcp).map_err(|e| match e {
+        let full = u.with_token(token);
+        let (ws, _resp) = tungstenite::client(full.as_str(), stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
                 if r.status() == 401 =>
             {
                 anyhow!("unauthorized: wrong or missing token (use --token or LADYBIRD_TOKEN)")
+            }
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
+                if r.status() == 403 && !u.tls =>
+            {
+                anyhow!("the server refused a token over plain ws:// (it has TLS on): use wss://")
             }
             other => anyhow!("websocket handshake failed: {other}"),
         })?;
@@ -274,22 +335,42 @@ impl Conn {
     /// Set a read timeout (WebSocket attach polls; Unix uses threads instead).
     pub fn set_read_timeout(&mut self, d: Option<Duration>) -> std::io::Result<()> {
         match &mut self.transport {
+            #[cfg(unix)]
             Transport::Unix { stream, .. } => stream.set_read_timeout(d),
+            #[cfg(windows)]
+            Transport::Unix { .. } => {
+                // Windows named pipes opened via std::fs::File do not support read timeouts;
+                // `lb attach` reconnects over WebSocket on Windows.
+                let _ = d;
+                Ok(())
+            }
             Transport::Ws(ws) => ws.get_mut().set_read_timeout(d),
         }
     }
 }
 
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TCP connect with a timeout per resolved address.
+fn tcp_connect(hostport: &str) -> Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for addr in hostport
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {hostport}"))?
+    {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(s) => {
+                s.set_nodelay(true).ok();
+                return Ok(s);
+            }
+            Err(e) => last = Some(e),
         }
     }
-    out
+    match last {
+        Some(e) => Err(e).with_context(|| format!("connecting to {hostport}")),
+        None => bail!("{hostport} resolved to no addresses"),
+    }
 }
 
 #[cfg(test)]
@@ -332,7 +413,19 @@ mod tests {
     }
 
     #[test]
-    fn percent() {
-        assert_eq!(percent_encode("a b/+"), "a%20b%2F%2B");
+    fn token_policy_fails_before_connect() {
+        let err = Conn::websocket(
+            "ws://10.255.255.1:7711",
+            Some("secret"),
+            Path::new("/tmp"),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string()
+                .contains("refusing to send the token in clear text"),
+            "{err}"
+        );
     }
 }

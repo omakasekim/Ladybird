@@ -7,3 +7,8 @@ app/src-tauri/gen/
 *.log
 .ladybird-test/
 .scratch/
+# fuzz output that is not a corpus (corpora and known repros under fuzz/corpus, fuzz/known are tracked)
+fuzz/target/
+fuzz/artifacts/
+fuzz/coverage/
+*.profraw

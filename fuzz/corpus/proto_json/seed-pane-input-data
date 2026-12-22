@@ -1,0 +1,1 @@
+{"id": 3, "method": "pane.input", "params": {"target": "p1", "data": "cargo test\r\n"}}
