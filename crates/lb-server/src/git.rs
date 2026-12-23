@@ -178,56 +178,10 @@ fn build_git_command(root: &Path) -> Command {
     cmd
 }
 
-/// Repo-local config that can make a read-only `git status` run a program: fsmonitor hooks,
-/// clean/smudge filter drivers (status may filter files whose stat data changed), textconv /
-/// external diff, hooksPath, and includes (which could pull in any of these). A pane's cwd comes
+/// Repo-local config that can make a read-only `git status` run a program. A pane's cwd comes
 /// from program output (OSC 7), so `cat`-ing a file can point git at a planted repo, e.g. an
 /// extracted archive (docs/SECURITY.md, "git"). Such repos get the branch only, from HEAD.
-pub fn repo_config_is_risky(root: &Path) -> bool {
-    const RISKY: &[&str] = &[
-        "fsmonitor",
-        "[filter",
-        "[include",
-        "textconv",
-        "external",
-        "hookspath",
-        "process",
-        "sshcommand",
-        "askpass",
-        "pager",
-        "editor",
-    ];
-    let dot_git = root.join(".git");
-    let mut dirs = vec![dot_git.clone()];
-    if dot_git.is_file() {
-        let Ok(text) = fs::read_to_string(&dot_git) else {
-            return true;
-        };
-        let Some(gd) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
-            return true;
-        };
-        let gd = root.join(gd.trim());
-        if let Ok(common) = fs::read_to_string(gd.join("commondir")) {
-            dirs.push(gd.join(common.trim()));
-        }
-        dirs[0] = gd;
-    }
-    for d in dirs {
-        for name in ["config", "config.worktree"] {
-            match fs::read(d.join(name)) {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                    if RISKY.iter().any(|k| text.contains(k)) {
-                        return true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return true,
-            }
-        }
-    }
-    false
-}
+pub use lb_common::worktree::config_is_risky as repo_config_is_risky;
 
 /// Returns `(info, spawned_git_process)`.
 fn query_root(root: &Path, timeout: Duration) -> (Option<GitInfo>, bool) {

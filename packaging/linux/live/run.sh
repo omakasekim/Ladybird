@@ -5,7 +5,8 @@
 #
 #   packaging/linux/live/run.sh [SCENARIO] [--skip-build] [--rebuild-image] [--target TRIPLE]
 #
-# SCENARIO: all (default), smoke, backends, text, chrome, korean, clipboard, ime, images.
+# SCENARIO: all (default), smoke, backends, text, chrome, korean, clipboard, ime, images, bidi,
+# faults (server killed, full disk), fleet (needs git in the image: --rebuild-image if it is older).
 # Frames and logs: .scratch/linux-live/<SCENARIO>/ (results.txt has PASS/FAIL lines).
 # Needs a running Docker daemon (it never starts Docker Desktop; exits 77 without one).
 # The image build needs the network once; the run itself uses --network none.
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
         --skip-build) skip_build=1; shift ;;
         --rebuild-image) rebuild=1; shift ;;
         --target) target="$2"; shift 2 ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         -*) echo "unknown argument: $1" >&2; exit 2 ;;
         *) scenario="$1"; shift ;;
     esac
@@ -53,7 +54,7 @@ rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/ladybird" "$bin/ladybirdd" "$bin/lb" "$stage/"
 # --hostname: frames and prompts carry a generic name, never the host's.
 nice -n 10 docker run --rm --network none --platform "$platform" --hostname ladybird \
-    --shm-size 256m -e TZ=UTC -e IME_DELAY \
+    --shm-size 256m --tmpfs /small:size=6m,mode=1777 -e TZ=UTC -e IME_DELAY \
     -v "$stage:/opt/ladybird/bin:ro" -v "$here:/live:ro" -v "$out:/out" \
     "$image" bash /live/inside.sh "$scenario" && rc=0 || rc=$?
 echo "frames in $out"

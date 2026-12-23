@@ -132,7 +132,8 @@ fn compare_grids(ga: &Grid<Cell>, gb: &Grid<Cell>, ctx: &str) {
 /// kitty placeholder U+10EEEE) and emoji grapheme clusters (ZWJ, VS15/16, skin-tone modifiers,
 /// regional indicators, tags, keycaps), which lb_term keeps in one cell.
 fn differential_ok(input: &[u8]) -> bool {
-    // Any DCS as upstream vte sees it (also after junk such as `ESC <byte> P`).
+    // Any DCS as upstream vte sees it (also after junk such as `ESC <byte> P`). It has no hook
+    // for APC: the same bytes with `_` as `P` tell where one starts.
     struct Dcs(bool);
     impl alacritty_terminal::vte::Perform for Dcs {
         fn hook(&mut self, _: &alacritty_terminal::vte::Params, _: &[u8], _: bool, _: char) {
@@ -141,6 +142,11 @@ fn differential_ok(input: &[u8]) -> bool {
     }
     let mut dcs = Dcs(false);
     alacritty_terminal::vte::Parser::new().advance(&mut dcs, input);
+    let apc: Vec<u8> = input
+        .iter()
+        .map(|&b| if b == b'_' { b'P' } else { b })
+        .collect();
+    alacritty_terminal::vte::Parser::new().advance(&mut dcs, &apc);
     if dcs.0 {
         return false;
     }
@@ -214,57 +220,62 @@ pub fn term_feed(data: &[u8]) {
     compare_grids(a.term().grid(), b.grid(), &format!("{ctx} after tail"));
 }
 
-/// `snapshot()` written into a fresh terminal of the same size reproduces the text (screen and
-/// scrollback, compared without blanks: alacritty can reach a few states no byte stream can
-/// recreate exactly, e.g. a leading wide-char spacer whose wide char DECALN erased, which then
-/// replays as a plain blank), the cursor row and visibility, and the title; and `snapshot()`
-/// does not change the source terminal.
+/// A snapshot read as one (`feed_snapshot`) gives exactly the terminal it was taken of: every
+/// cell of both screens and the scrollback, cursors, modes, stacks, unfinished input, and the
+/// same again after more output. Fed as plain output, as other terminals do, it shows the same
+/// text, but for line breaks where a soft wrap cannot be recreated. `snapshot()` changes
+/// nothing in the source.
 pub fn snapshot(data: &[u8]) {
     let mut r = Bytes::new(data);
     let cols = 2 + r.u8() % 40;
     let rows = 1 + r.u8() % 12;
     let scrollback = [0usize, 3, 50][usize::from(r.u8() % 3)];
     let input = r.rest();
-    // On a one-row screen a tab mark in the last cell of a soft-wrapped row cannot be replayed
-    // (snapshot.rs `tab_mark`): it comes back as a blank.
-    let squeeze = |s: String| {
-        let s = s.replace(' ', "");
-        if rows == 1 { s.replace('\t', "") } else { s }
-    };
-    let mut a = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
+    let new = || lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
+    let ctx = format!("{cols}x{rows} sb {scrollback}");
+
+    let mut a = new();
     a.feed(input);
-    let _ = a.flush_sync();
-    let text_a = a.text(true, None);
-    let cur_a = (a.cursor().row, a.cursor().visible);
+    let (text, title) = (a.text(true, None), a.title().to_owned());
     let snap = a.snapshot();
-    assert_eq!(
-        a.text(true, None),
-        text_a,
-        "snapshot() changed the terminal"
+    // Taking it changes nothing: neither here nor, below, against the copy.
+    assert!(a.snapshot() == snap, "{ctx}: a second snapshot differs");
+    let mut b = new();
+    b.feed_snapshot(&snap);
+    if let Some(d) = a.difference(&mut b, false) {
+        panic!("{ctx}: differs after replay: {d}");
+    }
+    // (Several images come in order of their last use, which placing them again changes.)
+    assert!(
+        a.graphics().images().count() > 1 || b.snapshot() == snap,
+        "{ctx}: another snapshot after replay"
     );
-    let mut b = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
-    b.feed(&snap);
-    let _ = b.flush_sync();
+
+    // More output completes whatever was cut short.
+    for t in [&mut a, &mut b] {
+        t.forget_stale_repeat();
+        t.feed(input);
+    }
+    if let Some(d) = a.difference(&mut b, false) {
+        panic!("{ctx}: differs after more output: {d}");
+    }
+
+    let mut plain = new();
+    plain.feed(&snap);
+    let exact = snap.starts_with(b"\x1b]7711;snap=");
+    // On a one-row screen a tab mark in the last cell of a soft-wrapped row is dropped to keep
+    // the wrap (snapshot.rs `tab_mark`).
+    let squeeze = |s: String| -> String {
+        s.chars()
+            .filter(|&c| c != ' ' && !(exact && (c == '\n' || c == '\t')))
+            .collect()
+    };
     assert_eq!(
-        squeeze(b.text(true, None)),
-        squeeze(text_a),
-        "{cols}x{rows} sb {scrollback}: text differs after replay"
+        squeeze(plain.text(true, None)),
+        squeeze(text),
+        "{ctx}: text as plain output"
     );
-    assert_eq!(
-        (b.cursor().row, b.cursor().visible),
-        cur_a,
-        "{cols}x{rows} sb {scrollback}: cursor differs after replay"
-    );
-    assert_eq!(b.title(), a.title(), "title differs after replay");
-    // The replayed terminal snapshots to something that replays to the same text again.
-    let snap_b = b.snapshot();
-    let mut c = lb_term::Terminal::new(cols.into(), rows.into(), scrollback);
-    c.feed(&snap_b);
-    assert_eq!(
-        c.text(true, None),
-        b.text(true, None),
-        "second replay differs"
-    );
+    assert_eq!(plain.title(), title, "title as plain output");
 }
 
 // ---------- keyboard encoder ----------
@@ -585,13 +596,11 @@ pub fn graphics(data: &[u8]) {
             }
         }
     }
-    // End any chunked transmission so the snapshot sees settled state.
-    t.feed(b"\x1b_Gm=0;\x1b\\");
     let snap = t.snapshot();
 
     let mut u = lb_term::Terminal::new(cols, rows, 20);
     u.set_graphics_limits(lim);
-    u.feed(&snap);
+    u.feed_snapshot(&snap);
     let state = |t: &lb_term::Terminal| {
         let mut v: Vec<(u32, usize, usize)> = t
             .graphics()
@@ -608,15 +617,11 @@ pub fn graphics(data: &[u8]) {
         v
     };
     assert_eq!(state(&t), state(&u), "images after replay");
-    // A placement whose top line already left the scrollback (its bottom still shows) has no
-    // line to be re-created at: snapshots drop it (docs/graphics.md, known gap).
     let pl = |t: &lb_term::Terminal| {
-        let first = t.first_abs_line();
         let mut v: Vec<_> = t
             .graphics()
             .placements()
             .iter()
-            .filter(|p| p.alt || p.virtual_ || p.line >= first || p.parent.is_some())
             .map(|p| (p.image_id, p.id, p.parent, p.rel, p.virtual_))
             .collect();
         v.sort_unstable();

@@ -248,11 +248,11 @@ impl Conn {
             Transport::Unix { stream, .. } => {
                 let mut out = Vec::with_capacity(bytes.len() + 5);
                 encode_frame(FRAME_JSON, &bytes, &mut out);
-                stream.write_all(&out)?;
+                stream.write_all(&out).map_err(lost)?;
             }
             Transport::Ws(ws) => {
                 let text = String::from_utf8(bytes)?;
-                ws.send(Message::text(text))?;
+                ws.send(Message::text(text)).map_err(lost)?;
             }
         }
         Ok(())
@@ -263,9 +263,9 @@ impl Conn {
             Transport::Unix { stream, .. } => {
                 let mut out = Vec::with_capacity(payload.len() + 5);
                 encode_frame(FRAME_BINARY, payload, &mut out);
-                stream.write_all(&out)?;
+                stream.write_all(&out).map_err(lost)?;
             }
-            Transport::Ws(ws) => ws.send(Message::binary(payload.to_vec()))?,
+            Transport::Ws(ws) => ws.send(Message::binary(payload.to_vec())).map_err(lost)?,
         }
         Ok(())
     }
@@ -309,8 +309,39 @@ impl Conn {
     }
 
     /// Send a request and wait for its response. Events and binary frames that arrive in the meantime
-    /// are queued for `recv`.
+    /// are queued for `recv`. A method the server does not know is explained by its version when it
+    /// is another one: the usual cause is a server that was started before an upgrade.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let mut r = self.request(method, params);
+        if let Err(e) = &mut r
+            && let Some(e) = e.downcast_mut::<ServerError>()
+            && e.code == "not_found"
+            && e.message.starts_with("unknown method")
+            && let Some(v) = self.server_version()
+            && v != lb_proto::VERSION
+        {
+            e.message = format!(
+                "{} (the running server is Ladybird {v}, this lb is {}). {}",
+                e.message,
+                lb_proto::VERSION,
+                if major_minor(&v) < major_minor(lb_proto::VERSION) {
+                    "Restart it to upgrade: lb kill-server, then any lb command. Sessions, \
+                     layouts and scrollback are kept; running programs are stopped"
+                } else {
+                    "Use the lb that came with that server"
+                }
+            );
+        }
+        r
+    }
+
+    /// The server's version, from `server.info`.
+    pub fn server_version(&mut self) -> Option<String> {
+        let info = self.request("server.info", json!({})).ok()?;
+        info.get("version")?.as_str().map(String::from)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id();
         self.send_json(&json!({ "id": id, "method": method, "params": params }))?;
         loop {
@@ -356,6 +387,18 @@ impl Conn {
             Transport::Ws(ws) => ws.get_mut().set_read_timeout(d),
         }
     }
+}
+
+/// A failed write to the server. Text only: an `io::Error` in the chain with `BrokenPipe` means
+/// "stdout was closed, fine" to `main`, and a server that died is not fine.
+fn lost(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!("lost the connection to the server: {e}")
+}
+
+/// (major, minor) of a version like `0.6.0`.
+pub fn major_minor(v: &str) -> Option<(u32, u32)> {
+    let mut it = v.split(['.', '-', '+']);
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -413,6 +456,14 @@ mod tests {
             (FRAME_BINARY, &[1, 2, 0, 0, 0, b'x'][..])
         );
         assert!(fr.read(&mut r).unwrap().is_none());
+    }
+
+    #[test]
+    fn versions_compare() {
+        assert_eq!(major_minor("0.6.0"), Some((0, 6)));
+        assert_eq!(major_minor("1.10-rc1"), Some((1, 10)));
+        assert!(major_minor("0.9.3") < major_minor("0.10.0"));
+        assert_eq!(major_minor("dev"), None);
     }
 
     #[test]

@@ -68,6 +68,12 @@ pub fn draw(cx: &mut Ctx, r: Rect) {
         right - x,
     );
     x += w;
+    // A remote server's connection: "42 ms", "reconnecting".
+    let link = sv.link_text();
+    if !super::data::is_local(sv) && !link.is_empty() && right - x > 40.0 {
+        x +=
+            cx.p.text(x + 6.0, y, &link, FONT_XS, Weight::Regular, t.text_faint) + 6.0;
+    }
     let Some(p) = sv.panes.get(&f.pane) else {
         return;
     };

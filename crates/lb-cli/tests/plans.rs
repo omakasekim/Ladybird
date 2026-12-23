@@ -501,6 +501,189 @@ depends_on = ["cmd", "agent"]
     assert_eq!(task(&st, "one")["attempt"], 1);
 }
 
+fn kill9(pid: u64) {
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status();
+}
+
+/// The runner is killed again and again while git makes the worktrees (a hook makes that take a
+/// while) and while the agents start.
+#[test]
+fn a_runner_killed_while_starting_makes_no_doubles() {
+    let srv = Server::start("plan-doubles");
+    let repo = repo(&srv, "repo");
+    use std::os::unix::fs::PermissionsExt;
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 0.4\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = srv.script("fake-agent", FAKE_AGENT_DONE);
+    let mine = srv.call("run", json!({ "command": ["sleep", "600"] }));
+    let task_toml = |id: &str| {
+        format!(
+            "[[task]]\nid = \"{id}\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\nworktree = true\ncwd = \"{}\"\nenv = {{ FAKE_WORK = \"2\" }}\n",
+            bin.display(),
+            repo.display()
+        )
+    };
+    let plan = write_plan(
+        &srv,
+        "dd",
+        &format!(
+            "name = \"dd\"\nmax_parallel = 2\n{}{}",
+            task_toml("a"),
+            task_toml("b")
+        ),
+    );
+    let id = run_detached(&srv, &plan);
+    let mut old = None;
+    for ms in [120, 330, 520, 700, 60] {
+        let pid = srv.until(15, "a runner", || {
+            let st = plan_status(&srv, &id);
+            (st["runner_alive"] == true)
+                .then(|| st["runner_pid"].as_u64())
+                .flatten()
+                .filter(|p| old != Some(*p))
+        });
+        old = Some(pid);
+        std::thread::sleep(Duration::from_millis(ms));
+        kill9(pid);
+        srv.until(10, "runner dead", || (!pid_alive(pid)).then_some(()));
+        // Two at the same time: only one becomes the runner.
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    lb_in(&srv, &srv.user, &["plan", "resume", &id, "--detach"], &[]);
+                });
+            }
+        });
+    }
+    let st = plan_until(&srv, &id, 40, "the plan is done", |s| {
+        s["state"] != "running"
+    });
+    assert_eq!(st["state"], "succeeded", "{st:#}");
+    for t in ["a", "b"] {
+        let t = task(&st, t);
+        assert_eq!(t["attempt"], 1, "{t:#}");
+        assert!(t.get("history").is_none(), "{t:#}");
+        assert!(t.get("starting").is_none(), "{t:#}");
+    }
+    assert_eq!(task(&st, "a")["worktree"]["name"], "dd-a");
+    assert_eq!(task(&st, "b")["worktree"]["name"], "dd-b");
+    let n = git(&srv, &repo, &["worktree", "list"]).lines().count();
+    assert_eq!(n, 3, "the main checkout and one each");
+    let s = srv.call("state.get", json!({}));
+    assert_eq!(s["panes"].as_object().unwrap().len(), 3);
+    // Tasks that start do not move the user's focus.
+    let s = &s["sessions"][0];
+    assert_eq!(s["active_tab"], s["tabs"][0]["id"]);
+    assert_eq!(s["tabs"][0]["layout"]["pane"], mine["pane"]["id"]);
+}
+
+/// An agent that never says anything about its state (no OSC 7711). Cut off by a restart it only
+/// shows its conversation again; that is not a finished task.
+#[test]
+fn an_agent_cut_off_by_a_restart_is_not_done() {
+    let mut srv = Server::start("plan-cut");
+    let bin = srv.script(
+        "quiet-agent",
+        r#"#!/bin/bash
+case " $* " in
+  *" --continue "*)
+    echo 'the conversation so far'
+    read -r x
+    sleep 1; echo "on it: $x"; echo yes > "$HOME/finished" ;;
+  *) while :; do echo thinking; sleep 0.5; done ;;
+esac
+sleep 600
+"#,
+    );
+    let plan = write_plan(
+        &srv,
+        "cut",
+        &format!(
+            "name = \"cut\"\n[[task]]\nid = \"think\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\n[[task]]\nid = \"next\"\ncommand = \"cat finished\"\ncwd = \"{}\"\ndepends_on = [\"think\"]\n",
+            bin.display(),
+            srv.user.display()
+        ),
+    );
+    let id = run_detached(&srv, &plan);
+    let st = plan_until(&srv, &id, 15, "thinking", |s| {
+        task(s, "think")["state"] == "running"
+    });
+    let _guard = RunnerGuard(st["runner_pid"].as_u64());
+    let pane = task(&st, "think")["pane"].as_str().unwrap().to_string();
+    srv.until(10, "output", || {
+        srv.capture(&pane).contains("thinking").then_some(())
+    });
+    srv.restart();
+    srv.until(20, "looks done", || {
+        (srv.pane(&pane)["status"]["state"] == "done").then_some(())
+    });
+    let st = plan_until(&srv, &id, 10, "the user is asked", |s| {
+        task(s, "think")["reason"].is_string()
+    });
+    let t = task(&st, "think");
+    assert_eq!(t["state"], "running");
+    assert!(
+        t["reason"].as_str().unwrap().contains("tell it to go on"),
+        "{t}"
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(task(&plan_status(&srv, &id), "next")["state"], "pending");
+    ok_json(
+        &srv.lb(&["--json", "send", &pane, "go on", "--enter"]),
+        "send",
+    );
+    let st = plan_until(&srv, &id, 25, "the plan is done", |s| {
+        s["state"] != "running"
+    });
+    assert_eq!(st["state"], "succeeded", "{st:#}");
+}
+
+/// A runner that dies must not look alive to the `lb mcp` that started it.
+#[test]
+fn mcp_notices_that_its_runner_died() {
+    let srv = Server::start("plan-zombie");
+    let env = git_env(&srv);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let mut m = Mcp::start(&srv, &[], &env);
+    let mut call = |id: i64, name: &str, args: Value| {
+        let p = json!({ "name": name, "arguments": args, "_meta": meta });
+        m.request(json!(id), "tools/call", p)["result"]["structuredContent"].clone()
+    };
+    let plan = "name = \"z\"\n[[task]]\nid = \"a\"\ncommand = \"sleep 60\"\n";
+    call(
+        1,
+        "plan_run",
+        json!({ "plan": plan, "cwd": path_str(&srv.user) }),
+    );
+    let st = plan_until(&srv, "z", 15, "running", |s| {
+        task(s, "a")["state"] == "running"
+    });
+    let pid = st["runner_pid"].as_u64().unwrap();
+    kill9(pid);
+    srv.until(5, "it is not left as a zombie", || {
+        (!pid_alive(pid)).then_some(())
+    });
+    assert_eq!(
+        call(2, "plan_status", json!({ "id": "z" }))["runner_alive"],
+        false
+    );
+    let t = Instant::now();
+    assert_eq!(
+        call(3, "plan_cancel", json!({ "id": "z" }))["state"],
+        "cancelled"
+    );
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(m.finish().success());
+}
+
 #[test]
 fn mcp_plan_tools() {
     let srv = Server::start("plan-mcp");

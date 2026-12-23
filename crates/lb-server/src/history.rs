@@ -24,7 +24,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value as Sql};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -327,6 +327,15 @@ struct Start {
     branch: Option<String>,
 }
 
+/// What the history thread tells the server.
+pub enum Event {
+    /// A batch was written, or could not be (it is kept and tried again).
+    Written(std::io::Result<()>),
+    /// The database was damaged; the text says where it is kept.
+    Damaged(String),
+}
+pub type Report = Box<dyn Fn(Event) + Send + Sync>;
+
 pub struct History {
     tx: Mutex<Option<SyncSender<Job>>>,
     pub path: PathBuf,
@@ -348,9 +357,16 @@ fn now_ms() -> i64 {
 }
 
 impl History {
-    /// Open (or create) `home/history.db` and start the writer thread. Errors are logged and
-    /// leave history off; the server runs without it.
+    /// [`History::open_with`] without a listener (tests, the benchmark).
     pub fn open(home: &Path, settings: &Value) -> Arc<History> {
+        Self::open_with(home, settings, Box::new(|_| {}))
+    }
+
+    /// Open (or create) `home/history.db` and start the writer thread. A database that cannot be
+    /// opened (full disk, no permission) is tried again until it works; the server runs without
+    /// it, commands wait in memory and queries say what is wrong. A damaged database is moved aside and a
+    /// new one is started. `report` hears about every write and about a damaged database.
+    pub fn open_with(home: &Path, settings: &Value, report: Report) -> Arc<History> {
         let v = settings_of(settings);
         let h = Arc::new(History {
             tx: Mutex::new(None),
@@ -363,27 +379,39 @@ impl History {
             settings: Mutex::new((Arc::new(v.clone()), quick(&v))),
             thread: OnceLock::new(),
         });
-        match open_db(&h.path) {
-            Ok(db) => {
-                let (tx, rx) = mpsc::sync_channel(QUEUE);
-                *h.tx.lock() = Some(tx);
-                let cfg = Cfg::from(&v);
-                let path = h.path.clone();
-                match std::thread::Builder::new()
-                    .name("lb-history".into())
-                    .stack_size(512 * 1024)
-                    .spawn(move || writer(db, rx, cfg, path))
-                {
-                    Ok(j) => {
-                        let _ = h.thread.set(j);
-                    }
-                    Err(e) => {
-                        crate::log(&format!("history: writer thread: {e}"));
-                        *h.tx.lock() = None;
-                    }
-                }
+        let opened = open_db(&h.path).or_else(|e| {
+            if !is_damaged(&e) {
+                return Err(e);
             }
-            Err(e) => crate::log(&format!("history: {}: {e:#}", h.path.display())),
+            replace_damaged(&h.path, &e.to_string(), &report)
+        });
+        if let Err(e) = &opened {
+            crate::log(&format!("history: {}: {e:#}", h.path.display()));
+        }
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        *h.tx.lock() = Some(tx);
+        let cfg = Cfg::from(&v);
+        let path = h.path.clone();
+        match std::thread::Builder::new()
+            .name("lb-history".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let mut early = VecDeque::new();
+                let db = match opened {
+                    Ok(db) => Some(db),
+                    Err(e) => wait_for_db(&path, &rx, e, &report, &mut early),
+                };
+                if let Some(db) = db {
+                    writer(db, rx, early, cfg, path, report);
+                }
+            }) {
+            Ok(j) => {
+                let _ = h.thread.set(j);
+            }
+            Err(e) => {
+                crate::log(&format!("history: writer thread: {e}"));
+                *h.tx.lock() = None;
+            }
         }
         h
     }
@@ -670,7 +698,99 @@ pub fn open_db(path: &Path) -> anyhow::Result<Connection> {
     Ok(db)
 }
 
-fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
+fn is_damage(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn is_damaged(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>().is_some_and(is_damage)
+}
+
+/// Move a damaged database (and its write-ahead log, which belongs to it) aside and start a new
+/// one, so one bad page does not turn history off for good.
+fn replace_damaged(path: &Path, why: &str, report: &Report) -> anyhow::Result<Connection> {
+    let home = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kept = crate::journal::set_aside(home, &name)
+        .ok_or_else(|| anyhow::anyhow!("damaged ({why}) and cannot be moved aside"))?;
+    let _ = std::fs::rename(
+        home.join(format!("{name}-wal")),
+        home.join(format!("{kept}-wal")),
+    );
+    let _ = std::fs::remove_file(home.join(format!("{name}-shm")));
+    let text = format!(
+        "{name} was damaged ({why}). It is kept as {kept} and a new, empty history was started."
+    );
+    crate::log(&text);
+    report(Event::Damaged(text));
+    open_db(path)
+}
+
+/// The database cannot be opened: try again every [`crate::journal::RETRY`]. Records that arrive
+/// meanwhile are kept in `early` (at most [`QUEUE`]), queries get the reason at once. `None` when
+/// the server stops first.
+fn wait_for_db(
+    path: &Path,
+    rx: &Receiver<Job>,
+    first: anyhow::Error,
+    report: &Report,
+    early: &mut VecDeque<Job>,
+) -> Option<Connection> {
+    let mut why = first;
+    loop {
+        report(Event::Written(Err(std::io::Error::other(format!(
+            "{why:#}"
+        )))));
+        let again = Instant::now() + crate::journal::RETRY;
+        loop {
+            match rx.recv_timeout(again.saturating_duration_since(Instant::now())) {
+                Ok(job) => {
+                    let reply = match job {
+                        Job::Insert(..) => {
+                            if early.len() == QUEUE {
+                                early.pop_front();
+                            }
+                            early.push_back(job);
+                            continue;
+                        }
+                        Job::Search(_, r)
+                        | Job::Get(_, r)
+                        | Job::Delete(_, _, r)
+                        | Job::Prune(r)
+                        | Job::Stats(r) => r,
+                    };
+                    let _ = reply.send(Err(format!("history is unavailable: {why:#}")));
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        match open_db(path) {
+            Ok(db) => {
+                report(Event::Written(Ok(())));
+                return Some(db);
+            }
+            Err(e) => why = e,
+        }
+    }
+}
+
+fn writer(
+    mut db: Connection,
+    rx: Receiver<Job>,
+    mut deferred: VecDeque<Job>,
+    mut cfg: Cfg,
+    path: PathBuf,
+    report: Report,
+) {
+    // The last write failed: `batch` still holds its records.
+    let mut failing = false;
     let mut since_prune = 0u64;
     // Inserts since the last prune (the hourly one included).
     let mut dirty_since_prune = 0u64;
@@ -679,13 +799,14 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
     }
     let mut last_prune = Instant::now();
     let mut batch: Vec<Record> = Vec::with_capacity(BATCH);
-    let mut deferred: Option<Job> = None;
     loop {
-        let job = match deferred.take() {
+        let job = match deferred.pop_front() {
             Some(j) => j,
             // Idle: block until the next job, or until the hourly prune is due when there
             // were inserts since the last one (no periodic wakeups otherwise; footprint).
-            None => match if dirty_since_prune == 0 {
+            None => match if failing {
+                rx.recv_timeout(crate::journal::RETRY)
+            } else if dirty_since_prune == 0 {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
                 rx.recv_timeout(
@@ -696,6 +817,10 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
             } {
                 Ok(j) => j,
                 Err(RecvTimeoutError::Timeout) => {
+                    if failing {
+                        failing = !write_batch(&mut db, &mut batch, &path, &report);
+                        continue;
+                    }
                     if last_prune.elapsed() >= Duration::from_secs(3600) {
                         let _ = prune(&db, &cfg);
                         last_prune = Instant::now();
@@ -722,17 +847,14 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
                             push_filtered(&cfg, *r, &mut batch);
                         }
                         Ok(other) => {
-                            deferred = Some(other);
+                            deferred.push_front(other);
                             break;
                         }
                         Err(_) => break,
                     }
                 }
                 let n = batch.len() as u64;
-                if let Err(e) = insert(&db, &mut batch) {
-                    crate::log(&format!("history: insert: {e}"));
-                }
-                batch.clear();
+                failing = !write_batch(&mut db, &mut batch, &path, &report);
                 since_prune += n;
                 dirty_since_prune += n;
                 if since_prune >= PRUNE_EVERY {
@@ -762,7 +884,44 @@ fn writer(db: Connection, rx: Receiver<Job>, mut cfg: Cfg, path: PathBuf) {
             }
         }
     }
+    if failing {
+        write_batch(&mut db, &mut batch, &path, &report);
+    }
     let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+/// Write `batch` and empty it. On an error the records stay for the next try (at most
+/// [`QUEUE`], the oldest go first); a damaged database is replaced at once. True when written.
+fn write_batch(db: &mut Connection, batch: &mut Vec<Record>, path: &Path, report: &Report) -> bool {
+    let mut r = insert(db, batch);
+    if let Err(e) = &r
+        && is_damage(e)
+    {
+        // Close the damaged file before it is renamed (Windows needs that).
+        if let Ok(tmp) = Connection::open_in_memory() {
+            *db = tmp;
+        }
+        match replace_damaged(path, &e.to_string(), report) {
+            Ok(new) => {
+                *db = new;
+                r = insert(db, batch);
+            }
+            Err(e) => crate::log(&format!("history: {e:#}")),
+        }
+    }
+    match r {
+        Ok(()) => {
+            batch.clear();
+            report(Event::Written(Ok(())));
+            true
+        }
+        Err(e) => {
+            let extra = batch.len().saturating_sub(QUEUE);
+            batch.drain(..extra);
+            report(Event::Written(Err(std::io::Error::other(e.to_string()))));
+            false
+        }
+    }
 }
 
 fn clip(s: &mut String, max: usize) {
@@ -1090,9 +1249,63 @@ fn db_bytes(db: &Connection) -> rusqlite::Result<u64> {
 
 /// Drop entries past the retention age, then the oldest until the database fits `max_bytes`.
 fn prune(db: &Connection, cfg: &Cfg) -> rusqlite::Result<u64> {
+    prune_at(db, cfg, now_ms())
+}
+
+#[cfg(test)]
+mod clock_tests;
+
+const DAY_MS: i64 = 86_400_000;
+/// More time than this between two looks at the clock is a wrong clock (an empty battery, a test
+/// with another date) or a very long break.
+const LEAP_MS: i64 = 180 * DAY_MS;
+/// A clock that keeps running this long after a leap is right.
+const LEAP_PROOF_MS: i64 = 7 * DAY_MS;
+
+/// May entries be dropped by age? One start with a clock that is years ahead would otherwise
+/// delete the whole history. After a leap nothing expires for a week; then the clock is believed.
+fn clock_is_plausible(db: &Connection, now: i64) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER)")?;
+    let get = |key: &str| -> rusqlite::Result<Option<i64>> {
+        db.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))
+            .optional()
+    };
+    let set = |key: &str, v: i64| {
+        db.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            rusqlite::params![key, v],
+        )
+    };
+    let seen = match get("clock_ms")? {
+        Some(t) => t,
+        // A history from before this check: its newest entry.
+        None => db
+            .query_row("SELECT MAX(start_ms) FROM cmd", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })?
+            .unwrap_or(now),
+    };
+    if now - seen > LEAP_MS {
+        match get("leap_ms")? {
+            Some(leap) if now - leap >= LEAP_PROOF_MS => {}
+            Some(leap) if now >= leap => return Ok(false),
+            _ => {
+                set("leap_ms", now)?;
+                crate::log("history: the clock jumped far ahead; nothing expires for a week");
+                return Ok(false);
+            }
+        }
+    }
+    db.execute("DELETE FROM meta WHERE key = 'leap_ms'", [])?;
+    set("clock_ms", now)?;
+    Ok(true)
+}
+
+fn prune_at(db: &Connection, cfg: &Cfg, now: i64) -> rusqlite::Result<u64> {
     let mut n = 0u64;
-    if cfg.retention_days > 0 {
-        let cut = now_ms() - (cfg.retention_days as i64) * 86_400_000;
+    if cfg.retention_days > 0 && clock_is_plausible(db, now)? {
+        let cut = now - (cfg.retention_days as i64) * DAY_MS;
         n += db.execute("DELETE FROM cmd WHERE start_ms < ?", [cut])? as u64;
     }
     for _ in 0..64 {

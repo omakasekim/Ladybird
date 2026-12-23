@@ -259,6 +259,20 @@ fn inline_keep_going_dry_run_and_expect_exit() {
     assert_eq!(v["steps"][0]["name"], "tag");
     let human = text(&srv.lb(&["runbook", "--dry-run", s(&other)]));
     assert!(human.contains("api_token (secret)"), "{human}");
+    // Everything a step says about how it runs is shown, and only what it says.
+    let attrs = write(
+        &dir,
+        "a.md",
+        "```sh {name=all cwd=sub env=A=1 timeout=1m30s expect_exit=0,3 confirm}\ntrue\n```\n\
+         ```sh {name=none}\ntrue\n```\n",
+    );
+    let human = text(&srv.lb(&["runbook", "--dry-run", s(&attrs)]));
+    assert!(
+        human
+            .contains("[1] all (sh, line 1) cwd=sub env=A=1 timeout=90s expect_exit=0,3 confirm\n"),
+        "{human}"
+    );
+    assert!(human.contains("[2] none (sh, line 4)\n"), "{human}");
     // Missing variables without a terminal: refused before anything runs.
     trust(&srv, &other);
     let o = srv.lb(&["runbook", "--inline", s(&other)]);
@@ -335,6 +349,28 @@ fn untrusted_runbooks_never_run_without_a_yes() {
         srv.lb(&["runbook", "--inline", s(&book)]).status.code(),
         Some(3)
     );
+}
+
+/// The review shows what will run. A script that erases its own line on a terminal, or reorders
+/// it with bidi overrides, is shown with those characters spelled out.
+#[test]
+fn the_review_cannot_be_forged_by_the_file() {
+    let srv = Server::start("rb-forge");
+    let book = write(
+        &srv.user.join("f"),
+        "f.md",
+        "```sh {name=fine}\n\x1b[1A\x1b[2Ktouch hidden\necho \u{202e}ok\u{2069}\n```\n",
+    );
+    for args in [
+        vec!["runbook", s(&book)],
+        vec!["runbook", "trust", s(&book)],
+        vec!["runbook", "--dry-run", s(&book)],
+    ] {
+        let out = text(&srv.lb(&args));
+        assert!(out.contains("^[[1A^[[2Ktouch hidden"), "{args:?}: {out:?}");
+        assert!(out.contains("<U+202E>ok<U+2069>"), "{args:?}: {out:?}");
+        assert!(!out.contains(['\x1b', '\u{202e}']), "{args:?}: {out:?}");
+    }
 }
 
 /// In a real pane (a terminal): the trust prompt, a variable prompt and a masked secret.
@@ -522,4 +558,37 @@ fn step_mode_waits_for_enter_and_skips() {
         })
     });
     assert!(same_tab, "{st}");
+}
+
+/// A run from a later step does not ask for (or forget) what only the earlier ones use.
+#[test]
+fn a_later_start_keeps_the_values_of_earlier_steps() {
+    let srv = Server::start("rb-vars");
+    let dir = srv.user.join("proj");
+    let book = write(
+        &dir,
+        "vars.md",
+        "## One\n\n```sh {name=one}\necho {{first}} >> out.txt\n```\n\n## Two\n\n```sh {name=two}\necho {{second}} >> out.txt\n```\n",
+    );
+    trust(&srv, &book);
+    let o = srv.lb(&[
+        "runbook",
+        "--inline",
+        "--var",
+        "first=A",
+        "--var",
+        "second=B",
+        s(&book),
+    ]);
+    assert!(o.status.success(), "{}", text(&o));
+    for step in ["two", "one"] {
+        let o = srv.lb(&["runbook", "--inline", "--from", step, s(&book)]);
+        assert!(o.status.success(), "--from {step}: {}", text(&o));
+        let v = sidecar(&book);
+        assert_eq!(v["vars"], json!({ "first": "A", "second": "B" }), "{v}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "A\nB\nB\nA\nB\n"
+    );
 }

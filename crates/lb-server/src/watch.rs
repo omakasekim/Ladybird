@@ -114,6 +114,8 @@ pub async fn reload(srv: &Arc<Server>) -> Result<Option<String>, String> {
     lb_term::graphics::Budget::global().set_cap_setting(cfg.result.settings.get("graphics_max_mb"));
     srv.attn.reload(&cfg.result.settings);
     *srv.config.write() = cfg;
+    // `scrollback_compress`: looked at by the scrollback flusher.
+    srv.scroll_dirty.notify_one();
     note_loaded(&srv.home);
     match &err {
         Some(e) => srv.emit("config.changed", json!({ "ok": false, "error": e })),

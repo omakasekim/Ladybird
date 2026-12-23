@@ -36,7 +36,7 @@ function D.start(dir)
   local path, root = P.find(dir)
   local spec
   if path then
-    local rec, why = P.confirm(path)
+    local rec, why = P.confirm(path, { root = root })
     if not rec then return nil, why end
     spec = P.spec(rec, root)
     if not spec then return {}, "ran " .. rec.path end

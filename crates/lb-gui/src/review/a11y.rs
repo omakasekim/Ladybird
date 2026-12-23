@@ -1,10 +1,11 @@
 //! Accessibility of the review overlay: a dialog with the worktree, a list of changed files
-//! (status, path, counts) and a list of the selected file's changes (hunks), plus the action
-//! buttons and, while one is open, the confirmation dialog. Built from a plain snapshot so it
+//! (status, path, counts), a list of the selected file's changes (hunks) and the code lines in
+//! view, plus the action buttons and, while one is open, the confirmation dialog. Built from a plain snapshot so it
 //! is unit-tested without a window (a11y/tests.rs style).
 
+use super::diff::LineKind;
 use super::view::status_word;
-use super::{Confirm, Mode, ReviewView};
+use super::{Confirm, Mode, ReviewView, Row};
 use crate::i18n::{self, K};
 use crate::ui::Rect;
 
@@ -18,6 +19,10 @@ pub struct ReviewSnap {
     /// Labels of the selected file's hunks.
     pub hunks: Vec<String>,
     pub hunk: Option<usize>,
+    /// The lines in view: (row, what it says).
+    pub lines: Vec<(usize, String)>,
+    /// Buttons that change how the selected file is shown.
+    pub view: Vec<(Act, String)>,
     /// Status line (loading, errors, last outcome).
     pub status: String,
     /// The confirmation dialog: (title, body).
@@ -36,6 +41,12 @@ pub enum Act {
     Approve,
     Request,
     Discard,
+    /// Unified or side by side.
+    Split,
+    /// More unchanged lines around the changes.
+    Context,
+    /// All lines of a long file.
+    Expand,
     Confirm,
     Cancel,
 }
@@ -50,6 +61,9 @@ impl Act {
             Act::Approve => json!({ "do": "approve" }),
             Act::Request => json!({ "do": "request" }),
             Act::Discard => json!({ "do": "discard" }),
+            Act::Split => json!({ "do": "split" }),
+            Act::Context => json!({ "do": "context" }),
+            Act::Expand => json!({ "do": "expand" }),
             Act::Confirm => json!({ "do": "confirm" }),
             Act::Cancel => json!({ "do": "cancel" }),
         }
@@ -117,6 +131,17 @@ impl ReviewView {
             })
             .unwrap_or_default();
         let hunk = self.cached_hunk();
+        let mut view = Vec::new();
+        if let Some(f) = self.files().get(self.file) {
+            let k = if self.split { K::RvUnified } else { K::RvSplit };
+            view.push((Act::Split, i18n::t(k).to_string()));
+            if f.has_context() {
+                view.push((Act::Context, i18n::t(K::RvContext).to_string()));
+            }
+            if self.cache.rows.iter().any(|r| matches!(r, Row::More(_))) {
+                view.push((Act::Expand, i18n::t(K::RvExpand).to_string()));
+            }
+        }
         let status = if self.listing || self.diff_loading {
             i18n::t(K::RvLoading).to_string()
         } else if let Some(e) = self.list_error.as_ref().or(self.diff_error.as_ref()) {
@@ -139,11 +164,47 @@ impl ReviewView {
             file: self.file,
             hunks,
             hunk,
+            lines: self.lines_in_view(),
+            view,
             status,
             confirm,
             compose,
             panel: self.panel,
         }
+    }
+
+    /// The code lines on screen, from the rows built last frame.
+    fn lines_in_view(&self) -> Vec<(usize, String)> {
+        let Some(f) = self.files().get(self.file) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let rows = self.cache.rows.iter().enumerate();
+        for (i, row) in rows.skip(self.scroll).take(self.page) {
+            let sides = match *row {
+                Row::Line(h, l) => [Some((h, l)), None],
+                Row::Pair(a, b) if a == b => [a, None],
+                Row::Pair(a, b) => [a, b],
+                _ => continue,
+            };
+            for (h, l) in sides.into_iter().flatten() {
+                let Some(l) = f.hunks.get(h).and_then(|h| h.lines.get(l)) else {
+                    continue;
+                };
+                let (k, no) = match l.kind {
+                    LineKind::Add => (K::RvAxAdd, l.new),
+                    LineKind::Del => (K::RvAxDel, l.old),
+                    LineKind::Context => (K::RvAxCtx, l.new),
+                    LineKind::NoNewline => {
+                        out.push((i, l.text.clone()));
+                        continue;
+                    }
+                };
+                let no = no.unwrap_or(0).to_string();
+                out.push((i, i18n::f(k, &[&no, &l.text])));
+            }
+        }
+        out
     }
 
     /// Runs an accessibility action (the same paths as keys and clicks: a button only opens
@@ -160,6 +221,9 @@ impl ReviewView {
             Act::Approve => self.ask(Confirm::Approve),
             Act::Discard => self.ask(Confirm::Discard),
             Act::Request => self.compose(),
+            Act::Split => self.toggle_split(),
+            Act::Context => self.more_context(false),
+            Act::Expand => self.toggle_expand(),
             Act::Confirm => match self.mode {
                 Mode::Confirm(_) => self.confirm(&mut out),
                 Mode::Compose => self.submit_compose(st),
@@ -183,6 +247,9 @@ pub fn act_from(args: &serde_json::Value) -> Option<Act> {
         "approve" => Act::Approve,
         "request" => Act::Request,
         "discard" => Act::Discard,
+        "split" => Act::Split,
+        "context" => Act::Context,
+        "expand" => Act::Expand,
         "confirm" => Act::Confirm,
         "cancel" => Act::Cancel,
         _ => return None,
@@ -257,6 +324,34 @@ pub fn nodes(
     }
     dialog.push_child(hunks_id);
     nodes.push((hunks_id, hl));
+
+    // The code in view, one item per line; the ids follow the rows, so scrolling keeps them.
+    if !r.lines.is_empty() {
+        let lines_id = id_of(&["review", "lines"]);
+        let mut ll = Node::new(Role::List);
+        ll.set_label(i18n::t(K::RvAxLines));
+        let mut last = None;
+        for (row, text) in &r.lines {
+            let side = if last == Some(row) { "new" } else { "" };
+            last = Some(row);
+            let id = id_of(&["review", "line", &row.to_string(), side]);
+            let mut o = Node::new(Role::ListItem);
+            o.set_label(text.as_str());
+            ll.push_child(id);
+            nodes.push((id, o));
+        }
+        dialog.push_child(lines_id);
+        nodes.push((lines_id, ll));
+    }
+    for (act, label) in &r.view {
+        let id = id_of(&["review", "view", &format!("{act:?}")]);
+        let mut b = Node::new(Role::Button);
+        b.set_label(label.as_str());
+        b.add_action(Action::Click);
+        targets.insert(id, Target::Review(*act));
+        dialog.push_child(id);
+        nodes.push((id, b));
+    }
 
     // Buttons.
     for (key, act) in [

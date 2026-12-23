@@ -63,7 +63,7 @@ pub fn notify(title: &str, body: &str) {
                 .icon(APP_ID)
                 .show();
             if let Err(e) = r {
-                eprintln!("ladybird: notification failed: {e}");
+                lb_common::errln!("ladybird: notification failed: {e}");
             }
         })
         .ok();

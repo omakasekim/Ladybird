@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/lb-common", "crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "crates/lb-web", "crates/lb-ai", "fuzz", "tests/conformance"]
+exclude = ["vendor"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "UNLICENSED"
 publish = false
@@ -14,6 +15,10 @@ serde_json = "1"
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 base64 = "0.22"
+
+# russh 0.66.2 with per-channel receive windows (vendor/russh/LADYBIRD.md says what and why).
+[patch.crates-io]
+russh = { path = "vendor/russh" }
 
 # Release builds: whole-program optimisation, one codegen unit, stripped binaries.
 # panic stays "unwind": ladybirdd owns every terminal, and a panic in one task must not take them all down.

@@ -4,12 +4,14 @@
 //! - Shown only when the LOCAL server's config has `ai.enabled = true` (the palette row is
 //!   hidden otherwise; `state.config` only ever holds the local server's config).
 //! - The answer is untrusted text: it arrives cleaned of control characters (lb_ai::clean) and
-//!   is drawn as plain wrapped lines, no markup.
+//!   is drawn as plain wrapped lines. The only markup read is code: `inline` spans and fenced
+//!   blocks are set in the terminal font (rich.rs).
 //! - "Copy suggested command" pastes one line into the focused pane and never runs it: no CR or
 //!   LF, no control characters ([`paste_text`]).
 //! - Esc closes the overlay and cancels the request.
 
 use super::Ctx;
+use super::rich::{self, Rich};
 use super::style::*;
 use super::text::Measurer;
 use super::widgets::{self, ButtonKind};
@@ -77,8 +79,11 @@ pub struct AiPanel {
     generation: Option<u64>,
     /// (generation, text length, width bits) the wrap below was computed for.
     wrap_key: (u64, usize, u32),
-    /// The answer with tabs expanded.
+    /// The answer with tabs expanded and code markers dropped.
     display: String,
+    /// The code in `display`, and which of it is fenced blocks.
+    code: rich::Code,
+    fenced: Vec<bool>,
     /// Byte ranges of `display`, one per drawn line.
     lines: Vec<(usize, usize)>,
 }
@@ -93,14 +98,23 @@ impl AiPanel {
             .collect()
     }
 
+    fn rich(&self) -> Rich<'_> {
+        Rich {
+            text: &self.display,
+            code: &self.code,
+            size: FONT,
+            weight: Weight::Regular,
+        }
+    }
+
     fn rewrap(&mut self, p: &mut dyn Painter, m: &mut Measurer, v: &AiView, max_w: f32) {
         let key = (v.generation, v.text.len(), max_w.to_bits());
         if key == self.wrap_key && !self.lines.is_empty() {
             return;
         }
         self.wrap_key = key;
-        self.display = v.text.replace('\t', TAB);
-        self.lines = wrap(p, m, &self.display, FONT, Weight::Regular, max_w);
+        (self.display, self.code, self.fenced) = rich::split_code(&v.text.replace('\t', TAB));
+        self.lines = self.rich().wrap(p, m, max_w);
     }
 
     pub fn draw(&mut self, cx: &mut Ctx, v: &AiView) {
@@ -131,7 +145,13 @@ impl AiPanel {
         let fixed = PAD * 2.0 + title_h + GAP * 4.0 + sm_h * 3.0 + BTN_H + BOX_PAD * 2.0;
         let room = ((cx.window.h - MIN_TOP - fixed) / lh).floor().max(1.0) as usize;
         let visible = n_lines.clamp(MIN_LINES, MAX_LINES).min(room.max(1));
-        let box_h = BOX_PAD * 2.0 + visible as f32 * lh;
+        // Nothing was answered: only the error, not an empty box above it.
+        let bare = v.error.is_some() && v.text.is_empty() && !v.busy;
+        let box_h = if bare {
+            -GAP
+        } else {
+            BOX_PAD * 2.0 + visible as f32 * lh
+        };
         let has_cmd = v.command.is_some();
         let has_err = v.error.is_some();
         let has_sugg = v.suggested.is_some();
@@ -177,7 +197,7 @@ impl AiPanel {
                 ty,
                 &line,
                 FONT_SM,
-                Weight::Regular,
+                Weight::Mono,
                 cx.t.text_muted,
                 inner.w,
             );
@@ -186,10 +206,16 @@ impl AiPanel {
         cy += GAP;
 
         // The answer: plain text, wrapped, scrollable.
-        let body = Rect::new(inner.x, cy, inner.w, box_h);
-        cx.p.rect(body, RADIUS_SM, cx.t.surface2);
-        cx.p.border(body, RADIUS_SM, HAIRLINE, cx.t.hairline);
-        let text_r = body.inset(BOX_PAD, BOX_PAD);
+        let body = Rect::new(inner.x, cy, inner.w, box_h.max(0.0));
+        if !bare {
+            cx.p.rect(body, RADIUS_SM, cx.t.surface2);
+            cx.p.border(body, RADIUS_SM, HAIRLINE, cx.t.hairline);
+        }
+        let text_r = if bare {
+            Rect::new(body.x, body.y, body.w, 0.0)
+        } else {
+            body.inset(BOX_PAD, BOX_PAD)
+        };
         let content_h = self.lines.len() as f32 * lh;
         let max_scroll = (content_h - text_r.h).max(0.0);
         let mut delta = 0.0;
@@ -234,9 +260,10 @@ impl AiPanel {
                 if ly > text_r.bottom() {
                     break;
                 }
-                let line = &self.display[a..b];
-                if !line.is_empty() {
-                    cx.p.text(text_r.x, ly.round(), line, FONT, Weight::Regular, cx.t.text);
+                if a < b {
+                    let at = (text_r.x, ly.round());
+                    let tint = Some((cx.t.hover, self.fenced.as_slice()));
+                    self.rich().draw(cx.p, cx.m, at, (a, b), cx.t.text, tint);
                 }
             }
         }
@@ -268,7 +295,7 @@ impl AiPanel {
                 ty,
                 &line,
                 FONT_SM,
-                Weight::Medium,
+                Weight::Mono,
                 cx.t.text,
                 inner.w,
             );
@@ -327,25 +354,21 @@ fn ceil_grid(v: f32) -> f32 {
 
 /// Word-wraps `text` to `max_w`: byte ranges, one per line. Newlines always break; leading
 /// indentation is kept; a word wider than a line is split between characters. The spaces at a
-/// wrap point stay out of the ranges.
-pub fn wrap(
-    p: &mut dyn Painter,
-    m: &mut Measurer,
+/// wrap point stay out of the ranges. `width` measures a byte range (fonts may be mixed, see
+/// rich.rs).
+pub fn wrap_with(
     text: &str,
-    size: f32,
-    weight: Weight,
     max_w: f32,
+    width: &mut dyn FnMut(usize, usize) -> f32,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let space = m.width(p, " ", size, weight);
-    let mut buf = [0u8; 4];
     let mut base = 0;
     for para in text.split('\n') {
         let bytes = para.as_bytes();
         let lead = para.len() - para.trim_start_matches(' ').len();
         let mut start = base;
         let mut end = base + lead;
-        let mut w = lead as f32 * space;
+        let mut w = if lead > 0 { width(base, end) } else { 0.0 };
         let mut has = false;
         let mut i = lead;
         while i < para.len() {
@@ -358,8 +381,16 @@ pub fn wrap(
                 i += 1;
             }
             let word = &para[ws..we];
-            let ww = m.width(p, word, size, weight);
-            let mut gap = (base + ws - end) as f32 * space;
+            let ww = if ws < we {
+                width(base + ws, base + we)
+            } else {
+                0.0
+            };
+            let mut gap = if base + ws > end {
+                width(end, base + ws)
+            } else {
+                0.0
+            };
             if has && w + gap + ww > max_w {
                 out.push((start, end));
                 start = base + ws;
@@ -371,7 +402,7 @@ pub fn wrap(
                 let mut seg_w = w + gap;
                 for (ci, c) in word.char_indices() {
                     let at = base + ws + ci;
-                    let cw = m.width(p, c.encode_utf8(&mut buf), size, weight);
+                    let cw = width(at, at + c.len_utf8());
                     if seg_w + cw > max_w && at > start {
                         out.push((start, at));
                         start = at;

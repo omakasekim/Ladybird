@@ -56,6 +56,10 @@ impl Server {
         Self::start_args(home, &[])
     }
     pub fn start_args(home: &Home, extra: &[&str]) -> Server {
+        Self::start_env(home, extra, &[])
+    }
+    /// `None` removes a variable the test runner may have.
+    pub fn start_env(home: &Home, extra: &[&str], env: &[(&str, Option<&str>)]) -> Server {
         let _ = std::fs::remove_file(home.dir.join("server.json"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ladybirdd"));
         cmd.args(["--home", home.dir.to_str().unwrap(), "--port", "0"])
@@ -66,6 +70,12 @@ impl Server {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
+        for (k, v) in env {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
         let child = cmd.spawn().unwrap();
         let t = Instant::now();
         while !home.dir.join("server.json").exists() {
@@ -126,15 +136,41 @@ impl Server {
     }
 }
 
+/// Threads and resident memory, asked of the system itself: `ps` is setuid on macOS and does not
+/// start inside a sandbox.
+#[cfg(target_os = "macos")]
+pub fn task_info(pid: u32) -> libc::proc_taskinfo {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: the struct belongs to the flavour asked for, its size is passed along, and zero
+    // bytes are a valid value.
+    unsafe {
+        let n = libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        assert_eq!(n, size, "proc_pidinfo: no such process");
+        info.assume_init()
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn rss_kb(pid: u32) -> u64 {
-    let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0)
+    task_info(pid).pti_resident_size / 1024
+}
+
+#[cfg(target_os = "linux")]
+pub fn rss_kb(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|l| l.trim().strip_suffix("kB"))
+        .and_then(|n| n.trim().parse().ok())
+        .expect("VmRSS")
 }
 
 impl Drop for Server {
@@ -236,6 +272,22 @@ impl Client {
             let n = self.s.read(&mut tmp).expect("read");
             assert!(n > 0, "server closed connection");
             self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    /// The next frame, or `None` when nothing arrives within the socket's read timeout.
+    pub fn try_read_frame(&mut self) -> Option<Frame> {
+        let mut tmp = [0u8; 65536];
+        loop {
+            if frame::decode_frame(&self.buf).unwrap().is_some() {
+                return Some(self.read_frame());
+            }
+            match self.s.read(&mut tmp) {
+                Ok(0) => panic!("server closed connection"),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                Err(e) => panic!("read: {e}"),
+            }
         }
     }
 

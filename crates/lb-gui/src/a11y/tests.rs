@@ -64,6 +64,8 @@ fn snap(st: &crate::model::AppState, panes: Vec<PaneSnap>) -> Snapshot<'_> {
         review: None,
         runbook: None,
         ssh: None,
+        settings: None,
+        ui: Default::default(),
     }
 }
 
@@ -231,7 +233,7 @@ fn tab_and_pane_actions_focus() {
         data: None,
     };
     let t = b.target(id).expect("tab has a target");
-    let e = effect(t, &req(Action::Click, id), &st);
+    let e = effect(t, &req(Action::Click, id));
     let want = Focus {
         server: "local".into(),
         session: "s1".into(),
@@ -245,10 +247,10 @@ fn tab_and_pane_actions_focus() {
     );
     // Pane focus via the accessibility Focus action.
     let p2 = id_of(&["pane", "local", "p2"]);
-    let e = effect(b.target(p2).unwrap(), &req(Action::Focus, p2), &st);
+    let e = effect(b.target(p2).unwrap(), &req(Action::Focus, p2));
     assert!(matches!(e.intents.as_slice(), [Intent::Focus(f)] if f.pane == "p2"));
     // Unsupported actions do nothing.
-    let e = effect(b.target(id).unwrap(), &req(Action::ScrollDown, id), &st);
+    let e = effect(b.target(id).unwrap(), &req(Action::ScrollDown, id));
     assert!(e.intents.is_empty());
 }
 
@@ -294,59 +296,97 @@ fn palette_is_a_list_with_a_focused_option() {
         target_node: id,
         data: None,
     };
-    let e = effect(b.target(id).unwrap(), &req, &st);
+    let e = effect(b.target(id).unwrap(), &req);
     assert_eq!(e.finder_select, Some(0));
     assert!(e.finder_choose);
 }
 
 #[test]
 fn settings_controls_and_their_actions() {
+    use crate::chrome::settings::{Act, Ask, SettingsView, Stop};
     let mut st = fixture();
     st.overlays.settings = true;
     if let Some(c) = &mut st.config {
-        c.settings = serde_json::json!({ "status_bar": true, "locale": "ko" });
+        c.settings = serde_json::json!({
+            "status_bar": true, "locale": "ko", "overrides": ["status_bar"],
+        });
     }
+    // A frame places the rows; the tree describes what was drawn.
+    let mut v = SettingsView::default();
+    let input = crate::ui::Input::default();
+    crate::chrome::testing::overlay_frame(&st, &input, |cx| v.draw(cx, true));
+    let mut s = snap(&st, vec![]);
+    s.settings = Some(v.a11y_view(&st));
     let mut b = Builder::default();
-    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
     let dialog = by_id(&tree, OVERLAY);
     assert_eq!(dialog.label().as_deref(), Some("Settings"));
+    // The search field has the keyboard.
+    let focus = tree.state().focus_id().unwrap();
+    assert_eq!(
+        tree.state().node_by_id(focus).unwrap().role(),
+        Role::SearchInput
+    );
     let sw = find(&tree, &|n| {
         n.role() == Role::Switch && n.label().as_deref() == Some("Status bar")
     })
     .unwrap();
     assert_eq!(sw.data().toggled(), Some(Toggled::True));
-    let lig = find(&tree, &|n| n.label().as_deref() == Some("Font ligatures")).unwrap();
-    assert_eq!(lig.data().toggled(), Some(Toggled::False));
+    assert!(sw.data().description().is_some_and(|d| !d.is_empty()));
     let ko = find(&tree, &|n| n.label().as_deref() == Some("한국어")).unwrap();
     assert_eq!(ko.role(), Role::RadioButton);
     assert_eq!(ko.data().toggled(), Some(Toggled::True));
-    let fs = find(&tree, &|n| n.role() == Role::SpinButton).unwrap();
-    assert_eq!(fs.data().numeric_value(), Some(13.0));
+    assert!(
+        find(&tree, &|n| n.label().as_deref()
+            == Some("Status bar: Reset"))
+        .is_some()
+    );
+    let tabs = find(&tree, &|n| {
+        n.role() == Role::TabList && n.label().as_deref() == Some("Settings")
+    })
+    .unwrap();
+    assert_eq!(tabs.children().count(), 8);
 
-    let req = |action, id| ActionRequest {
+    let req = |action, id, data| ActionRequest {
         action,
         target_tree: TreeId::ROOT,
         target_node: id,
-        data: None,
+        data,
     };
     let sid = local_id(&sw);
-    let e = effect(b.target(sid).unwrap(), &req(Action::Click, sid), &st);
-    match e.intents.as_slice() {
-        [Intent::Call { method, params, .. }] => {
-            assert_eq!(method, "config.set");
-            assert_eq!(params["key"], "status_bar");
-            assert_eq!(params["value"], false);
-        }
-        other => panic!("{other:?}"),
-    }
+    let e = effect(b.target(sid).unwrap(), &req(Action::Click, sid, None));
+    let off = Act::Set("status_bar", serde_json::json!(false));
+    assert_eq!(e.settings, [Ask::Act(off)]);
+
+    // Numbers: step, set, focus.
+    v.show("font.size");
+    crate::chrome::testing::overlay_frame(&st, &input, |cx| v.draw(cx, false));
+    let mut s = snap(&st, vec![]);
+    s.settings = Some(v.a11y_view(&st));
+    b.request_full();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let fs = find(&tree, &|n| {
+        n.role() == Role::SpinButton && n.label().as_deref() == Some("Font size")
+    })
+    .unwrap();
+    assert_eq!(fs.data().numeric_value(), Some(13.0));
     let fid = local_id(&fs);
-    let e = effect(b.target(fid).unwrap(), &req(Action::Increment, fid), &st);
-    assert!(matches!(e.intents.first(), Some(Intent::SetFontSize(v)) if *v == 14.0));
-    let en = find(&tree, &|n| n.label().as_deref() == Some("English")).unwrap();
-    let eid = local_id(&en);
-    let e = effect(b.target(eid).unwrap(), &req(Action::Click, eid), &st);
-    assert!(matches!(e.intents.as_slice(),
-        [Intent::Call { params, .. }] if params["key"] == "locale" && params["value"] == "en"));
+    let does = |action, data| effect(b.target(fid).unwrap(), &req(action, fid, data)).settings;
+    assert_eq!(
+        does(Action::Increment, None),
+        [Ask::Act(Act::Step("font.size", 1.0))]
+    );
+    assert_eq!(
+        does(
+            Action::SetValue,
+            Some(accesskit::ActionData::NumericValue(16.0))
+        ),
+        [Ask::Text("font.size", "16".into())]
+    );
+    assert_eq!(
+        does(Action::Focus, None),
+        [Ask::Act(Act::Focus(Stop::Opt("font.size")))]
+    );
 }
 
 fn set_status(st: &mut crate::model::AppState, pane: &str, s: StatusState) {
@@ -557,7 +597,9 @@ fn paste_and_activity_overlays() {
         preview: "x".into(),
     });
     let mut b = Builder::default();
-    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    let mut s = snap(&st, vec![]);
+    s.ui.dialog_yes = true;
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
     let d = by_id(&tree, OVERLAY);
     assert_eq!(d.role(), Role::AlertDialog);
     assert_eq!(d.label().as_deref(), Some("Paste 6.0 MB?"));
@@ -570,7 +612,7 @@ fn paste_and_activity_overlays() {
         target_node: id,
         data: None,
     };
-    let e = effect(b.target(id).unwrap(), &req, &st);
+    let e = effect(b.target(id).unwrap(), &req);
     assert!(matches!(e.intents.as_slice(), [Intent::PasteConfirm(true)]));
 
     st.paste_confirm = None;
@@ -586,7 +628,7 @@ fn paste_and_activity_overlays() {
         target_node: id,
         data: None,
     };
-    let e = effect(b.target(id).unwrap(), &req, &st);
+    let e = effect(b.target(id).unwrap(), &req);
     assert!(matches!(e.intents.as_slice(),
         [Intent::Focus(f), Intent::SetOverlay { open: false, .. }] if f.pane == "p1"));
 }
@@ -686,7 +728,7 @@ fn command_blocks_are_groups_with_status_and_a_jump_action() {
         target_node: id,
         data: None,
     };
-    let e = effect(b.target(id).expect("block target"), &req, &st);
+    let e = effect(b.target(id).expect("block target"), &req);
     assert!(
         matches!(e.intents.as_slice(),
             [Intent::Focus(f), Intent::Action { name, args }]
@@ -746,7 +788,7 @@ fn agents_overview_rows_are_labelled_and_focus_on_click() {
         target_node: id,
         data: None,
     };
-    let e = effect(b.target(id).unwrap(), &req, &st);
+    let e = effect(b.target(id).unwrap(), &req);
     assert!(matches!(e.intents.as_slice(),
         [Intent::Focus(f), Intent::SetOverlay { which: crate::model::Overlay::Agents, open: false }] if f.pane == "p1"));
 }
@@ -792,7 +834,7 @@ fn ssh_prompt_is_a_modal_dialog_with_safe_focus() {
     };
     for (n, want) in [(&buttons[0], false), (&buttons[1], true)] {
         let id = n.locate().0;
-        let e = effect(b.target(id).unwrap(), &click(id), &st);
+        let e = effect(b.target(id).unwrap(), &click(id));
         assert!(
             matches!(e.intents.as_slice(), [Intent::SshPrompt { id: 9, accept, text }] if *accept == want && text.as_str().is_empty()),
             "{:?}",
@@ -824,4 +866,167 @@ fn ssh_prompt_is_a_modal_dialog_with_safe_focus() {
     assert_eq!(only.len(), 1);
     let id = only[0].locate().0;
     assert_eq!(b.target(id), Some(&tree::Target::Ssh(9, false)));
+}
+
+#[test]
+fn the_fleet_panel_is_a_dialog_with_a_list_and_buttons() {
+    use crate::chrome::fleet::{Ask, Btn, FleetView};
+    let mut st = fixture();
+    st.fleets = crate::chrome::testing::fleets();
+    st.overlays.fleet = true;
+    let mut s = snap(&st, vec![]);
+    s.ui.fleet = Some(FleetView::default().a11y_view(&st));
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let dialog = by_id(&tree, OVERLAY);
+    assert_eq!(dialog.role(), Role::Dialog);
+    assert_eq!(dialog.label().as_deref(), Some("Fleets: f2"));
+    let list = find(&tree, &|n| n.role() == Role::ListBox).unwrap();
+    assert_eq!(list.label().as_deref(), Some("Attempts"));
+    let rows: Vec<NodeRef> = list.children().collect();
+    assert_eq!(rows.len(), 4);
+    assert!(rows[0].is_focused(), "the selected row has the keyboard");
+    let label = rows[1].label().unwrap_or_default();
+    assert!(
+        label.starts_with("claude-2, done, check failed, "),
+        "{label}"
+    );
+    let act = |id: NodeId, action: Action| {
+        let req = ActionRequest {
+            action,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: None,
+        };
+        effect(b.target(id).unwrap(), &req).fleet
+    };
+    let row = rows[1].locate().0;
+    assert_eq!(act(row, Action::Click), Some(Ask::Select(1)));
+    assert_eq!(act(row, Action::Focus), Some(Ask::Select(1)));
+    let merge = find(&tree, &|n| n.label().as_deref() == Some("Merge…")).unwrap();
+    assert_eq!(merge.role(), Role::Button);
+    let merge = merge.locate().0;
+    assert_eq!(act(merge, Action::Click), Some(Ask::Press(Btn::Merge)));
+    assert_eq!(act(merge, Action::Focus), None, "focus alone does nothing");
+}
+
+fn click(id: NodeId) -> ActionRequest {
+    ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: id,
+        data: None,
+    }
+}
+
+#[test]
+fn the_sidebar_is_a_tree_that_goes_places() {
+    let mut st = fixture();
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    assert!(find(&tree, &|n| n.role() == Role::Tree).is_none(), "closed");
+    st.sidebar_open = true;
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    let side = find(&tree, &|n| n.role() == Role::Tree).unwrap();
+    let items: Vec<(String, usize)> = side
+        .children()
+        .map(|n| (n.label().unwrap_or_default(), n.data().level().unwrap_or(0)))
+        .collect();
+    let has = |s: &str, level: usize| items.iter().any(|(l, v)| l == s && *v == level);
+    assert!(has("this Mac", 1) && has("main", 2) && has("server", 3));
+    assert!(has("codex", 4), "panes of a split tab: {items:?}");
+    assert!(!has("cargo run", 4), "a tab with one pane is one row");
+    let here = side
+        .children()
+        .find(|n| n.data().is_selected() == Some(true));
+    assert!(here.is_some(), "where you are is selected");
+    let codex = side
+        .children()
+        .find(|n| n.label().as_deref() == Some("codex"))
+        .unwrap();
+    let id = local_id(&codex);
+    let e = effect(b.target(id).unwrap(), &click(id));
+    assert!(matches!(e.intents.as_slice(), [Intent::Focus(f)] if f.pane == "p2"));
+}
+
+#[test]
+fn a_question_focuses_the_button_the_keyboard_is_on() {
+    let mut st = fixture();
+    st.confirm = Some(crate::model::Confirm {
+        title: "Close cargo run?".into(),
+        body: "It is still working.".into(),
+        yes: "Close".into(),
+        danger: true,
+    });
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    let d = by_id(&tree, OVERLAY);
+    assert_eq!(d.role(), Role::AlertDialog);
+    assert_eq!(d.label().as_deref(), Some("Close cargo run?"));
+    assert!(d.data().is_modal());
+    let focus = tree.state().focus().unwrap();
+    assert_eq!(focus.label().as_deref(), Some("Cancel"));
+    let id = local_id(&focus);
+    let e = effect(b.target(id).unwrap(), &click(id));
+    assert_eq!(e.intents, [Intent::Confirm(false)]);
+}
+
+/// The layout picker as drawn: its list, what opening does, and its buttons.
+#[test]
+fn layouts_say_what_runs() {
+    use crate::chrome::layouts::{Ask, Btn};
+    let mut st = fixture();
+    st.layouts = crate::chrome::testing::layouts();
+    st.overlays.layouts = true;
+    let mut c = crate::chrome::Chrome::default();
+    let l = c.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
+    let mut p = crate::chrome::testing::Recorder::default();
+    let _ = c.draw(&mut p, &crate::ui::Input::default(), &st, &l);
+    let mut s = snap(&st, vec![]);
+    s.ui = c.a11y_ui(&st);
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let d = by_id(&tree, OVERLAY);
+    assert_eq!(d.role(), Role::Dialog);
+    let what = d.data().description().unwrap_or_default().to_owned();
+    assert_eq!(what, "Opens a new session and runs 2 commands.");
+    let focus = tree.state().focus().unwrap();
+    assert_eq!(focus.role(), Role::ListBoxOption);
+    assert_eq!(focus.label().as_deref(), Some("api"));
+    let go = find(&tree, &|n| {
+        n.role() == Role::Button && n.label().as_deref() == Some("Open and run")
+    })
+    .unwrap();
+    let id = local_id(&go);
+    let e = effect(b.target(id).unwrap(), &click(id));
+    assert_eq!(e.layouts, Some(Ask::Press(Btn::Open)));
+}
+
+#[test]
+fn an_empty_window_and_an_undo_have_buttons() {
+    let mut st = fixture();
+    let mut c = crate::chrome::Chrome::default();
+    c.toast.undo("Closed server".into(), 8.0);
+    let mut s = snap(&st, vec![]);
+    s.ui = c.a11y_ui(&st);
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let undo = find(&tree, &|n| n.label().as_deref() == Some("Undo close")).unwrap();
+    let id = local_id(&undo);
+    let e = effect(b.target(id).unwrap(), &click(id));
+    assert!(matches!(e.intents.as_slice(), [Intent::Action { name, .. }] if name == "close.undo"));
+
+    st.focus = None;
+    for sv in st.servers.values_mut() {
+        sv.sessions.clear();
+    }
+    let c = crate::chrome::Chrome::default();
+    let mut s = snap(&st, vec![]);
+    s.ui = c.a11y_ui(&st);
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let g = find(&tree, &|n| n.label().as_deref() == Some("No open sessions")).unwrap();
+    let names: Vec<_> = g.children().filter_map(|n| n.label()).collect();
+    assert_eq!(names[0], "New session");
 }

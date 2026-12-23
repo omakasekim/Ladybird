@@ -181,8 +181,12 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
                 act("Fork Pane", "pane.fork"),
                 act("Restart Pane", "pane.restart"),
                 None,
+                act("Layouts\u{2026}", "layouts.open"),
+                act("Save Session as Layout\u{2026}", "layouts.save"),
+                None,
                 act("Close Pane", "pane.close"),
                 act("Close Tab", "tab.close"),
+                act("Undo Close", "close.undo"),
             ],
         },
         MenuSection {
@@ -686,6 +690,15 @@ pub fn place_traffic_lights(window: &winit::window::Window, bar_h: f64, x: f64) 
     }
 }
 
+/// System Settings > Accessibility > Display: (reduce motion, increase contrast).
+pub fn accessibility_display() -> (bool, bool) {
+    let w = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    (
+        w.accessibilityDisplayShouldReduceMotion(),
+        w.accessibilityDisplayShouldIncreaseContrast(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +744,9 @@ mod tests {
         "config.reload",
         "config.edit",
         "app.quit",
+        "layouts.open",
+        "layouts.save",
+        "close.undo",
     ];
 
     fn mac_keys(action: &str) -> Option<KeyEquiv> {

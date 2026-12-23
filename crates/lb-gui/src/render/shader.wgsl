@@ -219,9 +219,14 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let thick = max(i.p.y, 1.0);
         let amp = max(i.rect.w * 0.5 - thick * 0.5, 0.5);
         let mid = i.rect.y + i.rect.w * 0.5;
-        let period = max(i.rect.w * 2.2, 4.0);
-        let y = mid + amp * sin((i.px.x - i.rect.x) * 6.2831853 / period);
-        a = clamp(thick * 0.5 + 0.5 - abs(i.px.y - y), 0.0, 1.0);
+        // p.x is the wave length: a whole number of them per cell, so the wave runs on through
+        // the next cell. Distance to the curve, not straight up, keeps the stroke even.
+        let k = 6.2831853 / max(i.p.x, 2.0);
+        let ph = (i.px.x - i.rect.x) * k;
+        let y = mid + amp * sin(ph);
+        let slope = amp * k * cos(ph);
+        let d = abs(i.px.y - y) / sqrt(1.0 + slope * slope);
+        a = clamp(thick * 0.5 + 0.5 - d, 0.0, 1.0);
         return vec4<f32>(i.color.rgb * i.color.a * a, i.color.a * a);
     }
     if (kind == LINE) {

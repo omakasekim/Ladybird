@@ -13,21 +13,18 @@
 
 mod glue;
 pub mod live;
+pub mod overlays;
+mod settings;
 #[cfg(test)]
 mod tests;
 pub mod tree;
 
 pub use tree::{Builder, FinderKind, FinderSnap, PaneSnap, Snapshot, Target};
 
-use crate::chrome::settings::config_server;
-use crate::model::{AppState, Intent};
+use crate::model::Intent;
 use crate::review::a11y::Act;
-use accesskit::{Action, ActionData, ActionRequest};
+use accesskit::{Action, ActionRequest};
 use std::time::Instant;
-
-/// Font size range of the settings stepper (same as the settings panel).
-pub const FONT_MIN: f32 = 8.0;
-pub const FONT_MAX: f32 = 32.0;
 
 /// What the app does for one accessibility action.
 #[derive(Debug, Default)]
@@ -37,18 +34,17 @@ pub struct Effect {
     pub finder_select: Option<usize>,
     /// Then choose it (as if Enter was pressed).
     pub finder_choose: bool,
-}
-
-fn set_setting(st: &AppState, key: &str, value: serde_json::Value) -> Option<Intent> {
-    Some(Intent::Call {
-        server: config_server(st)?,
-        method: "config.set".into(),
-        params: serde_json::json!({ "key": key, "value": value }),
-    })
+    /// Requests to the settings panel, done on its next frame.
+    pub settings: Vec<crate::chrome::settings::Ask>,
+    /// The same for the layout picker, and text for its field.
+    pub layouts: Option<crate::chrome::layouts::Ask>,
+    pub layouts_text: Option<String>,
+    /// The same for the fleet panel.
+    pub fleet: Option<crate::chrome::fleet::Ask>,
 }
 
 /// Translates an action on a known node into what the app should do.
-pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
+pub fn effect(target: &Target, req: &ActionRequest) -> Effect {
     let mut e = Effect::default();
     match (target, req.action) {
         (Target::Focus(f), Action::Click | Action::Focus) => {
@@ -59,23 +55,22 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
             e.finder_select = Some(*i);
             e.finder_choose = true;
         }
-        (Target::Toggle(key, on), Action::Click) => {
-            e.intents
-                .extend(set_setting(st, key, serde_json::json!(!on)));
-        }
-        (Target::FontSize, a @ (Action::Increment | Action::Decrement | Action::SetValue)) => {
-            let v = match (a, &req.data) {
-                (Action::Increment, _) => st.font_size + 1.0,
-                (Action::Decrement, _) => st.font_size - 1.0,
-                (_, Some(ActionData::NumericValue(v))) => *v as f32,
-                _ => return e,
-            };
-            let v = v.round().clamp(FONT_MIN, FONT_MAX);
-            e.intents.push(Intent::SetFontSize(v));
-            e.intents
-                .extend(set_setting(st, "font.size", serde_json::json!(v)));
-        }
+        (Target::Settings(does), _) => e.settings.extend(settings::ask(does, req)),
         (Target::Paste(yes), Action::Click) => e.intents.push(Intent::PasteConfirm(*yes)),
+        (Target::Confirm(yes), Action::Click) => e.intents.push(Intent::Confirm(*yes)),
+        (Target::Layouts(a), Action::Click) => e.layouts = Some(*a),
+        (Target::Layouts(a @ crate::chrome::layouts::Ask::Select(_)), Action::Focus) => {
+            e.layouts = Some(*a);
+        }
+        (Target::Fleet(a), Action::Click) => e.fleet = Some(*a),
+        (Target::Fleet(a @ crate::chrome::fleet::Ask::Select(_)), Action::Focus) => {
+            e.fleet = Some(*a);
+        }
+        (Target::LayoutsField, _) => e.layouts_text = overlays::field_text(req),
+        (Target::Action(name), Action::Click) => e.intents.push(Intent::Action {
+            name: (*name).into(),
+            args: serde_json::Value::Null,
+        }),
         (Target::Ai(None), Action::Click) => e.intents.push(Intent::AiClose),
         (Target::Ssh(id, accept), Action::Click) => e.intents.push(Intent::SshPrompt {
             id: *id,
@@ -114,10 +109,6 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
                 name: "review.ax".into(),
                 args: a.args(),
             });
-        }
-        (Target::Locale(code), Action::Click) => {
-            e.intents
-                .extend(set_setting(st, "locale", serde_json::json!(code)));
         }
         _ => {}
     }

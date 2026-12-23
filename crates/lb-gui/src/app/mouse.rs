@@ -235,6 +235,13 @@ impl App {
                         && let Some(v) = self.panes.get_mut(&k)
                     {
                         v.term.lock().selection_clear();
+                    } else if self.setting_on("copy_on_select", false)
+                        && let Some(text) = self
+                            .panes
+                            .get(&k)
+                            .and_then(|v| v.term.lock().selection_text())
+                    {
+                        self.set_clipboard(&text, true);
                     }
                 }
                 _ => {
@@ -387,24 +394,47 @@ impl App {
             MouseScrollDelta::PixelDelta(p) => p.y as f32,
         };
         if self.chrome.wants_mouse(lm, &self.state) {
+            let px_x = match delta {
+                MouseScrollDelta::LineDelta(x, _) => x * cell_h * 3.0,
+                MouseScrollDelta::PixelDelta(p) => p.x as f32,
+            };
             self.ui_in.scroll += px / self.scale();
+            self.ui_in.scroll_x += px_x / self.scale();
             self.redraw();
             return;
         }
         let Some(k) = self.pane_under() else { return };
+        let smooth = self.setting_on("smooth_scroll", true)
+            && !self.state.reduce_motion
+            && self.hints.is_none()
+            && self.copy.as_ref().is_none_or(|c| c.key != k);
+        let to_program = !self.mods.shift_key();
         let Some(v) = self.panes.get_mut(&k) else {
             return;
         };
+        let modes = v.term.lock().modes();
+        // Programs get whole lines; the scrollback moves by pixels (term/scroll.rs).
+        let smooth =
+            smooth && v.scrolls_by_pixels() && !modes.alt_screen && !(modes.mouse && to_program);
+        let now = std::time::Instant::now();
+        if smooth && matches!(delta, MouseScrollDelta::PixelDelta(_)) {
+            v.scroll_acc = 0.0;
+            // Sideways swipes come with no movement up or down.
+            if px != 0.0 {
+                v.scroll.pixels(px, now);
+                self.redraw();
+            }
+            return;
+        }
         v.scroll_acc += px;
         let lines = (v.scroll_acc / cell_h).trunc() as i32;
         if lines == 0 {
             return;
         }
         v.scroll_acc -= lines as f32 * cell_h;
-        let modes = v.term.lock().modes();
         let num = v.num;
         let mut out = Vec::new();
-        if modes.mouse && !self.mods.shift_key() {
+        if modes.mouse && to_program {
             let b = if lines > 0 {
                 TButton::WheelUp
             } else {
@@ -419,7 +449,11 @@ impl App {
             self.net.input(&k.0, num, &out);
             return;
         }
-        v.term.lock().scroll(lines);
+        if smooth {
+            v.scroll.lines(lines, cell_h, now);
+        } else {
+            v.term.lock().scroll(lines);
+        }
         self.redraw();
     }
 

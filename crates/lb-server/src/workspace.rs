@@ -62,6 +62,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         r#"{"name":"string","session_name?":"string","run?":"bool","new?":"bool (always a new session)"}"#,
     ),
     (
+        "layout.rename",
+        "Rename a saved layout file",
+        r#"{"name":"string","to":"string"}"#,
+    ),
+    (
         "layout.delete",
         "Delete a saved layout file",
         r#"{"name":"string"}"#,
@@ -78,6 +83,7 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
         }
         "layout.save" => save(srv, p),
         "layout.load" => load(srv, p),
+        "layout.rename" => rename(srv, p),
         "layout.delete" => {
             let name = name_param(p)?;
             match std::fs::remove_file(file(srv, &name)) {
@@ -93,10 +99,14 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
 }
 
 fn name_param(p: &Value) -> ApiResult<String> {
+    name_in(p, "name")
+}
+
+fn name_in(p: &Value, key: &str) -> ApiResult<String> {
     let n = p
-        .get("name")
+        .get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| ApiErr::bad("missing `name`"))?;
+        .ok_or_else(|| ApiErr::bad(format!("missing `{key}`")))?;
     if !spec::valid_name(n) {
         return Err(ApiErr::bad(format!(
             "bad layout name {n:?} (1-64 of A-Z a-z 0-9 . _ -, not starting with .)"
@@ -263,6 +273,44 @@ fn save(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     }))
 }
 
+/// Rename a saved layout. Never replaces another one, and the old file goes away only once the
+/// new one is on disk.
+fn rename(srv: &Server, p: &Value) -> ApiResult<Value> {
+    let (name, to) = (name_in(p, "name")?, name_in(p, "to")?);
+    if name == to {
+        return Ok(json!({ "name": to, "renamed": false }));
+    }
+    for (n, what) in [(&name, "is defined in"), (&to, "is taken by")] {
+        if srv.config.read().layouts.contains_key(n) {
+            return Err(ApiErr::conflict(format!("layout {n} {what} init.lua")));
+        }
+    }
+    let Some((_, mut doc)) = read_file(srv, &name)? else {
+        return Err(ApiErr::not_found(format!("no saved layout {name}")));
+    };
+    let (from, dest) = (file(srv, &name), file(srv, &to));
+    // A name that differs only in case is the same file on macOS and Windows.
+    let same = name.eq_ignore_ascii_case(&to)
+        && match (std::fs::canonicalize(&from), std::fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+    if !same && std::fs::symlink_metadata(&dest).is_ok() {
+        return Err(ApiErr::conflict(format!("layout {to} exists")));
+    }
+    doc["name"] = json!(to);
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| ApiErr::internal(e.to_string()))?;
+    let io = |e: std::io::Error| ApiErr::internal(e.to_string());
+    if same {
+        std::fs::rename(&from, &dest).map_err(io)?;
+        lb_common::fs::write_atomic(&dest, &bytes, 0o600).map_err(io)?;
+    } else {
+        lb_common::fs::write_atomic(&dest, &bytes, 0o600).map_err(io)?;
+        std::fs::remove_file(&from).map_err(io)?;
+    }
+    Ok(json!({ "name": to, "renamed": true }))
+}
+
 fn node_spec(m: &Model, n: &Node, tab: &Tab, settings: &Value, redacted: &mut usize) -> NodeSpec {
     match n {
         Node::Split {
@@ -405,7 +453,7 @@ impl Build<'_> {
         let label = ps
             .label
             .as_deref()
-            .map(|l| unique_label(l, &mut self.taken));
+            .map(|l| crate::tree::unique_label(l, &mut self.taken));
         let spec = NewPane {
             cwd,
             command: if run { argv.clone() } else { None },
@@ -469,17 +517,6 @@ fn path_str(path: &[usize]) -> String {
         s.push_str(&format!(".children[{i}]"));
     }
     s
-}
-
-fn unique_label(l: &str, taken: &mut HashSet<String>) -> String {
-    let mut cand = l.to_string();
-    let mut i = 2;
-    while taken.contains(&cand) {
-        cand = format!("{l}-{i}");
-        i += 1;
-    }
-    taken.insert(cand.clone());
-    cand
 }
 
 fn load(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {

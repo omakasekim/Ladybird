@@ -126,6 +126,8 @@ pub struct Attn {
     /// Something happened that may change `cur` (checked after the parse turn).
     dirty: bool,
     prev_state: Option<StatusState>,
+    /// The pane replays its saved text: going quiet after that is not news.
+    replayed: bool,
     exited: bool,
     /// Commands ended + process exits; `wait { fresh }` compares it.
     ends: u64,
@@ -157,6 +159,7 @@ impl Attn {
     pub fn on_event(&mut self, ev: &TermEvent) {
         match ev {
             TermEvent::CommandStart { .. } => {
+                self.replayed = false;
                 self.cur.finished = None;
                 self.quiet = Quiet::Fresh;
                 self.dirty = true;
@@ -197,8 +200,14 @@ impl Attn {
         };
     }
 
+    /// The pane is about to replay the text it had before the server restarted.
+    pub fn on_replay(&mut self) {
+        self.replayed = true;
+    }
+
     /// The user typed into the pane: they are looking at it.
     pub fn on_input(&mut self) {
+        self.replayed = false;
         if self.cur.unread || self.cur.bell {
             self.cur.unread = false;
             self.cur.bell = false;
@@ -228,7 +237,7 @@ impl Attn {
         self.dirty = false;
         let state = tracker.state();
         if self.prev_state == Some(StatusState::Working) && state != StatusState::Working {
-            self.cur.unread = true;
+            self.cur.unread |= !std::mem::take(&mut self.replayed);
         }
         self.prev_state = Some(state);
         let quiet = self.last_output.map(|t| now.saturating_duration_since(t));
@@ -297,53 +306,52 @@ impl Attn {
     }
 }
 
+/// A changed attention state, to be published after the pane lock is let go.
+pub struct Change {
+    pub state: Attention,
+    /// [`Attn::ends`] at that moment.
+    pub ends: u64,
+    pub stamp: u64,
+}
+
 /// Apply the settings to a pane (patterns) and re-derive its state.
-pub fn refresh(inner: &mut PaneInner, now: Instant, cfg: &Cfg) -> Option<Attention> {
+pub fn refresh(inner: &mut PaneInner, now: Instant, cfg: &Cfg) -> Option<Change> {
     if inner.attn.cfg_gen != cfg.generation {
         inner.attn.cfg_gen = cfg.generation;
         inner.tracker.set_extra_waiting(cfg.patterns.clone());
     }
-    inner.attn.update(now, &inner.tracker, &inner.term, cfg)
+    let state = inner.attn.update(now, &inner.tracker, &inner.term, cfg)?;
+    Some(Change {
+        state,
+        ends: inner.attn.ends(),
+        stamp: inner.stamp(),
+    })
 }
 
-/// Publish a changed attention state: model, `wait` watchers, `pane.attention` event.
-pub fn publish(srv: &Server, rt: &PaneRt, a: Attention, ends: u64) {
-    let need = a.need;
-    rt.wait_tx.send_modify(|w| {
-        w.need = need;
-        w.ends = ends;
-    });
-    let changed = {
-        let mut m = srv.model.lock();
-        match m.panes.get_mut(&rt.num) {
-            Some(p) if p.attention != a => {
-                p.attention = a.clone();
-                true
-            }
-            _ => false,
-        }
-    };
-    if changed {
-        srv.emit("pane.attention", json!({ "pane": rt.id, "attention": a }));
-        srv.changed();
+/// The attention state a pane has now, changed or not.
+pub fn current(inner: &mut PaneInner) -> Change {
+    Change {
+        state: inner.attn.current().clone(),
+        ends: inner.attn.ends(),
+        stamp: inner.stamp(),
     }
 }
 
 /// Run `f` on the pane's attention state, then re-derive and publish.
-pub fn with(srv: &Server, rt: &PaneRt, f: impl FnOnce(&mut Attn)) {
+pub fn with(srv: &Server, rt: &Arc<PaneRt>, f: impl FnOnce(&mut Attn)) {
     let cfg = srv.attn.get();
     let out = {
         let mut g = rt.inner.lock();
         f(&mut g.attn);
-        refresh(&mut g, Instant::now(), &cfg).map(|a| (a, g.attn.ends()))
+        refresh(&mut g, Instant::now(), &cfg)
     };
-    if let Some((a, ends)) = out {
-        publish(srv, rt, a, ends);
+    if out.is_some() {
+        srv.publish(rt, None, out);
     }
 }
 
 /// Input reached the pane (keys, paste, `lb send`).
-pub fn on_input(srv: &Server, rt: &PaneRt) {
+pub fn on_input(srv: &Server, rt: &Arc<PaneRt>) {
     let busy = {
         let g = rt.inner.lock();
         let c = g.attn.current();
@@ -631,6 +639,33 @@ mod tests {
         a.on_input();
         tr.on_input(ms(10));
         assert!(!a.update(ms(10), &tr, &t, &cfg).unwrap().bell);
+    }
+
+    /// Old text shown again after a server restart is not new output; what follows is.
+    #[test]
+    fn replayed_text_is_not_news() {
+        let cfg = Cfg::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut t = Terminal::new(60, 10, 100);
+        let mut tr = StatusTracker::new(false);
+        let mut a = Attn::default();
+        a.on_replay();
+        feed(&mut t, &mut a, &mut tr, ms(0), b"$ make\r\nold output\r\n");
+        a.update(ms(0), &tr, &t, &cfg);
+        assert_eq!(tr.state(), StatusState::Working);
+        feed(&mut t, &mut a, &mut tr, ms(50), b"\x1b]133;A\x07$ ");
+        let x = a.update(ms(50), &tr, &t, &cfg).unwrap();
+        assert_eq!((x.need, x.unread), (Some(Need::Prompt), false));
+        // The next command that ends is news again.
+        feed(
+            &mut t,
+            &mut a,
+            &mut tr,
+            ms(90),
+            b"\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
+        );
+        assert!(a.update(ms(90), &tr, &t, &cfg).unwrap().unread);
     }
 
     #[test]

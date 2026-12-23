@@ -105,6 +105,22 @@ impl Server {
         self.spawn();
     }
 
+    /// `kill -9` the server and start it again on the same home. Like the real thing, nothing gets
+    /// a chance to clean up.
+    #[allow(dead_code)]
+    pub fn crash(&mut self) {
+        self.kill9();
+        self.spawn();
+    }
+
+    #[allow(dead_code)]
+    pub fn kill9(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+    }
+
     pub fn stop(&mut self) {
         let _ = self.lb(&["server", "stop"]);
         if let Some(mut c) = self.child.take() {

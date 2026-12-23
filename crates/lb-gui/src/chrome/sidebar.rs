@@ -405,11 +405,8 @@ impl Sidebar {
             Icon::Server,
             t.text_muted,
         );
-        let state = match &sv.conn {
-            Conn::Online => "",
-            Conn::Connecting => i18n::t(K::Connecting),
-            Conn::Offline(_) => i18n::t(K::Offline),
-        };
+        let state = sv.link_text();
+        let state = state.as_ref();
         let sw = if state.is_empty() {
             0.0
         } else {

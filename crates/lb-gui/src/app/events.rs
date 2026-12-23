@@ -1,7 +1,5 @@
 //! Server messages → AppState and pane terminals.
 
-use std::time::Instant;
-
 use base64::Engine as _;
 use lb_proto::model::{Pane, Status, StatusState};
 use lb_proto::{ConfigResult, StateSnapshot, Theme};
@@ -43,6 +41,8 @@ impl App {
             NetEvent::Connected { server } => {
                 if let Some(sv) = self.state.servers.get_mut(&server) {
                     sv.conn = Conn::Online;
+                    sv.link.seen = true;
+                    sv.link.stalled = false;
                 }
                 // Attachments are per connection: every view of this server must re-attach.
                 self.panes.retain(|k, _| k.0 != server);
@@ -61,11 +61,14 @@ impl App {
                 self.calls.insert(id, Pending::Presence);
                 let id = self.net.call(&server, "state.get", json!({}));
                 self.calls.insert(id, Pending::State);
+                let id = self.net.call(&server, "server.info", json!({}));
+                self.calls.insert(id, Pending::Info);
                 let id = self.net.call(&server, "config.get", json!({}));
                 self.calls.insert(id, Pending::Config);
                 let id = self.net.call(&server, "themes.list", json!({}));
                 self.calls.insert(id, Pending::Themes);
                 self.domain_connected(&server);
+                self.fleets_connected(&server);
                 self.redraw();
             }
             NetEvent::Disconnected {
@@ -82,9 +85,9 @@ impl App {
                                 server: server.clone(),
                                 pane: None,
                                 title: i18n::f(K::Disconnected, &[&sv.name]),
-                                body: format!(
-                                    "{reason} · retrying in {:.0} s",
-                                    (retry_in_ms as f32 / 1000.0).ceil()
+                                body: i18n::f(
+                                    K::RetryIn,
+                                    &[&reason, &retry_in_ms.div_ceil(1000).to_string()],
                                 ),
                                 status: None,
                                 read: false,
@@ -108,36 +111,8 @@ impl App {
                         }
                         if let Pending::AiContext(generation) = pending {
                             self.ai_context(generation, Err(e));
-                        } else if let Pending::History(generation) = pending {
-                            if generation == self.state.history.generation {
-                                history_failed(&mut self.state.history, &e.message);
-                                self.redraw();
-                            }
-                        } else if matches!(pending, Pending::Presence) {
-                            // Older servers lack presence ("unknown method"): stay quiet.
-                            if e.message != "offline"
-                                && let Some(pr) = self.state.presence.get_mut(&server)
-                            {
-                                pr.unsupported = true;
-                            }
-                        } else if !matches!(pending, Pending::Ignore) || e.message != "offline" {
-                            // Surface real failures quietly in the activity list.
-                            if e.message != "offline" {
-                                self.state.activity.insert(
-                                    0,
-                                    ActivityItem {
-                                        at: self.state.now,
-                                        server: server.clone(),
-                                        pane: None,
-                                        title: i18n::t(K::RequestFailed).into(),
-                                        body: e.message,
-                                        status: None,
-                                        read: true,
-                                        progress: None,
-                                    },
-                                );
-                                self.state.activity.truncate(200);
-                            }
+                        } else if let Some(pending) = self.refused(pending, &e) {
+                            self.request_failed(&server, pending, e);
                         }
                     }
                 }
@@ -159,6 +134,20 @@ impl App {
             } => self.domain_host_key_changed(server, question, path, line),
             NetEvent::Passphrase { server, id, key } => self.domain_passphrase(server, id, key),
             NetEvent::SshNote { server, text } => self.domain_ssh_note(server, text),
+            NetEvent::Link {
+                server,
+                rtt_ms,
+                stalled,
+            } => {
+                if let Some(sv) = self.state.servers.get_mut(&server) {
+                    let before = sv.link_text();
+                    sv.link.rtt_ms = rtt_ms;
+                    sv.link.stalled = stalled;
+                    if sv.link_text() != before {
+                        self.redraw();
+                    }
+                }
+            }
             NetEvent::ServerMissing { server, os, arch } => self.domain_missing(server, os, arch),
             NetEvent::Output { server, pane, data } => {
                 self.trace.out_bytes += data.len() as u64;
@@ -180,6 +169,73 @@ impl App {
         }
     }
 
+    /// The failures that have a place of their own: a row in Settings, the layout picker, a
+    /// notice. Gives back the ones that have none.
+    fn refused(&mut self, pending: Pending, e: &lb_proto::RpcError) -> Option<Pending> {
+        let msg = if e.message == "offline" {
+            i18n::t(K::ServerOffline).to_owned()
+        } else {
+            e.message.clone()
+        };
+        match pending {
+            Pending::ConfigSet(key) => self.chrome.settings.failed(&key, &msg),
+            Pending::Layouts => self.layout_failed(None, &e.message),
+            // One preview less; the list says what is wrong with a broken layout.
+            Pending::LayoutSpec(_) => {}
+            Pending::FleetCompare => self.fleet_not_compared(msg),
+            Pending::Fleet(_) => self.fleet_problem(msg),
+            Pending::LayoutOp(op) => self.layout_failed(Some(&op), &e.message),
+            Pending::Undo if e.code == lb_proto::ErrorCode::NotFound => {
+                self.notice(i18n::t(K::UndoGone).into());
+            }
+            Pending::Close(_) | Pending::Undo | Pending::Reload | Pending::Told => {
+                self.notice(msg);
+            }
+            other => return Some(other),
+        }
+        self.redraw();
+        None
+    }
+
+    fn request_failed(&mut self, server: &str, pending: Pending, e: lb_proto::RpcError) {
+        if let Pending::History(generation) = pending {
+            if generation == self.state.history.generation {
+                history_failed(&mut self.state.history, &e.message);
+                self.redraw();
+            }
+        } else if matches!(pending, Pending::Fleets) {
+            // Servers before 0.7 have none ("unknown method").
+            self.fleets_listed(server, None);
+        } else if matches!(pending, Pending::Presence) {
+            // Older servers lack presence ("unknown method"): stay quiet.
+            if e.message != "offline"
+                && let Some(pr) = self.state.presence.get_mut(server)
+            {
+                pr.unsupported = true;
+            }
+        } else if matches!(pending, Pending::Domain) && self.domain_needs_session(server, &e) {
+            // A fresh host: its first session opens instead of a tab.
+        } else if !matches!(pending, Pending::Ignore) || e.message != "offline" {
+            // Surface real failures quietly in the activity list.
+            if e.message != "offline" {
+                self.state.activity.insert(
+                    0,
+                    ActivityItem {
+                        at: self.state.now,
+                        server: server.to_string(),
+                        pane: None,
+                        title: i18n::t(K::RequestFailed).into(),
+                        body: e.message,
+                        status: None,
+                        read: true,
+                        progress: None,
+                    },
+                );
+                self.state.activity.truncate(200);
+            }
+        }
+    }
+
     /// Drag-and-drop upload progress: one activity row per upload, updated in place; on success the
     /// server-side path is pasted into the pane the file was dropped on.
     fn upload_event(
@@ -191,7 +247,7 @@ impl App {
         total: u64,
         result: Option<Result<String, String>>,
     ) {
-        let title = format!("Upload {name}");
+        let title = i18n::f(K::UpTitle, &[name]);
         let host = self
             .state
             .servers
@@ -200,14 +256,17 @@ impl App {
             .unwrap_or_else(|| server.to_string());
         let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
         let body = match &result {
-            None => format!(
-                "to {host} · {:.1} of {:.1} MiB ({}%)",
-                mib(sent),
-                mib(total),
-                (sent * 100).checked_div(total).unwrap_or(0)
+            None => i18n::f(
+                K::UpProgress,
+                &[
+                    &host,
+                    &format!("{:.1}", mib(sent)),
+                    &format!("{:.1}", mib(total)),
+                    &(sent * 100).checked_div(total).unwrap_or(0).to_string(),
+                ],
             ),
-            Some(Ok(path)) => format!("to {host} · {:.1} MiB · {path}", mib(total)),
-            Some(Err(e)) => format!("to {host} failed: {e}"),
+            Some(Ok(path)) => i18n::f(K::UpDone, &[&host, &format!("{:.1}", mib(total)), path]),
+            Some(Err(e)) => i18n::f(K::UpFailed, &[&host, e]),
         };
         let progress = match result {
             None if total > 0 => Some((sent as f64 / total as f64).clamp(0.0, 1.0) as f32),
@@ -292,12 +351,45 @@ impl App {
         self.redraw();
     }
 
+    /// An unread row in the activity list. The same one is not added twice in a row (a server
+    /// that reconnects says the same thing again).
+    fn server_note(&mut self, server: &str, title: String, body: String) {
+        let known = self
+            .state
+            .activity
+            .iter()
+            .any(|a| a.server == server && a.title == title && a.body == body);
+        if known {
+            return;
+        }
+        self.state.activity.insert(
+            0,
+            ActivityItem {
+                at: self.state.now,
+                server: server.to_string(),
+                pane: None,
+                title,
+                body,
+                status: None,
+                read: false,
+                progress: None,
+            },
+        );
+        self.state.activity.truncate(200);
+        self.redraw();
+    }
+
     fn response(&mut self, server: &str, pending: Pending, v: Value) {
         match pending {
             Pending::State => {
                 let parsed = serde_json::from_value::<StateSnapshot>(v);
                 if let Err(e) = &parsed {
-                    eprintln!("ladybird: bad state.get from {server}: {e}");
+                    // An empty window with no reason would look like lost sessions.
+                    self.server_note(
+                        server,
+                        i18n::t(K::RequestFailed).into(),
+                        format!("state.get: {e}"),
+                    );
                 }
                 if let Ok(s) = parsed {
                     // A fresh local server: open a first session so the window is never empty.
@@ -310,6 +402,12 @@ impl App {
                             .call(server, "session.create", json!({ "name": "main" }));
                         self.calls.insert(id, Pending::Ignore);
                     }
+                }
+            }
+            Pending::Info => {
+                let theirs = v.get("version").and_then(Value::as_str).unwrap_or("");
+                if let Some((title, body)) = version_note(theirs, lb_proto::VERSION) {
+                    self.server_note(server, title, body);
                 }
             }
             Pending::Config => {
@@ -339,12 +437,19 @@ impl App {
                     .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
                     .unwrap_or_default();
                 let (cols, rows) = pane.as_ref().map(|p| (p.cols, p.rows)).unwrap_or((80, 24));
-                let pal = lb_term::palette::Palette::from_theme(&self.state.theme);
-                let mut view = PaneView::new(&key.0, &key.1, cols, rows, pal);
+                let lines = self
+                    .setting("scrollback_lines")
+                    .and_then(Value::as_u64)
+                    .map_or(crate::term::SCROLLBACK, |n| n.min(10_000_000) as usize);
+                let pal = self.palette();
+                let mut view = PaneView::with_scrollback(&key.0, &key.1, (cols, rows), pal, lines);
                 if let Some((w, h)) = self.cell_px() {
                     view.term.lock().set_cell_pixels(w, h);
                 }
-                view.term.lock().feed_raw(&snap);
+                let compress = self.setting("scrollback_compress").and_then(Value::as_bool);
+                view.term.lock().set_compression(compress.unwrap_or(true));
+                // Its events (title, colours, replies) are not news: the state has them.
+                view.term.lock().feed_snapshot(&snap);
                 // The snapshot carries no OSC 133 marks: adopt the server's command blocks.
                 super::blocks::import(&mut view, &v);
                 view.has_snapshot = true;
@@ -391,7 +496,21 @@ impl App {
             Pending::AiContext(generation) => self.ai_context(generation, Ok(v)),
             Pending::Domain => self.domain_ran(server, &v),
             Pending::AgentLines => self.agent_lines(server, &v),
-            Pending::Ignore => {}
+            Pending::Fleets => self.fleets_listed(server, Some(&v)),
+            Pending::FleetCompare => self.fleet_compared(server, &v),
+            Pending::Fleet(r) => self.fleet_done(r, &v),
+            Pending::Close(name) => self.closed(server, &name, &v),
+            Pending::Undo => self.reopened(server, &v),
+            Pending::Layouts => self.layouts_listed(server, &v),
+            Pending::LayoutSpec(name) => self.layout_spec(server, &name, &v),
+            Pending::LayoutOp(op) => self.layout_done(server, &op, &v),
+            Pending::Reload => {
+                // A broken file says so itself (the config error notice).
+                if v.get("ok").and_then(Value::as_bool) != Some(false) {
+                    self.notice(i18n::t(K::ConfigReloaded).into());
+                }
+            }
+            Pending::ConfigSet(_) | Pending::Told | Pending::Ignore => {}
         }
     }
 
@@ -453,13 +572,31 @@ impl App {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let size_changed = (c.font.size - self.base_font).abs() > 0.01;
-        let family_changed = self.state.config.as_ref().is_none_or(|old| {
-            old.font.family != c.font.family
-                || old.settings.get("font_fallback") != c.settings.get("font_fallback")
-                || old.settings.get("font_features") != c.settings.get("font_features")
-                || old.settings.get("font_weight") != c.settings.get("font_weight")
-        });
-        let _ = Instant::now;
+        let changed = |keys: &[&str]| {
+            self.state.config.as_ref().is_none_or(|old| {
+                keys.iter()
+                    .any(|k| old.settings.get(k) != c.settings.get(k))
+            })
+        };
+        let family_changed = changed(&[
+            "font_fallback",
+            "font_features",
+            "font_weight",
+            "line_height",
+        ]) || self
+            .state
+            .config
+            .as_ref()
+            .is_none_or(|old| old.font.family != c.font.family);
+        let padding_changed = changed(&["padding"]);
+        let bold_changed = changed(&["bold_is_bright"]);
+        if changed(&["scrollback_compress"]) {
+            let on = c.settings.get("scrollback_compress");
+            let on = on.and_then(Value::as_bool).unwrap_or(true);
+            for p in self.panes.values_mut() {
+                p.term.lock().set_compression(on);
+            }
+        }
         if c.font.size > 0.0 {
             self.base_font = c.font.size;
             if size_changed {
@@ -467,7 +604,17 @@ impl App {
             }
         }
         self.state.config = Some(c);
+        self.apply_a11y_settings();
         self.pick_theme();
+        if bold_changed {
+            self.set_theme(self.state.theme.clone());
+        }
+        if padding_changed {
+            for p in self.panes.values_mut() {
+                p.invalidate();
+            }
+            self.layout_tab = None;
+        }
         if size_changed || family_changed {
             self.reload_fonts();
         }
@@ -483,23 +630,26 @@ impl App {
             .as_ref()
             .map(|c| crate::theme::effective_theme_name(c, self.system_dark))
             .unwrap_or_default();
-        let found = self
-            .state
-            .themes
-            .iter()
-            .find(|t| t.name == name)
-            .cloned()
-            .or_else(|| crate::theme::builtin().into_iter().find(|t| t.name == name));
-        if let Some(t) = found
+        if let Some(t) = self.find_theme(&name)
             && t != self.state.theme
         {
             self.set_theme(t);
         }
     }
 
+    /// A theme by name: the server's, else a built-in one.
+    pub(crate) fn find_theme(&self, name: &str) -> Option<Theme> {
+        self.state
+            .themes
+            .iter()
+            .find(|t| t.name == name)
+            .cloned()
+            .or_else(|| crate::theme::builtin().into_iter().find(|t| t.name == name))
+    }
+
     pub(crate) fn set_theme(&mut self, t: Theme) {
         self.state.theme = t;
-        let pal = lb_term::palette::Palette::from_theme(&self.state.theme);
+        let pal = self.palette();
         let mut qc = lb_term::QueryColors {
             fg: pal.fg,
             bg: pal.bg,
@@ -519,7 +669,7 @@ impl App {
             "state.changed" => {
                 let parsed = serde_json::from_value::<StateSnapshot>(data);
                 if let Err(e) = &parsed {
-                    eprintln!("ladybird: bad state.changed from {server}: {e}");
+                    lb_common::errln!("ladybird: bad state.changed from {server}: {e}");
                 }
                 if let Ok(s) = parsed {
                     self.apply_state(server, s);
@@ -625,6 +775,7 @@ impl App {
             }
             "pane.bell" => {}
             "pane.attention" => self.attention_event(server, &data),
+            "fleet.changed" => self.load_fleets(server),
             "pane.reveal" => {
                 // After `lb search --jump` focused the pane: show the hit's absolute line.
                 let pane = data
@@ -834,6 +985,25 @@ fn presence_name() -> String {
         .unwrap_or_else(|| "me".into())
 }
 
+/// Title and body for a server whose minor version differs from this window's; patch releases
+/// speak the same protocol. `None` too for a version that does not parse.
+fn version_note(theirs: &str, mine: &str) -> Option<(String, String)> {
+    let parse = |v: &str| {
+        let mut it = v.split(['.', '-', '+']);
+        Some((
+            it.next()?.parse::<u32>().ok()?,
+            it.next()?.parse::<u32>().ok()?,
+        ))
+    };
+    let (t, m) = (parse(theirs)?, parse(mine)?);
+    let (title, body) = match t.cmp(&m) {
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Less => (K::ServerOlder, K::ServerOlderBody),
+        std::cmp::Ordering::Greater => (K::ServerNewer, K::ServerNewerBody),
+    };
+    Some((i18n::f(title, &[theirs]), i18n::f(body, &[mine])))
+}
+
 #[cfg(test)]
 mod preview_tests {
     #[test]
@@ -842,6 +1012,25 @@ mod preview_tests {
         assert_eq!(super::preview_lines(t), ["b", "c", " d"]);
         assert!(super::preview_lines("").is_empty());
         assert_eq!(super::preview_lines("only"), ["only"]);
+    }
+
+    #[test]
+    fn another_server_version_is_explained() {
+        let note = |a, b| super::version_note(a, b);
+        let (title, body) = note("0.5.0", "0.7.0").unwrap();
+        assert!(
+            title.contains("older") && title.contains("0.5.0"),
+            "{title}"
+        );
+        assert!(
+            body.contains("0.7.0") && body.contains("lb kill-server"),
+            "{body}"
+        );
+        assert!(note("0.10.0", "0.9.1").unwrap().0.contains("newer"));
+        // Patch releases speak the same protocol; test servers have no version.
+        assert_eq!(note("0.7.3", "0.7.0"), None);
+        assert_eq!(note("mock", "0.7.0"), None);
+        assert_eq!(note("", "0.7.0"), None);
     }
 }
 
@@ -868,9 +1057,9 @@ pub(crate) fn history_failed(h: &mut crate::model::HistoryView, message: &str) {
     h.error = Some(if message.contains("unknown method") {
         i18n::t(K::HistoryOldServer).into()
     } else if message == "offline" {
-        "Server offline".into()
+        i18n::t(K::ServerOffline).into()
     } else {
-        format!("History unavailable: {message}")
+        i18n::f(K::HistoryUnavailable, &[message])
     });
     h.generation += 1;
 }

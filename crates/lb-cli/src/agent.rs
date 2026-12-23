@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_PROMPT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_PROMPT_BYTES: usize = 256 * 1024;
 const MAX_HOOKS: usize = 8;
 const HOOK_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_MAX_LINES: usize = 20;
@@ -397,12 +397,18 @@ fn push_prompt(command: &mut Vec<String>, flag: Option<&str>, prompt: &str) {
             if dashed {
                 command.push("--".to_string());
             }
-            command.push(prompt.to_string());
+            // One word may be the name of a subcommand (`claude update`), with `--` too. With a
+            // space behind it, it is not, and reads the same.
+            let word = !prompt.is_empty()
+                && prompt
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b));
+            command.push(format!("{prompt}{}", if word { " " } else { "" }));
         }
     }
 }
 
-fn read_prompt_file(path: &Path) -> Result<String> {
+pub(crate) fn read_prompt_file(path: &Path) -> Result<String> {
     let f = std::fs::File::open(path)
         .with_context(|| format!("opening prompt file {}", path.display()))?;
     let mut buf = Vec::new();
@@ -484,10 +490,7 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
             if ctx.remote().is_some() {
                 bail!("--worktree needs a local server (git runs on this machine)");
             }
-            let dir = match &sp.cwd {
-                Some(d) => PathBuf::from(d),
-                None => std::env::current_dir().context("current directory")?,
-            };
+            let dir = crate::worktree::start_dir(sp.cwd.as_deref())?;
             let name = if !name.is_empty() {
                 name.clone()
             } else {
@@ -495,12 +498,19 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
                     .clone()
                     .unwrap_or_else(|| kind_name(sp.kind).to_string())
             };
-            Some(crate::worktree::create(
+            let mut w = crate::worktree::create(
                 &dir,
                 &name,
                 sp.base.as_deref(),
                 sp.worktree_root.as_deref(),
-            )?)
+            )?;
+            w.label = sp.label.clone();
+            // Recorded before the agent starts, so an interrupted spawn can still be finished.
+            if let Err(e) = crate::worktree::save_record(ctx, &w) {
+                crate::worktree::rollback(ctx, &w);
+                return Err(e);
+            }
+            Some(w)
         }
         None => None,
     };
@@ -536,9 +546,10 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
         insert_opt(&mut p, "lineage", Some(lin));
     }
 
-    let res = ctx
-        .connect()
-        .and_then(|mut c| match c.call("run", p.clone()) {
+    // Set once the server may have started the agent without us hearing about it.
+    let mut unanswered = false;
+    let res = ctx.connect().and_then(|mut c| {
+        let r = match c.call("run", p.clone()) {
             // Our own pane may be gone: start without a parent rather than fail.
             Err(e)
                 if p.pointer("/lineage/parent").is_some()
@@ -556,14 +567,24 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
                 c.call("run", p)
             }
             r => r,
-        });
+        };
+        unanswered = r.as_ref().is_err_and(|e| !e.is::<ServerError>());
+        r
+    });
     let mut res = match res {
         Ok(r) => r,
         Err(e) => {
-            if let Some(w) = &wt {
-                crate::worktree::rollback(w);
-            }
-            return Err(e);
+            return Err(match &wt {
+                Some(w) if unanswered => e.context(format!(
+                    "the server did not answer, so the agent may be running: the worktree {} is kept (lb agent finish {})",
+                    w.path, w.name
+                )),
+                Some(w) => {
+                    crate::worktree::rollback(ctx, w);
+                    e
+                }
+                None => e,
+            });
         }
     };
     if let Some(mut w) = wt {
@@ -571,7 +592,6 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
             .pointer("/pane/id")
             .and_then(Value::as_str)
             .map(String::from);
-        w.label = sp.label.clone();
         if let Err(e) = crate::worktree::save_record(ctx, &w) {
             eprintln!("lb: could not record worktree {}: {e:#}", w.name);
         }
@@ -601,14 +621,6 @@ fn format_age(now_s: u64, since_s: u64) -> String {
     } else {
         format!("{}d", d / 86400)
     }
-}
-
-fn utc_hms(now_s: u64) -> String {
-    let day_s = now_s % 86400;
-    let h = day_s / 3600;
-    let m = (day_s % 3600) / 60;
-    let s = day_s % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn shorten_cwd(path: &str, home: Option<&str>) -> String {
@@ -986,7 +998,7 @@ fn watch(
                 serde_json::to_writer(&mut o, &obj)?;
                 o.write_all(b"\n")?;
             } else {
-                let mut line = format!("{} {pane_id}", utc_hms(at));
+                let mut line = format!("{} {pane_id}", crate::clock::hms(at));
                 if !info.label.is_empty() {
                     line.push(' ');
                     line.push_str(&info.label);
@@ -1530,10 +1542,7 @@ line 10
     }
 
     #[test]
-    fn utc_clock_and_cwd_shorten() {
-        assert_eq!(utc_hms(0), "00:00:00");
-        assert_eq!(utc_hms(3661), "01:01:01");
-        assert_eq!(utc_hms(86400 + 45296), "12:34:56");
+    fn cwd_shorten() {
         assert_eq!(shorten_cwd("/Users/alice", Some("/Users/alice")), "~");
         assert_eq!(
             shorten_cwd("/Users/alice/work", Some("/Users/alice")),

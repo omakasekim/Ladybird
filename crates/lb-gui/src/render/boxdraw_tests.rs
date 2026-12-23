@@ -16,6 +16,13 @@ fn all_handled_chars() -> impl Iterator<Item = char> {
         .chain('\u{2580}'..='\u{259F}')
         .chain('\u{2800}'..='\u{28FF}')
         .chain('\u{E0B0}'..='\u{E0BF}')
+        .chain(legacy_chars())
+}
+
+fn legacy_chars() -> impl Iterator<Item = char> {
+    ('\u{1FB00}'..='\u{1FBFF}')
+        .chain('\u{1CC00}'..='\u{1CEFF}')
+        .filter(|&c| handles(c))
 }
 
 fn count_components(mask: &[u8], w: u32, h: u32) -> usize {
@@ -320,5 +327,171 @@ fn diagonals_are_antialiased() {
             "expected AA for {c:?}"
         );
         assert!(mask.contains(&255), "expected full coverage for {c:?}");
+    }
+}
+
+/// The union and overlap of characters that together fill a cell.
+fn assert_tiles(chars: &[char]) {
+    for &(w, h, line) in &SIZES[1..] {
+        let masks: Vec<Vec<u8>> = chars
+            .iter()
+            .map(|&c| rasterize(c, w, h, line).unwrap())
+            .collect();
+        for i in 0..(w * h) as usize {
+            let sum: u32 = masks.iter().map(|m| u32::from(m[i])).sum();
+            // Anti-aliased edges may round by one step each.
+            let slack = chars.len() as u32;
+            assert!(
+                sum.abs_diff(255) <= slack,
+                "{chars:?} at {w}x{h}: pixel {i} sums to {sum}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_coverage() {
+    // 60 sextants, 230 octants, and the shapes between them.
+    let n = |a: char, b: char| (a..=b).filter(|&c| handles(c)).count();
+    assert_eq!(n('\u{1FB00}', '\u{1FB3B}'), 60);
+    assert_eq!(n('\u{1CD00}', '\u{1CDE5}'), 230);
+    assert_eq!(
+        n('\u{1FB3C}', '\u{1FBAE}'),
+        114,
+        "all but the unassigned 1FB93"
+    );
+    for c in ['\u{1FB93}', '\u{1FBF0}', '\u{1CDE6}', '\u{1CC00}'] {
+        assert!(!handles(c), "{c:?}");
+    }
+    // Everything handled draws something.
+    for c in legacy_chars() {
+        for &(w, h, line) in &SIZES[1..] {
+            let m = rasterize(c, w, h, line).unwrap();
+            assert!(m.iter().any(|&v| v > 0), "{c:?} is empty at {w}x{h}");
+            assert!(
+                m.iter().any(|&v| v < 255),
+                "{c:?} is a full block at {w}x{h}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blocks_that_complete_each_other_meet_exactly() {
+    // Sextants: 1 with 23456, 12 with 3456, 135 is ▌.
+    assert_tiles(&['\u{1FB00}', '\u{1FB3B}']);
+    assert_tiles(&['\u{1FB02}', '\u{1FB39}']);
+    assert_tiles(&['\u{1FB0B}', '\u{1FB30}']);
+    // Octants: 3 with 1245678, 1 with 2345678; quarters with each other.
+    assert_tiles(&['\u{1CD00}', '\u{1CDE3}']);
+    assert_tiles(&['\u{1CEA8}', '\u{1CDE5}']);
+    assert_tiles(&['\u{1FB82}', '\u{2586}']);
+    assert_tiles(&['\u{1FB85}', '\u{2582}']);
+    assert_tiles(&['\u{1FBE6}', '\u{1FBE7}', '\u{1FB82}', '\u{2582}']);
+    // Upper k eighths with lower 8 - k, right with left.
+    for (upper, lower) in [
+        ('\u{1FB83}', '\u{2585}'),
+        ('\u{1FB84}', '\u{2583}'),
+        ('\u{1FB86}', '\u{2581}'),
+        ('\u{1FB87}', '\u{258A}'),
+        ('\u{1FB88}', '\u{258B}'),
+        ('\u{1FB89}', '\u{258D}'),
+        ('\u{1FB8A}', '\u{258E}'),
+        ('\u{1FB8B}', '\u{258F}'),
+    ] {
+        assert_tiles(&[upper, lower]);
+    }
+    // Wedges with the same line: 1FB3C fills under it, 1FB52 over it.
+    for k in 0..22u32 {
+        let c = |v: u32| char::from_u32(v).unwrap();
+        assert_tiles(&[c(0x1FB3C + k), c(0x1FB52 + k)]);
+    }
+    // The four triangles; three quarters with the quarter it lacks.
+    assert_tiles(&['\u{1FB6C}', '\u{1FB6D}', '\u{1FB6E}', '\u{1FB6F}']);
+    for k in 0..4u32 {
+        let c = |v: u32| char::from_u32(v).unwrap();
+        assert_tiles(&[c(0x1FB68 + k), c(0x1FB6C + k)]);
+    }
+    assert_tiles(&['\u{1FB9A}', '\u{1FB9B}']);
+    assert_tiles(&['\u{1FB95}', '\u{1FB96}']);
+    assert_tiles(&['\u{1FB8C}', '\u{1FB8D}', '\u{1FB90}']);
+}
+
+#[test]
+fn sextants_and_octants_have_the_named_cells_set() {
+    let (w, h) = (16, 48);
+    let at = |m: &[u8], x: u32, y: u32| m[(y * w + x) as usize] == 255;
+    // Which of the 2 x `rows` boxes are filled, as the digits in the character's name.
+    let digits = |c: char, rows: u32| -> String {
+        let m = rasterize(c, w, h, 1).unwrap();
+        (0..rows * 2)
+            .filter(|i| {
+                let (col, row) = (i % 2, i / 2);
+                at(&m, w / 4 + col * w / 2, h / rows * row + h / rows / 2)
+            })
+            .map(|i| (i + 1).to_string())
+            .collect()
+    };
+    for (c, want) in [
+        ('\u{1FB00}', "1"),
+        ('\u{1FB13}', "35"),
+        ('\u{1FB14}', "235"),
+        ('\u{1FB27}', "146"),
+        ('\u{1FB28}', "1246"),
+        ('\u{1FB3B}', "23456"),
+    ] {
+        assert_eq!(digits(c, 3), want, "{c:?}");
+    }
+    for (c, want) in [
+        ('\u{1CD00}', "3"),
+        ('\u{1CD01}', "23"),
+        ('\u{1CD05}', "124"),
+        ('\u{1CDE5}', "2345678"),
+        ('\u{1CEA8}', "1"),
+        ('\u{1CEAB}', "2"),
+        ('\u{1CEA3}', "7"),
+        ('\u{1CEA0}', "8"),
+        ('\u{1FBE6}', "35"),
+        ('\u{1FBE7}', "46"),
+    ] {
+        assert_eq!(digits(c, 4), want, "{c:?}");
+    }
+}
+
+/// Lines and stripes that leave a cell enter the next one at the same place.
+#[test]
+fn strokes_run_on_into_the_next_cell() {
+    for &(w, h, line) in &SIZES[1..] {
+        let m = |c: char| rasterize(c, w, h, line).unwrap();
+        let col =
+            |m: &[u8], x: u32| -> Vec<u8> { (0..h).map(|y| m[(y * w + x) as usize]).collect() };
+        let row = |m: &[u8], y: u32| m[(y * w) as usize..((y + 1) * w) as usize].to_vec();
+        // Middle of the coverage along an edge, in pixels.
+        let centre = |v: &[u8]| {
+            let sum: f32 = v.iter().map(|&x| f32::from(x)).sum();
+            let at: f32 = v
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| (i as f32 + 0.5) * f32::from(x))
+                .sum();
+            at / sum
+        };
+        // A zigzag: up to the right, down to the right.
+        let (up, down) = (m('\u{1FBA7}'), m('\u{1FBA6}'));
+        assert!((centre(&col(&up, w - 1)) - centre(&col(&up, 0))).abs() < 0.01);
+        assert!((centre(&col(&down, w - 1)) - centre(&col(&down, 0))).abs() < 0.01);
+        // Within what the slope moves over one pixel.
+        let slope = h as f32 / w as f32;
+        assert!((centre(&col(&up, 0)) - h as f32 / 2.0).abs() <= slope);
+        assert!((centre(&row(&up, 0)) - w as f32 / 2.0).abs() < 0.01);
+        // Diagonal fill: the first column after the last one, half a pixel on each side.
+        for c in ['\u{1FB98}', '\u{1FB99}'] {
+            let f = m(c);
+            let share = f.iter().map(|&v| f32::from(v)).sum::<f32>() / (255.0 * (w * h) as f32);
+            assert!(
+                (share - 0.5).abs() < 0.05,
+                "{c:?} covers {share} at {w}x{h}"
+            );
+        }
     }
 }

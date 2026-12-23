@@ -4,7 +4,7 @@
 //! Keyboard: up/down/page, enter focuses the pane, escape closes.
 
 use super::style::*;
-use super::widgets::{self, ListState};
+use super::widgets::{self, ButtonKind, ListState};
 use super::{Ctx, data};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Intent, Overlay, ServerView};
@@ -114,7 +114,12 @@ pub fn draw_badge(
     max_w: f32,
 ) -> f32 {
     b.text(scratch);
-    let tw = cx.m.width(cx.p, scratch, FONT_XS, Weight::Medium);
+    pill(cx, right, cy, scratch, b.color(cx.t), max_w)
+}
+
+/// Text on a tint of its colour, ending at `right`. Returns its width (0 when there is no room).
+pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, c: Rgba, max_w: f32) -> f32 {
+    let tw = cx.m.width(cx.p, text, FONT_XS, Weight::Medium);
     let w = (tw + 12.0).min(max_w);
     if w < 24.0 {
         return 0.0;
@@ -125,14 +130,13 @@ pub fn draw_badge(
         w,
         BADGE_H,
     );
-    let c = b.color(cx.t);
     cx.p.rect(r, BADGE_H * 0.5, crate::theme::with_alpha(c, 0.16));
     let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
     cx.m.draw_fit(
         cx.p,
         r.x + 6.0,
         r.center_v(lh),
-        scratch,
+        text,
         FONT_XS,
         Weight::Medium,
         c,
@@ -174,14 +178,15 @@ fn lookup<'a>(state: &'a AppState, k: &RowKey) -> Option<(&'a ServerView, &'a Pa
 }
 
 /// The line under a row's title: the last line `attention.list` reported, else the status
-/// reason.
+/// reason, else the folder it works in.
 pub fn detail<'a>(state: &'a AppState, k: &RowKey, p: &'a Pane) -> &'a str {
     state
         .agent_lines
         .get(k)
         .map(String::as_str)
         .or(p.status.reason.as_deref())
-        .unwrap_or("")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&p.cwd)
 }
 
 /// Accessible label of a row: "claude, waiting, needs approval, Do you want…, 2m".
@@ -213,11 +218,17 @@ pub fn row_label(state: &AppState, k: &RowKey) -> String {
 #[derive(Default)]
 pub struct AgentsView {
     list: ListState,
+    panel: Rect,
     scratch: String,
     badge: String,
 }
 
 impl AgentsView {
+    /// Selected row and panel, for the accessibility tree.
+    pub fn a11y_view(&self) -> (usize, Rect) {
+        (self.list.selected, self.panel)
+    }
+
     pub fn draw(&mut self, cx: &mut Ctx, opened: bool) {
         if opened {
             self.list.reset();
@@ -257,6 +268,7 @@ impl AgentsView {
         }
         self.list.top = self.list.top.min(len.saturating_sub(visible));
 
+        self.panel = panel;
         widgets::panel(cx.p, panel, cx.t);
         let (header, rest) = panel.take_top(HEADER_H);
         let lh = cx.m.line_h(cx.p, FONT, Weight::Medium);
@@ -270,7 +282,16 @@ impl AgentsView {
             cx.t.text,
             header.w * 0.5,
         );
-        // Right: how many ask for you.
+        // Right: the fleets, when there are any, and how many ask for you.
+        let mut right = header.right() - 16.0;
+        let mut fleets = false;
+        if !cx.state.fleets.list.is_empty() {
+            let label = i18n::t(K::ActFleet);
+            let bw = cx.m.width(cx.p, label, FONT, Weight::Medium) + 24.0;
+            let r = Rect::new(right + 8.0 - bw, header.y + 8.0, bw, HEADER_H - 16.0).snap();
+            fleets = widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Secondary, cx.t);
+            right = r.x - 12.0;
+        }
         let asking = rows
             .iter()
             .filter_map(|k| lookup(cx.state, k))
@@ -285,7 +306,7 @@ impl AgentsView {
             let lh_s = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
             let tw = cx.m.width(cx.p, &self.scratch, FONT_SM, Weight::Regular);
             cx.p.text(
-                (header.right() - 16.0 - tw).round(),
+                (right - tw).round(),
                 header.center_v(lh_s),
                 &self.scratch,
                 FONT_SM,
@@ -311,7 +332,13 @@ impl AgentsView {
             activate = Some(i);
         }
 
-        if let Some(i) = activate {
+        if fleets {
+            cx.close(Overlay::Agents);
+            cx.out.push(Intent::Action {
+                name: super::fleet::ACTION.into(),
+                args: serde_json::Value::Null,
+            });
+        } else if let Some(i) = activate {
             if let Some(k) = rows.get(i)
                 && let Some((sv, _)) = lookup(cx.state, k)
                 && let Some(f) = data::focus_pane(sv, &k.1)

@@ -54,6 +54,7 @@ impl Env {
             identity_files: vec![self.key_path.clone()],
             identities_only: false,
             known_hosts: vec![self.known_hosts.clone()],
+            ..Default::default()
         }
     }
 
@@ -933,12 +934,49 @@ fn route_follows_openssh_proxyjump() {
     assert!(format!("{e:#}").contains("longer than"), "{e:#}");
 }
 
+#[tokio::test]
+async fn a_silent_server_times_out_and_a_slow_answer_does_not() {
+    let env = Env::new();
+    let prompt = |answer_after: Duration| -> HostKeyPrompt {
+        Arc::new(move |_q| {
+            Box::pin(async move {
+                tokio::time::sleep(answer_after).await;
+                true
+            })
+        })
+    };
+    // Accepts, and never says a word.
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = mute.local_addr().unwrap().port();
+    let held = tokio::spawn(async move { mute.accept().await });
+    let mut ep = env.endpoint(port);
+    ep.connect_timeout = Some(Duration::from_secs(1));
+    let mut o = opts();
+    o.prompt = Some(prompt(Duration::ZERO));
+    let t = std::time::Instant::now();
+    let e = Session::connect(&Route::direct(ep), &o)
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{e:#}").contains("timed out"), "{e:#}");
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    drop(held);
+    // The user takes longer than ConnectTimeout to compare the fingerprint.
+    let srv = TestServer::start(env.server_cfg()).await;
+    let mut ep = env.endpoint(srv.port());
+    ep.connect_timeout = Some(Duration::from_secs(1));
+    o.prompt = Some(prompt(Duration::from_millis(2500)));
+    let s = Session::connect(&Route::direct(ep), &o).await.unwrap();
+    assert_eq!(s.exec("echo hi", None).await.unwrap().stdout, b"hi\n");
+}
+
 #[test]
 fn route_from_config() {
     let home = Path::new("/home/me");
     let cfg = SshConfig::parse(
         "Host box\n HostName box.internal\n User u\n Port 2200\n IdentityFile %d/.ssh/id_%h\n ProxyJump j@hop:2201\n\
-         Host hop\n HostName hop.internal\n IdentitiesOnly yes\n\
+         ConnectTimeout 1m\n ServerAliveInterval 0\n\
+         Host hop\n HostName hop.internal\n IdentitiesOnly yes\n ConnectTimeout 0\n ServerAliveInterval 20\n\
          Host pc\n ProxyCommand nc %h %p\n",
         home,
     );
@@ -962,6 +1000,12 @@ fn route_from_config() {
     );
     assert!(j.identities_only);
     assert_eq!(j.alias, "j@hop:2201");
+    // Each hop has its own times; 0 is "no keepalive" and "the usual timeout".
+    let o = ConnectOptions::default();
+    assert_eq!(r.target.connect_timeout(&o), Duration::from_secs(60));
+    assert_eq!(r.target.keepalive(&o), None);
+    assert_eq!(j.connect_timeout(&o), o.connect_timeout);
+    assert_eq!(j.keepalive(&o), Some(Duration::from_secs(20)));
     assert_eq!(j.identity_files.len(), 3, "defaults: ed25519, ecdsa, rsa");
     // CLI overrides beat the config.
     let r = Route::resolve_in("box", &cfg, Some(1), Some("cli"), home).unwrap();

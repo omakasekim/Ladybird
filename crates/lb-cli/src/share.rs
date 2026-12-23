@@ -40,8 +40,9 @@ pub enum ShareCmd {
 }
 
 /// Browser link for a share token: the server's own `/app`, token in the URL fragment.
-/// TLS servers get `https://<hostname>:<port>`; a loopback-only server without TLS gets
-/// `http://127.0.0.1:<port>` (same machine only); a remote server keeps the host of `--server`.
+/// TLS servers get `https://<hostname>:<port>`, or their loopback address when they listen on
+/// nothing else; a server without TLS gets `http://127.0.0.1:<port>` (same machine only); a
+/// remote server keeps the host of `--server`.
 fn web_link(
     ctx: &Ctx,
     sf: Option<&lb_proto::ServerFile>,
@@ -49,8 +50,13 @@ fn web_link(
     port: u64,
     token: &str,
 ) -> String {
-    let base = match (sf, ctx.remote()) {
-        (Some(sf), _) if sf.tls => format!("https://{host}:{port}"),
+    format!("{}/app#token={token}", web_base(ctx, sf, host, port))
+}
+
+/// Origin of the server's web client as a browser reaches it (no path).
+pub fn web_base(ctx: &Ctx, sf: Option<&lb_proto::ServerFile>, host: &str, port: u64) -> String {
+    match (sf, ctx.remote()) {
+        (Some(sf), _) if sf.tls => format!("https://{}:{port}", tls_host(sf, host)),
         (Some(_), _) => format!("http://127.0.0.1:{port}"),
         (None, Some(r)) => {
             let r = r.trim_end_matches('/');
@@ -64,8 +70,23 @@ fn web_link(
             }
         }
         (None, None) => format!("https://{host}:{port}"),
-    };
-    format!("{base}/app#token={token}")
+    }
+}
+
+/// The loopback address a server listens on, when that is all it listens on.
+fn only_loopback(sf: &lb_proto::ServerFile) -> Option<&str> {
+    sf.listen
+        .as_deref()
+        .filter(|l| lb_remote::url::is_loopback_host(l))
+}
+
+/// The name a TLS server is reached by: this machine's, unless only this machine can.
+fn tls_host(sf: &lb_proto::ServerFile, hostname: &str) -> String {
+    match only_loopback(sf) {
+        Some(l) if l.contains(':') && !l.starts_with('[') => format!("[{l}]"),
+        Some(l) => l.to_string(),
+        None => hostname.to_string(),
+    }
 }
 
 /// "90s", "30m", "2h", "7d", "1h30m" or plain seconds → seconds.
@@ -184,10 +205,17 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
             let connect = match sf.as_ref() {
                 Some(sf) if sf.tls => {
                     let fp = sf.fingerprint.clone().unwrap_or_default();
+                    let host = tls_host(sf, host);
                     out["url"] = json!(format!("wss://{host}:{port}"));
                     out["fingerprint"] = json!(fp);
+                    let note = if only_loopback(sf).is_some() {
+                        "\nnote: this server only listens on loopback; for guests on other machines\n\
+                         restart it with `lb server start --listen 0.0.0.0`."
+                    } else {
+                        ""
+                    };
                     format!(
-                        "lb --server wss://{host}:{port} --fingerprint {fp} --token {token} attach <pane>"
+                        "lb --server wss://{host}:{port} --fingerprint {fp} --token {token} attach <pane>{note}"
                     )
                 }
                 Some(_) => {
@@ -276,6 +304,31 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tls_server_on_loopback_is_not_reached_by_name() {
+        let host = |listen: Option<&str>| {
+            let sf = lb_proto::ServerFile {
+                pid: 1,
+                port: 7711,
+                token: "t".into(),
+                socket: String::new(),
+                version: "0".into(),
+                tls: true,
+                fingerprint: None,
+                listen: listen.map(str::to_string),
+            };
+            tls_host(&sf, "mac.local")
+        };
+        assert_eq!(host(Some("127.0.0.1")), "127.0.0.1");
+        assert_eq!(host(Some("localhost")), "localhost");
+        assert_eq!(host(Some("::1")), "[::1]");
+        assert_eq!(host(Some("[::1]")), "[::1]");
+        assert_eq!(host(Some("0.0.0.0")), "mac.local");
+        assert_eq!(host(Some("192.168.1.5")), "mac.local");
+        // A server from before 0.7 does not say.
+        assert_eq!(host(None), "mac.local");
+    }
 
     #[test]
     fn durations() {

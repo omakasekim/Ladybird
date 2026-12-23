@@ -205,7 +205,7 @@ reattaching a GUI and restarting the server keep them. Virtual placements are re
 their placeholder cells are ordinary text. Animated images keep every frame, each frame's gap,
 the current frame, the playback state and the loop count (a finished loop comes back stopped
 at its frame). Relative placements are re-created after the others, parents first, with their
-links. Image numbers (`I=`) are not kept.
+links. Image numbers (`I=`) are kept, so a program can go on naming its images by them.
 
 ## Not supported yet
 

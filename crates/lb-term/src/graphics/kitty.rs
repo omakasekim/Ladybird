@@ -191,6 +191,10 @@ pub(crate) fn command(h: &mut Counting<'_>, data: &[u8]) {
     if cmd.more && matches!(cmd.action, b't' | b'T' | b'q' | b'f') {
         let overflow = payload.len() > h.gfx.limits.max_payload_bytes;
         h.gfx.chunk = Some(super::Chunk {
+            ctrl: {
+                let ctrl = data.split(|&b| b == b';').next().unwrap_or_default();
+                [ctrl, b";"].concat()
+            },
             cmd,
             payload: if overflow {
                 Vec::new()

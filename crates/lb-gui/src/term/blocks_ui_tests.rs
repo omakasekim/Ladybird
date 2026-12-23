@@ -349,7 +349,54 @@ fn geom() -> Geom {
         rect: Rect::new(0.0, 36.0, 480.0, 6.0 * 16.0 + 16.0),
         pad: (8.0, 8.0),
         cell: (8.0, 16.0),
+        shift: 0.0,
     }
+}
+
+/// While the rows scroll by pixels the marks move with them, one for the line sliding in too.
+#[test]
+fn marks_follow_the_rows_while_scrolling() {
+    let theme = Resolved::from_theme(&crate::theme::presets::night());
+    let mark = |row0, row1| Mark {
+        row0,
+        row1,
+        kind: MarkKind::Failed,
+    };
+    let bars = |above, shift| {
+        let d = Deco {
+            marks: vec![mark(0, 1), mark(3, 3)],
+            above,
+            ..Default::default()
+        };
+        let mut p = Recorder::default();
+        draw(&mut p, &theme, &Geom { shift, ..geom() }, &d, true);
+        p.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Rect(r, ..) => Some((r.y, r.y + r.h)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Rows of 16 px from y = 44, a px of air at both ends of a mark.
+    let rest = vec![(45.0, 75.0), (93.0, 107.0)];
+    let above = Some((MarkKind::Failed, true));
+    assert_eq!(bars(None, 0.0), rest);
+    assert_eq!(bars(above, 0.0), rest, "nothing above shows at rest");
+    assert_eq!(bars(None, 5.0), [(50.0, 80.0), (98.0, 112.0)]);
+    // The block goes on above the first row, or another one ends there.
+    assert_eq!(bars(above, 5.0), [(34.0, 80.0), (98.0, 112.0)]);
+    assert_eq!(
+        bars(Some((MarkKind::Failed, false)), 5.0),
+        [(34.0, 48.0), (50.0, 80.0), (98.0, 112.0)]
+    );
+    // Hit testing follows.
+    let g = Geom {
+        shift: 5.0,
+        ..geom()
+    };
+    assert_eq!(row_at(&g, 44.0 + 16.0 + 4.0, 6), Some(0));
+    assert_eq!(row_at(&g, 44.0 + 16.0 + 5.0, 6), Some(1));
 }
 
 #[test]
@@ -369,6 +416,7 @@ fn draws_marks_fold_rows_and_header() {
                 kind: MarkKind::Selected,
             },
         ],
+        above: None,
         header: Some(HeaderInfo {
             id: 1,
             command: "cargo test --workspace".into(),
@@ -512,6 +560,7 @@ fn png_render_of_a_folded_session() {
         rect: Rect::new(0.0, 0.0, 420.0, 8.0 * 2.0 + 18.0 * f32::from(rows)),
         pad: (8.0, 8.0),
         cell: (8.0, 18.0),
+        shift: 0.0,
     };
     let render = |t: &Terminal, d: &Deco| {
         let mut p = PngPainter::new(g.rect.w, g.rect.h, 2.0);

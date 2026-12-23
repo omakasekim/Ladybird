@@ -103,6 +103,8 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
         if shared.is_closing() || !shared.is_current(&server, gen_id) {
             return;
         }
+        #[cfg(unix)]
+        let mut hold = None;
         let attempt = match &ep {
             Endpoint::Local { home, spawn } => connect_local(&shared, home, *spawn).await,
             Endpoint::Remote {
@@ -113,9 +115,13 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
             } => connect_ws(url, token, home, fingerprint.as_deref()).await,
             #[cfg(unix)]
             Endpoint::Ssh { spec, .. } if spec.native => {
-                super::ssh::connect(&shared, &server, spec)
-                    .await
-                    .map(Transport::Unix)
+                match super::ssh::connect(&shared, &server, spec).await {
+                    Ok(s) => Ok(Transport::Unix(s)),
+                    Err(f) => {
+                        hold = f.hold;
+                        Err(f.reason)
+                    }
+                }
             }
             Endpoint::Ssh { socket, spec } => connect_ssh(&shared, socket, spec).await,
         };
@@ -125,7 +131,8 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                 backoff = BACKOFF_START_MS;
                 let (tx, rx) = mpsc::unbounded_channel();
                 let flow = Arc::new(AtomicU32::new(0));
-                if !shared.register(&server, gen_id, tx, flow.clone()) {
+                let typed = Arc::new(tokio::sync::Notify::new());
+                if !shared.register(&server, gen_id, tx, flow.clone(), typed.clone()) {
                     return;
                 }
                 let guard = Guard {
@@ -139,6 +146,16 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                 shared.push(NetEvent::Connected {
                     server: server.clone(),
                 });
+                // Ends with the session (dropping the set aborts it).
+                let mut ping = tokio::task::JoinSet::new();
+                if !matches!(ep, Endpoint::Local { .. }) {
+                    ping.spawn(super::ping::run(
+                        shared.clone(),
+                        server.clone(),
+                        typed,
+                        super::ping::Pace::default(),
+                    ));
+                }
                 let mut ctx = Ctx {
                     shared: &shared,
                     server: &server,
@@ -168,6 +185,16 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
         };
         if shared.is_closing() || !shared.is_current(&server, gen_id) {
             return;
+        }
+        #[cfg(unix)]
+        if let Some(hold) = hold {
+            shared.push(NetEvent::Disconnected {
+                server: server.clone(),
+                reason,
+                retry_in_ms: hold.max().as_millis() as u64,
+            });
+            hold.wait(&shared, &server).await;
+            continue;
         }
         shared.push(NetEvent::Disconnected {
             server: server.clone(),
@@ -304,9 +331,18 @@ impl Ctx<'_> {
 #[cfg(unix)]
 async fn try_local(home: &std::path::Path) -> Result<tokio::net::UnixStream, String> {
     let path = home.join("server.json");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let sf: lb_proto::ServerFile =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str::<lb_proto::ServerFile>(&t).map_err(|e| e.to_string()));
+    let sf = match file {
+        Ok(sf) => sf,
+        // A server that could not write the file (full disk) still listens at the usual place.
+        Err(e) => {
+            return tokio::net::UnixStream::connect(home.join("ladybird.sock"))
+                .await
+                .map_err(|_| format!("{}: {e}", path.display()));
+        }
+    };
     let sock = std::path::Path::new(&sf.socket);
     let sock = if sock.is_absolute() {
         sock.to_path_buf()
@@ -317,6 +353,11 @@ async fn try_local(home: &std::path::Path) -> Result<tokio::net::UnixStream, Str
         .await
         .map_err(|e| format!("{}: {e}", sock.display()))
 }
+
+/// How long a server this process started may take to answer. Restoring many panes on a busy
+/// machine is slow; a server that failed is noticed at once.
+#[cfg(unix)]
+const START_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 async fn connect_local(
@@ -331,16 +372,24 @@ async fn connect_local(
     if !spawn || !shared.may_spawn(home) {
         return Err(first);
     }
-    spawn_daemon(home).map_err(|e| format!("{first}; cannot start ladybirdd: {e}"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let gone = spawn_daemon(home).map_err(|e| format!("{first}; cannot start ladybirdd: {e}"))?;
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
         if let Ok(s) = try_local(home).await {
             return Ok(Transport::Unix(s));
         }
+        // "another ladybirdd": `lb` started one at the same moment, and that one is coming up.
+        if let Ok(why) = gone.try_recv()
+            && !why.contains("another ladybirdd is already running")
+        {
+            return Err(why);
+        }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "{first}; started ladybirdd but it did not come up within 3 s"
+                "started ladybirdd but it did not come up within {} s; see {}",
+                START_TIMEOUT.as_secs(),
+                home.join("server.log").display()
             ));
         }
     }
@@ -385,8 +434,10 @@ async fn connect_local(
     Err("local servers need Unix sockets; use a ws:// endpoint".into())
 }
 
+/// Start `ladybirdd` with its output in `<home>/server.log`, like `lb` does. The receiver gets
+/// the reason when the server ends.
 #[cfg(unix)]
-fn spawn_daemon(home: &std::path::Path) -> std::io::Result<()> {
+fn spawn_daemon(home: &std::path::Path) -> std::io::Result<std::sync::mpsc::Receiver<String>> {
     use std::os::unix::process::CommandExt;
     // Unit tests never start a real server (they use the mock), whatever home they name.
     if cfg!(test) {
@@ -403,18 +454,57 @@ fn spawn_daemon(home: &std::path::Path) -> std::io::Result<()> {
         Some(p) => Command::new(p),
         None => Command::new("ladybirdd"),
     };
+    let log_path = home.join("server.log");
+    let log = std::fs::create_dir_all(home).and_then(|()| {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)
+    });
+    // Without a log (full disk) the server still runs and says itself what is wrong.
+    let (out, err) = match log.and_then(|f| Ok((f.try_clone()?, f))) {
+        Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    let from = std::fs::metadata(&log_path).map_or(0, |m| m.len());
     cmd.env("LADYBIRD_HOME", home)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(out)
+        .stderr(err)
         .process_group(0);
     let mut child = cmd.spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("ladybirdd-reaper".into())
         .spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
+            let _ = tx.send(ended(status, &log_path, from));
         })?;
-    Ok(())
+    Ok(rx)
+}
+
+/// Why a server stopped: its exit status and the last line it wrote after `from`.
+#[cfg(unix)]
+fn ended(
+    status: std::io::Result<std::process::ExitStatus>,
+    log: &std::path::Path,
+    from: u64,
+) -> String {
+    use std::io::{Read as _, Seek as _};
+    let mut text = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(log)
+        && f.seek(std::io::SeekFrom::Start(from)).is_ok()
+    {
+        let _ = f.take(64 * 1024).read_to_end(&mut text);
+    }
+    let text = String::from_utf8_lossy(&text);
+    let status = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+    match text.lines().rfind(|l| !l.trim().is_empty()) {
+        Some(l) => format!("ladybirdd stopped ({status}): {}", l.trim()),
+        None => format!("ladybirdd stopped ({status})"),
+    }
 }
 
 async fn session_framed<R, W>(

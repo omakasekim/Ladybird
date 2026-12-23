@@ -13,7 +13,10 @@
 //!
 //! From the servers.json entry (v0.6): `jump` (a `-J` override), `local_forwards` /
 //! `remote_forwards` (started with the domain, re-established on reconnect) and
-//! `forward_agent` (opt-in; new tabs from the domain picker get `SSH_AUTH_SOCK`).
+//! `forward_agent` (opt-in; the remote server gives every pane `SSH_AUTH_SOCK`).
+//!
+//! What only the user can settle is not tried again every few seconds ([`Hold`]): a server
+//! counts failed logins, and OpenSSH from 9.8 on locks the address out for minutes.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -39,6 +42,8 @@ pub(crate) struct SshState {
     /// Passphrase questions waiting for the app's answer.
     asks: Mutex<HashMap<u64, oneshot::Sender<Option<String>>>>,
     next_ask: AtomicU64,
+    /// Ends a server's [`Hold`] early ([`Net::ssh_retry`]).
+    retry: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Listening `-L` forwards per server (dropped with the server).
     locals: Mutex<HashMap<String, Vec<LocalForward>>>,
     /// Servers whose `-R` forwards were requested (the Domain renews them on reconnect).
@@ -61,6 +66,14 @@ impl Net {
     pub fn ssh_forget_questions(&self, server: &str) {
         let p = format!("{server}/");
         lock(&self.shared.ssh.reported).retain(|k| !k.starts_with(&p));
+    }
+
+    /// The user wants `server` now: ask again what was declined, and stop waiting to connect.
+    pub fn ssh_retry(&self, server: &str) {
+        self.ssh_forget_questions(server);
+        if let Some(n) = lock(&self.shared.ssh.retry).get(server) {
+            n.notify_waiters();
+        }
     }
 
     /// Answer [`NetEvent::Passphrase`] `id` (`None`: skip that key). Unknown ids are ignored.
@@ -91,17 +104,29 @@ fn passphrase_prompt(shared: &Arc<Shared>, server: &str) -> PassphrasePrompt {
         let (shared, server) = (shared.clone(), server.clone());
         Box::pin(async move {
             let shared = shared.upgrade()?;
+            // Skipped before: the retries do not nag. `ssh_retry` asks again.
+            let skipped = format!("{server}/passphrase/{}", key.display());
+            if lock(&shared.ssh.reported).contains(&skipped) {
+                return None;
+            }
+            let weak = Arc::downgrade(&shared);
             let id = shared.ssh.next_ask.fetch_add(1, Ordering::Relaxed) + 1;
             let (tx, rx) = oneshot::channel();
             lock(&shared.ssh.asks).insert(id, tx);
             shared.push(NetEvent::Passphrase { server, id, key });
             drop(shared);
             // No answer within ten minutes: skip the key (the app may have closed the prompt).
-            tokio::time::timeout(std::time::Duration::from_secs(600), rx)
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(600), rx)
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .flatten()
+                .flatten();
+            if answer.is_none()
+                && let Some(shared) = weak.upgrade()
+            {
+                lock(&shared.ssh.reported).insert(skipped);
+            }
+            answer
         })
     })
 }
@@ -122,6 +147,7 @@ fn domain(shared: &Arc<Shared>, server: &str, spec: &SshSpec) -> Result<Arc<Doma
     let events: lb_remote::native::DomainEvents = Arc::new(move |e| {
         let text = match e {
             DomainEvent::ForwardFailed { forward, error } => format!("{forward}: {error}"),
+            DomainEvent::ForwardRestored { forward } => format!("{forward}: works again"),
             _ => return,
         };
         if let Some(s) = weak.upgrade() {
@@ -228,13 +254,73 @@ async fn install(
     Ok(nd)
 }
 
+/// When to try again after an error that more attempts do not fix by themselves.
+#[cfg(unix)]
+pub(crate) enum Hold {
+    /// The host key of this question gets recorded: at once then, whoever records it.
+    KeyRecorded(Box<lb_remote::native::HostKeyQuestion>),
+    /// The server took none of our keys: it may after an `ssh-add` or a new `authorized_keys`.
+    Login,
+}
+
+/// The longest wait of a [`Hold`]: the cause may also be fixed where we cannot see it.
+#[cfg(all(unix, not(test)))]
+const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(all(unix, test))]
+const HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(unix)]
+impl Hold {
+    pub(crate) fn max(&self) -> std::time::Duration {
+        HOLD_MAX
+    }
+
+    /// Wait until another attempt makes sense.
+    pub(crate) async fn wait(self, shared: &Shared, server: &str) {
+        let retry = lock(&shared.ssh.retry)
+            .entry(server.to_string())
+            .or_default()
+            .clone();
+        let recorded = async {
+            let Hold::KeyRecorded(q) = self else {
+                return std::future::pending().await;
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if q.is_recorded() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = recorded => {}
+            () = retry.notified() => {}
+            () = tokio::time::sleep(HOLD_MAX) => {}
+        }
+    }
+}
+
+/// Why [`connect`] failed.
+#[cfg(unix)]
+pub(crate) struct Failed {
+    pub(crate) reason: String,
+    pub(crate) hold: Option<Hold>,
+}
+
+#[cfg(unix)]
+impl From<String> for Failed {
+    fn from(reason: String) -> Failed {
+        Failed { reason, hold: None }
+    }
+}
+
 /// A stream to the server's remote `ladybirdd`, over the native SSH session.
 #[cfg(unix)]
 pub(crate) async fn connect(
     shared: &Arc<Shared>,
     server: &str,
     spec: &SshSpec,
-) -> Result<tokio::net::UnixStream, String> {
+) -> Result<tokio::net::UnixStream, Failed> {
     let d = domain(shared, server, spec)?;
     let e = match d.open_unix().await {
         Ok(s) => {
@@ -243,8 +329,10 @@ pub(crate) async fn connect(
         }
         Err(e) => e,
     };
+    let mut hold = None;
     match e.downcast_ref::<SshError>() {
         Some(SshError::UnknownHostKey { question, .. }) => {
+            hold = Some(Hold::KeyRecorded(question.clone()));
             if report_once(shared, format!("{server}/{}", question.fingerprint)) {
                 shared.push(NetEvent::HostKey {
                     server: server.to_string(),
@@ -258,6 +346,7 @@ pub(crate) async fn connect(
             line,
             ..
         }) => {
+            hold = Some(Hold::KeyRecorded(question.clone()));
             if report_once(shared, format!("{server}/changed/{}", question.fingerprint)) {
                 shared.push(NetEvent::HostKeyChanged {
                     server: server.to_string(),
@@ -283,9 +372,13 @@ pub(crate) async fn connect(
                 });
             }
         }
+        Some(SshError::AuthFailed { .. }) => hold = Some(Hold::Login),
         _ => {}
     }
-    Err(format!("{e:#}"))
+    Err(Failed {
+        reason: format!("{e:#}"),
+        hold,
+    })
 }
 
 #[cfg(test)]
@@ -709,5 +802,73 @@ mod tests {
         wait(&net2, "Connected", connected);
         assert_eq!(net2.ssh_agent_socket("x-t"), None);
         net2.disconnect("x-t");
+    }
+
+    /// A refused login is not repeated every few seconds: OpenSSH locks out addresses that do
+    /// (PerSourcePenalties). Asking for the server again tries at once.
+    #[test]
+    fn a_refused_login_waits_for_the_user() {
+        let r = rig(true);
+        let other = r.d.path().join("other");
+        write_key(&random_key(), &other).unwrap();
+        let net = r.net(&other, |_| {});
+        let refused = |e: &NetEvent| matches!(e, NetEvent::Disconnected { reason, .. } if reason.contains("permission denied"));
+        let ev = wait(&net, "a refused login", refused);
+        let retry = ev.iter().find_map(|e| match e {
+            NetEvent::Disconnected { retry_in_ms, .. } => Some(*retry_in_ms),
+            _ => None,
+        });
+        assert_eq!(retry, Some(HOLD_MAX.as_millis() as u64));
+        let accepted = || r.srv.accepted.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(accepted(), 1, "tried again by itself");
+        // The key is allowed now (as after `ssh-add`); the user asks for the server.
+        std::fs::copy(&r.id, &other).unwrap();
+        let t = Instant::now();
+        net.ssh_retry("x-t");
+        wait(&net, "Connected", connected);
+        assert!(t.elapsed() < HOLD_MAX, "{:?}", t.elapsed());
+        assert_eq!(accepted(), 2);
+        net.disconnect("x-t");
+    }
+
+    #[test]
+    fn a_skipped_passphrase_is_not_asked_again_by_retries() {
+        let r = rig(true);
+        use russh_key::ssh_key::{Cipher, Kdf, LineEnding};
+        let kdf = Kdf::Bcrypt {
+            salt: b"0123456789abcdef".to_vec(),
+            rounds: 1,
+        };
+        let enc = r.key.encrypt_with(Cipher::Aes256Ctr, kdf, 3, "pw").unwrap();
+        let locked = r.d.path().join("id_locked");
+        lb_remote::write_private(&locked, enc.to_openssh(LineEnding::LF).unwrap().as_bytes())
+            .unwrap();
+        let net = r.net(&locked, |_| {});
+        let ask = |e: &NetEvent| matches!(e, NetEvent::Passphrase { .. });
+        let id_of = |ev: &[NetEvent]| {
+            ev.iter()
+                .rev()
+                .find_map(|e| match e {
+                    NetEvent::Passphrase { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let id = id_of(&wait(&net, "the question", ask));
+        net.ssh_passphrase(id, None);
+        // Two more attempts, no question.
+        let mut n = 0;
+        let ev = wait(&net, "retries", |e| {
+            n += usize::from(matches!(e, NetEvent::Disconnected { .. }));
+            n == 2
+        });
+        assert!(!ev.iter().any(ask), "{ev:?}");
+        // Asked for again: the question comes back, and its answer connects.
+        net.ssh_retry("x-t");
+        let id = id_of(&wait(&net, "the question again", ask));
+        net.ssh_passphrase(id, Some("pw".into()));
+        wait(&net, "Connected", connected);
+        net.disconnect("x-t");
     }
 }

@@ -90,7 +90,7 @@ and it deletes itself before the step's first command runs.
 
 | Flag | |
 |---|---|
-| `--dry-run` | Print the steps, their attributes and the variables, then exit. No trust is needed, and nothing runs |
+| `--dry-run` | Print the steps with their attributes, and the variables, then exit. No trust is needed, and nothing runs |
 | `--from STEP` | Start at this step. Earlier results are kept from the last run if the runbook has the same steps; otherwise they are marked `skipped` |
 | `--resume` | Start at the first step that is not `ok` (or `skipped`) in the last run |
 | `--keep-going` | Run the remaining steps after a failure. The run still ends as `failed` |

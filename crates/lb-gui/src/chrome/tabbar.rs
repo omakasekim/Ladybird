@@ -143,6 +143,28 @@ impl TabBar {
         self.rename.is_some()
     }
 
+    /// Rename the focused tab in place (`tab.rename`), like a double click on it.
+    pub fn start_rename(&mut self, st: &crate::model::AppState, f: &crate::model::Focus) {
+        let Some(sv) = st.servers.get(&f.server) else {
+            return;
+        };
+        let tab = sv
+            .sessions
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .find(|t| t.id == f.tab);
+        if let Some(tab) = tab {
+            let mut field = TextInput::with_text(data::tab_title(tab, sv));
+            field.select_all();
+            self.rename = Some(Rename {
+                server: sv.id.clone(),
+                tab: tab.id.clone(),
+                field,
+            });
+            self.drag = None;
+        }
+    }
+
     /// True over empty tab-bar space, where the core may start a native window drag.
     pub fn is_drag_region(&self, l: &ChromeLayout, pos: (f32, f32)) -> bool {
         l.tabbar.contains(pos)
@@ -437,8 +459,9 @@ impl TabBar {
         let st = data::tab_status(tab, row.sv);
         let mut x = r.x + 12.0;
         if st != StatusState::Idle {
-            let pv = (st == StatusState::Working).then(|| pulse(input.time));
-            acc.any_working |= st == StatusState::Working;
+            let moving = st == StatusState::Working && !cx.state.reduce_motion;
+            let pv = moving.then(|| pulse(input.time));
+            acc.any_working |= moving;
             widgets::dot(cx.p, x + DOT * 0.5, r.y + r.h * 0.5, DOT, t.status(st), pv);
             x += DOT + 8.0;
         }
@@ -505,10 +528,9 @@ impl TabBar {
                     t,
                 )
             {
-                cx.out.push(Intent::Call {
-                    server: row.sv.id.clone(),
-                    method: "tab.close".into(),
-                    params: json!({ "tab": tab.id }),
+                cx.out.push(Intent::Action {
+                    name: "tab.close".into(),
+                    args: json!({ "server": row.sv.id, "tab": tab.id }),
                 });
                 return;
             }

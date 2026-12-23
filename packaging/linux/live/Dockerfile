@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fontconfig fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji \
         dbus dbus-x11 at-spi2-core \
         ibus ibus-hangul \
-        libsixel-bin python3 zsh bash procps locales ca-certificates \
+        libsixel-bin python3 git zsh bash procps locales ca-certificates \
     && sed -i 's/^# *\(ko_KR.UTF-8\)/\1/; s/^# *\(en_US.UTF-8\)/\1/' /etc/locale.gen && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -s /bin/bash lb

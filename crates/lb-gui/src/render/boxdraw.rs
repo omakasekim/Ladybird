@@ -4,6 +4,9 @@
 //! Straight strokes are hard-edged (0 or 255) and aligned to exact integer
 //! positions so adjacent terminal cells join seamlessly without gaps.
 //! Curved shapes and diagonals use 4x4 supersampled anti-aliasing.
+//! Sextants, octants and the other legacy computing symbols are in `boxdraw/legacy.rs`.
+
+mod legacy;
 
 /// Arm weights for box-drawing characters:
 /// `0` = none, `1` = light, `2` = heavy, `3` = double.
@@ -83,7 +86,7 @@ pub fn handles(c: char) -> bool {
             | '\u{2580}'..='\u{259F}'
             | '\u{2800}'..='\u{28FF}'
             | '\u{E0B0}'..='\u{E0BF}'
-    )
+    ) || legacy::handles(c)
 }
 
 /// Coverage mask for `c` drawn into a cell of `w` x `h` pixels, row-major, top row first,
@@ -107,7 +110,7 @@ pub fn rasterize(c: char, w: u32, h: u32, line: u32) -> Option<Vec<u8>> {
         '\u{2580}'..='\u{259F}' => rasterize_block_element(&mut buf, w, h, c),
         '\u{2800}'..='\u{28FF}' => rasterize_braille(&mut buf, w, h, c),
         '\u{E0B0}'..='\u{E0BF}' => rasterize_powerline(&mut buf, w, h, line, c),
-        _ => return None,
+        _ => legacy::rasterize(&mut buf, w, h, line, c),
     }
 
     Some(buf)

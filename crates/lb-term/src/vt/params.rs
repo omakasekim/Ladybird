@@ -50,6 +50,11 @@ impl Params {
         self.len == MAX_PARAMS
     }
 
+    /// Values of the parameter being read, up to its last `:`.
+    pub(crate) fn open(&self) -> &[u16] {
+        &self.params[self.len - self.current_subparams as usize..self.len]
+    }
+
     /// Clear all parameters.
     #[inline]
     pub(crate) fn clear(&mut self) {

@@ -92,6 +92,10 @@ pub struct ServerFile {
     /// "sha256:<64 hex>" of the TLS certificate (DER), when `tls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// The address the TCP port listens on, as given with `--listen` (servers before 0.7 do not
+    /// write it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -102,6 +106,9 @@ pub struct ServerInfo {
     pub home: String,
     pub started_at: u64,
     pub uptime_s: u64,
+    /// Why the server cannot save right now (disk full, read-only home); absent when saving works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]

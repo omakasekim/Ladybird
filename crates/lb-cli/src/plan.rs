@@ -20,6 +20,7 @@ use crate::worktree::{self, Worktree};
 use crate::{Ctx, agent};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use lb_common::worktree as wt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -136,11 +137,11 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
         }
         PlanCmd::Resume { id, detach: d } => {
             let st = load(ctx, &id)?;
-            if let Some(pid) = st.runner_pid
-                && pid != std::process::id()
-                && pid_alive(pid)
-            {
-                bail!("plan {id} is still running (runner pid {pid})");
+            if runner_alive(ctx, &st) {
+                bail!(
+                    "plan {id} is still running (runner pid {})",
+                    st.runner_pid.unwrap_or(0)
+                );
             }
             if st.state.is_terminal() {
                 ctx.out(&json!(st), || render(&st, now_f()))?;
@@ -160,7 +161,7 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
             };
             loop {
                 let st = load(ctx, &id)?;
-                let dead_runner = !st.state.is_terminal() && !st.runner_pid.is_some_and(pid_alive);
+                let dead_runner = !st.state.is_terminal() && !runner_alive(ctx, &st);
                 if watch && !ctx_json(ctx) && std::io::stdout().is_terminal() {
                     print!("\x1b[H\x1b[2J");
                 }
@@ -717,6 +718,9 @@ pub struct Task {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<Worktree>,
+    /// Saved before the pane is opened: a runner that is killed right then finds it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
     /// Failed attempts that were retried, and server-restart reruns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Attempt>,
@@ -878,6 +882,7 @@ fn create_state(ctx: &Ctx, plan: Plan, hooks: Hooks, file: Option<String>) -> Re
                 exit_code: None,
                 reason: None,
                 worktree: None,
+                starting: false,
                 history: Vec::new(),
             }
         })
@@ -937,8 +942,49 @@ fn detach(ctx: &Ctx, id: &str) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     // The runner records its own pid (writing it here could overwrite its first progress).
-    cmd.spawn().context("starting the plan runner")?;
+    let mut child = cmd.spawn().context("starting the plan runner")?;
+    // In a process that goes on (`lb mcp`) a finished runner would stay as a zombie.
+    std::thread::Builder::new()
+        .name("plan-runner".into())
+        .spawn(move || child.wait())
+        .context("watching the plan runner")?;
     Ok(())
+}
+
+/// The lock a plan's runner holds while it lives. Unlike its pid it cannot belong to another
+/// process later. `None`: a runner is there.
+fn lock_runner(ctx: &Ctx, st: &PlanState, look: bool) -> Result<Option<std::fs::File>> {
+    let p = state_path(ctx, &st.id)?.with_extension("lock");
+    // Before 0.7 there was only the pid.
+    if !p.exists()
+        && st
+            .runner_pid
+            .is_some_and(|pid| pid != std::process::id() && pid_alive(pid))
+    {
+        return Ok(None);
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&p)
+        .with_context(|| format!("opening {}", p.display()))?;
+    // Those who only look do not get in each other's way.
+    match if look {
+        f.try_lock_shared()
+    } else {
+        f.try_lock()
+    } {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", p.display()))
+        }
+    }
+}
+
+fn runner_alive(ctx: &Ctx, st: &PlanState) -> bool {
+    !st.state.is_terminal() && lock_runner(ctx, st, true).is_ok_and(|l| l.is_none())
 }
 
 #[cfg(unix)]
@@ -975,22 +1021,30 @@ fn cancel(ctx: &Ctx, id: &str) -> Result<PlanState> {
         return Ok(st);
     }
     std::fs::write(cancel_path(ctx, id)?, b"cancel\n")?;
-    if let Some(pid) = st.runner_pid
-        && pid_alive(pid)
-    {
-        // The runner closes the panes and writes the final state.
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(15) {
-            let cur = load(ctx, id)?;
-            if cur.state.is_terminal() {
-                return Ok(cur);
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    // A runner closes the panes and writes the final state.
+    let t = Instant::now();
+    let _lock = loop {
+        if let Some(lock) = lock_runner(ctx, &st, false)? {
+            break lock;
         }
-        bail!("runner pid {pid} did not stop the plan within 15 s");
+        let cur = load(ctx, id)?;
+        if cur.state.is_terminal() {
+            return Ok(cur);
+        }
+        if t.elapsed() > Duration::from_secs(15) {
+            bail!(
+                "runner pid {} did not stop the plan within 15 s",
+                cur.runner_pid.unwrap_or(0)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // No runner: clean up here. It may have ended the plan just now.
+    let mut st = load(ctx, id)?;
+    if st.state.is_terminal() {
+        let _ = std::fs::remove_file(cancel_path(ctx, id)?);
+        return Ok(st);
     }
-    // No runner: clean up here.
-    let mut st = st;
     let mut conn = ctx.connect_existing().ok().flatten();
     apply_cancel(&mut st, conn.as_mut());
     save(ctx, &st)?;
@@ -1067,14 +1121,8 @@ impl Runner<'_> {
 
     fn log(&self, st: &PlanState, msg: &str) {
         if self.verbose {
-            let t = now_f() as u64 % 86400;
-            eprintln!(
-                "{:02}:{:02}:{:02} {} {msg}",
-                t / 3600,
-                (t % 3600) / 60,
-                t % 60,
-                st.id
-            );
+            let t = crate::clock::hms(now_f() as u64);
+            lb_common::errln!("{t} {} {msg}", st.id);
         }
     }
 
@@ -1129,6 +1177,34 @@ fn task_env(st: &PlanState, t: &Task) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Say once that a resumed agent needs a word from the user, and take it back when it goes on.
+/// Returns whether the state changed.
+fn tell_cut_off(r: &mut Runner, st: &mut PlanState, i: usize, snap: &Value) -> bool {
+    let t = &st.tasks[i];
+    let Some(pane) = t.pane.clone() else {
+        return false;
+    };
+    let cut = pane_by_id(snap, &pane).is_some_and(cut_off);
+    let told = t.reason.as_deref().is_some_and(|s| s.starts_with(CUT_OFF));
+    if cut == told {
+        return false;
+    }
+    st.tasks[i].reason = cut.then(|| format!("{CUT_OFF}: tell it to go on in {pane}"));
+    if cut {
+        let title = format!("Plan {} waits for you", st.id);
+        let body = format!("{} was {CUT_OFF}: tell it to go on", st.tasks[i].spec.id);
+        let _ = r.call(
+            "notify",
+            json!({ "title": title, "body": body, "target": pane }),
+        );
+        r.log(st, &body);
+    }
+    true
+}
+
+/// Reason of a running task whose agent was working when the server stopped.
+const CUT_OFF: &str = "interrupted by a server restart";
+
 /// The outcome of a finished attempt.
 struct Outcome {
     ok: bool,
@@ -1137,7 +1213,22 @@ struct Outcome {
 }
 
 fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
+    // Two runners would start everything twice. `lb plan status` looks at the lock for a moment
+    // too, so one refusal is not an answer.
+    let t = Instant::now();
+    let _lock = loop {
+        if let Some(l) = lock_runner(ctx, &load(ctx, id)?, false)? {
+            break l;
+        }
+        if t.elapsed() > Duration::from_secs(1) {
+            bail!("plan {id} has a runner already");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let mut st = load(ctx, id)?;
+    if st.state.is_terminal() {
+        return Ok(st.exit_code());
+    }
     st.runner_pid = Some(std::process::id());
     save(ctx, &st)?;
     let mut r = Runner {
@@ -1207,6 +1298,7 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
                 continue;
             }
             let Some(out) = check(&mut r, &st.tasks[i], &snap) else {
+                dirty |= tell_cut_off(&mut r, &mut st, i, &snap);
                 continue;
             };
             dirty = true;
@@ -1310,6 +1402,17 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
 /// back as shells, so those tasks run again (a rerun, not a retry).
 fn after_restart(r: &mut Runner, st: &mut PlanState) {
     let mut changed = false;
+    let snap = r.call("state.get", json!({})).unwrap_or(Value::Null);
+    for t in &mut st.tasks {
+        // The pane of a command that was just being started is a shell now, too.
+        if t.starting && t.spec.agent.is_none() {
+            t.starting = false;
+            let pane = pane_by_label(&snap, &t.spec.label).and_then(|p| p["id"].as_str());
+            t.history
+                .extend(pane.map(|p| restarted(t.attempt, Some(p.into()))));
+            t.attempt = t.attempt.saturating_sub(1);
+        }
+    }
     for i in 0..st.tasks.len() {
         let t = &st.tasks[i];
         if t.state != TaskState::Running || t.spec.agent.is_some() {
@@ -1319,13 +1422,8 @@ fn after_restart(r: &mut Runner, st: &mut PlanState) {
             let _ = r.call("pane.close", json!({ "target": p }));
         }
         let t = &mut st.tasks[i];
-        t.history.push(Attempt {
-            attempt: t.attempt,
-            pane: t.pane.take(),
-            exit_code: None,
-            reason: "server restarted; running again".into(),
-            tail: String::new(),
-        });
+        let pane = t.pane.take();
+        t.history.push(restarted(t.attempt, pane));
         t.attempt = t.attempt.saturating_sub(1);
         t.state = TaskState::Pending;
         t.started_at = None;
@@ -1333,6 +1431,16 @@ fn after_restart(r: &mut Runner, st: &mut PlanState) {
     }
     if changed {
         r.log(st, "server restarted: rerunning interrupted command tasks");
+    }
+}
+
+fn restarted(attempt: u32, pane: Option<String>) -> Attempt {
+    Attempt {
+        attempt,
+        pane,
+        exit_code: None,
+        reason: "server restarted; running again".into(),
+        tail: String::new(),
     }
 }
 
@@ -1365,6 +1473,10 @@ fn check(r: &mut Runner, t: &Task, snap: &Value) -> Option<Outcome> {
     // Commands end when they exit (status heuristics only guess); agents also end on a
     // done/failed status, since a finished agent TUI keeps running.
     let is_agent = t.spec.agent.is_some();
+    // An agent that was cut off by a restart shows its conversation and looks finished.
+    if cut_off(p) && exit.is_none() {
+        return None;
+    }
     let finished = exit.is_some()
         || (is_agent && s.exit_code.is_none() && matches!(state, "done" | "failed"))
         || (s.status.as_deref().is_some_and(|w| w == state) && state != "idle");
@@ -1419,6 +1531,12 @@ fn check(r: &mut Runner, t: &Task, snap: &Value) -> Option<Outcome> {
         exit_code: exit,
         reason: why.join(", "),
     })
+}
+
+/// Whether a pane only looks done: its agent was resumed after a server restart and nobody told it
+/// to go on.
+fn cut_off(p: &Value) -> bool {
+    p.pointer("/status/reason").and_then(Value::as_str) == Some(lb_proto::model::RESTORED)
 }
 
 /// The last command block (OSC 133) if the pane has one, else its last `lines` lines.
@@ -1514,7 +1632,12 @@ fn finish_attempt(r: &mut Runner, st: &mut PlanState, i: usize, out: Outcome) {
 
 fn start(r: &mut Runner, st: &mut PlanState, i: usize) {
     let res = start_inner(r, st, i);
+    if res.is_err() && r.conn.is_none() {
+        // The connection broke: the pane may be there or not. Looked at when the server is back.
+        return;
+    }
     let t = &mut st.tasks[i];
+    t.starting = false;
     match res {
         Ok(pane) => {
             t.pane = Some(pane.clone());
@@ -1545,14 +1668,31 @@ fn start(r: &mut Runner, st: &mut PlanState, i: usize) {
 
 fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
     let ctx = r.ctx;
-    st.tasks[i].attempt += 1;
+    let again = std::mem::take(&mut st.tasks[i].starting);
+    if !again {
+        st.tasks[i].attempt += 1;
+    }
     let spec = st.tasks[i].spec.clone();
 
     // A pane left by an earlier attempt (or a rerun after a restart) holds the label.
-    if let Ok(snap) = r.call("state.get", json!({}))
-        && let Some(old) = pane_by_label(&snap, &spec.label)
+    let snap = match r.call("state.get", json!({})) {
+        Ok(s) => s,
+        Err(e) => {
+            // Not started: the same attempt is tried again.
+            st.tasks[i].starting = again;
+            if !again {
+                st.tasks[i].attempt -= 1;
+            }
+            return Err(e);
+        }
+    };
+    if let Some(old) = pane_by_label(&snap, &spec.label)
         && let Some(oid) = old.get("id").and_then(Value::as_str)
     {
+        if again {
+            // It did start; only the answer or the last save was lost.
+            return Ok(oid.to_string());
+        }
         let mine = st.tasks[i]
             .history
             .iter()
@@ -1564,21 +1704,14 @@ fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
         }
     }
 
+    // Saved with everything below, before it happens.
+    st.tasks[i].starting = true;
     let mut cwd = spec.cwd.clone();
     if let Some(name) = &spec.worktree {
         if ctx.remote().is_some() {
             bail!("worktree tasks need a local server");
         }
-        if st.tasks[i].worktree.is_none() {
-            let n = if name.is_empty() {
-                format!("{}-{}", st.id, spec.id)
-            } else {
-                name.clone()
-            };
-            let mut w = worktree::create(Path::new(&spec.cwd), &n, None, None)?;
-            w.label = Some(spec.label.clone());
-            st.tasks[i].worktree = Some(w);
-        }
+        make_worktree(ctx, st, i, name)?;
         if let Some(w) = &st.tasks[i].worktree {
             cwd = w.path.clone();
         }
@@ -1595,6 +1728,8 @@ fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
         "label": spec.label,
         "cwd": cwd,
         "env": env,
+        // A task that starts must not take the keyboard away from what the user types into.
+        "focus": false,
     });
     if st.split != "tab" {
         p["split"] = json!(st.split);
@@ -1628,6 +1763,7 @@ fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
     if lin.get("parent").is_some() || lin.get("worktree").is_some() {
         p["lineage"] = lin;
     }
+    save(ctx, st)?;
     let res = match r.call("run", p.clone()) {
         Err(e)
             if p.pointer("/lineage/parent").is_some()
@@ -1656,6 +1792,56 @@ fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
         let _ = worktree::save_record(ctx, w);
     }
     Ok(pane)
+}
+
+/// Give task `i` its worktree. It is saved before git makes it, so that a runner that is killed
+/// here goes on with the same one instead of making a second.
+fn make_worktree(ctx: &Ctx, st: &mut PlanState, i: usize, name: &str) -> Result<()> {
+    if let Some(w) = &st.tasks[i].worktree {
+        // It gets its label when it is complete.
+        if w.label.is_some() {
+            return Ok(());
+        }
+        if wt::resume_add(w)? {
+            return made(ctx, st, i);
+        }
+        st.tasks[i].worktree = None;
+    }
+    let spec = st.tasks[i].spec.clone();
+    let stem = wt::sanitize_name(&if name.is_empty() {
+        format!("{}-{}", st.id, spec.id)
+    } else {
+        name.to_string()
+    });
+    let dir = Path::new(&spec.cwd);
+    let repo = wt::Repo::of(dir)?;
+    let root = repo.root(None)?;
+    let base = repo.commit(dir, None)?;
+    for n in 1..1000 {
+        let w = wt::planned(&repo, &root, &wt::numbered(&stem, n), &base)?;
+        st.tasks[i].worktree = Some(w.clone());
+        save(ctx, st)?;
+        match wt::add(&repo, &w) {
+            Ok(()) => return made(ctx, st, i),
+            Err(e) => {
+                st.tasks[i].worktree = None;
+                if let wt::AddError::Failed(e) = e {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    bail!("no free worktree name for {stem:?}")
+}
+
+/// The worktree of task `i` is complete: record it, for `lb agent worktrees` too.
+fn made(ctx: &Ctx, st: &mut PlanState, i: usize) -> Result<()> {
+    let t = &mut st.tasks[i];
+    if let Some(w) = &mut t.worktree {
+        w.label = Some(t.spec.label.clone());
+        let _ = worktree::save_record(ctx, w);
+    }
+    save(ctx, st)
 }
 
 // ------------------------------------------------------------------ status table
@@ -1747,7 +1933,7 @@ pub fn status_json(ctx: &Ctx, id: Option<&str>) -> Result<Value> {
     };
     let st = load(ctx, &id)?;
     let mut v = json!(st);
-    v["runner_alive"] = json!(!st.state.is_terminal() && st.runner_pid.is_some_and(pid_alive));
+    v["runner_alive"] = json!(!st.state.is_terminal() && runner_alive(ctx, &st));
     Ok(v)
 }
 
@@ -1900,6 +2086,7 @@ mod tests {
                     exit_code: None,
                     reason: Some("x\u{1b}[2Jy\nsecond".into()),
                     worktree: None,
+                    starting: false,
                     history: Vec::new(),
                 })
                 .collect(),

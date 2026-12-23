@@ -84,6 +84,15 @@ fn shell_prompt_input_stall_finish_and_wait() {
         json!({ "target": id, "until": "prompt", "fresh": true, "timeout_s": 10 }),
     );
     assert_eq!(w["attention"]["finished"], 1, "{w}");
+    // `lb send` then `lb wait --fresh`: a command that is over before the wait arrives counts
+    // (once: the wait after it is about the next command).
+    c.call("pane.input", json!({ "target": id, "data": "(exit 7)\n" }));
+    wait_attn(&mut c, &id, "quick command", |a| a["finished"] == 7);
+    let p = json!({ "target": id, "until": "prompt", "fresh": true, "timeout_s": 1 });
+    let w = c.call("wait", p.clone());
+    assert_eq!(w["attention"]["finished"], 7, "{w}");
+    let w = c.call_raw("wait", p);
+    assert_eq!(w["error"]["message"], "timeout", "{w}");
     let w = c.call(
         "wait",
         json!({ "target": id, "until": "idle", "timeout_s": 10 }),

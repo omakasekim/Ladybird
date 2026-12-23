@@ -531,17 +531,22 @@ Every saved input replays in `fuzz/tests/corpus.rs` (plan: `plan_fuzz_corpus_and
 ## Fuzzing
 No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Instead, `fuzz/`
 (crate `lb_fuzz`) has:
-- **14 targets**: 9 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
-  `snapshot`, `kitty_keys`, `links`, `lua_config`, `upload_name`, `http_head`) and 5 from the
-  v0.4.0 red-team pass in `fuzz/src/redteam.rs` (`journal`, `feed_split`, `cast_feed`,
-  `attach_filter`, `history_secrets`; see "Red team v0.4.0"). The plan TOML/DAG target lives in
+- **19 targets**: 10 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
+  `snapshot`, `graphics`, `kitty_keys`, `links`, `lua_config`, `upload_name`, `http_head`), `cold` in
+  `fuzz/src/scrollback.rs`, 5 from the v0.4.0 red-team pass in `fuzz/src/redteam.rs` (`journal`,
+  `feed_split`, `cast_feed`, `attach_filter`, `history_secrets`; see "Red team v0.4.0") and 3 in
+  `fuzz/src/v6.rs` (`bidi_rows`, `runbook`, `ssh_config`). The plan TOML/DAG target lives in
   lb-cli (`src/fuzz_targets.rs`), which has no library target.
   - `term_feed` is **differential**. lb_term's forked vte parser, its bulk-print fast path and its
     OSC pre-scan must leave exactly the grid, cursor, pending wrap, saved cursor, modes and
     sync-update state that stock `alacritty_terminal` + upstream `vte` leave, for any size and
     chunking.
-  - `snapshot` checks that a replay reproduces the text (ignoring blanks), the cursor row and
-    visibility, the title, and a second replay.
+  - `snapshot` (strict since v0.7.0): a terminal fed a snapshot must equal the one it was taken of
+    in every cell, cursor, saved cursor, mode, stack, image and line of history, give the same
+    snapshot again, and stay equal after more output.
+  - `cold` (`fuzz/src/scrollback.rs`) runs the same output, resizes, scrolling, folds, selections,
+    searches and snapshots on two terminals, one compressing its scrollback at random moments and
+    one never, and compares them after every operation.
   - The other targets check no-panic plus the invariants listed above.
 - **`lbfuzz`**, a stable mutation fuzzer: dictionary of escape sequences, JSON and HTTP fragments,
   splices, repeats, truncation. It has no coverage feedback. A panic is minimised and saved as
@@ -550,13 +555,9 @@ No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Ins
   `--replay FILE…` to see the panic.
 - **Regression corpora** live in `fuzz/corpus/<target>/` (seeds plus fixed crashes).
   `fuzz/tests/corpus.rs` replays them on every `cargo test`.
-- **Known open findings** go in `fuzz/known/<target>/` (not replayed). The 37 snapshot gaps parked
-  there in v0.2.0 were fixed in v0.3.0 and moved into `fuzz/corpus/snapshot/`, where they replay,
-  along with 119 more found and fixed in the same round. 7 cosmetic snapshot repros (3 classes,
-  no security impact) are parked there now; see `docs/agents/fidelity-v3.md`. v0.6.0 parks 7
-  more in 2 classes (a second replay gains a blank before a wide char that wrapped into the
-  bottom row after `RI`/`SD`; a cursor with a pending wrap on a soft-wrapped row whose rows below
-  end in a tab mark loses that row's `WRAPLINE` or the mark); see `docs/agents/hardening-v6.md`.
+- **Known open findings** go in `fuzz/known/<target>/` (not replayed). There are none: the 14
+  snapshot repros parked there by v0.3.0 and v0.6.0 are fixed since v0.7.0 and replay in
+  `fuzz/corpus/snapshot/` (`docs/agents/light-v7.md`).
 - Proptests: `fuzz/tests/prop_input.rs` (keyboard incl. kitty flags, modifyOtherKeys, mouse,
   focus, paste).
 
@@ -565,6 +566,12 @@ In short, no crashes in the parser, protocol, HTTP, keyboard, links, Lua or uplo
 (≈ 3×10⁸ executions). `term_feed` showed no divergence from stock alacritty. `snapshot` found the
 title bug (fixed) and fidelity gaps after ICH and reverse-index wraps (no security impact). All of
 them are fixed in v0.3.0 (`docs/agents/fidelity-v3.md`).
+
+A snapshot may start with a part that patches the terminal directly (`OSC 7711 ; snap=1`, see
+ARCHITECTURE.md "Snapshots"). Only `Terminal::feed_snapshot` reads it, which is only used for bytes
+that come from a server's own `pane.attach` or its own scrollback files. In program output it does
+nothing, `lb attach` drops it, and `session.import` and tree imports strip every OSC. Its decoder
+clamps every number, refuses more than 64 MiB and is tested with each byte damaged.
 
 ## Local AI (`lb ask`, `lb explain`, "Explain last failure"; v0.5)
 
@@ -628,6 +635,10 @@ OpenSSH control-master path described above.
     `@cert-authority` lines are never touched) and the new key is recorded. A refused key is not
     asked about again until the GUI restarts. A `@revoked` key is refused. If any line has a
     different key of the same type, that wins over a matching line elsewhere.
+  - (v0.7) The server is asked for the key types on record first. Before, Ed25519 always came
+    first: a host recorded with only an ECDSA or RSA key showed up as unknown, and a changed key
+    of the recorded type looked like a new host instead of a changed one. RSA host keys count
+    only with SHA-2 signatures; `ssh-rsa` (SHA-1) is no longer offered.
   - An unknown key is never accepted silently. The CLI shows the algorithm and `SHA256:`
     fingerprint on `/dev/tty` and needs the word `yes` typed (stdin and pipes are never read for
     it). Without a terminal the connection fails with the fingerprint. The GUI shows the same
@@ -652,7 +663,11 @@ OpenSSH control-master path described above.
   server are refused. With it, anyone with root on the host can use your agent's keys while you
   are connected (the usual ssh caveat). In bootstrap mode a session channel keeps the forwarded
   socket alive and `<remote LADYBIRD_HOME>/ssh-agent.sock` (directory made with umask 077) links
-  to it; new panes get `SSH_AUTH_SOCK` set to that link.
+  to it. (v0.7) The remote ladybirdd gives that link to every pane it starts, not only to tabs
+  opened by the client that forwards: with `-A`, all programs in panes started there can ask your
+  agent for signatures while you are connected. That is no more than before for that user (any of
+  their processes could open the link), but it is now the default for new panes. Only a symlink
+  is used, and one that leads nowhere does not replace an agent the server already had.
 - **Port forwards (v0.6)**: `-L` listens on loopback unless a bind address is given; `-R` asks
   the server to listen on its loopback (`127.0.0.1`) unless one is given. A `forwarded-tcpip`
   channel from the server is accepted only when it matches a remote forward we requested;
@@ -680,14 +695,69 @@ OpenSSH control-master path described above.
   persistent (banner, GUI tab label `plain-ssh:HOST`) and ends on disconnect.
 - **Reconnect**: the CLI redials a dropped session with backoff (250 ms doubling to 8 s, 5 tries
   per open) and attaches the same pane again. The GUI uses its connection loop's backoff (100 ms
-  to 5 s). Host key, auth and missing-server errors are never retried.
+  to 5 s). Host key, auth and missing-server errors are never retried by the CLI. (v0.7) The GUI
+  waits after a refused login or an open host key question (until it is answered, the server is
+  asked for again, or 60 s) instead of trying every 5 s, which fed sshd's PerSourcePenalties; a
+  passphrase question that was skipped is not repeated by those attempts.
+- **Predictive echo (v0.7)** draws typed characters before the server confirms them. It shows
+  nothing until the server has echoed a character since the last Enter, control key or unexpected
+  output, so input to a prompt without echo (or with `*`) is not drawn; lines that read like a
+  password prompt are skipped entirely. The remaining case, as in mosh: a program that turns echo
+  off without printing anything, right after echoing; what is typed next can be visible for up to
+  one timeout (0.4 to 3 s). Typed characters are held in memory only while unconfirmed and are
+  never logged, copied or written to the scrollback.
 - `ProxyCommand` is refused rather than ignored, so a connection cannot silently bypass a proxy
-  the user configured. ProxyJump with more than one hop is refused for the same reason.
+  the user configured.
 - Tests: loopback only. An in-process russh server (`lb_remote::testing`) uses keys generated
   per run, the agent tests use russh's in-process agent, and the tests never touch the user's
   `~/.ssh` or agent (`SSH_AUTH_SOCK` is removed for child processes, `Agent::Off` in-process).
+  (v0.7) `openssh_tests.rs` runs the client against the machine's own `sshd`, started unprivileged
+  on 127.0.0.1 and a random port with a generated config, host keys, client keys and
+  `AuthorizedKeysFile` in a temp directory, key-only auth, no user rc files, and `HOME` pointed at
+  that directory. It is stopped by pid, also after a panic or when the test runner is killed, and
+  the tests skip where there is no sshd. The system's Remote Login is never touched.
 - Not covered: GSSAPI/Kerberos, FIDO/sk keys through files (agent-held ones work), host
-  certificates, `Match exec`, ProxyJump chains.
+  certificates, `Match exec`, post-quantum key exchange (`mlkem768x25519`, `sntrup761x25519`).
+
+## Review for v0.7
+
+Read again: socket and file permissions, tokens, `Origin` and `Host` checks, share scopes, MCP tools,
+OSC 8, 52 and 7711, image files, `lb open`, uploads, the Lua trust store, `tcp.forward`, TLS files.
+
+Found and fixed. Each was seen in the real 0.6.0 build (the pane share: in the v0.7 tree, it was new) and
+has a test now:
+
+- **High: the runbook trust prompt could be forged.** `lb runbook` printed the file raw, so
+  `ESC[1A ESC[2K` in it could erase the line with the real command before you answered. Control
+  characters are now shown as text, and bidi overrides as `<U+202E>`, also in `lb review` and the
+  review overlay (`runbooks.rs::the_review_cannot_be_forged_by_the_file`).
+- **Medium: a pane share outlived the pane.** With undoable closes, a guest could type into a closed
+  pane until the undo time was over (`share.rs::a_guest_cannot_type_into_a_closed_pane`).
+- **Low: `lb open --browser` put the owner token in the query of the link**, where proxies and logs see
+  it. It is in the fragment now, which browsers do not send.
+- **Low: a label like `p7`**, which a program can set through OSC 7711, could be mistaken for a pane id.
+  Such labels are refused.
+- **Low: `server.log` and `ladybirdd.lock` were created 0644** (inside a 0700 directory).
+
+Share expiry follows the computer's clock and, while the server runs, a second clock that cannot be
+set; whichever is over first ends the share. Setting the clock back therefore no longer extends one.
+Known and accepted: with the clock set back while no server runs, the next server gives a share at most
+the time it was made for once more.
+
+### Fleets (docs/fleet.md)
+
+- `fleet.*` starts programs and changes repositories, so it needs the owner token; share tokens get
+  `forbidden` (`tests/fleets.rs::methods_are_listed_and_owner_only`).
+- **The check runs code that agents wrote, with your privileges** and outside any sandbox the agent's
+  program has. That is the same as running `cargo test` in the worktree yourself. Without `--check`
+  nothing in a worktree is run.
+- An agent can write to the repository's `.git/config`. If that gains something that runs programs
+  (filters, fsmonitor, hooks path) after the fleet started, `compare` and `pick` refuse until you have
+  looked at it. `lb review` refuses such a repository always.
+- Paths, commit subjects, reasons and check output come from agents: `lb fleet` and the panel show them
+  without control characters.
+- Worktrees come from lb's own records only, as for `lb agent finish`. A worktree root that goes through a
+  symlink in the repository is refused.
 
 ## Dependencies
 - (v0.5) `russh` 0.66 (with `ssh-key` 0.7, `rsa` 0.10, RustCrypto ciphers/curves) for the native
@@ -696,6 +766,13 @@ OpenSSH control-master path described above.
   SHA-1 MACs, no DH group kex, no zlib. About 85 new crates in the lockfile, all MIT/Apache-2.0
   (or dual). `cargo audit`/`cargo deny` were not available offline for this pass: re-run them at
   integration.
+- (v0.7) `russh` 0.66.2 is vendored in `vendor/russh` with one client change: receive windows are
+  returned when a channel's reader takes the data, so a slow or full-duplex channel cannot stall
+  or deadlock the session, and what a channel may queue is bounded by its window.
+  `vendor/russh/LADYBIRD.md` has the reason and the update steps, `ladybird.patch` the exact diff
+  against the published crate. `cargo audit` and `cargo deny` do not match advisories to a path
+  dependency, so it is checked by hand at each release. For v0.7.0, with the advisory database of
+  2026-12-22: 0.66.2 is not affected, all seven `russh` advisories are fixed in 0.65.0 or earlier.
 - `cargo audit` (advisory DB of 2026-12, re-run for v0.3.0): **0 vulnerabilities** after one fix.
   - **Fixed in v0.3.0:** RUSTSEC-2026-0459 (CVE-2026-119375). The bundled SQLite before 3.54.0
     could return uninitialised page-cache memory for a crafted database plus `-wal` pair. It
@@ -718,6 +795,8 @@ OpenSSH control-master path described above.
 - Licence notices to ship with binaries:
   - `crates/lb-term/src/vt/` is a vendored fork of **vte** (MIT), with its notice in
     `crates/lb-term/src/vt/LICENSE-MIT`.
+  - `vendor/russh/` is **russh** 0.66.2 (Apache-2.0) with a change of ours, described in
+    `vendor/russh/LADYBIRD.md`; the licence text is `vendor/russh/LICENSE-APACHE`.
   - **alacritty_terminal** is Apache-2.0: its licence text and copyright notice go in the bundle's
     third-party notices.
   - Everything else is MIT/Apache/BSD-style, so its notices are covered by a generated
@@ -734,7 +813,8 @@ OpenSSH control-master path described above.
   is from their documented behaviour. The web client was checked from its source and by HTTP
   requests to a loopback server (CSP and headers, asset paths, rebound `Host`, same-origin,
   cross-origin and `null` origins on `/ws`); no browser was opened.
-- The cross-uid socket refusal: it needs a second local user.
+- The cross-uid socket refusal on macOS (it needs a second local user). On Linux it was checked in a
+  container in v0.7: with the directory and socket opened up on purpose, another uid was refused.
 - Share tokens from a real non-loopback peer: `share_token_over_wss` (lb-cli tests) uses a
   `--tls` server on loopback, with the fingerprint pinned, plus `ws://` on loopback. A peer on
   the LAN is refused in plain text by the existing `may_auth` rule, which is not re-tested here.

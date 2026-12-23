@@ -507,19 +507,16 @@ fn accessibility_actions_follow_the_same_rule() {
     let e = crate::a11y::effect(
         &crate::a11y::Target::Review(Act::Approve),
         &req(accesskit::Action::Focus),
-        &st,
     );
     assert!(e.intents.is_empty());
     let e = crate::a11y::effect(
         &crate::a11y::Target::Review(Act::Approve),
         &req(accesskit::Action::Click),
-        &st,
     );
     assert!(matches!(&e.intents[..], [Intent::Action { name, .. }] if name == "review.ax"));
     let e = crate::a11y::effect(
         &crate::a11y::Target::Review(Act::File(2)),
         &req(accesskit::Action::Focus),
-        &st,
     );
     assert_eq!(e.intents.len(), 1, "selecting a file may follow focus");
     for a in [
@@ -528,6 +525,9 @@ fn accessibility_actions_follow_the_same_rule() {
         Act::Approve,
         Act::Request,
         Act::Discard,
+        Act::Split,
+        Act::Context,
+        Act::Expand,
         Act::Confirm,
         Act::Cancel,
     ] {
@@ -556,8 +556,24 @@ fn accessibility_nodes() {
     assert_eq!(dialog.role(), accesskit::Role::Dialog);
     let by_role = |r| nodes.iter().filter(|(_, n)| n.role() == r).count();
     assert_eq!(by_role(accesskit::Role::ListBoxOption), 4);
-    assert_eq!(by_role(accesskit::Role::ListItem), 2);
-    assert_eq!(by_role(accesskit::Role::Button), 3);
+    // The two changes, and the nine code lines on screen.
+    assert_eq!(by_role(accesskit::Role::ListItem), 2 + 9);
+    // Approve, request changes, discard; view, more context.
+    assert_eq!(by_role(accesskit::Role::Button), 3 + 2);
+    let labels: Vec<_> = nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    for want in [
+        "Line 1: fn main() {",
+        "Removed, line 2:     println!(\"hi\");",
+        "Added, line 3:     let n = 42;",
+        "Split",
+        "More context",
+    ] {
+        assert!(labels.contains(&want), "{want}: {labels:?}");
+    }
+    let mut ids: Vec<_> = nodes.iter().map(|(id, _)| *id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), nodes.len(), "every node has its own id");
     assert_eq!(
         targets.get(&focus),
         Some(&crate::a11y::Target::Review(Act::File(0)))
@@ -601,6 +617,8 @@ fn whole_tree_with_review_on_top() {
         review: Some(v.a11y_snap()),
         runbook: None,
         ssh: None,
+        settings: None,
+        ui: Default::default(),
     };
     let mut b = crate::a11y::Builder::default();
     let u = b.update(&snap, std::time::Instant::now());
@@ -609,6 +627,325 @@ fn whole_tree_with_review_on_top() {
     let focus = st.focus().expect("focus");
     assert_eq!(focus.role(), accesskit::Role::ListBoxOption);
     assert_eq!(focus.label().as_deref(), Some("src/main.rs"));
+}
+
+/// A 60-line file with changes at lines 20 and 40 (context 3), and the same file as `lb review
+/// --context N` answers it.
+fn context_view() -> (ReviewView, Calls) {
+    let diff = |ctx: u32| -> String {
+        let mut out = String::from("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n");
+        let hunk = |out: &mut String, from: u32, to: u32| {
+            let n = to - from + 1;
+            out.push_str(&format!("@@ -{from},{n} +{from},{n} @@\n"));
+            for i in from..=to {
+                if i == 20 || i == 40 {
+                    out.push_str(&format!("-old {i}\n+new {i}\n"));
+                } else {
+                    out.push_str(&format!(" line {i}\n"));
+                }
+            }
+        };
+        if ctx < 10 {
+            hunk(&mut out, 20 - ctx, 20 + ctx);
+            hunk(&mut out, 40 - ctx, 40 + ctx);
+        } else {
+            hunk(
+                &mut out,
+                20u32.saturating_sub(ctx).max(1),
+                (40 + ctx).min(60),
+            );
+        }
+        out
+    };
+    let calls: Calls = Arc::default();
+    let c2 = calls.clone();
+    let runner: Runner = Arc::new(move |args: &[String]| {
+        c2.lock().unwrap().push(args.to_vec());
+        if args[2] == "--all" {
+            return Ok(serde_json::json!({ "worktrees": [wt("fix-a", 0)] }).to_string());
+        }
+        let at = args.iter().position(|a| a == "--context");
+        let ctx = at.map_or(3, |i| args[i + 1].parse().unwrap());
+        Ok(serde_json::json!({ "diff": diff(ctx) }).to_string())
+    });
+    let mut v = ReviewView {
+        inline: true,
+        ..Default::default()
+    };
+    v.set_runner(runner, Arc::new(|| {}));
+    v.open(None);
+    v.poll();
+    v.poll();
+    (v, calls)
+}
+
+#[test]
+fn more_context_keeps_the_reader_in_place() {
+    i18n::set(Locale::En);
+    let (v, calls) = context_view();
+    let mut c = chrome_with(v);
+    let st = state();
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert!(p.has_text("16 hidden lines"), "{:?}", p.texts());
+    // The second change, at the top of the view.
+    frame(&mut c, &st, typed("n"));
+    assert_eq!(c.review.current_hunk(), Some(1));
+    let y = |p: &Recorder| p.text_pos("40").map(|(_, y)| y);
+    let (p, _) = frame(&mut c, &st, Input::default());
+    let before = y(&p).expect("line 40 is on screen");
+    // More context: the hunks join, line 40 stays put.
+    frame(&mut c, &st, typed("x"));
+    let last = calls.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        last,
+        [
+            "--json",
+            "review",
+            "fix-a",
+            "--context",
+            "20",
+            "--file=a.rs"
+        ]
+    );
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert_eq!(c.review.files()[0].hunks.len(), 1);
+    assert_eq!(y(&p), Some(before));
+    assert!(p.texts().contains(&"55"), "{:?}", p.texts());
+    // `X`: the whole file, then back to the least.
+    frame(&mut c, &st, typed("X"));
+    frame(&mut c, &st, Input::default());
+    assert_eq!(c.review.files()[0].line_count(), 62);
+    frame(&mut c, &st, typed("X"));
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert_eq!(c.review.files()[0].hunks.len(), 2);
+    assert_eq!(y(&p), Some(before));
+    // The same view in the other layout keeps the place too.
+    frame(&mut c, &st, typed("s"));
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert!(c.review.split && y(&p).is_some());
+    // An added file is all there already: nothing to fetch.
+    let n = calls.lock().unwrap().len();
+    c.review.diff = Some(diff::parse(
+        "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n",
+        Limits::default(),
+    ));
+    c.review.more_context(false);
+    assert_eq!(calls.lock().unwrap().len(), n);
+}
+
+#[test]
+fn clicking_a_hunk_header_shows_more_context() {
+    i18n::set(Locale::En);
+    let (v, calls) = context_view();
+    let mut c = chrome_with(v);
+    let st = state();
+    let (p, _) = frame(&mut c, &st, Input::default());
+    let (x, y) = p.text_pos("16 hidden lines").unwrap();
+    let click = Input {
+        mouse: (x + 2.0, y + 2.0),
+        clicked: true,
+        ..Default::default()
+    };
+    frame(&mut c, &st, click);
+    let last = calls.lock().unwrap().last().cloned().unwrap();
+    assert!(last.contains(&"--context".to_string()), "{last:?}");
+}
+
+#[test]
+fn context_that_was_cut_short_is_refused() {
+    i18n::set(Locale::En);
+    let (mut v, _) = context_view();
+    let before = v.files()[0].clone();
+    let mut d = Diff {
+        files: vec![before.clone()],
+        ..Default::default()
+    };
+    d.files[0].hunks.pop();
+    d.truncated = Some("cut".into());
+    v.context_arrived(0, 1, Ok(d));
+    assert_eq!(v.files()[0], before, "no change disappears");
+    assert!(v.message.as_ref().is_some_and(|(_, e)| *e));
+    v.context_arrived(0, 1, Ok(Diff::default()));
+    assert_eq!(v.files()[0], before);
+}
+
+#[test]
+fn reload_fetches_the_diff_again_and_keeps_the_file() {
+    let (v, calls) = view(0);
+    let mut c = chrome_with(v);
+    let st = state();
+    frame(&mut c, &st, typed("jjj"));
+    assert_eq!(c.review.files()[3].path(), "한글.txt");
+    frame(&mut c, &st, typed("R"));
+    frame(&mut c, &st, Input::default());
+    let diffs = |c: &Calls| c.lock().unwrap().iter().filter(|a| a[2] == "fix-a").count();
+    assert_eq!(diffs(&calls), 2, "the diff itself is fetched again");
+    assert_eq!(c.review.file, 3);
+}
+
+#[test]
+fn layout_follows_the_width_until_chosen() {
+    i18n::set(Locale::En);
+    let (v, _) = view(0);
+    let mut c = chrome_with(v);
+    let st = state();
+    let at = |c: &mut Chrome, w: f32, input: Input| {
+        let l = c.layout(Rect::new(0.0, 0.0, w, 800.0), &st);
+        let mut p = Recorder::default();
+        c.draw(&mut p, &input, &st, &l);
+        (c.review.split, p)
+    };
+    assert!(!at(&mut c, 1200.0, Input::default()).0);
+    assert!(at(&mut c, 1700.0, Input::default()).0, "wide: side by side");
+    assert!(!at(&mut c, 1200.0, Input::default()).0);
+    // Chosen: the width no longer decides.
+    at(&mut c, 1700.0, typed("s"));
+    assert!(at(&mut c, 1700.0, typed("s")).0 != c.review.split || c.review.layout.is_some());
+    c.review.layout = Some(true);
+    assert!(at(&mut c, 900.0, Input::default()).0);
+    // A narrow window hides the file list; `f` brings it back.
+    c.review.layout = None;
+    let (_, p) = at(&mut c, 560.0, Input::default());
+    assert!(!p.has_text("logo.png"), "{:?}", p.texts());
+    assert!(p.has_text("1/4"));
+    at(&mut c, 560.0, typed("f"));
+    let (_, p) = at(&mut c, 560.0, Input::default());
+    assert!(p.has_text("logo.png"), "{:?}", p.texts());
+}
+
+#[test]
+fn long_lines_scroll_sideways_to_their_end() {
+    let long = format!("let s = \"{}END\";", "0123456789".repeat(40));
+    let text =
+        format!("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-short\n+{long}\n");
+    let v = ReviewView {
+        worktrees: vec![wt("a", 0)],
+        diff: Some(diff::parse(&text, Limits::default())),
+        diff_for: Some("a".into()),
+        ..Default::default()
+    };
+    let mut c = chrome_with(v);
+    let st = state();
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert!(
+        p.texts().contains(&"›"),
+        "the line goes on: {:?}",
+        p.texts()
+    );
+    assert!(!p.texts().contains(&"‹"));
+    assert!(!p.has_text("END"));
+    frame(&mut c, &st, key(Key::Right));
+    assert_eq!(c.review.hscroll, 8);
+    frame(&mut c, &st, typed(&"l".repeat(100)));
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert!(p.has_text("END\""), "{:?}", p.texts());
+    assert!(p.texts().contains(&"‹") && !p.texts().contains(&"›"));
+    let max = c.review.hscroll;
+    frame(&mut c, &st, typed("l"));
+    assert_eq!(
+        c.review.hscroll, max,
+        "stops at the end of the longest line"
+    );
+    // A sideways swipe moves by columns.
+    let swipe = Input {
+        mouse: (900.0, 400.0),
+        scroll_x: 70.0,
+        ..Default::default()
+    };
+    frame(&mut c, &st, swipe);
+    assert!(c.review.hscroll < max);
+    frame(&mut c, &st, key(Key::Home));
+    assert_eq!(c.review.hscroll, 0);
+}
+
+#[test]
+fn slow_wheel_events_add_up() {
+    let mut text = String::from("diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -0,0 +1,300 @@\n");
+    for i in 0..300 {
+        text.push_str(&format!("+row {i}\n"));
+    }
+    let v = ReviewView {
+        worktrees: vec![wt("a", 0)],
+        diff: Some(diff::parse(&text, Limits::default())),
+        diff_for: Some("a".into()),
+        ..Default::default()
+    };
+    let mut c = chrome_with(v);
+    let st = state();
+    let wheel = |px: f32| Input {
+        mouse: (900.0, 400.0),
+        scroll: px,
+        ..Default::default()
+    };
+    frame(&mut c, &st, Input::default());
+    for _ in 0..20 {
+        frame(&mut c, &st, wheel(-5.0));
+    }
+    // 100 px down: five rows of 18 px and a bit.
+    assert_eq!(c.review.scroll, 5);
+    assert!(
+        (c.review.scroll_px - 10.0).abs() < 0.01,
+        "{}",
+        c.review.scroll_px
+    );
+    frame(&mut c, &st, wheel(500.0));
+    assert_eq!((c.review.scroll, c.review.scroll_px), (0, 0.0));
+    frame(&mut c, &st, wheel(-1e6));
+    let len = c.review.rows().len();
+    assert_eq!(c.review.scroll, len - c.review.page);
+    assert_eq!(c.review.scroll_px, 0.0);
+}
+
+/// The biggest diff the parser keeps: opening it, jumping to its end and going side by side
+/// each stay well inside a noticeable pause, even unoptimized and on a busy machine.
+#[test]
+fn a_huge_diff_stays_responsive() {
+    let mut text = String::new();
+    for f in 0..20 {
+        text.push_str(&format!(
+            "diff --git a/f{f}.rs b/f{f}.rs\n--- a/f{f}.rs\n+++ b/f{f}.rs\n@@ -1,9000 +1,9000 @@\n"
+        ));
+        for i in 0..1000 {
+            for k in 0..8 {
+                text.push_str(&format!(
+                    " fn context_{i}_{k}(x: u32) -> u32 {{ x + {k} }}\n"
+                ));
+            }
+            text.push_str(&format!("-    let value_{i} = compute({i}, \"old\");\n"));
+            text.push_str(&format!(
+                "+    let value_{i} = compute({i}, \"new\"); // why\n"
+            ));
+        }
+    }
+    let v = ReviewView {
+        worktrees: vec![wt("a", 0)],
+        diff: Some(diff::parse(&text, Limits::default())),
+        diff_for: Some("a".into()),
+        ..Default::default()
+    };
+    assert_eq!(v.files().len(), 20);
+    assert_eq!(v.files()[0].line_count(), 10_000);
+    let mut c = chrome_with(v);
+    let st = state();
+    let timed = |c: &mut Chrome, what: &str, input: Input| {
+        let t = std::time::Instant::now();
+        let (p, _) = frame(c, &st, input);
+        let ms = t.elapsed().as_millis();
+        eprintln!("review {what}: {ms} ms");
+        assert!(ms < 3_000, "{what} took {ms} ms");
+        p
+    };
+    timed(&mut c, "open", Input::default());
+    timed(&mut c, "expand", key(Key::Enter));
+    timed(&mut c, "end", typed("G"));
+    timed(&mut c, "end, drawn", Input::default());
+    timed(&mut c, "split", typed("s"));
+    let p = timed(&mut c, "split, drawn", Input::default());
+    assert!(p.texts().len() < 2_000, "{}", p.texts().len());
+    frame(&mut c, &st, typed("j"));
+    timed(&mut c, "next file", Input::default());
+    // Only what came into view was coloured in the new file.
+    assert!(c.review.cache.lexed_lines() < 200);
 }
 
 #[test]
@@ -687,7 +1024,7 @@ fn png_render() {
     ] {
         i18n::set(loc);
         let (mut v, _) = view(1);
-        v.split = split;
+        v.layout = Some(split);
         if confirm {
             v.ask(Confirm::Approve);
         }

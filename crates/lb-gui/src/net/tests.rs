@@ -37,6 +37,7 @@ fn write_server_json(home: &Path, socket: &Path) {
         version: "mock".into(),
         tls: false,
         fingerprint: None,
+        listen: None,
     };
     std::fs::write(
         home.join("server.json"),
@@ -1006,6 +1007,121 @@ fn flow_not_granted_by_old_server() {
             "acked a legacy server"
         );
     }
+}
+
+/// Remote connections report their round trip; this machine's server is not even asked.
+#[test]
+fn a_remote_connection_reports_its_round_trip() {
+    let (net, _) = start();
+    let mock = Mock::ws("tok");
+    let dir = short_dir();
+    net.connect(
+        "r".into(),
+        Endpoint::Remote {
+            url: mock.url.clone(),
+            token: "tok".into(),
+            home: dir.path().to_path_buf(),
+            fingerprint: None,
+        },
+    );
+    let ev = wait_for(&net, "Link", |e| matches!(e, NetEvent::Link { .. }));
+    match ev.last() {
+        Some(NetEvent::Link {
+            server,
+            rtt_ms: Some(ms),
+            stalled: false,
+        }) if server == "r" => assert!((0.0..5000.0).contains(ms), "{ms}"),
+        other => panic!("{other:?}"),
+    }
+    let (dir, _sock, mock) = unix_setup();
+    connect_local(&net, dir.path());
+    std::thread::sleep(Duration::from_millis(200));
+    let mut all = Vec::new();
+    net.drain(&mut all);
+    assert!(
+        !all.iter()
+            .any(|e| matches!(e, NetEvent::Link { server, .. } if server == "s"))
+    );
+    while let Ok(g) = mock.got.try_recv() {
+        assert!(!matches!(g, Got::Req { method } if method == "server.info"));
+    }
+}
+
+/// The measurement itself, against a peer whose answers the test holds back.
+#[test]
+fn round_trips_are_paced_and_a_missing_answer_is_told() {
+    use super::ping::{Pace, run};
+    let (net, _) = start();
+    let shared = net.shared.clone();
+    lock(&shared.registry).gens.insert("r".into(), 1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let typed = Arc::new(Notify::new());
+    assert!(shared.register("r", 1, tx, Default::default(), typed));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pace = Pace {
+            active: Duration::from_millis(150),
+            idle: Duration::from_secs(3600),
+            late: Duration::from_millis(300),
+        };
+        let typed = lock(&shared.registry).live["r"].typed.clone();
+        let ping = tokio::spawn(run(shared.clone(), "r".into(), typed, pace));
+        // The next request's id, within `ms`.
+        async fn asked(rx: &mut mpsc::UnboundedReceiver<Outgoing>, ms: u64) -> Option<u64> {
+            match tokio::time::timeout(Duration::from_millis(ms), rx.recv()).await {
+                Ok(Some(Outgoing::Json(t))) => {
+                    Some(serde_json::from_str::<lb_proto::Request>(&t).unwrap().id)
+                }
+                Ok(_) => panic!("not a request"),
+                Err(_) => None,
+            }
+        }
+        let answer = |id: u64| {
+            let mut ok = Some(Ok(json!({})));
+            assert!(shared.take_internal("r", 1, id, &mut ok));
+        };
+        let link = || {
+            let mut v = Vec::new();
+            net.drain(&mut v);
+            v.into_iter()
+                .filter_map(|e| match e {
+                    NetEvent::Link {
+                        rtt_ms, stalled, ..
+                    } => Some((rtt_ms, stalled)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let id = asked(&mut rx, 5000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        answer(id);
+        // Nobody types: not asked again.
+        assert_eq!(asked(&mut rx, 500).await, None);
+        let l = link();
+        assert!(matches!(l[..], [(Some(ms), false)] if ms >= 60.0), "{l:?}");
+        // A key goes out: asked again, and this time the answer does not come.
+        net.input("r", 1, b"x");
+        assert!(matches!(rx.recv().await, Some(Outgoing::Binary(_))));
+        let id = asked(&mut rx, 5000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let l2 = link();
+        assert_eq!(l2, [(l[0].0, true)], "the last known time stays");
+        answer(id);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(matches!(link()[..], [(Some(_), false)]));
+        // The connection ends, and so does this.
+        shared.unregister("r", 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            net.input("r", 1, b"x");
+            ping.abort();
+            let _ = ping.await;
+        })
+        .await
+        .unwrap();
+    });
 }
 
 /// Echo latency with a flooding neighbour pane, flow control on vs off (real ladybirdd, release):

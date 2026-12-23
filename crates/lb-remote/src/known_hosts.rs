@@ -144,6 +144,38 @@ pub fn check(files: &[PathBuf], host: &str, port: u16, blob: &[u8]) -> HostKeySt
     }
 }
 
+/// The key algorithms recorded for `host:port`, in file order. The client asks the server for
+/// these first, as OpenSSH does: a server has several host keys, and one that is not on record
+/// would look like an unknown host (or hide that the recorded one changed).
+pub fn recorded_algorithms(files: &[PathBuf], host: &str, port: u16) -> Vec<String> {
+    let name = host_entry(host, port);
+    let mut found: Vec<String> = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let hosts = fields.next().unwrap_or("");
+            // Comments and @markers are not a key the server can prove.
+            if hosts.is_empty() || hosts.starts_with(['#', '@']) || !hosts_match(hosts, &name) {
+                continue;
+            }
+            let (Some(kt), Some(key)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let Ok(blob) = STANDARD.decode(key) else {
+                continue;
+            };
+            let algo = blob_algorithm(&blob).unwrap_or(kt);
+            if !found.iter().any(|f| f == algo) {
+                found.push(algo.to_string());
+            }
+        }
+    }
+    found
+}
+
 /// Remove the recorded keys of `blob`'s algorithm for `host:port` that differ from `blob` (the
 /// lines that make [`check`] say `Changed`), from every file in `files`, then record `blob` in
 /// `learn_to`. Each edited file is kept as `<file>.old` first, as `ssh-keygen -R` does.
@@ -324,6 +356,30 @@ mod tests {
                 others: vec!["ecdsa-sha2-nistp256".into()]
             }
         );
+    }
+
+    #[test]
+    fn recorded_algorithms_are_listed_once_and_only_for_the_host() {
+        let d = tempfile::tempdir().unwrap();
+        let kh = d.path().join("known_hosts");
+        let ed = blob("ssh-ed25519", b"AAAA");
+        let rsa = blob("ssh-rsa", b"BBBB");
+        let ec = blob("ecdsa-sha2-nistp256", b"CCCC");
+        let mut text = String::from("# host ssh-ed25519 AAAA\n");
+        text += &line("host", &rsa);
+        text += &line("other", &ed);
+        text += &line(&hashed("host", b"salt-salt-salt-salt!"), &ec);
+        text += &line("host", &rsa);
+        text += &format!("@revoked host ssh-ed25519 {}\n", STANDARD.encode(&ed));
+        text += "host ssh-ed25519 not-base64!\n";
+        std::fs::write(&kh, text).unwrap();
+        let files = vec![d.path().join("missing"), kh];
+        assert_eq!(
+            recorded_algorithms(&files, "host", 22),
+            ["ssh-rsa", "ecdsa-sha2-nistp256"]
+        );
+        assert_eq!(recorded_algorithms(&files, "other", 22), ["ssh-ed25519"]);
+        assert!(recorded_algorithms(&files, "host", 2222).is_empty());
     }
 
     #[test]

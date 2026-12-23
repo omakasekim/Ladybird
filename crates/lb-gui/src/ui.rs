@@ -27,6 +27,18 @@ pub enum Weight {
     Regular,
     Medium,
     Bold,
+    /// The terminal's own font on a fixed grid, for code, paths, hashes, commands and keys:
+    /// every character takes one cell (wide ones two), the same fallback fonts and the same
+    /// atlas as the panes. It sits on the UI font's baseline and line height, so it mixes with
+    /// `Regular` on one line. One cell is `measure("0", size, Mono).0`.
+    Mono,
+    MonoBold,
+}
+
+impl Weight {
+    pub fn is_mono(self) -> bool {
+        matches!(self, Weight::Mono | Weight::MonoBold)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +93,8 @@ pub struct Input {
     pub clicked: bool,
     pub double: bool,
     pub scroll: f32,
+    /// Sideways wheel or swipe, logical px, positive = content moves right (show the left).
+    pub scroll_x: f32,
     pub keys: Vec<Key>,
     pub text: String,
     pub mods: Mods,

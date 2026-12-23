@@ -97,6 +97,7 @@ Defaults (also `font.fallback = {}`, `font.ligatures = false` stored as `setting
 
 ```
 scrollback_lines = 10000
+scrollback_compress = true
 shell = nil  -- default pane command, e.g. {"/bin/zsh", "-l"}; nil = $SHELL
 shell_integration = true
 paste_confirm_bytes = 5242880

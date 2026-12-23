@@ -1,5 +1,6 @@
 //! Keyboard input, built-in actions, chrome intents, paste, links, hints, context copy.
 
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lb_proto::model::Direction;
@@ -10,12 +11,18 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::events::Target;
 use super::{App, PaneKey, Pending};
+use crate::i18n::{self, K};
 use crate::input::Outcome;
-use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, PasteConfirm, SearchView};
+use crate::model::{
+    ContextPick, ContextWhat, Focus, Intent, Overlay, PasteConfirm, SearchView, UiRequest,
+};
 use crate::term::SearchState;
 use crate::term::open;
 
 const PASTE_CHUNK: usize = 256 * 1024;
+
+/// Request id of the "Rename session" prompt (answered here, not by a server).
+use crate::chrome::finder::RENAME_SESSION;
 
 use lb_term::search::escape as regex_escape;
 
@@ -23,6 +30,21 @@ impl App {
     pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
         let base = ev.key_without_modifiers();
         let mut press = crate::term::keys::translate(ev, &base, None, self.mods);
+        // Setting `option_as_alt = false` (macOS): Option types the layout's characters.
+        if cfg!(target_os = "macos")
+            && press.mods.alt
+            && !press.mods.ctrl
+            && !press.mods.super_
+            && !self.setting_on("option_as_alt", true)
+            && let winit::keyboard::Key::Character(s) = &ev.logical_key
+            && let Some(c) = s.chars().next()
+        {
+            press.mods.alt = false;
+            press.mods.shift = false;
+            press.key = Some(lb_term::input::Key::Char(c));
+            press.shifted = None;
+            press.base = None;
+        }
         let now = Instant::now();
         self.last_input = now;
         self.blink_on = true;
@@ -122,9 +144,14 @@ impl App {
             // Drawing here would spend this refresh slot and delay the echo by one interval.
             let mut changed = false;
             if pressed {
-                changed = v.term.lock().display_offset() != 0;
-                v.term.lock().scroll_to_bottom();
-                v.term.lock().selection_clear();
+                let mut t = v.term.lock();
+                changed = t.display_offset() != 0 || !v.scroll.at_rest();
+                t.scroll_to_bottom();
+                v.scroll.stop();
+                t.selection_clear();
+                v.predict.input(&t, &out, now);
+                // Its echo is far away: show the prediction now.
+                changed |= v.predict.shown(&t).is_some();
             }
             let num = v.num;
             self.net.input(&k.0, num, &out);
@@ -172,7 +199,9 @@ impl App {
                 let dir = &name[6..];
                 self.call_focus("pane.split", json!({ "direction": dir }));
             }
-            "pane.close" => self.call_focus("pane.close", json!({})),
+            "pane.close" | "tab.close" | "session.close" => self.close_action(name, &args),
+            "close.undo" => self.undo_close(),
+            "layouts.open" | "layouts.save" => self.layouts_action(name, &args),
             "pane.zoom" => self.call_focus("pane.zoom", json!({})),
             "pane.fork" => self.call_focus("pane.fork", json!({})),
             "pane.restart" => self.call_focus("pane.restart", json!({})),
@@ -222,9 +251,20 @@ impl App {
                     self.call(super::LOCAL, "session.create", json!({}));
                 }
             }
-            "tab.close" => {
+            "tab.rename" => {
                 if let Some(f) = focus {
-                    self.call(&f.server, "tab.close", json!({ "tab": f.tab }));
+                    self.chrome.tabbar.start_rename(&self.state, &f);
+                }
+            }
+            "session.rename" => {
+                if let Some((_, s)) = crate::chrome::data::focused_session(&self.state) {
+                    self.state.ui_request = Some(UiRequest {
+                        server: String::new(),
+                        request_id: RENAME_SESSION.into(),
+                        title: i18n::t(K::ActRenameSession).trim_end_matches('…').into(),
+                        items: None,
+                        placeholder: Some(s.name.clone()),
+                    });
                 }
             }
             "tab.next" | "tab.prev" | "tab.goto" => {
@@ -246,11 +286,11 @@ impl App {
                     "tab.next" => (cur + 1) % n,
                     "tab.prev" => (cur + n - 1) % n,
                     _ => {
-                        let i = args.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                        if i >= n {
-                            return;
+                        let i = args.get("index").and_then(Value::as_i64).unwrap_or(0);
+                        match goto_index(i, n) {
+                            Some(i) => i,
+                            None => return,
                         }
-                        i
                     }
                 };
                 let tab = sess.tabs[idx].clone();
@@ -272,13 +312,27 @@ impl App {
                 self.call(&server, "session.create", json!({}));
             }
             "session.picker" => self.toggle_overlay(Overlay::Picker),
-            "palette.open" => self.toggle_overlay(Overlay::Palette),
+            "palette.open" => {
+                self.toggle_overlay(Overlay::Palette);
+                if self.state.overlays.palette {
+                    self.load_palette_sources();
+                }
+            }
             "activity.toggle" => self.toggle_overlay(Overlay::Activity),
             "agents.overview" => {
                 self.toggle_overlay(Overlay::Agents);
                 self.refresh_agent_lines(true);
             }
-            "settings.open" => self.toggle_overlay(Overlay::Settings),
+            "fleet.open" => self.fleet_action(&args),
+            "fleet.do" => self.fleet_do(&args),
+            "settings.open" => match args.get("key").and_then(Value::as_str) {
+                // From the palette: the page and row of one option.
+                Some(key) => {
+                    self.chrome.settings.show(key);
+                    self.state.overlays.settings = true;
+                }
+                None => self.toggle_overlay(Overlay::Settings),
+            },
             "history.open" => self.toggle_overlay(Overlay::History),
             "ai.explain" => self.ai_explain(),
             "review.open" => self.open_review(&args),
@@ -358,23 +412,19 @@ impl App {
             n if n.starts_with("domain.") && self.domain_action(n, &args) => {}
             "context.copy" => self.state.context = Some(ContextPick::Copy),
             "context.send" => self.state.context = Some(ContextPick::Send),
-            "app.quit" => {}
+            "app.quit" => self.request_quit(),
+            // The window's config is the local server's (apply_config), so that one reloads,
+            // whichever server the focused pane is on.
             "config.reload" => {
-                let server = focus
-                    .as_ref()
-                    .map(|f| f.server.clone())
-                    .unwrap_or_else(|| super::LOCAL.to_string());
-                self.call(&server, "config.reload", json!({}));
+                let id = self.net.call(super::LOCAL, "config.reload", json!({}));
+                self.calls.insert(id, Pending::Reload);
             }
-            "config.edit" => {
-                // Never rewrites init.lua: creates an empty one only if it does not exist yet.
-                let path = self.home.join("init.lua");
-                if !path.exists() {
-                    let _ = std::fs::write(&path, "-- Ladybird config. See docs/config.md.\n");
-                }
-                let p = path.to_string_lossy().into_owned();
-                self.open_file(&p, None, None);
-            }
+            "config.edit" => self.edit_config(&args),
+            "welcome.close" => self.chrome.empty.welcome = false,
+            "server.log" => match newest_log(&self.home) {
+                Some(path) => self.open_file(&path.to_string_lossy(), None, None),
+                None => self.notice(i18n::t(K::EmNoLog).into()),
+            },
             _ => {
                 // Custom (Lua) action: runs in the server.
                 let server = focus
@@ -404,7 +454,43 @@ impl App {
         self.redraw();
     }
 
-    fn toggle_overlay(&mut self, which: Overlay) {
+    /// `config.edit`: opens init.lua (or settings.lua, `args.file`) in the user's editor. Never
+    /// rewrites a file: init.lua is created only when there is none.
+    fn edit_config(&mut self, args: &Value) {
+        let settings = args.get("file").and_then(Value::as_str) == Some("settings.lua");
+        let path = self
+            .home
+            .join(if settings { "settings.lua" } else { "init.lua" });
+        if !settings {
+            let new = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, b"-- Ladybird config. See docs/config.md.\n")
+                });
+            if let Err(e) = new
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                self.notice(format!("{}: {e}", path.display()));
+                return;
+            }
+        }
+        self.open_file(&path.to_string_lossy(), None, None);
+    }
+
+    /// What the palette searches besides actions: SSH hosts and the layouts.
+    fn load_palette_sources(&mut self) {
+        let hosts = lb_remote::ssh_config::SshConfig::load_user()
+            .map(|c| c.aliases())
+            .unwrap_or_default();
+        if *self.state.hosts != hosts {
+            self.state.hosts = std::sync::Arc::new(hosts);
+        }
+        self.load_layouts();
+    }
+
+    pub(crate) fn toggle_overlay(&mut self, which: Overlay) {
         let o = &mut self.state.overlays;
         let slot = match which {
             Overlay::Palette => &mut o.palette,
@@ -414,8 +500,13 @@ impl App {
             Overlay::History => &mut o.history,
             Overlay::Review => &mut o.review,
             Overlay::Agents => &mut o.agents,
+            Overlay::Layouts => &mut o.layouts,
+            Overlay::Fleet => &mut o.fleet,
         };
         *slot = !*slot;
+        if matches!(which, Overlay::Layouts) && self.state.overlays.layouts {
+            self.load_layouts();
+        }
         if matches!(which, Overlay::History) && self.state.overlays.history {
             self.load_history();
         }
@@ -498,14 +589,16 @@ impl App {
                     at: self.state.now,
                     server: k.0.clone(),
                     pane: Some(k.1.clone()),
-                    title: "Multi-line command not pasted".into(),
-                    body: "The program in this pane does not accept bracketed paste.".into(),
+                    title: i18n::t(K::PasteRefused).into(),
+                    body: i18n::t(K::PasteRefusedBody).into(),
                     status: None,
                     read: false,
                     progress: None,
                 },
             );
             self.state.activity.truncate(200);
+            // The list is closed; without a word here nothing seems to happen.
+            self.notice(i18n::t(K::PasteRefused).into());
             return;
         }
         if !body.is_empty() {
@@ -549,7 +642,19 @@ impl App {
                 server,
                 method,
                 params,
-            } => self.call(&server, &method, params),
+            } => {
+                if method == "config.set" {
+                    let key = params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let id = self.net.call(&server, &method, params);
+                    self.calls.insert(id, Pending::ConfigSet(key));
+                } else {
+                    self.call(&server, &method, params);
+                }
+            }
             Intent::Focus(f) => {
                 let changed_tab = self
                     .state
@@ -590,6 +695,8 @@ impl App {
                     Overlay::History => o.history = open,
                     Overlay::Review => o.review = open,
                     Overlay::Agents => o.agents = open,
+                    Overlay::Layouts => o.layouts = open,
+                    Overlay::Fleet => o.fleet = open,
                 }
                 if !was_history && self.state.overlays.history {
                     self.load_history();
@@ -601,20 +708,19 @@ impl App {
             }
             Intent::ToggleSidebar => self.state.sidebar_open = !self.state.sidebar_open,
             Intent::SetTheme(name) => {
-                if let Some(t) = self
-                    .state
-                    .themes
-                    .iter()
-                    .find(|t| t.name == name)
-                    .cloned()
-                    .or_else(|| crate::theme::builtin().into_iter().find(|t| t.name == name))
-                {
+                if let Some(t) = self.find_theme(&name) {
                     self.set_theme(t);
                     if let Some(c) = &mut self.state.config {
                         c.theme = name;
                     }
                 }
             }
+            Intent::PreviewTheme(Some(name)) => {
+                if let Some(t) = self.find_theme(&name) {
+                    self.set_theme(t);
+                }
+            }
+            Intent::PreviewTheme(None) => self.pick_theme(),
             Intent::SetFontSize(s) => {
                 if (s - self.state.font_size).abs() > 0.01 {
                     self.state.font_size = s;
@@ -629,9 +735,23 @@ impl App {
             } => self.add_remote(name, url, token, fingerprint, true),
             Intent::RemoveServer(id) => {
                 self.net.disconnect(&id);
+                self.state.fleets.list.retain(|f| f.server != id);
                 if let Some(sv) = self.state.servers.remove(&id) {
-                    self.remotes.retain(|r| r.1 != sv.url);
-                    self.save_remotes();
+                    match id.strip_prefix("x-") {
+                        // From `lb connect`: gone from servers.json too, or it is back at the
+                        // next start.
+                        Some(name) => self.unregister(name),
+                        None => {
+                            let gone = self
+                                .remotes
+                                .iter()
+                                .position(|r| r.1 == sv.url && r.0 == sv.name);
+                            if let Some(i) = gone {
+                                self.remotes.remove(i);
+                                self.save_remotes();
+                            }
+                        }
+                    }
                 }
                 self.panes.retain(|k, _| k.0 != id);
                 self.fix_focus();
@@ -648,6 +768,11 @@ impl App {
                     if req.server.is_empty() && req.request_id.starts_with(super::domains::REQ) {
                         // The domain picker and native SSH questions: ours.
                         self.domain_respond(&req.request_id, value);
+                        self.redraw();
+                        return;
+                    }
+                    if req.server.is_empty() && req.request_id == RENAME_SESSION {
+                        self.rename_session(value);
                         self.redraw();
                         return;
                     }
@@ -696,6 +821,8 @@ impl App {
                     self.paste_to(&k, text.as_bytes(), false);
                 }
             }
+            Intent::Confirm(yes) => self.confirmed(yes),
+            Intent::Layout(op) => self.layout_op(op),
             Intent::Context { what, to } => {
                 self.state.context = None;
                 self.context(what, to);
@@ -711,16 +838,40 @@ impl App {
         self.redraw();
     }
 
+    /// Answer to `session.rename`.
+    fn rename_session(&mut self, value: Option<String>) {
+        let name = value.map(|v| v.trim().to_owned()).unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(f) = self.state.focus.clone() {
+            let id = self.net.call(
+                &f.server,
+                "session.rename",
+                json!({ "session": f.session, "name": name }),
+            );
+            self.calls.insert(id, Pending::Told);
+        }
+    }
+
+    /// Takes a server out of servers.json (what `lb disconnect` does).
+    fn unregister(&mut self, name: &str) {
+        let done = lb_remote::registry::Registry::load(&self.home).and_then(|mut r| {
+            r.remove(name);
+            r.save(&self.home)
+        });
+        if let Err(e) = done {
+            self.notice(format!("{e:#}"));
+        }
+    }
+
     // ----- paste -----
 
     pub(crate) fn paste(&mut self, text: String) {
         let Some(k) = self.focused_key() else { return };
         let limit = self
-            .state
-            .config
-            .as_ref()
-            .and_then(|c| c.settings.get("paste_confirm_bytes"))
-            .and_then(|v| v.as_u64())
+            .setting("paste_confirm_bytes")
+            .and_then(Value::as_u64)
             .unwrap_or(5 * 1024 * 1024) as usize;
         if text.len() > limit {
             let preview: String = text
@@ -749,6 +900,7 @@ impl App {
         let (num, modes) = match self.panes.get_mut(k) {
             Some(v) => {
                 v.term.lock().scroll_to_bottom();
+                v.scroll.stop();
                 (v.num, Some(v.term.lock().modes()))
             }
             None => (lb_proto::model::pane_number(&k.1).unwrap_or(0), None),
@@ -770,6 +922,9 @@ impl App {
         }
         if out.is_empty() {
             out.extend_from_slice(bytes);
+        }
+        if let Some(v) = self.panes.get_mut(k) {
+            v.predict.barrier(Instant::now());
         }
         for c in out.chunks(PASTE_CHUNK) {
             self.paste_queue.push_back((k.0.clone(), num, c.to_vec()));
@@ -1180,6 +1335,16 @@ pub(crate) fn resize_step(streak: u32) -> f64 {
     (0.02 + 0.01 * f64::from(streak / 3)).min(0.06)
 }
 
+/// `tab.goto`: 0 is the first tab, -1 the last, as in the docs. None when there is no such tab.
+fn goto_index(i: i64, n: usize) -> Option<usize> {
+    let i = if i < 0 {
+        n.checked_sub(usize::try_from(i.unsigned_abs()).ok()?)?
+    } else {
+        usize::try_from(i).ok()?
+    };
+    (i < n).then_some(i)
+}
+
 fn spawn_detached(argv: &[String]) {
     let Some((prog, args)) = argv.split_first() else {
         return;
@@ -1196,9 +1361,50 @@ fn spawn_detached(argv: &[String]) {
     }
 }
 
+/// What the server wrote last: its own log, or the output of a start that failed before it
+/// had one.
+fn newest_log(home: &Path) -> Option<PathBuf> {
+    [home.join("logs/ladybirdd.log"), home.join("server.log")]
+        .into_iter()
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, p)| p)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::regex_escape;
+    #[test]
+    fn the_newest_log_opens_and_the_first_run_is_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(newest_log(home), None);
+        assert!(crate::app::first_run(home));
+        assert!(crate::app::first_run(&home.join("missing")));
+        let start = home.join("server.log");
+        std::fs::write(&start, "x").unwrap();
+        assert_eq!(newest_log(home), Some(start.clone()));
+        assert!(!crate::app::first_run(home));
+        let log = home.join("logs/ladybirdd.log");
+        std::fs::create_dir(home.join("logs")).unwrap();
+        std::fs::write(&log, "y").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let f = std::fs::File::options().write(true).open(&start).unwrap();
+        f.set_modified(old).unwrap();
+        assert_eq!(newest_log(home), Some(log));
+    }
+
+    use super::{goto_index, newest_log, regex_escape};
+
+    #[test]
+    fn tab_goto_counts_from_the_end_with_negative_numbers() {
+        assert_eq!(goto_index(0, 3), Some(0));
+        assert_eq!(goto_index(2, 3), Some(2));
+        assert_eq!(goto_index(3, 3), None);
+        assert_eq!(goto_index(-1, 3), Some(2));
+        assert_eq!(goto_index(-3, 3), Some(0));
+        assert_eq!(goto_index(-4, 3), None);
+        assert_eq!(goto_index(i64::MIN, 3), None);
+    }
 
     #[test]
     fn resize_steps_accelerate_and_cap() {

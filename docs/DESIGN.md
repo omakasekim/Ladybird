@@ -10,14 +10,18 @@ Ladybird should look calm. The terminal is the product, and the chrome exists on
   - the "needs you" badge,
   - the one primary button on a surface,
   - unread markers,
-  - hint labels.
+  - hint labels,
+  - the panes of a layout preview that start a command.
 
   Selection and hover are neutral.
 - **Hairlines, not boxes.** Separators and outlines are 1 px. Fills are shades of the theme background.
 - **Shadows only on things that float.** Overlays, tooltips and the find field get a shadow; nothing else does.
 - **No decoration.** No gradients, no emoji, no icons where a word is clearer.
 - **4 px grid.** All sizes and gaps are multiples of 4 (hairlines excepted). Geometry is snapped to whole pixels.
-- **System UI font** for the chrome. The terminal uses the configured monospace font.
+- **System UI font** for the chrome. The terminal uses the configured monospace font, and so does
+  everything in the chrome that a program reads: code, commands, paths, branches, hashes and
+  fingerprints (see [Monospace text](#monospace-text)). Shortcuts in menus and lists stay in the UI
+  font, as the platform draws them.
 
 ## Tokens
 
@@ -39,7 +43,17 @@ The tokens live in `crates/lb-gui/src/chrome/style.rs`. All values are in logica
 | Icons | 14 |
 | Palette width | 600 (max 9 rows) |
 | Activity width | 380 |
-| Settings width | 560 |
+| Settings size | 720 x 520 (sections on the left; one column under 560) |
+| Layout picker width | 680 (without the drawing under 520) |
+| Notices | 480 at most, 12 above the bottom edge |
+
+### Monospace text
+
+`Weight::Mono` and `Weight::MonoBold` draw with the terminal's font, shaping, fallback and glyph atlas
+at any size. Every character takes one cell and wide ones two, so columns line up; the cell width at
+a size is `measure("0", size, Weight::Mono).0`. The baseline and the line height are those of the UI font
+at that size, so code can sit in a sentence. `render/mono.rs` does the column maths for painters, tests
+and the review diff. Prose with inline code goes through `chrome/rich.rs`.
 
 ## Colour
 
@@ -53,7 +67,8 @@ The colours live in `crates/lb-gui/src/theme/mod.rs` as `Resolved`. Every chrome
 | `hover` / `pressed` / `selected` | fg at 6 / 11 / 8.5 % alpha | fg at 5 / 9 / 7 % alpha |
 | `scrim` | black at 38 % | black at 14 % |
 | `shadow` | black at 50 % | black at 16 % |
-| `text_faint` | muted mixed 38 % toward bg | same |
+| `text_faint` | muted mixed 14 % toward bg, at least 3.3:1 on every chrome surface of the built-in themes | same |
+| `focus_ring` | accent at 85 % alpha, at least 3:1 | same |
 | `accent_text` | white or black, whichever reads on the accent | same |
 
 Status colours come from `ui`:
@@ -75,6 +90,22 @@ Terminal decorations drawn by the core:
 | current search match | waiting at 62 % (dark) / 55 % (light) |
 | link hover (`link`) | bright blue ANSI mixed toward fg |
 | hint labels (`hint_bg` / `hint_text`) | accent / `accent_text` |
+
+### Diff colours
+
+The review diff derives its colours from the theme (`review/code.rs`, `Palette`):
+
+- A removed or added row is `failed` or `done` at 13 % over the surface, its gutter at 22 %, changed words
+  at 38 %.
+- Keywords, types, functions, strings, numbers, attributes and keys take ANSI colours; comments are
+  muted. Each is mixed toward the text colour until it has 4.5:1 on its row, changed words included.
+- The `−` and `+` signs carry the meaning without colour.
+
+### More contrast
+
+With `increase_contrast` (or the macOS setting) `Resolved::with_more_contrast` moves borders, faint and
+muted text and the tints of hover and selection toward the text colour. The theme's own colours, and
+everything the terminal draws, stay as they are.
 
 ### Built-in themes
 
@@ -106,20 +137,42 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
 - **Sidebar** (`sidebar.toggle`).
   - First the groups that have panes: *Needs you*, *Working*, *Done*.
   - Then *Sessions*: each server (with its connection state), its sessions, their tabs, and the panes of split tabs.
+  - A connected remote server shows its round-trip time in muted text (`42 ms`), or that it is reconnecting or not answering.
   - Agent panes get the agent mark, tinted by status. Two-line rows show `repo · branch` and a dirty dot.
 - **Palette** (`palette.open`) and **picker** (`session.picker`). These are one component: a field over a fuzzy-ranked list.
-  - The palette lists every built-in and Lua action with its key binding, each key mode, and the other themes.
+  - The palette lists every built-in and Lua action with its key binding, each key mode, and the
+    other themes. What you use often comes first.
+  - Typing also finds sessions, tabs, panes, layouts, SSH hosts and servers, and every setting (by its
+    label, its key in init.lua, or its English name). These are not in the list before you type, and
+    the grey text says what they are.
   - The picker lists every session, tab and pane across all servers.
   - The same component also hosts Lua `ui.pick` / `ui.input`, plus `context.copy` / `context.send` (what to take, then which pane).
 - **Activity.** A popover under the badge, newest first. Unread items are Medium weight with an accent dot. Click an item to jump to it; *Mark all read* clears them.
-- **Settings.** Contains:
-  - the theme list (applies live),
-  - font size,
-  - servers: connection state, remove, and an add form whose token field is masked,
-  - *Reload config*.
+- **Settings.** Sections on the left, one option per row: label, one line of explanation, control.
+  - Every option of docs/config.md is here (`chrome/settings/rows.rs`; a test compares it with
+    `lb_common::settings::OPTIONS`). Changes apply at once and are saved in settings.lua. An option set
+    there can be reset to what init.lua or the default says.
+  - A value that would not load is refused in place, with the reason under the row.
+  - The search field finds options in every section.
+  - Servers: connection state, remove, and an add form whose token field is masked.
+  - While init.lua is broken, a box at the top says why and opens the file. The last version that
+    worked stays in effect.
+- **Layouts** (`layouts.open`). Saved layouts and those of init.lua, with a drawing of the selected
+  one's tabs and splits. Panes that would start a command have the accent bar and show the command.
+  The sentence above the buttons says what opening does, and the main button says *Open and run* only
+  when commands start. The other choice is always next to it. Save, rename and delete are in the same
+  panel; delete asks, starting on *Cancel*.
+- **Notices.** One at a time at the bottom: *Closed … Undo* after a close, a config error, a short
+  result, or a lost connection for as long as it lasts. A click hides a notice.
+- **Questions.** Title, one sentence, *Cancel* and one button that names what it does. When going
+  ahead loses something, the keyboard starts on *Cancel* and the ring shows it.
+- **Empty window.** Without a pane the window offers what to do next, with keys. When the server is
+  missing it shows the reason and opens the log.
+- **First run.** The very first window shows one small card with four actions and their keys. It never
+  comes back.
 - **Find field.** Floats at the top right of the focused pane. It shows the match count (`3/41`), toggles for `.*` (regex) and `Aa` (case), ↑/↓ and close. Enter and Shift+Enter step through matches.
 - **Paste confirmation.** Shows the size, a three-line preview, and *Cancel* / *Paste*.
-- **Status bar** (setting `status_bar`). One line: the mode pill, then `server · ~/cwd · branch` and a dirty dot.
+- **Status bar** (setting `status_bar`). One line: the mode pill, then `server · ~/cwd · branch` and a dirty dot. A remote server has its round-trip time or its state after the name.
 
 ## Interaction
 
@@ -127,12 +180,37 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   - arrows, Tab, ctrl+n/p, PageUp/PageDown, Enter and Escape;
   - text fields support cmd+a, alt/ctrl word deletion, cmd+backspace, readline ctrl+a/e/k/u/w, and IME preedit (drawn underlined at the caret, never committed early).
 - A click on the scrim closes the overlay. A Lua prompt closes as cancelled.
-- Hover tints are subtle, and a press darkens the tint a little more. Nothing animates except the working pulse.
+- Closing a tab, pane or session is undone with `close.undo`, for `undo_close_s` seconds. Its programs
+  keep running until then, so nothing asks first unless `confirm_close_running` is on.
+- Quitting asks only when a paste or an upload is not finished.
+
+## Words
+
+- Every string is in `i18n/en.rs` and `i18n/ko.rs`; a key without both does not compile. A test draws
+  every surface in both languages and fails on a label that was written into the code.
+- Buttons are verbs that say what happens. Labels and explanations are phrases without a full stop;
+  sentences that tell what will happen or went wrong have one. Search fields have no ellipsis; an
+  ellipsis on an action means it asks for something first.
+- Korean uses 창 for the window and 패널 for a pane, and noun endings for labels and explanations.
+
+## Accessibility
+
+- The window is an AccessKit tree (`a11y/`): tabs, the sidebar as a tree, panes as terminals, and the
+  open overlay as a modal dialog with the focus on what has the keyboard.
+- Notices, questions, agents that need you and command results are announced.
+- `chrome/surfaces.rs` lists every surface for the goldens, the fit test and the translation test. A new
+  surface goes there.
+- Hover tints are subtle, and a press darkens the tint a little more. Nothing animates in the chrome except the working pulse, and with `reduce_motion` not even that.
+- Scrolling back moves by pixels (setting `smooth_scroll`): the rows follow a trackpad exactly, a
+  wheel notch glides for about 0.15 s, and the rows always come to rest on a whole line. Jumps from
+  the keyboard are instant. With `reduce_motion` the scrollback moves by whole lines.
+- Programs that read the mouse, and the alternate screen, always get whole lines.
 
 ## Performance rules for the chrome
 
 - Draw only when the core asks.
   - Animations request their next frame with `Intent::RedrawIn` (pulse about 10 fps, tooltip delay once). An idle window requests nothing.
+- A pane that scrolls by pixels reuses its rows and moves them, and asks for frames only until it rests.
 - Text widths are measured once and cached (FNV-keyed, capped at 8192 entries, cleared when the scale changes).
 - Steady-state frames do no per-row heap allocation. Lists are rebuilt only when an overlay opens or the model's signature changes. Fuzzy ranking reruns only when the query changes.
 

@@ -127,11 +127,8 @@ fn close_on_hover_only() {
     let (p, _) = h.frame(&st, &at((r.x + 20.0, r.y + 10.0)));
     assert!(p.icons().contains(&Icon::Close));
     let (_, out) = h.frame(&st, &press((r.right() - 14.0, r.y + 14.0)));
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::Call { method, params, .. }
-            if method == "tab.close" && params["tab"] == "t3"))
-    );
+    assert!(out.iter().any(|i| matches!(i, Intent::Action { name, args }
+            if name == "tab.close" && args["tab"] == "t3" && args["server"] == "local")));
     assert!(
         !out.iter().any(|i| matches!(i, Intent::Focus(_))),
         "close does not focus"

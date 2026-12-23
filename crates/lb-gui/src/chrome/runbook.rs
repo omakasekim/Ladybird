@@ -44,6 +44,8 @@ const HEAD_H: f32 = 56.0;
 const ROW_H: f32 = 30.0;
 const PAD: f32 = 12.0;
 const CLOSE: f32 = 24.0;
+/// Least room worth starting a step's command in.
+const COMMAND_MIN_W: f32 = 56.0;
 
 /// What the panel follows: the runbook file and the pane that runs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +66,8 @@ pub struct Run {
 pub struct Row {
     pub index: usize,
     pub name: String,
+    /// First line of the step's script, as written (variables not filled in).
+    pub command: String,
     pub state: StepState,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
@@ -76,6 +80,7 @@ pub fn rows_of(book: &Runbook) -> Vec<Row> {
         .map(|s| Row {
             index: s.index,
             name: s.name.clone(),
+            command: first_command(&s.script),
             state: if s.skip {
                 StepState::Skipped
             } else {
@@ -85,6 +90,16 @@ pub fn rows_of(book: &Runbook) -> Vec<Row> {
             duration_ms: None,
         })
         .collect()
+}
+
+/// The first line of a script that is neither blank nor a comment.
+fn first_command(script: &str) -> String {
+    script
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(crate::model::sanitize_command)
+        .unwrap_or_default()
 }
 
 /// Copies the sidecar's step results onto `rows` (matched by step number).
@@ -602,16 +617,23 @@ impl RunbookPanel {
                 sc,
             );
             let name_x = nx + num_col + 6.0;
-            cx.m.draw_fit(
-                cx.p,
-                name_x,
-                y,
-                &r.name,
-                FONT_SM,
-                weight,
-                fg,
-                row.right() - 16.0 - sw - name_x,
-            );
+            let room = row.right() - 16.0 - sw - name_x;
+            let used =
+                cx.m.draw_fit(cx.p, name_x, y, &r.name, FONT_SM, weight, fg, room);
+            // What it runs, where there is space for a useful part of it.
+            let left = room - used - 8.0;
+            if !r.command.is_empty() && left >= COMMAND_MIN_W {
+                cx.m.draw_fit(
+                    cx.p,
+                    name_x + used + 8.0,
+                    row.center_v(sl),
+                    &r.command,
+                    FONT_XS,
+                    Weight::Mono,
+                    t.text_faint,
+                    left,
+                );
+            }
         }
         cx.p.pop_clip();
 

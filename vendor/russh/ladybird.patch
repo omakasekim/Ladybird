@@ -1,0 +1,427 @@
+--- a/src/channels/io/rx.rs
++++ b/src/channels/io/rx.rs
+@@ -36,7 +36,7 @@
+     ) -> Poll<io::Result<()>> {
+         let (msg, mut idx) = match self.buffer.take() {
+             Some(msg) => msg,
+-            None => match ready!(self.channel.borrow_mut().receiver.poll_recv(cx)) {
++            None => match ready!(self.channel.borrow_mut().poll_wait(cx)) {
+                 Some(msg) => (msg, 0),
+                 None => return Poll::Ready(Ok(())),
+             },
+@@ -72,7 +72,7 @@
+                 Poll::Ready(Ok(()))
+             }
+             (ChannelMsg::Eof, _) => {
+-                self.channel.borrow_mut().receiver.close();
++                self.channel.borrow_mut().close();
+ 
+                 Poll::Ready(Ok(()))
+             }
+--- a/src/channels/mod.rs
++++ b/src/channels/mod.rs
+@@ -1,4 +1,6 @@
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, OnceLock};
++use std::task::{Context, Poll};
+ 
+ use bytes::Bytes;
+ use tokio::io::{AsyncRead, AsyncWrite};
+@@ -113,10 +115,48 @@
+     OpenFailure(ChannelOpenFailure),
+ }
+ 
++/// (ladybird) Bytes a channel's reader took out of its queue and that the peer has not been
++/// given back as window yet. Only client sessions attach a waker and hand the window back this
++/// way; without one the count is not used.
++#[derive(Debug, Default)]
++pub(crate) struct ReceiveCredit {
++    consumed: AtomicU64,
++    session: OnceLock<(Arc<Notify>, u64)>,
++}
++
++impl ReceiveCredit {
++    /// Wake `session` once `step` bytes have been consumed.
++    pub(crate) fn attach(&self, session: &Arc<Notify>, step: u64) {
++        self.session.get_or_init(|| (Arc::clone(session), step));
++    }
++
++    fn consume(&self, msg: &ChannelMsg) {
++        let n = match msg {
++            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data.len() as u64,
++            _ => return,
++        };
++        let total = self.consumed.fetch_add(n, Ordering::AcqRel) + n;
++        if let Some((session, step)) = self.session.get()
++            && total >= *step
++        {
++            session.notify_one();
++        }
++    }
++
++    /// The bytes to give back, once there are at least `step` of them.
++    pub(crate) fn take(&self, step: u64) -> u64 {
++        if self.consumed.load(Ordering::Acquire) < step {
++            return 0;
++        }
++        self.consumed.swap(0, Ordering::AcqRel)
++    }
++}
++
+ #[derive(Clone, Debug)]
+ pub(crate) struct WindowSizeRef {
+     value: Arc<Mutex<u32>>,
+     notifier: Arc<Notify>,
++    credit: Arc<ReceiveCredit>,
+ }
+ 
+ impl WindowSizeRef {
+@@ -125,9 +165,14 @@
+         Self {
+             value: Arc::new(Mutex::new(initial)),
+             notifier,
++            credit: Arc::default(),
+         }
+     }
+ 
++    pub(crate) fn credit(&self) -> &Arc<ReceiveCredit> {
++        &self.credit
++    }
++
+     pub(crate) async fn grow(&self, amount: u32) {
+         let mut value = self.value.lock().await;
+         *value = value.saturating_add(amount);
+@@ -144,9 +189,21 @@
+ ///
+ /// Allows you to read from a channel without borrowing the session
+ pub struct ChannelReadHalf {
+-    pub(crate) receiver: Receiver<ChannelMsg>,
++    receiver: Receiver<ChannelMsg>,
++    credit: Arc<ReceiveCredit>,
+ }
+ 
++impl Drop for ChannelReadHalf {
++    fn drop(&mut self) {
++        // Nobody will read what is still queued: give its window back, so that the peer can go
++        // on (and reach its end of file) instead of waiting for a reader forever.
++        self.receiver.close();
++        while let Ok(msg) = self.receiver.try_recv() {
++            self.credit.consume(&msg);
++        }
++    }
++}
++
+ impl std::fmt::Debug for ChannelReadHalf {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("ChannelReadHalf").finish()
+@@ -156,9 +213,28 @@
+ impl ChannelReadHalf {
+     /// Awaits an incoming [`ChannelMsg`], this method returns [`None`] if the channel has been closed.
+     pub async fn wait(&mut self) -> Option<ChannelMsg> {
+-        self.receiver.recv().await
++        std::future::poll_fn(|cx| self.poll_wait(cx)).await
+     }
+ 
++    pub(crate) fn new(receiver: Receiver<ChannelMsg>, window_size: &WindowSizeRef) -> Self {
++        Self {
++            receiver,
++            credit: Arc::clone(window_size.credit()),
++        }
++    }
++
++    pub(crate) fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Option<ChannelMsg>> {
++        let msg = std::task::ready!(self.receiver.poll_recv(cx));
++        if let Some(msg) = &msg {
++            self.credit.consume(msg);
++        }
++        Poll::Ready(msg)
++    }
++
++    pub(crate) fn close(&mut self) {
++        self.receiver.close();
++    }
++
+     /// Make a reader for the [`Channel`] to receive [`ChannelMsg::Data`]
+     /// through the `AsyncRead` trait.
+     pub fn make_reader(&mut self) -> impl AsyncRead + '_ {
+@@ -470,7 +546,7 @@
+     ) -> (Self, ChannelRef) {
+         let (tx, rx) = tokio::sync::mpsc::channel(channel_buffer_size);
+         let window_size = WindowSizeRef::new(window_size);
+-        let read_half = ChannelReadHalf { receiver: rx };
++        let read_half = ChannelReadHalf::new(rx, &window_size);
+         let write_half = ChannelWriteHalf {
+             id,
+             sender,
+--- a/src/client/encrypted.rs
++++ b/src/client/encrypted.rs
+@@ -627,22 +627,13 @@
+                 if !self.common.is_established_channel(channel_num) {
+                     return Ok(());
+                 }
+-                let target = self.common.config.window_size;
+-                #[allow(clippy::collapsible_if)]
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    if enc.adjust_window_size(channel_num, &data, target)? {
+-                        let next_window =
+-                            client.adjust_window(channel_num, self.target_window_size);
+-                        if next_window > 0 {
+-                            self.target_window_size = next_window
+-                        }
+-                    }
+-                }
++                self.deliver(
++                    channel_num,
++                    data.len(),
++                    ChannelMsg::Data { data: data.clone() },
++                )
++                .await?;
+ 
+-                if let Some(chan) = self.channels.get(&channel_num) {
+-                    let _ = chan.send(ChannelMsg::Data { data: data.clone() }).await;
+-                }
+-
+                 client.data(channel_num, &data, self).await
+             }
+             Some((&msg::CHANNEL_EXTENDED_DATA, r)) => {
+@@ -655,26 +646,15 @@
+                 if !self.common.is_established_channel(channel_num) {
+                     return Ok(());
+                 }
+-                let target = self.common.config.window_size;
+-                #[allow(clippy::collapsible_if)]
+-                if let Some(ref mut enc) = self.common.encrypted {
+-                    if enc.adjust_window_size(channel_num, &data, target)? {
+-                        let next_window =
+-                            client.adjust_window(channel_num, self.target_window_size);
+-                        if next_window > 0 {
+-                            self.target_window_size = next_window
+-                        }
+-                    }
+-                }
+-
+-                if let Some(chan) = self.channels.get(&channel_num) {
+-                    let _ = chan
+-                        .send(ChannelMsg::ExtendedData {
+-                            ext: extended_code,
+-                            data: data.clone(),
+-                        })
+-                        .await;
+-                }
++                self.deliver(
++                    channel_num,
++                    data.len(),
++                    ChannelMsg::ExtendedData {
++                        ext: extended_code,
++                        data: data.clone(),
++                    },
++                )
++                .await?;
+ 
+                 client
+                     .extended_data(channel_num, extended_code, &data, self)
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -92,13 +92,14 @@
+     receiver: Receiver<Msg>,
+     sender: UnboundedSender<Reply>,
+     channels: HashMap<ChannelId, ChannelRef>,
+-    target_window_size: u32,
+     pending_reads: Vec<Vec<u8>>,
+     pending_len: u32,
+     priority_sender: UnboundedSender<Msg>,
+     priority_receiver: UnboundedReceiver<Msg>,
+     inbound_channel_sender: Sender<Msg>,
+     inbound_channel_receiver: Receiver<Msg>,
++    /// (ladybird) A channel's reader consumed enough data to give window back.
++    window_wake: Arc<tokio::sync::Notify>,
+     open_global_requests: VecDeque<GlobalRequestResponse>,
+     server_sig_algs: Option<Vec<Algorithm>>,
+     /// Number of EXT_INFO messages received (RFC 8308 allows at most two).
+@@ -778,6 +779,7 @@
+                 }) => {
+                     window_size_ref.grow(window_size).await;
+ 
++                    let read_half = ChannelReadHalf::new(receiver, &window_size_ref);
+                     return Ok(Channel {
+                         write_half: ChannelWriteHalf {
+                             id,
+@@ -785,7 +787,7 @@
+                             max_packet_size,
+                             window_size: window_size_ref,
+                         },
+-                        read_half: ChannelReadHalf { receiver },
++                        read_half,
+                     });
+                 }
+                 Some(ChannelMsg::OpenFailure(reason)) => {
+@@ -1262,7 +1264,6 @@
+     }
+     let channel_buffer_size = config.channel_buffer_size;
+     let mut session = Session::new(
+-        config.window_size,
+         CommonSession {
+             packet_writer: PacketWriter::clear(),
+             auth_user: String::new(),
+@@ -1338,8 +1339,7 @@
+     }
+ 
+     fn new(
+-        target_window_size: u32,
+-        common: CommonSession<Arc<Config>>,
++            common: CommonSession<Arc<Config>>,
+         receiver: Receiver<Msg>,
+         sender: UnboundedSender<Reply>,
+     ) -> Self {
+@@ -1350,11 +1350,11 @@
+             receiver,
+             sender,
+             kex: SessionKexState::Idle,
+-            target_window_size,
+             priority_sender,
+             priority_receiver,
+             inbound_channel_sender,
+             inbound_channel_receiver,
++            window_wake: Arc::default(),
+             channels: HashMap::new(),
+             pending_reads: Vec::new(),
+             pending_len: 0,
+@@ -1539,6 +1539,9 @@
+                         }
+                     }
+                 }
++                () = self.window_wake.notified(), if !self.kex.active() => {
++                    self.return_consumed_windows()?;
++                }
+                 msg = self.priority_receiver.recv(), if !self.kex.active() => {
+                     match msg {
+                         Some(msg) => self.handle_msg(msg)?,
+@@ -1632,6 +1635,51 @@
+         })
+     }
+ 
++    /// (ladybird) Queue received data for the channel's reader. The peer gets the window back
++    /// when the reader takes the data out, so one slow reader holds back its own channel only.
++    /// Without a reader the data counts as consumed at once.
++    pub(crate) async fn deliver(
++        &mut self,
++        id: ChannelId,
++        len: usize,
++        msg: ChannelMsg,
++    ) -> Result<(), crate::Error> {
++        if let Some(enc) = self.common.encrypted.as_mut() {
++            enc.use_window(id, len);
++        }
++        let step = u64::from(self.window_step());
++        let queued = match self.channels.get(&id) {
++            Some(chan) => {
++                chan.window_size().credit().attach(&self.window_wake, step);
++                chan.send(msg).await.is_ok()
++            }
++            None => false,
++        };
++        if !queued && let Some(enc) = self.common.encrypted.as_mut() {
++            enc.return_window(id, len as u64)?;
++        }
++        Ok(())
++    }
++
++    /// (ladybird) How many consumed bytes make a window adjustment worth sending.
++    fn window_step(&self) -> u32 {
++        (self.common.config.window_size / 4).max(1)
++    }
++
++    /// (ladybird) Tell the peer about the window that channel readers freed.
++    fn return_consumed_windows(&mut self) -> Result<(), crate::Error> {
++        let step = u64::from(self.window_step());
++        if let Some(enc) = self.common.encrypted.as_mut() {
++            for (id, chan) in &self.channels {
++                let n = chan.window_size().credit().take(step);
++                if n > 0 {
++                    enc.return_window(*id, n)?;
++                }
++            }
++        }
++        Ok(())
++    }
++
+     /// Channel open replies must be dispatched before any channel traffic
+     /// queued after them: the bounded receivers may hold data for a channel
+     /// whose confirmation is still sitting in the priority queue, and
+@@ -2179,7 +2227,6 @@
+             submethods: String::new(),
+         });
+         let mut session = Session::new(
+-            config.window_size,
+             CommonSession {
+                 auth_user: "user".to_owned(),
+                 auth_attempts: 0,
+@@ -2525,7 +2572,6 @@
+         let (receiver_sender, receiver) = channel(config.channel_buffer_size);
+         let (reply_sender, _) = unbounded_channel();
+         let mut session = Session::new(
+-            config.window_size,
+             CommonSession {
+                 auth_user: String::new(),
+                 auth_attempts: 0,
+--- a/src/server/session.rs
++++ b/src/server/session.rs
+@@ -407,6 +407,7 @@
+                 }) => {
+                     window_size_ref.grow(window_size).await;
+ 
++                    let read_half = ChannelReadHalf::new(receiver, &window_size_ref);
+                     return Ok(Channel {
+                         write_half: ChannelWriteHalf {
+                             id,
+@@ -414,7 +415,7 @@
+                             max_packet_size,
+                             window_size: window_size_ref,
+                         },
+-                        read_half: ChannelReadHalf { receiver },
++                        read_half,
+                     });
+                 }
+                 Some(ChannelMsg::OpenFailure(reason)) => {
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -318,6 +318,38 @@
+         }
+     }
+ 
++    /// (ladybird) `len` bytes arrived on `channel`: they use up its receive window until
++    /// [`Self::return_window`].
++    pub(crate) fn use_window(&mut self, channel: ChannelId, len: usize) {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            // Data beyond the window is the peer's mistake; never underflow over it.
++            channel.sender_window_size = channel
++                .sender_window_size
++                .saturating_sub(u32::try_from(len).unwrap_or(u32::MAX));
++        }
++    }
++
++    /// (ladybird) Give `len` consumed bytes back to the peer as window.
++    pub(crate) fn return_window(
++        &mut self,
++        channel: ChannelId,
++        len: u64,
++    ) -> Result<(), crate::Error> {
++        if let Some(channel) = self.channels.get_mut(&channel) {
++            let room = u32::MAX - channel.sender_window_size;
++            let add = u32::try_from(len).unwrap_or(u32::MAX).min(room);
++            if add > 0 {
++                push_packet!(self.write, {
++                    self.write.push(msg::CHANNEL_WINDOW_ADJUST);
++                    channel.recipient_channel.encode(&mut self.write)?;
++                    add.encode(&mut self.write)?;
++                });
++                channel.sender_window_size += add;
++            }
++        }
++        Ok(())
++    }
++
+     pub fn adjust_window_size(
+         &mut self,
+         channel: ChannelId,

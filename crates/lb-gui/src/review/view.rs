@@ -1,14 +1,14 @@
 //! Drawing and input of the review overlay (immediate mode, like the rest of the chrome).
 
-use super::diff::{FileDiff, LineKind, Status};
-use super::lex::Tok;
-use super::{Confirm, Mode, ReviewView, Row};
+use super::code::{add_color, del_color, fit_path};
+use super::diff::{FileDiff, Status};
+use super::{Confirm, Mode, ReviewView};
 use crate::chrome::Ctx;
 use crate::chrome::style::*;
 use crate::chrome::widgets::{self, ButtonKind, Edit, hit};
 use crate::i18n::{self, K};
 use crate::model::Overlay;
-use crate::theme::{Resolved, mix, with_alpha};
+use crate::theme::Resolved;
 use crate::ui::{Icon, Key, Rect, Rgba, Weight};
 use std::fmt::Write as _;
 
@@ -16,26 +16,10 @@ pub const HEADER_H: f32 = 44.0;
 pub const STRIP_H: f32 = 30.0;
 pub const FOOTER_H: f32 = 26.0;
 pub const FILE_ROW_H: f32 = 24.0;
-pub const ROW_H: f32 = 18.0;
-const DIFF_FONT: f32 = FONT_SM;
-
-fn add_color(t: &Resolved) -> Rgba {
-    t.ansi[2]
-}
-fn del_color(t: &Resolved) -> Rgba {
-    t.ansi[1]
-}
-
-fn tok_color(t: &Resolved, k: Tok) -> Rgba {
-    match k {
-        Tok::Plain => t.text,
-        Tok::Keyword => mix(t.ansi[5], t.text, 0.15),
-        Tok::String => mix(t.ansi[3], t.text, 0.3),
-        Tok::Comment => t.text_faint,
-        Tok::Number => mix(t.ansi[6], t.text, 0.2),
-    }
-}
-
+/// Below this width the file list is hidden (`f` shows it).
+const LIST_MIN_W: f32 = 560.0;
+/// Columns one sideways key press moves.
+const H_STEP: isize = 8;
 fn status_color(t: &Resolved, s: Status) -> Rgba {
     match s {
         Status::Added => add_color(t),
@@ -56,33 +40,6 @@ pub fn status_word(s: Status) -> &'static str {
     })
 }
 
-/// Tabs to 4 spaces for drawing (spans are byte ranges into the original text).
-fn draw_code(
-    cx: &mut Ctx,
-    x: f32,
-    y: f32,
-    text: &str,
-    spans: &[(usize, usize, Tok)],
-    color_override: Option<Rgba>,
-) {
-    let mut x = x;
-    let mut buf = String::new();
-    let t = cx.t;
-    let whole = [(0, text.len(), Tok::Plain)];
-    let spans = if spans.is_empty() { &whole[..] } else { spans };
-    for &(s, e, k) in spans {
-        let Some(part) = text.get(s..e) else { continue };
-        buf.clear();
-        if part.contains('\t') {
-            buf.push_str(&part.replace('\t', "    "));
-        } else {
-            buf.push_str(part);
-        }
-        let c = color_override.unwrap_or_else(|| tok_color(t, k));
-        x += cx.p.text(x, y, &buf, DIFF_FONT, Weight::Regular, c);
-    }
-}
-
 impl ReviewView {
     /// Draws the overlay over `area` (the workspace) and handles its input.
     pub fn draw(&mut self, cx: &mut Ctx, area: Rect, opened: bool) {
@@ -99,22 +56,33 @@ impl ReviewView {
         } else {
             (Rect::default(), rest)
         };
+        // Until there are files, the list says why; a narrow window gives the diff all the room.
+        let show = self.files().is_empty()
+            || self.diff_loading
+            || self.show_files.unwrap_or(body.w >= LIST_MIN_W);
+        self.files_shown = show;
+        let list_w = (body.w * 0.3).clamp(180.0, 340.0).min(body.w * 0.5);
+        let (list, right) = body.take_left(list_w);
+        let diff = if show {
+            Rect::new(right.x + GRID * 2.0, right.y, right.w - GRID * 2.0, right.h)
+        } else {
+            body
+        };
+        // Before the header: its button names the other view.
+        self.choose_view(cx, diff);
         self.header(cx, header);
         if self.worktrees.len() > 1 {
             self.strip(cx, strip);
         }
-        let list_w = (body.w * 0.3).clamp(180.0, 340.0);
-        let (list, diff) = body.take_left(list_w);
-        cx.p.rect(
-            Rect::new(list.right(), list.y, HAIRLINE, list.h),
-            0.0,
-            cx.t.hairline,
-        );
-        self.file_list(cx, list.inset(0.0, GRID));
-        self.diff_area(
-            cx,
-            Rect::new(diff.x + GRID * 2.0, diff.y, diff.w - GRID * 2.0, diff.h),
-        );
+        if show {
+            cx.p.rect(
+                Rect::new(list.right(), list.y, HAIRLINE, list.h),
+                0.0,
+                cx.t.hairline,
+            );
+            self.file_list(cx, list.inset(0.0, GRID));
+        }
+        self.diff_area(cx, diff);
         self.footer(cx, footer);
         // Dialogs on top; input goes to them only.
         match self.mode.clone() {
@@ -134,16 +102,17 @@ impl ReviewView {
             return;
         }
         let input = cx.input;
-        let n = self.files().len();
         for k in &input.keys {
             match k {
                 Key::Escape => cx.close(Overlay::Review),
                 Key::Down => self.select_file(self.file + 1),
                 Key::Up => self.select_file(self.file.saturating_sub(1)),
                 Key::Enter => self.toggle_expand(),
+                Key::Left => self.scroll_columns(-H_STEP),
+                Key::Right => self.scroll_columns(H_STEP),
                 Key::PageDown => self.scroll_by(self.page as isize),
                 Key::PageUp => self.scroll_by(-(self.page as isize)),
-                Key::Home => self.scroll = 0,
+                Key::Home => self.jump_to_top(),
                 Key::End => self.scroll_by(isize::MAX / 2),
                 Key::Tab if input.mods.shift => self.cycle_worktree(-1),
                 Key::Tab => self.cycle_worktree(1),
@@ -159,12 +128,17 @@ impl ReviewView {
                 'k' => self.select_file(self.file.saturating_sub(1)),
                 'n' => self.step_hunk(true),
                 'p' => self.step_hunk(false),
-                's' | 'v' => {
-                    self.split = !self.split;
-                    self.scroll = 0;
+                's' | 'v' => self.toggle_split(),
+                'h' => self.scroll_columns(-H_STEP),
+                'l' => self.scroll_columns(H_STEP),
+                'x' => self.more_context(false),
+                'X' => self.more_context(true),
+                'f' => {
+                    let shown = self.files_shown;
+                    self.show_files = Some(!shown);
                 }
                 ' ' => self.scroll_by(self.page as isize),
-                'g' => self.scroll = 0,
+                'g' => self.jump_to_top(),
                 'G' => self.scroll_by(isize::MAX / 2),
                 ']' => self.cycle_worktree(1),
                 '[' => self.cycle_worktree(-1),
@@ -176,7 +150,13 @@ impl ReviewView {
                 _ => {}
             }
         }
-        let _ = n;
+    }
+
+    /// `s`: the other view, for as long as the overlay lives.
+    pub(crate) fn toggle_split(&mut self) {
+        let split = !self.split;
+        self.layout = Some(split);
+        self.keeping_place(|v| v.split = split);
     }
 
     fn cycle_worktree(&mut self, d: isize) {
@@ -186,15 +166,6 @@ impl ReviewView {
         }
         let i = (self.wt as isize + d).rem_euclid(n as isize) as usize;
         self.select_worktree(i);
-    }
-
-    pub(crate) fn scroll_by(&mut self, d: isize) {
-        let len = self.rows().len();
-        let max = len.saturating_sub(self.page.max(1));
-        let v = (self.scroll as isize)
-            .saturating_add(d)
-            .clamp(0, max as isize);
-        self.scroll = v as usize;
     }
 
     fn header(&mut self, cx: &mut Ctx, r: Rect) {
@@ -258,10 +229,7 @@ impl ReviewView {
             Some(K::RvApprove) if have => self.ask(Confirm::Approve),
             Some(K::RvDiscard) if have => self.ask(Confirm::Discard),
             Some(K::RvRequest) if have => self.compose(),
-            Some(K::RvSplit) => {
-                self.split = !self.split;
-                self.scroll = 0;
-            }
+            Some(K::RvSplit) => self.toggle_split(),
             _ => {}
         }
         // Worktree title and stats between the title and the buttons.
@@ -270,31 +238,30 @@ impl ReviewView {
         };
         x += GRID * 3.0;
         let mut s = String::new();
-        let _ = write!(s, "{}  {} → {}", w.title(), w.branch, w.into);
-        let room = right - x - GRID * 2.0;
-        let lh2 = cx.m.line_h(cx.p, FONT, Weight::Medium);
-        let used = cx.m.draw_fit(
-            cx.p,
-            x,
-            r.center_v(lh2),
-            &s,
-            FONT,
-            Weight::Medium,
-            t.text,
-            room,
-        );
+        let _ = write!(s, "{} → {}", w.branch, w.into);
+        let mut room = right - x - GRID * 2.0;
+        for (text, size, weight, color) in [
+            (w.title(), FONT, Weight::Medium, t.text),
+            (s.as_str(), FONT_SM, Weight::Mono, t.text_muted),
+        ] {
+            let lh = cx.m.line_h(cx.p, size, weight);
+            let y = r.center_v(lh);
+            let w = cx.m.draw_fit(cx.p, x, y, text, size, weight, color, room);
+            x += w + GRID * 2.0;
+            room -= w + GRID * 2.0;
+        }
         s.clear();
         stats_text(&mut s, w.files, w.insertions, w.deletions, w.ahead, w.dirty);
         let lh3 = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
         cx.m.draw_fit(
             cx.p,
-            x + used + GRID * 3.0,
+            x,
             r.center_v(lh3),
             &s,
             FONT_SM,
             Weight::Regular,
             t.text_muted,
-            room - used - GRID * 3.0,
+            room,
         );
     }
 
@@ -443,246 +410,40 @@ fn file_row(cx: &mut Ctx, row: Rect, f: &FileDiff, lh: f32) {
         );
         x += ICON + 4.0;
     }
-    let name = f.display();
-    cx.m.draw_fit(
-        cx.p,
-        x,
-        y,
-        &name,
-        FONT_SM,
-        Weight::Regular,
-        t.text,
-        row.right() - 16.0 - sw - x,
-    );
+    // The file name matters most: a long path loses its front.
+    let cell = cx.m.width(cx.p, "0", FONT_SM, Weight::Mono).max(1.0);
+    let room = row.right() - 16.0 - sw - x;
+    let name = fit_path(&f.display(), (room.max(0.0) / cell) as usize);
+    let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Mono);
+    cx.p.text(x, row.center_v(lh), &name, FONT_SM, Weight::Mono, t.text);
+}
+
+/// The `key what · key what` hint line: keys in the code font, only whole hints.
+fn key_hints(cx: &mut Ctx, mut x: f32, r: Rect, s: &str) {
+    let t = cx.t;
+    let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
+    let y = r.center_v(lh);
+    for hint in s.split(" · ") {
+        let (key, what) = hint.split_once(' ').unwrap_or(("", hint));
+        let kw = cx.m.width(cx.p, key, FONT_XS, Weight::Mono);
+        let w = cx.m.width(cx.p, what, FONT_XS, Weight::Regular);
+        if x + kw + 5.0 + w > r.right() {
+            return;
+        }
+        cx.p.text(x, y, key, FONT_XS, Weight::Mono, t.text_muted);
+        cx.p.text(
+            x + kw + 5.0,
+            y,
+            what,
+            FONT_XS,
+            Weight::Regular,
+            t.text_faint,
+        );
+        x += kw + 5.0 + w + GRID * 3.0;
+    }
 }
 
 impl ReviewView {
-    fn diff_area(&mut self, cx: &mut Ctx, r: Rect) {
-        if self.files().is_empty() {
-            return;
-        }
-        let (title, body) = r.take_top(28.0);
-        let visible = ((body.h / ROW_H).floor() as usize).max(1);
-        self.page = visible;
-        if body.contains(cx.input.mouse) && cx.input.scroll != 0.0 && cx.keys {
-            let d = (wheel_px(cx.input.scroll) / ROW_H).round() as isize;
-            self.scroll_by(d);
-        }
-        let len = self.rows().len();
-        self.scroll = self.scroll.min(len.saturating_sub(1));
-        let start = self.scroll;
-        let rows: Vec<Row> = self.rows()[start..len.min(start + visible + 1)].to_vec();
-        let Some(file) = self.diff.as_ref().and_then(|d| d.files.get(self.file)) else {
-            return;
-        };
-        self.file_title(cx, title, file);
-        self.draw_rows(cx, body, file, &rows);
-    }
-
-    fn file_title(&self, cx: &mut Ctx, title: Rect, file: &FileDiff) {
-        let t = cx.t;
-        let lh = cx.m.line_h(cx.p, FONT, Weight::Medium);
-        let mut s = file.display();
-        if file.unsafe_path {
-            s.push_str("  ⚠ ");
-            s.push_str(i18n::t(K::RvUnsafePath));
-        }
-        if file.crlf {
-            s.push_str("  CRLF");
-        }
-        if let (Some(a), Some(b)) = (&file.old_mode, &file.new_mode) {
-            let _ = write!(s, "  {a} → {b}");
-        }
-        cx.m.draw_fit(
-            cx.p,
-            title.x,
-            title.center_v(lh),
-            &s,
-            FONT,
-            Weight::Medium,
-            t.text,
-            title.w,
-        );
-    }
-
-    fn draw_rows(&self, cx: &mut Ctx, body: Rect, file: &FileDiff, rows: &[Row]) {
-        let t = cx.t;
-        let lh = cx.m.line_h(cx.p, DIFF_FONT, Weight::Regular);
-        // Gutter: wide enough for the biggest line number.
-        let maxno = file.hunks.last().map_or(1, |h| {
-            (h.old_start + h.old_len).max(h.new_start + h.new_len)
-        });
-        let digits = maxno.max(1).ilog10() as usize + 1;
-        let mut probe = String::new();
-        for _ in 0..digits {
-            probe.push('0');
-        }
-        let num_w = cx.m.width(cx.p, &probe, FONT_XS, Weight::Regular) + 10.0;
-        cx.p.push_clip(body);
-        for (i, row) in rows.iter().enumerate() {
-            let y = body.y + i as f32 * ROW_H;
-            let rr = Rect::new(body.x, y, body.w, ROW_H);
-            let ty = rr.center_v(lh);
-            match *row {
-                Row::Hunk(hi) => {
-                    let h = &file.hunks[hi];
-                    cx.p.rect(rr, 0.0, with_alpha(t.ansi[4], 0.10));
-                    let mut s = String::new();
-                    let _ = write!(
-                        s,
-                        "@@ -{},{} +{},{} @@ {}",
-                        h.old_start, h.old_len, h.new_start, h.new_len, h.section
-                    );
-                    cx.m.draw_fit(
-                        cx.p,
-                        rr.x + 6.0,
-                        ty,
-                        &s,
-                        DIFF_FONT,
-                        Weight::Regular,
-                        t.text_muted,
-                        rr.w - 12.0,
-                    );
-                }
-                Row::Line(hi, li) => {
-                    let l = &file.hunks[hi].lines[li];
-                    let x = self.gutter(cx, rr, num_w, ty, l.old, l.new, l.kind);
-                    let code = Rect::new(x, rr.y, rr.right() - x, rr.h);
-                    cx.p.push_clip(code);
-                    self.code_line(cx, code.x + 4.0, ty, file, hi, li);
-                    cx.p.pop_clip();
-                }
-                Row::Pair(a, b) => {
-                    let half = (rr.w - GRID) * 0.5;
-                    let left = Rect::new(rr.x, rr.y, half, rr.h);
-                    let right = Rect::new(rr.x + half + GRID, rr.y, half, rr.h);
-                    cx.p.rect(
-                        Rect::new(rr.x + half + GRID * 0.5, rr.y, HAIRLINE, rr.h),
-                        0.0,
-                        t.hairline,
-                    );
-                    for (side, cell, old) in [(a, left, true), (b, right, false)] {
-                        let Some((hi, li)) = side else {
-                            cx.p.rect(cell, 0.0, with_alpha(t.text_faint, 0.06));
-                            continue;
-                        };
-                        let l = &file.hunks[hi].lines[li];
-                        let kind = if l.kind == LineKind::Context {
-                            LineKind::Context
-                        } else {
-                            l.kind
-                        };
-                        let no = if old { l.old } else { l.new };
-                        let x = self.gutter1(cx, cell, num_w, ty, no, kind);
-                        let code = Rect::new(x, cell.y, cell.right() - x, cell.h);
-                        cx.p.push_clip(code);
-                        self.code_line(cx, code.x + 4.0, ty, file, hi, li);
-                        cx.p.pop_clip();
-                    }
-                }
-                Row::More(n) => {
-                    let s = i18n::f(K::RvMoreLines, &[&n.to_string()]);
-                    cx.p.text(rr.x + 6.0, ty, &s, DIFF_FONT, Weight::Medium, t.accent);
-                }
-                Row::Cut(n) => {
-                    let s = i18n::f(K::RvCutLines, &[&n.to_string()]);
-                    cx.p.text(rr.x + 6.0, ty, &s, DIFF_FONT, Weight::Medium, t.waiting);
-                }
-                Row::Binary => {
-                    cx.p.text(
-                        rr.x + 6.0,
-                        ty,
-                        i18n::t(K::RvBinary),
-                        DIFF_FONT,
-                        Weight::Regular,
-                        t.text_muted,
-                    );
-                }
-                Row::NoText => {
-                    cx.p.text(
-                        rr.x + 6.0,
-                        ty,
-                        i18n::t(K::RvNoText),
-                        DIFF_FONT,
-                        Weight::Regular,
-                        t.text_muted,
-                    );
-                }
-            }
-        }
-        cx.p.pop_clip();
-    }
-
-    fn code_line(&self, cx: &mut Ctx, x: f32, y: f32, f: &FileDiff, hi: usize, li: usize) {
-        let l = &f.hunks[hi].lines[li];
-        if l.kind == LineKind::NoNewline {
-            let c = cx.t.text_faint;
-            cx.p.text(x, y, &l.text, DIFF_FONT, Weight::Regular, c);
-            return;
-        }
-        draw_code(cx, x, y, &l.text, self.spans(hi, li), None);
-    }
-
-    /// Unified gutter: old and new numbers plus the +/- marker; row tint. Returns the code x.
-    #[allow(clippy::too_many_arguments)]
-    fn gutter(
-        &self,
-        cx: &mut Ctx,
-        rr: Rect,
-        num_w: f32,
-        ty: f32,
-        old: Option<u32>,
-        new: Option<u32>,
-        kind: LineKind,
-    ) -> f32 {
-        let t = cx.t;
-        tint(cx, rr, kind);
-        let mut s = String::new();
-        let lhx = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
-        let ny = rr.center_v(lhx);
-        for (i, n) in [old, new].into_iter().enumerate() {
-            if let Some(n) = n {
-                s.clear();
-                let _ = write!(s, "{n}");
-                let w = cx.m.width(cx.p, &s, FONT_XS, Weight::Regular);
-                let right = rr.x + num_w * (i as f32 + 1.0) - 6.0;
-                cx.p.text(right - w, ny, &s, FONT_XS, Weight::Regular, t.text_faint);
-            }
-        }
-        let x = rr.x + num_w * 2.0;
-        marker(cx, x, ty, kind);
-        x + 12.0
-    }
-
-    /// Split gutter: one number.
-    fn gutter1(
-        &self,
-        cx: &mut Ctx,
-        rr: Rect,
-        num_w: f32,
-        ty: f32,
-        no: Option<u32>,
-        kind: LineKind,
-    ) -> f32 {
-        let t = cx.t;
-        tint(cx, rr, kind);
-        if let Some(n) = no {
-            let s = n.to_string();
-            let lhx = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
-            let w = cx.m.width(cx.p, &s, FONT_XS, Weight::Regular);
-            cx.p.text(
-                rr.x + num_w - 6.0 - w,
-                rr.center_v(lhx),
-                &s,
-                FONT_XS,
-                Weight::Regular,
-                t.text_faint,
-            );
-        }
-        marker(cx, rr.x + num_w, ty, kind);
-        rr.x + num_w + 12.0
-    }
-
     fn footer(&mut self, cx: &mut Ctx, r: Rect) {
         let t = cx.t;
         let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
@@ -720,16 +481,7 @@ impl ReviewView {
                 r.w * 0.4,
             ) + GRID * 4.0;
         }
-        cx.m.draw_fit(
-            cx.p,
-            x,
-            y,
-            i18n::t(K::RvKeys),
-            FONT_XS,
-            Weight::Regular,
-            t.text_faint,
-            r.right() - x,
-        );
+        key_hints(cx, x, r, i18n::t(K::RvKeys));
     }
 
     fn dialog_rect(panel: Rect, h: f32) -> Rect {
@@ -884,25 +636,6 @@ impl ReviewView {
             _ => {}
         }
     }
-}
-
-fn tint(cx: &mut Ctx, rr: Rect, kind: LineKind) {
-    let t = cx.t;
-    match kind {
-        LineKind::Add => cx.p.rect(rr, 0.0, with_alpha(add_color(t), 0.14)),
-        LineKind::Del => cx.p.rect(rr, 0.0, with_alpha(del_color(t), 0.14)),
-        _ => {}
-    }
-}
-
-fn marker(cx: &mut Ctx, x: f32, y: f32, kind: LineKind) {
-    let t = cx.t;
-    let (m, c) = match kind {
-        LineKind::Add => ("+", add_color(t)),
-        LineKind::Del => ("−", del_color(t)),
-        _ => return,
-    };
-    cx.p.text(x, y, m, DIFF_FONT, Weight::Bold, c);
 }
 
 /// "3 files +10 −2 · 2 commits · 1 uncommitted"

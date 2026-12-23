@@ -16,6 +16,23 @@ pub struct SettingDoc {
     pub doc: &'static str,
 }
 
+/// Events `ladybird.on` can subscribe to; anything else is a typo (`lb config check` says so).
+pub const EVENTS: &[&str] = &[
+    "*",
+    "clipboard",
+    "config.changed",
+    "fleet.changed",
+    "notify",
+    "pane.attention",
+    "pane.bell",
+    "pane.cwd",
+    "pane.exited",
+    "pane.reveal",
+    "pane.status",
+    "pane.title",
+    "state.changed",
+];
+
 /// Complete schema of built-in settings.
 ///
 /// `theme`, `font.family` and `font.size` map to fields on [`crate::Config`]. `font.fallback`
@@ -110,19 +127,25 @@ pub static SETTINGS: &[SettingDoc] = &[
         key: "padding",
         kind: "number",
         default: "8",
-        doc: "Inner terminal pane padding in logical px (range 0..=64).",
+        doc: "Space around the text of a pane in logical px (range 0..=64); the sides get 2 px more, for the command marks.",
     },
     SettingDoc {
         key: "line_height",
         kind: "number",
-        default: "1.2",
-        doc: "Line height multiplier relative to font size (range 0.8..=3.0).",
+        default: "1.0",
+        doc: "Line height as a multiple of the font's own (range 0.8..=3.0).",
     },
     SettingDoc {
         key: "scrollback_lines",
         kind: "number",
         default: "10000",
-        doc: "Maximum lines retained in pane scrollback (>= 0).",
+        doc: "Lines of scrollback kept per pane (0..=1000000). New panes only.",
+    },
+    SettingDoc {
+        key: "scrollback_compress",
+        kind: "bool",
+        default: "true",
+        doc: "Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Output is never slowed down by it: lines are compressed once a pane has paused, and only then.",
     },
     SettingDoc {
         key: "shell",
@@ -146,7 +169,7 @@ pub static SETTINGS: &[SettingDoc] = &[
         key: "open_handler",
         kind: "string|null",
         default: "nil",
-        doc: "Command template for opening files (e.g. \"zed {file}:{line}:{col}\"); nil uses $VISUAL/$EDITOR.",
+        doc: "Command template for opening files (e.g. \"zed {file}:{line}:{col}\"); nil uses $VISUAL/$EDITOR when that is a graphical editor, else the system default app.",
     },
     SettingDoc {
         key: "status_bar",
@@ -157,8 +180,26 @@ pub static SETTINGS: &[SettingDoc] = &[
     SettingDoc {
         key: "confirm_close_running",
         kind: "bool",
-        default: "true",
-        doc: "Ask for confirmation before closing a pane with a running process.",
+        default: "false",
+        doc: "Ask before closing a pane, tab or session where a command or an agent is still running.",
+    },
+    SettingDoc {
+        key: "undo_close_s",
+        kind: "number",
+        default: "8",
+        doc: "Seconds a pane, tab or session closed in the GUI can be brought back with everything still running (`close.undo`); 0 ends it at once (range 0..=60).",
+    },
+    SettingDoc {
+        key: "reduce_motion",
+        kind: "string",
+        default: "\"auto\"",
+        doc: "Less motion in the GUI (no pulsing dots, no gliding or blinking cursor, scrolling by whole lines): \"auto\" follows the system setting, \"on\" or \"off\".",
+    },
+    SettingDoc {
+        key: "increase_contrast",
+        kind: "string",
+        default: "\"auto\"",
+        doc: "Stronger borders and text in the GUI chrome: \"auto\" follows the system setting, \"on\" or \"off\".",
     },
     SettingDoc {
         key: "copy_on_select",
@@ -185,6 +226,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         doc: "Glide the cursor to its new cell over about 90 ms (big jumps snap).",
     },
     SettingDoc {
+        key: "smooth_scroll",
+        kind: "bool",
+        default: "true",
+        doc: "Scroll the scrollback by pixels: a trackpad moves the rows with your fingers, a wheel notch glides. Programs still get whole lines. Off when reduce_motion is on.",
+    },
+    SettingDoc {
         key: "block_marks",
         kind: "string",
         default: "\"failed\"",
@@ -195,6 +242,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         kind: "string",
         default: "\"auto\"",
         doc: "Sticky header with the command whose prompt scrolled away: \"auto\" (while scrolled back or while it runs), \"always\" or \"off\".",
+    },
+    SettingDoc {
+        key: "predictive_echo",
+        kind: "string",
+        default: "\"auto\"",
+        doc: "Show what you type before the server's echo arrives, fainter and underlined until it is confirmed: \"auto\" (remote panes, while the connection is slow), \"always\" (every pane) or \"never\". See ssh.md.",
     },
     SettingDoc {
         key: "notifications",
@@ -238,6 +291,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         default: "{ enabled = false, endpoint = \"http://127.0.0.1:11434\", model = \"qwen2.5:1.5b\", max_context_lines = 200, allow_remote = false }",
         doc: "Opt-in local model help (lb ask, lb explain, palette \"Explain last failure\"). Off by default; the endpoint must be loopback unless allow_remote = true. Also: api = \"auto\"|\"ollama\"|\"openai\", timeout_s = 60. See SECURITY.md \"Local AI\".",
     },
+    SettingDoc {
+        key: "history",
+        kind: "table",
+        default: "{ enabled = true, private = false, output_lines = 20, default_excludes = true, exclude = {}, retention_days = 365, max_mb = 256 }",
+        doc: "Command history behind `lb history` and the history picker (see Command history below).",
+    },
 ];
 
 /// Generate the full `docs/config.md` reference document.
@@ -248,11 +307,11 @@ pub fn markdown() -> String {
         "Ladybird is configured with embedded Lua 5.4 (no system Lua installation required). \
          Files live under `$LADYBIRD_HOME` (default `~/.ladybird`):\n\n\
          - `init.lua` -- optional user config. Edit this file for keymaps, modes, actions, event handlers and settings.\n\
-         - `settings.lua` -- written by the GUI Settings panel and loaded immediately after `init.lua`, so its values override `init.lua`. Ladybird never modifies `init.lua`.\n\
+         - `settings.lua` -- written by the GUI Settings panel and loaded immediately after `init.lua`, so its values override `init.lua`. Ladybird never modifies `init.lua`. Every setting below can be changed in the panel; \"Reset\" there removes the value from this file again.\n\
          - `themes/*.json` -- custom themes in the same JSON format as built-in themes. A user theme with the same name as a built-in theme replaces it.\n\n\
          Changes hot reload on save (or via `config.reload`). Validate your configuration with `lb config check`. \
          Errors include the file and line number (for example `init.lua:12: ...` or `settings.lua:4: ...`); \
-         a broken `settings.lua` does not discard `init.lua`.\n\n",
+         a broken `settings.lua` does not discard `init.lua`, and while `init.lua` is broken the last version that loaded stays in effect.\n\n",
     );
 
     s.push_str("## Lua API\n\n");
@@ -282,7 +341,7 @@ pub fn markdown() -> String {
         ),
         (
             "ladybird.on(event, fn)",
-            "Subscribe to server events (`pane.status`, `pane.exited`, `pane.title`, `pane.cwd`, `pane.bell`, `notify`, `state.changed`, or `\"*\"`).",
+            "Subscribe to server events (`pane.status`, `pane.exited`, `pane.title`, `pane.cwd`, `pane.bell`, `pane.attention`, `notify`, `state.changed`, `config.changed`, `fleet.changed`, or `\"*\"`).",
         ),
         (
             "ladybird.run { command, label?, cwd?, split?, env?, session? }",
@@ -320,6 +379,22 @@ pub fn markdown() -> String {
             "ladybird.state()",
             "Return the full `state.get` result from the server.",
         ),
+        (
+            "ladybird.call(method, params)",
+            "Call any server method (`lb api` lists them) and return its result.",
+        ),
+        (
+            "ladybird.after(seconds, fn)`, `ladybird.every(seconds, fn)`, `ladybird.cancel(id)",
+            "Timers; the first two return an id. See docs/recipes.md.",
+        ),
+        (
+            "ladybird.trust`, `ladybird.recipes`, `ladybird.reload()`, `ladybird.sha256(s)",
+            "Helpers for recipes and project files; see docs/recipes.md.",
+        ),
+        (
+            "ladybird.home`, `ladybird.version`, `ladybird.platform",
+            "`$LADYBIRD_HOME`, the Ladybird version, and `macos` or `linux`.",
+        ),
     ] {
         let _ = writeln!(s, "| `{sig}` | {desc} |");
     }
@@ -348,7 +423,7 @@ pub fn markdown() -> String {
          | `output_lines` | number | `20` | Output lines kept from the head and the tail of each command (max 500). |\n\
          | `default_excludes` | bool | `true` | Redact well-known secrets (tokens, keys, passwords in URLs) before storing. |\n\
          | `exclude` | list of strings | `{}` | Extra regexes: matching commands are not recorded, matching output is redacted. |\n\
-         | `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). |\n\
+         | `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). After a clock jump of over 180 days nothing expires for a week. |\n\
          | `max_mb` | number | `256` | Size cap of `history.db` in MiB (at least 1). |\n\n\
          A command typed with a leading space is never recorded.\n",
     );

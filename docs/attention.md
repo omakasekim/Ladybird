@@ -85,7 +85,7 @@ settled (350 ms of quiet), never per byte.
 |---|---|
 | `attention.list { agents?, needs? }` | `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd, session, tab }] }`. With `agents`, only agent panes. With `needs`, only panes with a badge (an idle `prompt` does not count) |
 | `attention.ack { target }` | `{}`. Clears unread, bell and finished |
-| `wait { target, until?, fresh?, timeout_s? }` | `{ exit_code, status, attention }`. `until`: `done` (default: exit, or done/failed), `exit`, `idle` (not working), `prompt` (approval, input, bell or a shell prompt). With `fresh`, only a command end or exit after the call counts |
+| `wait { target, until?, fresh?, timeout_s? }` | `{ exit_code, status, attention }`. `until`: `done` (default: exit, or done/failed), `exit`, `idle` (not working), `prompt` (approval, input, bell or a shell prompt). With `fresh`, only a command end or exit after the last `pane.input` to the pane (within a minute, used once) or after the call counts |
 
 Event: `pane.attention { pane, attention }`. It is sent on every change and is not coalesced,
 but changes only happen on transitions.

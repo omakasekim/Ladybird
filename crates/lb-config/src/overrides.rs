@@ -4,8 +4,8 @@
 //! modifying `init.lua`.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,6 @@ use mlua::{LuaOptions, StdLib, Table, Value as LV, VmState};
 use serde_json::{Map, Number, Value};
 
 pub const FILENAME: &str = "settings.lua";
-const TMP_FILENAME: &str = "settings.lua.tmp";
 const READ_BUDGET: Duration = Duration::from_secs(1);
 const MAX_DEPTH: u8 = 32;
 
@@ -30,11 +29,30 @@ const HEADER: &str = "\
 /// Nested tables such as `font = { size = 14 }` stay nested JSON objects. A missing or broken
 /// file returns an empty map.
 pub fn read(home: &Path) -> Map<String, Value> {
+    load(home).unwrap_or_default()
+}
+
+/// Like [`read`], but a file that is there and cannot be read or evaluated is an error: writing
+/// back what was "read" from it would delete every setting in it.
+fn load(home: &Path) -> io::Result<Map<String, Value>> {
     let path = home.join(FILENAME);
-    let Ok(src) = fs::read_to_string(&path) else {
-        return Map::new();
+    let why = |e: &dyn std::fmt::Display| {
+        let first = e.to_string();
+        let first = first.lines().next().unwrap_or_default();
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} has an error, so nothing was changed: {first}. Fix the file, or delete it to \
+                 start over",
+                path.display()
+            ),
+        )
     };
-    parse(&src).unwrap_or_default()
+    match fs::read_to_string(&path) {
+        Ok(src) => parse(&src).map_err(|e| why(&e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(why(&e)),
+    }
 }
 
 /// Evaluate `settings.lua` source in a minimal Lua state and return the merged overrides.
@@ -187,7 +205,10 @@ pub fn set(home: &Path, key: &str, value: Value) -> io::Result<()> {
         ));
     }
 
-    let mut map = read(home);
+    // One read-modify-write at a time: two settings changed at once must both survive.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load(home)?;
     if value.is_null() {
         remove_path(&mut map, &segments);
     } else {
@@ -196,6 +217,26 @@ pub fn set(home: &Path, key: &str, value: Value) -> io::Result<()> {
 
     let content = render(&map);
     write_atomic(home, &content)
+}
+
+/// The dotted `config.set` keys set in `map` (`font.size`, `ai.model`, `theme`), sorted. Tables
+/// that are values themselves (a list, an unknown table) count as one key.
+pub fn keys(map: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, v) in map {
+        match v {
+            Value::Object(t)
+                if !t.is_empty()
+                    && (lb_common::settings::TABLES.contains(&k.as_str())
+                        || matches!(k.as_str(), "font" | "text" | "graphics")) =>
+            {
+                out.extend(t.keys().map(|c| format!("{k}.{c}")));
+            }
+            _ => out.push(k.clone()),
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 fn insert_path(map: &mut Map<String, Value>, path: &[&str], value: Value) {
@@ -240,26 +281,10 @@ fn remove_path(map: &mut Map<String, Value>, path: &[&str]) -> bool {
 
 fn write_atomic(home: &Path, content: &str) -> io::Result<()> {
     fs::create_dir_all(home)?;
-    let tmp = home.join(TMP_FILENAME);
+    // A settings.lua linked from a dotfiles repository stays a link: write the file it names.
     let dest = home.join(FILENAME);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &dest)
+    let dest = fs::canonicalize(&dest).unwrap_or(dest);
+    lb_common::fs::write_atomic(&dest, content.as_bytes(), 0o600)
 }
 
 /// Format an overrides map as deterministic, valid Lua source.
@@ -463,6 +488,61 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_is_never_overwritten() {
+        let h = temp_home("keepbroken");
+        let broken = "ladybird.set { theme = \"Ladybird Day\", font = { size = 18 }\n";
+        fs::write(h.join(FILENAME), broken).unwrap();
+        let e = set(&h, "cursor_blink", json!(true))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("settings.lua") && e.contains("nothing was changed"),
+            "{e}"
+        );
+        assert_eq!(fs::read_to_string(h.join(FILENAME)).unwrap(), broken);
+        // Removing a key is a write too.
+        assert!(set(&h, "theme", Value::Null).is_err());
+        assert_eq!(fs::read_to_string(h.join(FILENAME)).unwrap(), broken);
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn concurrent_changes_all_survive() {
+        let h = temp_home("concurrent");
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let h = &h;
+                s.spawn(move || set(h, &format!("k{i}"), json!(i)).unwrap());
+            }
+        });
+        assert_eq!(read(&h).len(), 16);
+        let _ = fs::remove_dir_all(&h);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let h = temp_home("link");
+        let dot = temp_home("link-dotfiles");
+        fs::write(dot.join("lb-settings.lua"), "").unwrap();
+        std::os::unix::fs::symlink(dot.join("lb-settings.lua"), h.join(FILENAME)).unwrap();
+        set(&h, "theme", json!("Ladybird Day")).unwrap();
+        assert!(
+            fs::symlink_metadata(h.join(FILENAME))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::read_to_string(dot.join("lb-settings.lua"))
+                .unwrap()
+                .contains("Ladybird Day")
+        );
+        let _ = fs::remove_dir_all(&h);
+        let _ = fs::remove_dir_all(&dot);
+    }
+
+    #[test]
     fn round_trip_nested_removal_and_determinism() {
         let h = temp_home("roundtrip");
         set(&h, "theme", json!("Ladybird Day")).unwrap();
@@ -565,7 +645,8 @@ mod tests {
 
         let after = fs::read(h.join("init.lua")).unwrap();
         assert_eq!(after.as_slice(), orig);
-        assert!(!h.join(TMP_FILENAME).exists());
+        // init.lua and settings.lua, no temp file left behind.
+        assert_eq!(fs::read_dir(&h).unwrap().count(), 2);
 
         let _ = fs::remove_dir_all(&h);
     }

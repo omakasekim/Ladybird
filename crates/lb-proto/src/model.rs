@@ -68,6 +68,10 @@ pub enum StatusSource {
     Exit,
 }
 
+/// Reason of a `done` that only means that an agent resumed after a server restart has drawn its
+/// screen. Nobody told it to go on yet.
+pub const RESTORED: &str = "resumed after a restart";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Status {
     pub state: StatusState,

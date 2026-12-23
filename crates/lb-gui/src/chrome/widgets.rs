@@ -54,6 +54,13 @@ impl TextInput {
         self.scroll_x = 0.0;
     }
 
+    /// Caret to the start, nothing selected (a field at rest shows the start of its text).
+    pub fn move_home(&mut self) {
+        self.caret = 0;
+        self.anchor = 0;
+        self.scroll_x = 0.0;
+    }
+
     pub fn selection(&self) -> (usize, usize) {
         (self.caret.min(self.anchor), self.caret.max(self.anchor))
     }
@@ -364,6 +371,9 @@ impl TextInput {
             );
         }
         p.pop_clip();
+        if focused {
+            m.caret = Some(Rect::new((ox + caret_x).round(), ty, 1.5, lh));
+        }
         clicked
     }
 }
@@ -634,6 +644,31 @@ pub fn dot(p: &mut dyn Painter, cx: f32, cy: f32, d: f32, color: Rgba, pulse: Op
     );
 }
 
+/// The keyboard focus ring: 2 px outside the control, so it reads on any fill.
+pub fn focus_ring(p: &mut dyn Painter, r: Rect, radius: f32, t: &Resolved) {
+    p.border(r.inset(-3.0, -3.0), radius + 3.0, FOCUS_W, t.focus_ring);
+}
+
+/// Fades the last 16 px of a scrolling area into the surface: there is more past this edge.
+pub fn edge_fade(p: &mut dyn Painter, view: Rect, bottom: bool, color: Rgba) {
+    const STEPS: usize = 8;
+    const STEP: f32 = 2.0;
+    for i in 0..STEPS {
+        let off = i as f32 * STEP;
+        let y = if bottom {
+            view.bottom() - off - STEP
+        } else {
+            view.y + off
+        };
+        let a = 1.0 - (i as f32 + 0.5) / STEPS as f32;
+        p.rect(
+            Rect::new(view.x, y, view.w, STEP),
+            0.0,
+            with_alpha(color, a),
+        );
+    }
+}
+
 /// Panel used by every overlay: shadow, surface fill, hairline. The only place shadows appear.
 pub fn panel(p: &mut dyn Painter, r: Rect, t: &Resolved) {
     p.shadow(r, RADIUS_LG, SHADOW_BLUR, t.shadow);
@@ -657,7 +692,7 @@ pub fn input_box(
     p.border(
         r,
         RADIUS_SM,
-        HAIRLINE,
+        if focused { FOCUS_W } else { HAIRLINE },
         if focused { t.focus_ring } else { t.hairline },
     );
     field.draw(

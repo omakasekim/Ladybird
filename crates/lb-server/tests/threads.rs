@@ -8,15 +8,7 @@ use std::time::Duration;
 
 #[cfg(target_os = "macos")]
 fn threads(pid: u32) -> usize {
-    let out = std::process::Command::new("ps")
-        .args(["-M", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    // Header line, then one line per thread.
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .count()
-        .saturating_sub(1)
+    task_info(pid).pti_threadnum as usize
 }
 
 /// Linux: one /proc/<pid>/task entry per thread. Exits are watched with pidfds there (no waiter

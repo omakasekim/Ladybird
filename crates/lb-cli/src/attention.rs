@@ -120,7 +120,19 @@ pub fn wait(
     if let Some(t) = timeout {
         p["timeout_s"] = json!(t);
     }
-    let res = ctx.connect()?.call("wait", p)?;
+    let mut c = ctx.connect()?;
+    if (until.is_some() || fresh)
+        && let Some(v) = c.server_version()
+        && crate::conn::major_minor(&v).is_some_and(|v| v < (0, 6))
+    {
+        // It would ignore both options and answer for something else.
+        anyhow::bail!(
+            "the running server is Ladybird {v}, which does not know --until and --fresh. \
+             Restart it to upgrade: lb kill-server, then any lb command (sessions are kept; \
+             running programs are stopped)"
+        );
+    }
+    let res = c.call("wait", p)?;
     let code = exit_code(&res);
     ctx.out(&res, || {
         let state = res

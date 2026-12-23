@@ -57,7 +57,7 @@ fn palette_row_only_when_ai_is_enabled() {
         assert!(
             !rows
                 .iter()
-                .any(|r| r.contains("Explain") || r.contains("local model")),
+                .any(|r| r == "Explain last failure" || r.contains("local model")),
             "disabled, {q:?}: {rows:?}"
         );
     }

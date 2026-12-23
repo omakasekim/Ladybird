@@ -104,19 +104,26 @@ pub struct Deco {
     pub header: Option<HeaderInfo>,
     /// Fold summary rows: (display row, hidden lines).
     pub folds: Vec<(usize, u32)>,
+    /// The mark of the line above the first row, seen while the rows scroll by pixels, and
+    /// whether its block goes on below.
+    pub above: Option<(MarkKind, bool)>,
     /// Something shown counts time (a running block in the header): redraw once a second.
     pub ticking: bool,
 }
 
 impl Deco {
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty() && self.header.is_none() && self.folds.is_empty()
+        self.marks.is_empty()
+            && self.header.is_none()
+            && self.folds.is_empty()
+            && self.above.is_none()
     }
 
     fn clear(&mut self) {
         self.marks.clear();
         self.header = None;
         self.folds.clear();
+        self.above = None;
         self.ticking = false;
     }
 }
@@ -314,7 +321,8 @@ impl PaneBlocks {
         let selected = self.selected;
         for b in t.blocks_iter().rev() {
             let end = block_end(t, b);
-            if end < top {
+            // One line more than is shown: it slides in when the rows scroll by pixels.
+            if end < top - 1 {
                 break;
             }
             if b.prompt_line > bottom || !is_command(b) {
@@ -335,7 +343,11 @@ impl PaneBlocks {
                     | (MarkKind::Failed, Marks::Failed | Marks::All)
                     | (_, Marks::All)
             );
+            if show && b.prompt_line < top {
+                d.above = Some((kind, end >= top));
+            }
             if show
+                && end >= top
                 && let (Some(r0), Some(r1)) = (
                     t.abs_line_to_viewport(b.prompt_line.max(top)),
                     t.abs_line_to_viewport(end.min(bottom)),
@@ -484,11 +496,13 @@ pub struct Geom {
     pub pad: (f32, f32),
     /// Cell size.
     pub cell: (f32, f32),
+    /// How far the rows are pushed down while they scroll (`PaneView::shift`).
+    pub shift: f32,
 }
 
 impl Geom {
     fn row_y(&self, row: usize) -> f32 {
-        self.rect.y + self.pad.1 + row as f32 * self.cell.1
+        self.rect.y + self.pad.1 + self.shift + row as f32 * self.cell.1
     }
 }
 
@@ -538,14 +552,32 @@ pub fn draw(p: &mut dyn Painter, t: &Resolved, g: &Geom, d: &Deco, focused: bool
     // Gutter marks in the left padding, a 1 px gap between neighbours.
     let w = mark_width(g.pad.0);
     let x = g.rect.x + ((g.pad.0 - w) / 2.0).max(0.0);
-    for m in &d.marks {
-        let y0 = g.row_y(m.row0) + 1.0;
-        let y1 = g.row_y(m.row1 + 1) - 1.0;
+    let above = d.above.filter(|_| g.shift > 0.0);
+    if g.shift > 0.0 {
+        // Scrolling: marks end where the rows do, not in the padding.
+        let top = g.rect.y + g.pad.1;
+        let rows = ((g.rect.h - g.pad.1 * 2.0) / ch).floor().max(1.0);
+        p.push_clip(Rect::new(g.rect.x, top, g.rect.w, rows * ch));
+    }
+    let mut bar = |y0: f32, y1: f32, kind| {
+        let (y0, y1) = (y0 + 1.0, y1 - 1.0);
         p.rect(
             Rect::new(x, y0, w, (y1 - y0).max(1.0)),
             w / 2.0,
-            mark_color(t, m.kind),
+            mark_color(t, kind),
         );
+    };
+    let line0 = g.row_y(0) - ch;
+    if let Some((kind, false)) = above {
+        bar(line0, g.row_y(0), kind);
+    }
+    for (i, m) in d.marks.iter().enumerate() {
+        let joined = i == 0 && matches!(above, Some((_, true)));
+        let y0 = if joined { line0 } else { g.row_y(m.row0) };
+        bar(y0, g.row_y(m.row1 + 1), m.kind);
+    }
+    if g.shift > 0.0 {
+        p.pop_clip();
     }
     if let Some(h) = &d.header {
         draw_header(p, t, g, h, focused);
@@ -642,7 +674,7 @@ fn fit(p: &mut dyn Painter, s: &str, size: f32, max_w: f32) -> String {
 
 /// The display row under a y position (logical px) of a pane, if it is a text row.
 pub fn row_at(g: &Geom, y: f32, rows: usize) -> Option<usize> {
-    let r = ((y - g.rect.y - g.pad.1) / g.cell.1).floor();
+    let r = ((y - g.rect.y - g.pad.1 - g.shift) / g.cell.1).floor();
     (r >= 0.0 && (r as usize) < rows).then_some(r as usize)
 }
 

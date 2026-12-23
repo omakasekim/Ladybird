@@ -657,10 +657,11 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     Ok(json!({ "session": session, "panes": panes, "failed": failed, "ran_commands": run }))
 }
 
-fn unique_label(l: &str, taken: &mut HashSet<String>) -> String {
+/// `l`, or `l-2`, `l-3`, ... when it is taken or reads as a pane id.
+pub(crate) fn unique_label(l: &str, taken: &mut HashSet<String>) -> String {
     let mut cand = l.to_string();
     let mut i = 2;
-    while taken.contains(&cand) {
+    while taken.contains(&cand) || lb_proto::model::pane_number(&cand).is_some() {
         cand = format!("{l}-{i}");
         i += 1;
     }
@@ -996,5 +997,6 @@ mod tests {
         assert_eq!(unique_label("a", &mut taken), "a-3");
         assert_eq!(unique_label("b", &mut taken), "b");
         assert_eq!(unique_label("b", &mut taken), "b-2");
+        assert_eq!(unique_label("p7", &mut taken), "p7-2");
     }
 }

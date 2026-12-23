@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use lb_common::settings::{self, OPTIONS, TABLES};
+
 use crate::reference::{SETTINGS, SettingDoc};
 use crate::{runtime, themes};
 
@@ -71,8 +73,14 @@ pub fn check(home: &Path) -> CheckReport {
             continue;
         }
 
-        if let Some(err) = validate_range(key, val) {
-            errors.push(err);
+        if TABLES.contains(&key)
+            && let Value::Object(t) = val
+        {
+            for k in t.keys() {
+                if settings::find(&format!("{key}.{k}")).is_none() {
+                    warnings.push(format!("unknown setting \"{key}.{k}\""));
+                }
+            }
         }
 
         if matches!(key, "theme_light" | "theme_dark")
@@ -84,6 +92,23 @@ pub fn check(home: &Path) -> CheckReport {
     }
 
     errors.extend(crate::keyboard::validate(&config.settings));
+    // Values: the same check `config.set` and the Settings panel use.
+    let all = Value::Object(config.settings.clone());
+    for o in OPTIONS {
+        let name = format!("setting {}:", o.key);
+        let flat = format!("setting {}:", flat_key(o.key));
+        if errors
+            .iter()
+            .any(|e| e.starts_with(&name) || e.starts_with(&flat))
+        {
+            continue;
+        }
+        if let Some(v) = o.read(&all)
+            && let Err(e) = check_value(o, v)
+        {
+            errors.push(format!("{name} {e}"));
+        }
+    }
     warnings.extend(binding_clashes(&config.keymap));
 
     CheckReport { errors, warnings }
@@ -250,22 +275,49 @@ fn validate_type(key: &str, val: &Value, kind: &str) -> Option<String> {
     None
 }
 
-fn validate_range(key: &str, val: &Value) -> Option<String> {
-    let n = val.as_f64()?;
-    match key {
-        "padding" if !(0.0..=64.0).contains(&n) => {
-            Some(format!("setting padding: {n} out of range (0..=64)"))
+/// Checks one option's value; the error is one line without the option's name.
+fn check_value(o: &settings::Opt, v: &Value) -> Result<(), String> {
+    let regex = |re: &str| match o.kind {
+        settings::Kind::Patterns => crate::keyboard::check_hint_regex(re),
+        _ => regex::RegexBuilder::new(re)
+            .size_limit(crate::keyboard::PATTERN_SIZE_LIMIT)
+            .build()
+            .map(|_| ())
+            .map_err(|e| {
+                let e = e.to_string();
+                format!(
+                    "bad regex: {}",
+                    e.split_whitespace().collect::<Vec<_>>().join(" ")
+                )
+            }),
+    };
+    o.check(v, &regex)
+}
+
+/// Would `config.set` with this key and value leave a config that loads? Keys the settings
+/// panel knows are checked; others (settings a user's own init.lua reads) pass.
+///
+/// ```
+/// use serde_json::json;
+/// assert!(lb_config::check::validate("font.size", &json!(14)).is_ok());
+/// assert!(lb_config::check::validate("font.size", &json!(400)).is_err());
+/// assert!(lb_config::check::validate("my_plugin", &json!("x")).is_ok());
+/// ```
+pub fn validate(key: &str, value: &Value) -> Result<(), String> {
+    let Some(o) = settings::find(key).or_else(|| settings::find_flat(key)) else {
+        if TABLES.contains(&key) && !(value.is_object() || value.is_null()) {
+            return Err(format!("setting {key}: expected a table"));
         }
-        "line_height" if !(0.8..=3.0).contains(&n) => {
-            Some(format!("setting line_height: {n} out of range (0.8..=3.0)"))
-        }
-        "scrollback_lines" if n < 0.0 => {
-            Some(format!("setting scrollback_lines: {n} out of range (>= 0)"))
-        }
-        "paste_confirm_bytes" if n < 0.0 => Some(format!(
-            "setting paste_confirm_bytes: {n} out of range (>= 0)"
-        )),
-        _ => None,
+        return Ok(());
+    };
+    check_value(o, value).map_err(|e| format!("setting {}: {e}", o.key))
+}
+
+/// The top-level settings key of a dotted one (`font.ligatures` is `font_ligatures`).
+fn flat_key(key: &str) -> String {
+    match key.split_once('.') {
+        Some(("font" | "text" | "graphics", _)) => key.replace('.', "_"),
+        _ => key.to_owned(),
     }
 }
 
@@ -482,5 +534,47 @@ mod tests {
                 .any(|e| e.contains("settings.lua:1: settings boom"))
         );
         let _ = fs::remove_dir_all(&h);
+    }
+
+    /// Mistakes that load fine and do nothing.
+    #[test]
+    fn silent_mistakes_are_reported() {
+        let dir = std::env::temp_dir().join(format!("lb-check-silent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |src: &str| {
+            std::fs::write(dir.join("init.lua"), src).unwrap();
+            check(&dir)
+        };
+        for (src, want) in [
+            (
+                r#"ladybird.set { ["font.size"] = 20 }"#,
+                "write font = { size = ... }",
+            ),
+            (
+                "ladybird.set { font = { wieght = 300 } }",
+                "unknown setting \"font.wieght\"",
+            ),
+            (
+                "ladybird.set { graphics = { max = 3 } }",
+                "unknown setting \"graphics.max\"",
+            ),
+            (
+                r#"ladybird.on("pane.staus", function() end)"#,
+                "no such event",
+            ),
+        ] {
+            let r = run(src);
+            assert!(r.ok(), "{src}: {:?}", r.errors);
+            assert!(
+                r.warnings.iter().any(|w| w.contains(want)),
+                "{src}: {:?}",
+                r.warnings
+            );
+        }
+        let good = r#"ladybird.set { font = { weight = 300, size = 14 }, text = { bidi = "off" } }
+            for _, e in ipairs { "*", "notify", "pane.attention" } do ladybird.on(e, function() end) end"#;
+        assert_eq!(run(good).warnings, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

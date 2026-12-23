@@ -116,6 +116,9 @@ packaging/linux/live/run.sh chrome --skip-build
 | `korean` | `locale = "ko"`: sidebar, palette and settings in Korean. |
 | `clipboard` | xclip to the GUI (Ctrl+Shift+V), and a mouse selection back to xclip (Ctrl+Shift+C). |
 | `ime` | ibus over XIM with the Hangul engine: preedit shown in the cell, then Return with a syllable still composing commits it first. |
+| `images` | A kitty animation, a relative placement and an iTerm2 GIF: the frames change between shots and the child placement is drawn. |
+| `bidi` | Hebrew and Arabic text in implicit mode, a right-to-left paragraph with mirrored box drawing, and explicit mode. Checks only that the GUI log has no panic; the frames are for viewing. |
+| `faults` | `kill -9` of the server under the open window (it starts a new one, panes and typing come back) and a full disk (a 6 MiB tmpfs): the error is shown, stopping is refused, and nothing is lost once there is room. |
 
 Curated frames are in `docs/screenshots/linux/`.
 

@@ -500,6 +500,7 @@ impl App {
             rect: v.rect,
             pad: self.pads(),
             cell: (r.glyphs.fonts.cell.w, r.glyphs.fonts.cell.h),
+            shift: v.shift,
         };
         if !blocks_ui::in_gutter(&g, self.mouse) {
             return None;
@@ -537,6 +538,7 @@ impl App {
                 rect: Rect::new(pr.rect.x / s, pr.rect.y / s, pr.rect.w / s, pr.rect.h / s),
                 pad: (pads.0 / s, pads.1 / s),
                 cell: (cell.0 / s, cell.1 / s),
+                shift: v.shift / s,
             };
             p.push_clip(g.rect);
             blocks_ui::draw(p, theme, &g, &v.blocks.deco, focus == Some(&key));
@@ -667,7 +669,7 @@ mod tests {
         });
         let pal = lb_term::palette::Palette::from_theme(&crate::theme::presets::night());
         let mut view = PaneView::new("local", "p1", 40, 6, pal);
-        view.term.lock().feed_raw(&snap);
+        view.term.lock().feed_snapshot(&snap);
         assert!(!view.term.lock().has_shell_integration());
         assert_eq!(import(&mut view, &result), 3);
         let t = view.term.lock();

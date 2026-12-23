@@ -87,7 +87,17 @@ pub fn load_or_create(home: &Path, listen: &str) -> Result<Tls> {
         Ok(v) => v,
         Err(e) => {
             if dir.join(CERT).exists() || dir.join(KEY).exists() {
-                crate::log(&format!("TLS files unusable ({e:#}); making new ones"));
+                // Possibly the user's own certificate: never overwrite it.
+                let kept: Vec<String> = [CERT, KEY]
+                    .iter()
+                    .filter_map(|f| crate::journal::set_aside(&dir, f))
+                    .collect();
+                crate::log(&format!(
+                    "TLS files unusable ({e:#}), kept as {} in {}. The new certificate has \
+                     another fingerprint: clients that pinned the old one will refuse it",
+                    kept.join(" and "),
+                    dir.display()
+                ));
             }
             generate(&dir, listen)?;
             load(&dir)?
@@ -134,6 +144,12 @@ mod tests {
         std::fs::remove_dir_all(d.join("tls")).unwrap();
         let c = load_or_create(&d, "0.0.0.0").unwrap();
         assert_ne!(a.fingerprint, c.fingerprint);
+        // Damaged files are kept, not overwritten.
+        std::fs::write(d.join("tls").join(CERT), b"damaged").unwrap();
+        load_or_create(&d, "0.0.0.0").unwrap();
+        let kept = d.join("tls").join(format!("{CERT}.bad"));
+        assert_eq!(std::fs::read(kept).unwrap(), b"damaged");
+        assert!(d.join("tls").join(format!("{KEY}.bad")).exists());
         // Wide permissions get tightened.
         std::fs::set_permissions(
             d.join("tls").join(KEY),

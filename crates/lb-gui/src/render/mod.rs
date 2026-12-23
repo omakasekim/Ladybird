@@ -9,10 +9,13 @@ pub mod color;
 mod display;
 pub mod glyphs;
 pub mod image;
+pub mod mono;
 pub mod painter;
 pub(crate) mod prewarm;
 #[cfg(test)]
 mod quality_tests;
+#[cfg(test)]
+mod scroll_tests;
 #[cfg(test)]
 mod strict_test;
 pub mod text;
@@ -82,6 +85,8 @@ pub struct Batch {
     dirty_from: Option<usize>,
     uploaded_len: usize,
     pub scissor: Option<[u32; 4]>,
+    /// Instances from this index on are clipped to this rectangle instead.
+    pub clip: Option<(usize, [u32; 4])>,
 }
 
 impl Default for Batch {
@@ -93,6 +98,7 @@ impl Default for Batch {
             dirty_from: Some(0),
             uploaded_len: 0,
             scissor: None,
+            clip: None,
         }
     }
 }
@@ -1120,21 +1126,20 @@ impl Renderer {
                 if n == 0 {
                     continue;
                 }
-                match b.scissor {
-                    Some([x, y, w, h]) => {
-                        let x = x.min(fw);
-                        let y = y.min(fh);
-                        let w = w.min(fw - x);
-                        let h = h.min(fh - y);
-                        if w == 0 || h == 0 {
-                            continue;
-                        }
-                        pass.set_scissor_rect(x, y, w, h);
-                    }
-                    None => pass.set_scissor_rect(0, 0, fw, fh),
-                }
                 pass.set_vertex_buffer(0, buf.slice(..(n * std::mem::size_of::<Inst>()) as u64));
-                pass.draw(0..4, 0..n as u32);
+                let full = b.scissor.unwrap_or([0, 0, fw, fh]);
+                let (split, clip) = b.clip.map_or((n, full), |(i, c)| (i.min(n), c));
+                for (range, [x, y, w, h]) in [(0..split, full), (split..n, clip)] {
+                    let x = x.min(fw);
+                    let y = y.min(fh);
+                    let w = w.min(fw - x);
+                    let h = h.min(fh - y);
+                    if range.is_empty() || w == 0 || h == 0 {
+                        continue;
+                    }
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..4, range.start as u32..range.end as u32);
+                }
             }
         }
         self.queue.submit([enc.finish()]);

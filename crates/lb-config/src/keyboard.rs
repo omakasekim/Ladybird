@@ -131,47 +131,20 @@ pub fn validate(settings: &serde_json::Map<String, Value>) -> Vec<String> {
 /// Largest compiled pattern the GUI accepts (bytes of regex program).
 pub const PATTERN_SIZE_LIMIT: usize = 1 << 20;
 
-/// Checks one `hint_patterns` entry: `{ name = "jira", regex = "[A-Z]+-\\d+", open = "https://…/{0}" }`.
-/// `open` is optional: a URL template where `{0}` is the match (shift+label opens it; only
-/// http, https and mailto URLs ever open).
+/// Checks one `hint_patterns` entry (`lb_common::settings::check_pattern`, with the regex
+/// compiled the way the GUI does it).
 pub fn check_pattern(p: &Value) -> Result<(), String> {
-    let Value::Object(m) = p else {
-        return Err("expected a table { name, regex, open? }".into());
-    };
-    for k in m.keys() {
-        if !matches!(k.as_str(), "name" | "regex" | "open") {
-            return Err(format!("unknown field \"{k}\" (name, regex, open)"));
-        }
-    }
-    match m.get("name") {
-        Some(Value::String(n)) if !n.trim().is_empty() => {}
-        _ => return Err("missing name".into()),
-    }
-    let Some(Value::String(re)) = m.get("regex") else {
-        return Err("missing regex".into());
-    };
-    if re.is_empty() {
-        return Err("empty regex".into());
-    }
+    lb_common::settings::check_pattern(p, &check_hint_regex)
+}
+
+/// A quick-select regex: compiles within the GUI's limit and cannot match the empty string.
+pub fn check_hint_regex(re: &str) -> Result<(), String> {
     let compiled = regex::RegexBuilder::new(re)
         .size_limit(PATTERN_SIZE_LIMIT)
         .build()
         .map_err(|e| format!("bad regex: {}", one_line(&e.to_string())))?;
     if compiled.is_match("") {
         return Err("regex matches the empty string".into());
-    }
-    match m.get("open") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(t)) => {
-            let lower = t.trim_start().to_ascii_lowercase();
-            if !(lower.starts_with("https://")
-                || lower.starts_with("http://")
-                || lower.starts_with("mailto:"))
-            {
-                return Err("open must be an http(s) or mailto URL template".into());
-            }
-        }
-        Some(_) => return Err("open must be a string".into()),
     }
     Ok(())
 }

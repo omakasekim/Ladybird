@@ -66,7 +66,7 @@ require("recipes.review-loop").setup {
   rounds = 3,           -- test, fix, test... at most this many test runs
   rerun = true,         -- rerun the tests when the agent goes quiet
   lines = 200,          -- fallback capture size without shell integration
-  key = "cmd+shift+t",
+  key = "cmd+shift+v",
 }
 ```
 
@@ -112,7 +112,9 @@ A project file comes with someone else's repo, so Ladybird never runs one you ha
    keyed by canonical path).
 2. If it is new or changed, `ui.pick` asks **Trust and run**, **Run once** or **Don't run**. The
    title shows the path, the first 12 hex digits of the hash and whether the file changed since
-   you trusted it.
+   you trusted it. Below the answers it lists what the file would do: each command, the environment
+   it sets and the directories it uses, with control characters made visible. Picking one of those
+   lines runs nothing and asks again.
 3. *Trust and run* stores the hash of the bytes that were read, and those same bytes run (there
    is no gap between the check and the run). Any later edit asks again.
 
@@ -158,8 +160,9 @@ require("recipes.notify-on-wait").setup { after = 30, repeat_every = nil, agents
 ```
 
 When a pane's status turns `waiting`, a timer starts. If the same wait (same `since`) is still on
-after `after` seconds, the recipe sends a `notify`. The GUI shows it as a native notification and
-an Activity entry. Without a GUI, the server falls back to a quiet macOS notification. Any status
+after `after` seconds, the recipe sends a `notify`. The GUI adds an
+Activity entry. With `notifications = true` it also shows a desktop notification, and without a
+GUI the server falls back to a quiet macOS one. Any status
 change or exit cancels the timer. `repeat_every` nudges again while the wait goes on.
 
 ## ssh-hosts
@@ -211,7 +214,7 @@ line or escape ends the mode and restores the title. `broadcast.send {text, ente
 
 ## Timers and reload
 
-Recipes use three API additions that any config can use:
+Recipes use four API additions that any config can use:
 
 | Function | |
 |---|---|

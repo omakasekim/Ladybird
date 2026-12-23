@@ -10,11 +10,15 @@ pub mod agents;
 pub mod ai;
 pub mod data;
 pub mod dialogs;
+pub mod empty;
 pub mod finder;
+pub mod fleet;
 pub mod fuzzy;
 pub mod hints;
+pub mod layouts;
 pub mod presence;
 pub mod recents;
+pub mod rich;
 pub mod runbook;
 pub mod search;
 pub mod settings;
@@ -29,6 +33,8 @@ pub mod widgets;
 
 #[cfg(test)]
 pub(crate) mod png;
+#[cfg(test)]
+pub mod surfaces;
 #[cfg(test)]
 pub mod testing;
 
@@ -110,6 +116,8 @@ pub fn layout(window: Rect, state: &AppState) -> ChromeLayout {
 enum Modal {
     /// (v0.6) A native SSH question (passphrase, host key): ssh_prompt.rs. Above everything.
     Ssh,
+    /// A yes/no question (dialogs.rs, v0.7).
+    Confirm,
     Paste,
     UiRequest,
     /// "Explain last failure" (ai.rs).
@@ -124,11 +132,17 @@ enum Modal {
     Review,
     /// Agents overview (agents.rs, v0.6).
     Agents,
+    /// Layout picker (layouts.rs, v0.7).
+    Layouts,
+    /// One task given to several agents (fleet.rs, v0.7).
+    Fleet,
 }
 
 fn top_modal(state: &AppState) -> Option<Modal> {
     let o = &state.overlays;
-    if state.paste_confirm.is_some() {
+    if state.confirm.is_some() {
+        Some(Modal::Confirm)
+    } else if state.paste_confirm.is_some() {
         Some(Modal::Paste)
     } else if state.ui_request.is_some() {
         Some(Modal::UiRequest)
@@ -146,6 +160,10 @@ fn top_modal(state: &AppState) -> Option<Modal> {
         Some(Modal::History)
     } else if o.picker {
         Some(Modal::Picker)
+    } else if o.layouts {
+        Some(Modal::Layouts)
+    } else if o.fleet {
+        Some(Modal::Fleet)
     } else if o.agents {
         Some(Modal::Agents)
     } else if o.activity {
@@ -159,7 +177,7 @@ fn top_modal(state: &AppState) -> Option<Modal> {
 pub struct Chrome {
     m: Measurer,
     theme: Resolved,
-    theme_src: Option<lb_proto::Theme>,
+    theme_src: Option<(lb_proto::Theme, bool)>,
     last_modal: Option<Modal>,
     last_window: Rect,
     last_scale: f32,
@@ -169,6 +187,7 @@ pub struct Chrome {
     pub finder: finder::Finder,
     pub activity: activity::ActivityView,
     pub agents: agents::AgentsView,
+    pub fleet: fleet::FleetView,
     pub settings: settings::SettingsView,
     pub search: search::SearchField,
     pub toast: toast::Toast,
@@ -179,6 +198,11 @@ pub struct Chrome {
     pub review: crate::review::ReviewView,
     /// (v0.6) SSH passphrase / host-key prompt (set by app/domains.rs).
     pub ssh: ssh_prompt::SshPromptView,
+    pub layouts: layouts::LayoutsPicker,
+    /// The window with nothing open, and the first-run card.
+    pub empty: empty::EmptyView,
+    /// Keyboard focus of the open dialog's buttons.
+    buttons: dialogs::Buttons,
 }
 
 impl Chrome {
@@ -200,11 +224,37 @@ impl Chrome {
 
     /// The resolved theme (cached; re-resolved when `state.theme` changes).
     pub fn theme(&mut self, state: &AppState) -> &Resolved {
-        if self.theme_src.as_ref() != Some(&state.theme) {
+        let same = |(t, c): &(lb_proto::Theme, bool)| *t == state.theme && *c == state.contrast;
+        if !self.theme_src.as_ref().is_some_and(same) {
             self.theme = Resolved::from_theme(&state.theme);
-            self.theme_src = Some(state.theme.clone());
+            if state.contrast {
+                self.theme = self.theme.clone().with_more_contrast();
+            }
+            self.theme_src = Some((state.theme.clone(), state.contrast));
         }
         &self.theme
+    }
+
+    /// The small surfaces for the accessibility tree.
+    pub fn a11y_ui(&self, state: &AppState) -> crate::a11y::overlays::UiSnap {
+        crate::a11y::overlays::UiSnap {
+            dialog_yes: self.buttons.yes,
+            layouts: (self.modal(state) == Some(Modal::Layouts))
+                .then(|| self.layouts.a11y_view(state)),
+            fleet: (self.modal(state) == Some(Modal::Fleet)).then(|| self.fleet.a11y_view(state)),
+            undo: self.toast.undoable(),
+            empty: self.empty.a11y_view(state),
+            list: if state.overlays.agents {
+                self.agents.a11y_view()
+            } else {
+                self.activity.a11y_view()
+            },
+        }
+    }
+
+    /// The caret of the text field being typed in, as drawn last (for the input method).
+    pub fn caret(&self) -> Option<Rect> {
+        self.m.caret
     }
 
     pub fn wants_keyboard(&self, state: &AppState) -> bool {
@@ -225,6 +275,13 @@ impl Chrome {
 
     pub fn wants_mouse(&self, pos: (f32, f32), state: &AppState) -> bool {
         if self.modal(state).is_some() {
+            return true;
+        }
+        if [self.toast.rect(), self.empty.rect()]
+            .into_iter()
+            .flatten()
+            .any(|r| r.contains(pos))
+        {
             return true;
         }
         let l = layout(self.last_window, state);
@@ -255,6 +312,7 @@ impl Chrome {
         let modal = self.modal(state);
         let opened = modal.is_some() && modal != self.last_modal;
         self.last_modal = modal;
+        self.m.caret = None;
 
         let mut out = Vec::new();
         let window = Rect::new(
@@ -298,6 +356,7 @@ impl Chrome {
         }
         self.search_was_open = state.search.is_some();
         self.runbook.draw(&mut cx);
+        self.empty.draw(&mut cx, l.workspace);
 
         if let Some(m) = modal {
             cx.input = input;
@@ -309,9 +368,20 @@ impl Chrome {
             }
             match m {
                 Modal::Ssh => self.ssh.draw(&mut cx),
+                Modal::Confirm => {
+                    if let Some(c) = &state.confirm {
+                        if opened {
+                            self.buttons = dialogs::Buttons::new(!c.danger);
+                        }
+                        dialogs::confirm(&mut cx, c, &mut self.buttons);
+                    }
+                }
                 Modal::Paste => {
                     if let Some(pc) = &state.paste_confirm {
-                        dialogs::paste_confirm(&mut cx, pc);
+                        if opened {
+                            self.buttons = dialogs::Buttons::new(true);
+                        }
+                        dialogs::paste_confirm(&mut cx, pc, &mut self.buttons);
                     }
                 }
                 Modal::Context(c) => self.finder.draw_context(&mut cx, c, opened),
@@ -327,11 +397,13 @@ impl Chrome {
                 Modal::Settings => self.settings.draw(&mut cx, opened),
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
                 Modal::Agents => self.agents.draw(&mut cx, opened),
+                Modal::Layouts => self.layouts.draw(&mut cx, opened),
+                Modal::Fleet => self.fleet.draw(&mut cx, opened),
                 Modal::Review => self.review.draw(&mut cx, l.workspace, opened),
             }
         }
 
-        // The config toast floats over everything and always sees the mouse.
+        // Notices float over everything and always see the mouse.
         cx.input = input;
         let bottom = l.statusbar.map_or(window.bottom(), |s| s.y);
         self.toast.draw(&mut cx, bottom);

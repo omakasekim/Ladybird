@@ -6,7 +6,7 @@ use crate::server::{ApiErr, ApiResult, Model, NewPane, Server, new_tab, now_s, s
 use crate::{procinfo, pty, upload};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use lb_proto::model::{Direction, Session, StatusSource, StatusState};
+use lb_proto::model::{Direction, Session, StatusState};
 use lb_proto::{Request, ServerInfo};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -45,8 +45,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "session.kill",
-        "Close a session and all its panes",
-        r#"{"session":"id|name"}"#,
+        "Close a session and all its panes (`undo_s`: keep them that long for `close.undo`)",
+        r#"{"session":"id|name","undo_s?":"number"}"#,
     ),
     (
         "tab.create",
@@ -58,7 +58,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "Rename a tab",
         r#"{"tab":"id","title":"string"}"#,
     ),
-    ("tab.close", "Close a tab and its panes", r#"{"tab":"id"}"#),
+    (
+        "tab.close",
+        "Close a tab and its panes (`undo_s`: keep them that long for `close.undo`)",
+        r#"{"tab":"id","undo_s?":"number"}"#,
+    ),
     ("tab.focus", "Make a tab active", r#"{"tab":"id"}"#),
     (
         "tab.move",
@@ -72,8 +76,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "pane.close",
-        "Close a pane (kills its process)",
-        r#"{"target":"pane"}"#,
+        "Close a pane and kill its process (`undo_s`: keep it that long for `close.undo`)",
+        r#"{"target":"pane","undo_s?":"number"}"#,
     ),
     (
         "pane.focus",
@@ -148,11 +152,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "run",
         "Run a command in a new tab or split",
-        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","target?":"pane to split (default: the active pane)","env?":"{string:string}","resume?":"[string]","agent?":"claude|codex|gemini|aider|other","lineage?":"{parent?, block?, label?, origin?, worktree?: {name, path, branch, repo, base?}}"}"#,
+        r#"{"command":"[string]|string","label?":"string","cwd?":"string","session?":"id|name","split?":"right|left|below|above|tab","target?":"pane to split (default: the active pane)","env?":"{string:string}","resume?":"[string]","agent?":"claude|codex|gemini|aider|other","lineage?":"{parent?, block?, label?, origin?, worktree?: {name, path, branch, repo, base?}}","focus?":"bool (default true): false leaves the active tab and pane as they are"}"#,
     ),
     (
         "wait",
-        "Wait until a pane's process exits or its status is done/failed (until: exit, idle = not working, prompt = ready for input or asking you; fresh: only after a command ends from now on)",
+        "Wait until a pane's process exits or its status is done/failed (until: exit, idle = not working, prompt = ready for input or asking you; fresh: only a command that ends after the last pane.input, or from now on)",
         r#"{"target":"pane","timeout_s?":"float","until?":"done|exit|idle|prompt","fresh?":"bool"}"#,
     ),
     (
@@ -581,9 +585,17 @@ pub async fn call(
         }
         "presence.set" | "presence.list" | "share.create" | "share.list" | "share.revoke"
         | "pane.tap" | "pane.feed" => crate::share::call(srv, conn, method, &p).await,
+        "close.undo" => crate::closed::call(srv, method, &p),
         m if m.starts_with("layout.") && crate::workspace::METHODS.iter().any(|x| x.0 == m) => {
             let (srv, m) = (srv.clone(), m.to_string());
             tokio::task::spawn_blocking(move || crate::workspace::call(&srv, &m, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        m if m.starts_with("fleet.") => {
+            // git and the disk: never on an I/O thread.
+            let (srv, m) = (srv.clone(), m.to_string());
+            tokio::task::spawn_blocking(move || crate::fleet::call(&srv, &m, &p))
                 .await
                 .map_err(|e| ApiErr::internal(e.to_string()))?
         }
@@ -600,7 +612,7 @@ async fn server_call(
 ) -> ApiResult<Value> {
     match method {
         "api.list" => Ok(
-            json!({ "methods": METHODS.iter().chain(crate::workspace::METHODS).map(|(n, s, params)| json!({
+            json!({ "methods": METHODS.iter().chain(crate::workspace::METHODS).chain(crate::closed::METHODS).chain(crate::fleet::METHODS).map(|(n, s, params)| json!({
             "name": n, "summary": s, "params": serde_json::from_str::<Value>(params).unwrap_or(Value::Null)
         })).collect::<Vec<_>>() }),
         ),
@@ -611,6 +623,7 @@ async fn server_call(
             home: srv.home.to_string_lossy().into_owned(),
             started_at: srv.started_at,
             uptime_s: now_s().saturating_sub(srv.started_at),
+            save_error: srv.save.error(),
         })),
         "server.stop" => {
             srv.shutdown.notify_one();
@@ -670,7 +683,7 @@ async fn session_call(
                 m.active_session = Some(sid.clone());
                 (sid, num)
             };
-            let pane = srv.start_pane(num, Vec::new(), None)?;
+            let pane = srv.start_pane(num, env_param(&p), None)?;
             let m = srv.model.lock();
             let session = m.sessions.iter().find(|x| x.id == sid).cloned();
             Ok(json!({ "session": session, "pane": pane }))
@@ -694,10 +707,11 @@ async fn session_call(
                     .ok_or_else(|| ApiErr::not_found("no such session"))?;
                 session_panes(&m.sessions[i])
             };
-            for n in nums {
-                srv.close_pane(n);
-            }
-            Ok(json!({}))
+            Ok(crate::closed::close(
+                srv,
+                &nums,
+                crate::closed::undo_param(&p)?,
+            ))
         }
         "tab.create" => {
             let spec0 = NewPane {
@@ -726,7 +740,7 @@ async fn session_call(
                 m.active_session = Some(sid);
                 (tid, num)
             };
-            let pane = srv.start_pane(num, Vec::new(), None)?;
+            let pane = srv.start_pane(num, env_param(&p), None)?;
             let m = srv.model.lock();
             let tab = m
                 .find_tab(&tid)
@@ -756,10 +770,11 @@ async fn session_call(
                     .filter_map(|x| lb_proto::model::pane_number(x))
                     .collect::<Vec<_>>()
             };
-            for n in nums {
-                srv.close_pane(n);
-            }
-            Ok(json!({}))
+            Ok(crate::closed::close(
+                srv,
+                &nums,
+                crate::closed::undo_param(&p)?,
+            ))
         }
         "tab.focus" => {
             let mut m = srv.model.lock();
@@ -833,8 +848,11 @@ async fn pane_layout_call(
         }
         "pane.close" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            srv.close_pane(num);
-            Ok(json!({}))
+            Ok(crate::closed::close(
+                srv,
+                &[num],
+                crate::closed::undo_param(&p)?,
+            ))
         }
         "pane.focus" => {
             let num = srv.resolve(s(&p, "target")?)?;
@@ -1032,6 +1050,7 @@ async fn pane_io_call(
             rt.inner.lock().tracker.on_input(std::time::Instant::now());
             crate::attention::on_input(srv, &rt);
             srv.shares.tap(num, &data);
+            rt.note_sent();
             if !rt.write_input(&data).await {
                 return Err(ApiErr::conflict("pane process is not running"));
             }
@@ -1232,6 +1251,18 @@ async fn job_call(
                     })?),
                 };
             let lineage = crate::tree::lineage_param(srv, &p)?;
+            let focus = match p.get("focus") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(ApiErr::bad("focus must be true or false")),
+            };
+            // An agent meant for a worktree must never end up in $HOME because that is gone.
+            if let Some(w) = lineage.as_ref().and_then(|l| l.worktree.as_ref())
+                && os(&p, "cwd").as_deref() == Some(w.path.as_str())
+                && !std::path::Path::new(&w.path).is_dir()
+            {
+                return Err(ApiErr::not_found(format!("worktree {} is gone", w.path)));
+            }
             let cwd = os(&p, "cwd").or_else(|| active.and_then(|a| live_cwd(srv, a)));
             let spec = NewPane {
                 cwd,
@@ -1243,7 +1274,23 @@ async fn job_call(
                 (Some(_), Some(d), Some(a)) if d != "tab" => {
                     let dir = split_dir(d)
                         .ok_or_else(|| ApiErr::bad("split must be right|left|below|above|tab"))?;
-                    split_model(srv, a, dir, 0.5, &spec)?
+                    let before = {
+                        let m = srv.model.lock();
+                        m.locate(&format!("p{a}")).map(|(si, ti)| {
+                            let t = &m.sessions[si].tabs[ti];
+                            (t.id.clone(), t.active_pane.clone(), t.zoomed.clone())
+                        })
+                    };
+                    let num = split_model(srv, a, dir, 0.5, &spec)?;
+                    if !focus && let Some((tab, active, zoomed)) = before {
+                        let mut m = srv.model.lock();
+                        if let Some((si, ti)) = m.find_tab(&tab) {
+                            let t = &mut m.sessions[si].tabs[ti];
+                            t.active_pane = active;
+                            t.zoomed = zoomed;
+                        }
+                    }
+                    num
                 }
                 (Some(si), _, _) => {
                     let mut m = srv.model.lock();
@@ -1254,7 +1301,9 @@ async fn job_call(
                     let tid = tab.id.clone();
                     let sess = &mut m.sessions[si];
                     sess.tabs.push(tab);
-                    sess.active_tab = Some(tid);
+                    if focus || sess.active_tab.is_none() {
+                        sess.active_tab = Some(tid);
+                    }
                     num
                 }
                 (None, _, _) => {
@@ -1307,7 +1356,13 @@ async fn job_call(
             };
             let fresh = p.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             let mut rx = rt.wait_tx.subscribe();
-            let start_ends = rx.borrow().ends;
+            // `fresh` counts from the input just sent, else from now.
+            let now_ends = rx.borrow().ends;
+            let start_ends = if fresh {
+                rt.take_sent().unwrap_or(now_ends).min(now_ends)
+            } else {
+                now_ends
+            };
             let fut = async {
                 loop {
                     {
@@ -1328,20 +1383,13 @@ async fn job_call(
                 None => fut.await,
             };
             let w = res.ok_or_else(|| ApiErr::not_found("pane closed"))?;
-            let status = srv
-                .model
-                .lock()
-                .panes
-                .get(&num)
-                .map(|x| json!(x.status))
-                .unwrap_or(json!({ "state": w.state }));
-            let attention = srv
-                .model
-                .lock()
-                .panes
-                .get(&num)
-                .map(|x| json!(x.attention))
-                .unwrap_or(json!({}));
+            let (status, attention) = {
+                let m = srv.model.lock();
+                match m.panes.get(&num) {
+                    Some(x) => (json!(x.status), json!(x.attention)),
+                    None => (json!({ "state": w.state }), json!({})),
+                }
+            };
             Ok(json!({ "exit_code": w.exit_code, "status": status, "attention": attention }))
         }
         "status.set" => {
@@ -1350,13 +1398,10 @@ async fn job_call(
                 serde_json::from_value(p.get("state").cloned().unwrap_or(Value::Null))
                     .map_err(|_| ApiErr::bad("bad `state`"))?;
             let reason = os(&p, "reason");
-            match srv.pane_rt(num) {
-                Some(rt) => {
-                    rt.inner.lock().tracker.set_manual(state, reason.clone());
-                    srv.set_status(num, state, reason, StatusSource::Protocol);
-                }
-                None => srv.set_status(num, state, reason, StatusSource::Protocol),
-            }
+            let rt = srv
+                .pane_rt(num)
+                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            srv.set_status(&rt, state, reason);
             Ok(json!({}))
         }
         "notify" => {
@@ -1384,6 +1429,12 @@ async fn job_call(
                 kinds,
                 session: os(&p, "session"),
             });
+            if c.grant.get().is_none() && c.wants("notify").is_some() {
+                for (title, body) in srv.take_notices() {
+                    let d = json!({ "pane": null, "title": title, "body": body });
+                    c.push_json(json!({ "event": "notify", "data": d }).to_string().into());
+                }
+            }
             Ok(json!({}))
         }
         _ => Err(unknown_method(method)),
@@ -1411,6 +1462,8 @@ async fn config_call(
             // then reload. `value: null` removes the override.
             let key = s(&p, "key")?.to_string();
             let value = p.get("value").cloned().unwrap_or(Value::Null);
+            // A value that does not load would take the whole file with it.
+            lb_config::check::validate(&key, &value).map_err(ApiErr::bad)?;
             let home = srv.home.clone();
             tokio::task::spawn_blocking(move || lb_config::overrides::set(&home, &key, value))
                 .await

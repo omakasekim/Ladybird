@@ -96,8 +96,13 @@ impl App {
                 finder: chrome.finder.a11y_view(state),
                 runbook: chrome.runbook.a11y_view(),
                 ssh: chrome.ssh.a11y_view(),
+                settings: state
+                    .overlays
+                    .settings
+                    .then(|| chrome.settings.a11y_view(state)),
                 review: (state.overlays.review && !state.overlays.palette)
                     .then(|| chrome.review.a11y_snap()),
+                ui: chrome.a11y_ui(state),
             }
         });
         if ran && let Some(due) = self.a11y.builder.next_due(now) {
@@ -116,9 +121,21 @@ impl App {
                 let Some(target) = self.a11y.builder.target(req.target_node).cloned() else {
                     return;
                 };
-                let e = super::effect(&target, &req, &self.state);
+                let e = super::effect(&target, &req);
                 for i in e.intents {
                     self.intent(i);
+                }
+                for a in e.settings {
+                    self.chrome.settings.ask(a);
+                }
+                if let Some(a) = e.layouts {
+                    self.chrome.layouts.ask(a);
+                }
+                if let Some(a) = e.fleet {
+                    self.chrome.fleet.ask(a);
+                }
+                if let Some(s) = e.layouts_text {
+                    self.chrome.layouts.set_text(&s);
                 }
                 if let Some(row) = e.finder_select {
                     self.chrome.finder.a11y_select(row);

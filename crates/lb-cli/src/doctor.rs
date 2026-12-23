@@ -512,7 +512,15 @@ fn check_server(home: &Path, running: bool, out: &mut Vec<Check>) -> Option<Valu
                 info["version"].as_str().unwrap_or("?"),
                 uptime(info["uptime_s"].as_u64().unwrap_or(0))
             );
-            out.push(Check::new("server", Level::Ok, summary));
+            out.push(match info["save_error"].as_str() {
+                Some(e) => Check::new(
+                    "server",
+                    Level::Fail,
+                    format!("{summary}; it cannot save ({e})"),
+                )
+                .fix("free disk space or make the home writable; saving is retried by itself"),
+                None => Check::new("server", Level::Ok, summary),
+            });
             Some(info)
         }
         Err(e) => {
@@ -794,9 +802,9 @@ fn check_journal(home: &Path) -> Check {
         return Check::new(
             "state",
             Level::Fail,
-            "state.json is not valid JSON; the server will move it aside and start empty",
+            "state.json is not valid JSON; the server will move it aside and use state.json.prev",
         )
-        .fix("restore it from a backup, or let the server rename it to state.json.bad");
+        .fix("nothing to do: the server keeps the damaged file as state.json.bad");
     };
     let generation = v["journal_gen"].as_u64().unwrap_or(0);
     let sessions = v["sessions"].as_array().map_or(0, Vec::len);
@@ -848,14 +856,26 @@ fn check_journal(home: &Path) -> Check {
         }
         Err(_) => {}
     }
-    if home.join("state.json.bad").exists() {
+    // Damaged files the server set aside (`.bad`, `.bad.1`, ...): sessions and history.
+    let mut aside: Vec<String> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("state.json.bad") || n.starts_with("history.db.bad"))
+        .collect();
+    if !aside.is_empty() {
+        aside.sort();
         c.level = c.level.max(Level::Warn);
-        c.summary
-            .push_str("; state.json.bad exists (an unreadable snapshot was set aside)");
+        c.summary.push_str(&format!(
+            "; {} exist{} (damaged, set aside by the server)",
+            aside.join(", "),
+            if aside.len() == 1 { "s" } else { "" }
+        ));
         c.fix.get_or_insert_with(|| {
             format!(
-                "inspect {} and remove it when done",
-                home.join("state.json.bad").display()
+                "inspect them in {} and remove them when done",
+                home.display()
             )
         });
     }

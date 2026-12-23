@@ -1,11 +1,12 @@
 //! The VT parser state machine, forked from `vte` 0.15.0 (`src/lib.rs`, Apache-2.0 OR MIT;
 //! see `LICENSE-MIT` in this folder). Changes: ground-state text is handed to
-//! [`Perform::print_str`] as a whole `&str`, and the ESC search is not repeated after each
-//! invalid UTF-8 byte.
+//! [`Perform::print_str`] as a whole `&str`, the ESC search is not repeated after each
+//! invalid UTF-8 byte, string buffers are bounded and freed, and [`Parser::unfinished`] gives
+//! the sequence being read (for snapshots).
 
 use core::str;
 
-use super::params::Params;
+use super::params::{MAX_PARAMS, Params};
 
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
@@ -13,6 +14,12 @@ const MAX_OSC_RAW: usize = 1024;
 /// Fork addition: largest APC string kept (kitty graphics chunks are 4 KiB, but a single
 /// unchunked transmission may be large). Longer strings are dropped whole.
 const MAX_APC: usize = 64 << 20;
+/// Fork addition: largest OSC string kept (vte had no limit, so one unterminated OSC could take
+/// all memory). Room for the largest inline image accepted (96 MiB, as base64). Longer strings
+/// are dropped whole.
+const MAX_OSC: usize = 129 << 20;
+/// Fork addition: string buffers that grew past this are freed once the string ends.
+const KEEP_BUF: usize = 64 << 10;
 
 /// Parser for raw _VTE_ protocol which delegates actions to a [`Perform`]
 ///
@@ -30,6 +37,8 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: Vec<u8>,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
+    /// Fork addition: the OSC string exceeded `MAX_OSC` and will be dropped.
+    osc_overflow: bool,
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
@@ -49,6 +58,100 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     fn intermediates(&self) -> &[u8] {
         &self.intermediates[..self.intermediate_idx]
+    }
+
+    /// Fork addition: append the bytes that bring a new parser to this one's state, i.e. the
+    /// character or sequence being read (nothing between sequences). Controls inside it took
+    /// effect already and are left out. `dcs`: the DCS string so far, from its `ESC P`, when
+    /// its handler kept it; without it the rest of the string is made to be ignored.
+    pub fn unfinished(&self, dcs: Option<&[u8]>, out: &mut Vec<u8>) {
+        // Parameters, private markers and intermediates of a CSI or DCS. `<` after a parameter
+        // makes the parser ignore the rest of the sequence.
+        let collected = |out: &mut Vec<u8>, ignore: bool| {
+            if ignore || self.ignoring {
+                out.extend_from_slice(b"0<");
+                return;
+            }
+            let private = self
+                .intermediates()
+                .iter()
+                .take_while(|b| (0x3C..=0x3F).contains(*b))
+                .count();
+            let (private, rest) = self.intermediates().split_at(private);
+            out.extend_from_slice(private);
+            let open = self.params.open();
+            let closed = self.params.len() - open.len();
+            let mut read = 0;
+            for p in &self.params {
+                if read >= closed {
+                    break;
+                }
+                read += p.len();
+                for (i, v) in p.iter().enumerate() {
+                    let sep = if i + 1 == p.len() { ';' } else { ':' };
+                    out.extend_from_slice(format!("{v}{sep}").as_bytes());
+                }
+            }
+            for v in open {
+                out.extend_from_slice(format!("{v}:").as_bytes());
+            }
+            // A `0` is only needed where no parameter may start any more.
+            let first = matches!(self.state, State::CsiParam | State::DcsParam)
+                && self.params.is_empty()
+                && private.is_empty();
+            if self.param != 0 || first {
+                out.extend_from_slice(self.param.to_string().as_bytes());
+            }
+            out.extend_from_slice(rest);
+        };
+        match self.state {
+            State::Ground => {
+                out.extend_from_slice(&self.partial_utf8[..self.partial_utf8_len]);
+            }
+            State::Escape => out.push(0x1B),
+            State::EscapeIntermediate => {
+                out.push(0x1B);
+                out.extend_from_slice(self.intermediates());
+                if self.ignoring {
+                    out.push(b' ');
+                }
+            }
+            State::CsiEntry | State::CsiParam | State::CsiIntermediate | State::CsiIgnore => {
+                out.extend_from_slice(b"\x1b[");
+                collected(out, self.state == State::CsiIgnore);
+            }
+            State::DcsEntry | State::DcsParam | State::DcsIntermediate | State::DcsIgnore => {
+                out.extend_from_slice(b"\x1bP");
+                match self.state {
+                    // Too much of something, not malformed: the final byte still starts a string,
+                    // which other bytes end.
+                    State::DcsIntermediate if self.ignoring => {
+                        out.extend_from_slice(&[b' '; MAX_INTERMEDIATES + 1]);
+                    }
+                    State::DcsParam if self.ignoring => {
+                        out.extend_from_slice(&[b';'; MAX_PARAMS + 1]);
+                    }
+                    _ => collected(out, self.state == State::DcsIgnore),
+                }
+            }
+            // `~`: a DCS nothing handles.
+            State::DcsPassthrough => out.extend_from_slice(dcs.unwrap_or(b"\x1bP~")),
+            State::OscString => {
+                out.extend_from_slice(b"\x1b]");
+                let mut at = 0;
+                for &(start, end) in &self.osc_params[..self.osc_num_params] {
+                    out.extend_from_slice(&self.osc_raw[start..end]);
+                    out.push(b';');
+                    at = end;
+                }
+                out.extend_from_slice(&self.osc_raw[at..]);
+            }
+            State::SosPmApcString if self.apc && !self.apc_overflow => {
+                out.extend_from_slice(b"\x1b_");
+                out.extend_from_slice(&self.apc_raw);
+            }
+            State::SosPmApcString => out.extend_from_slice(b"\x1bX"),
+        }
     }
 
     /// Advance the parser state.
@@ -344,6 +447,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                self.osc_overflow = false;
                 self.state = State::OscString
             }
             0x5E..=0x5F => {
@@ -427,7 +531,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         self.apc = false;
         self.apc_overflow = false;
         self.apc_raw.clear();
-        if self.apc_raw.capacity() > 1 << 16 {
+        if self.apc_raw.capacity() > KEEP_BUF {
             self.apc_raw = Vec::new();
         }
     }
@@ -583,14 +687,24 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
 
     #[inline(always)]
     fn action_osc_put(&mut self, byte: u8) {
-        self.osc_raw.push(byte);
+        if self.osc_raw.len() >= MAX_OSC {
+            self.osc_overflow = true;
+        } else {
+            self.osc_raw.push(byte);
+        }
     }
 
     fn osc_end<P: Perform>(&mut self, performer: &mut P, byte: u8) {
         self.action_osc_put_param();
-        self.osc_dispatch(performer, byte);
+        if !self.osc_overflow {
+            self.osc_dispatch(performer, byte);
+        }
         self.osc_raw.clear();
+        if self.osc_raw.capacity() > KEEP_BUF {
+            self.osc_raw = Vec::new();
+        }
         self.osc_num_params = 0;
+        self.osc_overflow = false;
     }
 
     /// Reset escape sequence parameters and intermediates.

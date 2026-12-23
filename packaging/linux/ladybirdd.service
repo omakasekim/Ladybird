@@ -1,6 +1,7 @@
-# systemd user unit (optional): keep ladybirdd running across GUI restarts and logouts.
+# systemd user unit (optional): start ladybirdd at login and restart it if it crashes.
 #   install -Dm644 ladybirdd.service ~/.config/systemd/user/ladybirdd.service
 #   systemctl --user enable --now ladybirdd
+# User services stop at logout; to keep sessions running then: loginctl enable-linger
 [Unit]
 Description=Ladybird terminal server
 
@@ -9,6 +10,9 @@ Type=simple
 ExecStart=%h/.local/bin/ladybirdd
 Restart=on-failure
 RestartSec=2
+# A build that runs out of memory in one pane must not take every other pane with it
+# (the default stops the whole unit when the kernel kills one of its processes).
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

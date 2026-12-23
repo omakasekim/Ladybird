@@ -17,6 +17,9 @@
 //! - [`Lua::spawn`]: run Lua on its own thread with a [`Host`] (the server) so actions and `on`
 //!   handlers can call back into the server. The server's async runtime never blocks on Lua.
 
+// The default settings are one `json!` object.
+#![recursion_limit = "256"]
+
 pub mod check;
 pub mod defaults;
 pub mod keyboard;
@@ -45,17 +48,23 @@ pub use themes::themes;
 pub fn default_settings() -> Map<String, Value> {
     let v = json!({
         "scrollback_lines": 10000,
+        // Old lines of quiet panes are kept compressed (lb-term cold.rs).
+        "scrollback_compress": true,
         // Default pane command (argv array); null = $SHELL as a login shell.
         "shell": Value::Null,
         "shell_integration": true,
         "paste_confirm_bytes": 5 * 1024 * 1024,
         "open_handler": Value::Null,
         "status_bar": false,
-        "confirm_close_running": true,
+        // Off by default: a closed pane can be brought back (undo_close_s).
+        "confirm_close_running": false,
+        // Seconds a closed pane, tab or session can be brought back in the GUI (0 = never).
+        "undo_close_s": 8,
         "copy_on_select": false,
         "option_as_alt": true,
         "cursor_blink": false,
         "cursor_smooth": false,
+        "smooth_scroll": true,
         // Desktop (OS) notifications: off unless the user opts in (docs/attention.md).
         // In-app badges, the activity list and the agents overview work either way.
         "notifications": false,
@@ -77,13 +86,18 @@ pub fn default_settings() -> Map<String, Value> {
         "graphics_max_mb": 512,
         "graphics_animation": "focused",
         "padding": 8,
-        "line_height": 1.2,
+        // Multiplier of the font's own line height.
+        "line_height": 1.0,
+        // Motion and contrast: "auto" follows the system's accessibility settings.
+        "reduce_motion": "auto",
+        "increase_contrast": "auto",
         // GUI language: "auto" follows the system preferred languages / LANG.
         "locale": "auto",
         // Command blocks (OSC 133) in the GUI: gutter marks "failed" | "all" | "off", sticky
         // header "auto" | "always" | "off".
         "block_marks": "failed",
         "block_header": "auto",
+        "predictive_echo": "auto",
         // Copy mode keys: "vi" (default) or "emacs".
         "copy_mode_keys": "vi",
         // Built-in quick-select kinds (hints.rs) and user regex patterns added to them.
@@ -106,8 +120,21 @@ pub fn default_settings() -> Map<String, Value> {
             "allow_remote": false,
         },
     });
+    // Command history (docs/config.md "Command history"), crates/lb-server history.rs.
+    let history = json!({
+        "enabled": true,
+        "private": false,
+        "output_lines": 20,
+        "default_excludes": true,
+        "exclude": [],
+        "retention_days": 365,
+        "max_mb": 256,
+    });
     match v {
-        Value::Object(m) => m,
+        Value::Object(mut m) => {
+            m.insert("history".into(), history);
+            m
+        }
         _ => Map::new(),
     }
 }
@@ -130,6 +157,8 @@ pub struct Config {
     pub handlers: Vec<String>,
     /// Non-fatal problems (e.g. a binding to an unknown action).
     pub warnings: Vec<String>,
+    /// Dotted keys set in settings.lua (the Settings panel offers to reset these).
+    pub overrides: Vec<String>,
 }
 
 impl Default for Config {
@@ -161,6 +190,7 @@ impl Config {
             layouts: BTreeMap::new(),
             handlers: Vec::new(),
             warnings: Vec::new(),
+            overrides: Vec::new(),
         }
     }
 
@@ -176,6 +206,9 @@ impl Config {
         let mut settings = self.settings.clone();
         if !self.warnings.is_empty() {
             settings.insert("warnings".into(), json!(self.warnings));
+        }
+        if !self.overrides.is_empty() {
+            settings.insert("overrides".into(), json!(self.overrides));
         }
         ConfigResult {
             keymap: self.keymap.clone(),

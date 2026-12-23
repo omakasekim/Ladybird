@@ -97,6 +97,24 @@ fn premultiply_rgba(data: &mut [u8]) {
     }
 }
 
+/// Centres a mark without an anchor on its base (`placed[0]`), clear of the base and of the
+/// marks placed before it: above for combining class 230, below for 220, else as designed.
+fn attach(mark: &mut ShapedGlyphPiece, placed: &[ShapedGlyphPiece], class: u8) {
+    let Some(base) = placed.first() else {
+        return;
+    };
+    mark.left = base.left + (base.w as i32 - mark.w as i32) / 2;
+    let gap = (mark.h as i32 / 3).max(1);
+    for p in placed {
+        let (top, bottom) = (p.top, p.top - p.h as i32);
+        match class {
+            230 => mark.top = mark.top.max(top + gap + mark.h as i32),
+            220 => mark.top = mark.top.min(bottom - gap),
+            _ => {}
+        }
+    }
+}
+
 /// Composite shaped glyph pieces into a single mask or premultiplied RGBA raster.
 fn composite_pieces(pieces: &[ShapedGlyphPiece]) -> Option<Raster> {
     let first = pieces.first()?;
@@ -308,6 +326,59 @@ pub struct CellMetrics {
     pub strike_pos: f32,
 }
 
+impl CellMetrics {
+    /// The cell `k` times as high, with the text (and its lines) in the middle.
+    pub fn with_line_height(self, k: f32) -> CellMetrics {
+        if k == 1.0 {
+            return self;
+        }
+        let h = (self.h * k).round().max(1.0);
+        let shift = ((h - self.h) / 2.0).floor();
+        let baseline = (self.baseline + shift).clamp(1.0, h);
+        CellMetrics {
+            h,
+            baseline,
+            underline_pos: (self.underline_pos + shift)
+                .min(h - self.underline_thick)
+                .max(0.0),
+            strike_pos: (self.strike_pos + shift).clamp(0.0, h),
+            ..self
+        }
+    }
+}
+
+/// A text size with its cell: what a terminal glyph is rasterized for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub size: f32,
+    pub cell: CellMetrics,
+}
+
+/// Largest enlargement of a wide fallback glyph (see [`fallback_scale`]).
+const WIDE_GROW: f32 = 1.12;
+/// Share of its two cells a wide fallback glyph is enlarged to at most.
+const WIDE_FILL: f32 = 0.94;
+/// Smallest reduction of a fallback glyph that is too wide for its cells.
+const NARROW_MIN: f32 = 0.5;
+
+/// Size factor for a glyph of a fallback face with advance `adv` (at the text size) in `span`
+/// px of cells. Fallback fonts are proportional and know nothing of the grid: a symbol wider
+/// than its cell would run into the next character, so it is reduced to fit; Hangul and Han in
+/// two cells of a wide-set mono font sit apart from each other, so they are enlarged a little.
+fn fallback_scale(adv: f32, span: f32, cells: u32, grid: &Grid) -> f32 {
+    if adv <= 0.0 || span <= 0.0 {
+        return 1.0;
+    }
+    if adv > span {
+        return (span / adv).max(NARROW_MIN);
+    }
+    if cells < 2 {
+        return 1.0;
+    }
+    let tall = grid.cell.h / grid.size.max(1.0);
+    (span * WIDE_FILL / adv).min(WIDE_GROW).min(tall).max(1.0)
+}
+
 /// Known macOS fallback files, tried in order before the full system database.
 #[cfg(target_os = "macos")]
 const FALLBACK_FILES: &[&str] = &[
@@ -394,6 +465,8 @@ pub struct Fonts {
     single_subst: bool,
     /// `font.weight` for variable mono fonts (wght axis); None = the font's default.
     weight: Option<f32>,
+    /// Setting `line_height` (see [`set_line_height`](Self::set_line_height)).
+    line_height: f32,
     #[cfg(test)]
     shape_calls: usize,
     pub size: f32,
@@ -435,6 +508,7 @@ impl Fonts {
             features: Vec::new(),
             single_subst: false,
             weight: None,
+            line_height: 1.0,
             #[cfg(test)]
             shape_calls: 0,
             size,
@@ -700,7 +774,9 @@ impl Fonts {
         let ff = self.fallback_families.clone();
         let features = std::mem::take(&mut self.features);
         let weight = self.weight;
+        let line_height = self.line_height;
         *self = Fonts::new(family, size, db);
+        self.set_line_height(line_height);
         if !ff.is_empty() {
             self.set_fallback_families(&ff);
         }
@@ -711,31 +787,68 @@ impl Fonts {
     }
 
     fn compute_metrics(&mut self) {
-        let face = &self.faces.get(self.mono[0].0);
-        let Some(face) = face else { return };
+        if let Some(c) = self.metrics_at(self.size) {
+            self.cell = c.with_line_height(self.line_height);
+        }
+    }
+
+    /// Setting `line_height`: the panes' cell height as a multiple of the font's own. The text
+    /// stays in the middle of its line; monospace UI text is not affected.
+    pub fn set_line_height(&mut self, k: f32) {
+        self.line_height = if k.is_finite() {
+            k.clamp(0.5, 3.0)
+        } else {
+            1.0
+        };
+        self.compute_metrics();
+    }
+
+    /// Cell metrics of the primary mono face at `size` physical px (whole-pixel cells). The
+    /// panes use `self.cell`; monospace UI text asks for its own size.
+    pub fn metrics_at(&self, size: f32) -> Option<CellMetrics> {
+        let face = self.faces.get(self.mono[0].0)?;
         let font = face.font();
-        let m = font.metrics(&face.coords).scale(self.size);
-        let gm = font.glyph_metrics(&face.coords).scale(self.size);
+        let m = font.metrics(&face.coords).scale(size);
+        let gm = font.glyph_metrics(&face.coords).scale(size);
         let zero = font.charmap().map('0');
         let mut w = gm.advance_width(zero);
         if w <= 0.0 {
-            w = m.average_width.max(self.size * 0.6);
+            w = m.average_width.max(size * 0.6);
         }
         let w = w.round().max(1.0);
         let h = (m.ascent + m.descent + m.leading).round().max(1.0);
         let pad = ((h - (m.ascent + m.descent)) / 2.0).max(0.0);
         let baseline = (m.ascent + pad).round();
-        let thick = (self.size / 14.0).round().max(1.0);
+        let thick = (size / 14.0).round().max(1.0);
         let up = (baseline - m.underline_offset).round();
-        let underline_pos = up.clamp(baseline + 1.0, h - thick);
-        self.cell = CellMetrics {
+        let underline_pos = up.min(h - thick).max(baseline + 1.0);
+        Some(CellMetrics {
             w,
             h,
             baseline,
             underline_pos,
             underline_thick: thick,
             strike_pos: (baseline - m.x_height / 2.0).round(),
-        };
+        })
+    }
+
+    /// The panes' text size and cell.
+    pub fn grid(&self) -> Grid {
+        Grid {
+            size: self.size,
+            cell: self.cell,
+        }
+    }
+
+    /// The grid of monospace UI text at `size` physical px.
+    pub fn grid_at(&self, size: f32) -> Grid {
+        if size == self.size && self.line_height == 1.0 {
+            return self.grid();
+        }
+        Grid {
+            size,
+            cell: self.metrics_at(size).unwrap_or(self.cell),
+        }
     }
 
     /// Thickness of procedural lines (box drawing).
@@ -892,13 +1005,13 @@ impl Fonts {
         zerowidth: &[char],
         style: Style,
         cells: u32,
+        grid: &Grid,
     ) -> Option<Raster> {
         let cells = cells.max(1);
         let (face, _) = self.resolve_cluster_face(base, zerowidth, style)?;
         let (_, synth_b, synth_i) = self.mono[style_index(style)];
         let is_mono_face = self.mono.iter().any(|m| m.0 == face);
-        let size = self.size;
-        let cell = self.cell;
+        let Grid { size, cell } = *grid;
         let script = cluster_script(base, zerowidth);
         let f = self.faces.get(face)?;
         let font = f.font();
@@ -934,25 +1047,47 @@ impl Fonts {
             return None;
         }
         if shaped.len() == 1 {
-            return self.raster_cell(face, shaped[0].id, style, cells);
+            return self.raster_cell(face, shaped[0].id, style, cells, grid);
+        }
+        // Marks the font has no anchors for come out as characters of their own, a cell to the
+        // right. They are put over (or under) the base below.
+        let mut loose = vec![None; shaped.len()];
+        for (g, (l, &z)) in shaped
+            .iter_mut()
+            .skip(1)
+            .rev()
+            .zip(loose.iter_mut().rev().zip(zerowidth.iter().rev()))
+        {
+            let class = z.combining_class();
+            if class != 0 && g.advance > cell.w * 0.25 && g.x == 0.0 {
+                *l = Some(class);
+                g.advance = 0.0;
+            }
         }
         let f = self.faces.get(face)?;
         let font = f.font();
+        let span = cell.w * cells as f32;
+        let adv: f32 = shaped.iter().map(|g| g.advance).sum();
+        let fit = if color || is_mono_face {
+            1.0
+        } else {
+            fallback_scale(adv, span, cells, grid)
+        };
         let mut scaler = self
             .ctx
             .builder(font)
-            .size(size_px)
+            .size(size_px * fit)
             .hint(false)
             .normalized_coords(&f.coords)
             .build();
         let bold = style.bold && (synth_b || !is_mono_face);
         let italic = style.italic && (synth_i || !is_mono_face);
         let mut pen_x = 0.0f32;
-        let mut pieces = Vec::with_capacity(shaped.len());
-        for g in &shaped {
-            let gx = pen_x + g.x;
-            let gy = g.y;
-            pen_x += g.advance;
+        let mut pieces: Vec<ShapedGlyphPiece> = Vec::with_capacity(shaped.len());
+        for (g, loose) in shaped.iter().zip(loose) {
+            let gx = pen_x + g.x * fit;
+            let gy = g.y * fit;
+            pen_x += g.advance * fit;
             let ix = gx.round() as i32;
             let iy = gy.round() as i32;
             let mut render = Render::new(&[
@@ -987,14 +1122,18 @@ impl Fonts {
                     (true, d)
                 }
             };
-            pieces.push(ShapedGlyphPiece {
+            let mut piece = ShapedGlyphPiece {
                 left: ix + p.left,
                 top: iy + p.top,
                 w: p.width,
                 h: p.height,
                 color: is_color,
                 data,
-            });
+            };
+            if let Some(class) = loose {
+                attach(&mut piece, &pieces, class);
+            }
+            pieces.push(piece);
         }
         let mut r = composite_pieces(&pieces)?;
         if r.color {
@@ -1002,11 +1141,10 @@ impl Fonts {
             if r.h as f32 > target_h * 1.05 && r.h > 0 {
                 r = scale_rgba(&r, target_h / r.h as f32);
             }
-            let span = cell.w * cells as f32;
             r.left = ((span - r.w as f32) / 2.0).round() as i32;
             r.top = (cell.baseline - (cell.h - r.h as f32) / 2.0).round() as i32;
-        } else if cells >= 2 && pen_x > 0.0 {
-            r.left += ((cell.w * cells as f32 - pen_x) / 2.0).round() as i32;
+        } else if (cells >= 2 || !is_mono_face) && pen_x > 0.0 {
+            r.left += ((span - pen_x) / 2.0).round() as i32;
         }
         Some(r)
     }
@@ -1046,6 +1184,10 @@ impl Fonts {
     /// Apply `settings.font_features` (list of strings) and `settings.font_weight` (number).
     /// Invalid feature entries are reported on stderr and skipped.
     pub fn apply_settings(&mut self, settings: &serde_json::Value) {
+        let k = line_height_of(settings);
+        if k != self.line_height {
+            self.set_line_height(k);
+        }
         let feats: Vec<String> = settings
             .get("font_features")
             .and_then(|v| v.as_array())
@@ -1057,7 +1199,7 @@ impl Fonts {
             .unwrap_or_default();
         let bad = self.set_features(&feats);
         if !bad.is_empty() {
-            eprintln!("ladybird: font.features: ignored {}", bad.join(", "));
+            lb_common::errln!("ladybird: font.features: ignored {}", bad.join(", "));
         }
         let w = settings
             .get("font_weight")
@@ -1350,6 +1492,7 @@ impl Fonts {
         glyph: u16,
         style: Style,
         cells: u32,
+        grid: &Grid,
     ) -> Option<Raster> {
         if cells == 0 || glyph == 0 {
             return None;
@@ -1366,10 +1509,10 @@ impl Fonts {
         };
         self.faces.get(face)?;
         let mut r = self
-            .raster_cell(face, glyph, style, cells)
+            .raster_cell(face, glyph, style, cells, grid)
             .filter(|r| r.w > 0 && r.h > 0)
             .unwrap_or(blank);
-        let target_w = (self.cell.w * cells as f32).round().max(1.0) as u32;
+        let target_w = (grid.cell.w * cells as f32).round().max(1.0) as u32;
         let min_x = r.left.min(0);
         let max_x = (r.left + r.w as i32).max(target_w as i32);
         let out_w = (max_x - min_x) as u32;
@@ -1392,25 +1535,33 @@ impl Fonts {
     }
 
     /// Rasterize a terminal glyph. `cells` = 1 or 2 (wide). Offsets are relative to the cell's
-    /// top-left (left) and baseline (top, positive up).
+    /// top-left (left) and baseline (top, positive up). Glyphs of fallback faces are fitted to
+    /// their cells ([`fallback_scale`]) and centred in them.
     pub fn raster_cell(
         &mut self,
         face: usize,
         glyph: u16,
         style: Style,
         cells: u32,
+        grid: &Grid,
     ) -> Option<Raster> {
         let (_, synth_b, synth_i) = self.mono[style_index(style)];
         let is_mono_face = self.mono.iter().any(|m| m.0 == face);
-        let size = self.size;
-        let cell = self.cell;
+        let Grid { size, cell } = *grid;
         let f = self.faces.get(face)?;
         let font = f.font();
         let color = f.color;
+        let span = cell.w * cells as f32;
         let mut size_px = size;
         if color {
             // Fit emoji into the cell height (and width of `cells`).
-            size_px = (cell.h * 0.92).min(cell.w * cells as f32 * 0.92);
+            size_px = (cell.h * 0.92).min(span * 0.92);
+        } else if !is_mono_face {
+            let adv = font
+                .glyph_metrics(&f.coords)
+                .scale(size)
+                .advance_width(glyph);
+            size_px = size * fallback_scale(adv, span, cells, grid);
         }
         let mut scaler = self
             .ctx
@@ -1451,31 +1602,74 @@ impl Fonts {
             .glyph_metrics(&f.coords)
             .scale(size_px)
             .advance_width(glyph);
+        // Centre wide (CJK), multi-cell and fallback glyphs in their cell span.
+        let centre = if (cells >= 2 || !is_mono_face) && adv > 0.0 {
+            ((span - adv) / 2.0).round() as i32
+        } else {
+            0
+        };
         match img.content {
-            Content::Mask if cells >= 2 && adv > 0.0 => {
-                // Centre wide (CJK) / multi-cell glyphs in their cell span.
-                r.left += ((cell.w * cells as f32 - adv) / 2.0).round() as i32;
-            }
-            Content::Mask => {}
+            Content::Mask => r.left += centre,
             Content::SubpixelMask => {
                 // Collapse RGBA subpixel to alpha.
                 r.data = collapse_subpixel(r.data);
+                r.left += centre;
             }
             Content::Color => {
                 r.color = true;
                 // swash gives straight alpha; premultiply. Scale bitmaps that came out at a strike size.
                 premultiply_rgba(&mut r.data);
-                let target_h = (cell.h * 0.92).min(cell.w * cells as f32 * 0.92);
+                let target_h = (cell.h * 0.92).min(span * 0.92);
                 if r.h as f32 > target_h * 1.05 && r.h > 0 {
                     r = scale_rgba(&r, target_h / r.h as f32);
                 }
                 // Centre in the cell(s), vertically within the line.
-                let span = cell.w * cells as f32;
                 r.left = ((span - r.w as f32) / 2.0).round() as i32;
                 r.top = (cell.baseline - (cell.h - r.h as f32) / 2.0).round() as i32;
             }
         }
         Some(r)
+    }
+
+    /// One cluster of monospace text (see `render::mono`) for `grid`: box and block characters
+    /// drawn procedurally, sequences shaped, everything else as the panes draw it.
+    pub fn raster_mono(
+        &mut self,
+        cluster: &str,
+        cells: u32,
+        bold: bool,
+        grid: &Grid,
+    ) -> Option<Raster> {
+        let mut it = cluster.chars();
+        let base = it.next()?;
+        if base.is_whitespace() || base.is_control() {
+            return None;
+        }
+        let style = Style {
+            bold,
+            italic: false,
+        };
+        let rest: Vec<char> = it.collect();
+        if !rest.is_empty()
+            && let Some(r) = self.raster_cluster(base, &rest, style, cells, grid)
+        {
+            return Some(r);
+        }
+        if super::boxdraw::handles(base) {
+            let (w, h) = ((grid.cell.w as u32) * cells.max(1), grid.cell.h as u32);
+            let line = grid.cell.underline_thick as u32;
+            let data = super::boxdraw::rasterize(base, w, h, line)?;
+            return Some(Raster {
+                left: 0,
+                top: grid.cell.baseline as i32,
+                w,
+                h,
+                color: false,
+                data,
+            });
+        }
+        let (face, g) = self.resolve(base, style)?;
+        self.raster_cell(face, g, style, cells, grid)
     }
 
     /// UI text glyph lookup.
@@ -1617,6 +1811,29 @@ fn scale_rgba(r: &Raster, s: f32) -> Raster {
         h: nh,
         color: true,
         data: out,
+    }
+}
+
+/// The `line_height` setting. Servers before 0.7 (they have no `undo_close_s`) send 1.2, a
+/// default that nothing applied back then: text must not grow until such a server is restarted.
+fn line_height_of(settings: &serde_json::Value) -> f32 {
+    let k = settings.get("line_height").and_then(|v| v.as_f64());
+    let old_default = k == Some(1.2) && settings.get("undo_close_s").is_none();
+    k.filter(|_| !old_default).unwrap_or(1.0) as f32
+}
+
+#[cfg(test)]
+mod line_height_tests {
+    use super::line_height_of;
+    use serde_json::json;
+
+    #[test]
+    fn the_unused_default_of_older_servers_is_ignored() {
+        assert_eq!(line_height_of(&json!({ "line_height": 1.2 })), 1.0);
+        let new = json!({ "line_height": 1.2, "undo_close_s": 8 });
+        assert_eq!(line_height_of(&new), 1.2);
+        assert_eq!(line_height_of(&json!({ "line_height": 1.4 })), 1.4);
+        assert_eq!(line_height_of(&json!({})), 1.0);
     }
 }
 
@@ -1812,6 +2029,108 @@ mod tests {
         assert!(fonts.ligature_runs(&sample, REGULAR).is_empty());
     }
 
+    /// `Fonts` whose mono faces are all the font file `path`; None when it is not there.
+    fn with_mono(path: &Path) -> Option<Fonts> {
+        let mut f = Fonts::new("Menlo", 14.0, None);
+        let fi = f.load_path(path, 0, &[])?;
+        f.mono = [(fi, false, false); 4];
+        f.char_face.clear();
+        Some(f)
+    }
+
+    /// (start, text covered) of each substitution in `text`.
+    fn subs(f: &mut Fonts, text: &str) -> Vec<(usize, String)> {
+        let v: Vec<char> = text.chars().collect();
+        f.ligature_runs(&v, REGULAR)
+            .iter()
+            .map(|l| (l.start, v[l.start..l.start + l.cells].iter().collect()))
+            .collect()
+    }
+
+    /// No programming font with ligatures ships with macOS, so the shaping path runs on the
+    /// real ligatures of a system font (`liga`: ffi, fi), and on a contextual alternate
+    /// (`calt`: the raised colon between digits).
+    #[test]
+    fn ligatures_of_system_fonts() {
+        let dir = Path::new("/System/Library/Fonts");
+        let Some(mut f) = with_mono(&dir.join("Supplemental/Trattatello.ttf")) else {
+            eprintln!("SKIP ligatures_of_system_fonts: Trattatello.ttf not found");
+            return;
+        };
+        assert_eq!(
+            subs(&mut f, "office fi"),
+            [(1, "ffi".into()), (7, "fi".into())]
+        );
+        // One glyph replaces three cells and is padded to all of them.
+        let lig = f.ligature_runs(&['f', 'f', 'i'], REGULAR)[0];
+        let grid = f.grid();
+        let r = f
+            .raster_ligature(lig.face, lig.glyph, REGULAR, 3, &grid)
+            .unwrap();
+        assert!(r.w as f32 >= (grid.cell.w * 3.0).floor(), "{}", r.w);
+        assert!(r.data.iter().any(|&v| v > 128));
+        // Runs of one character, and the feature turned off: nothing.
+        assert!(f.ligature_runs(&['f'], REGULAR).is_empty());
+        assert!(f.set_features(&["-liga".into()]).is_empty());
+        assert!(subs(&mut f, "office fi").is_empty());
+
+        if let Some(mut f) = with_mono(&dir.join("SFNS.ttf")) {
+            assert_eq!(subs(&mut f, "at 3:15"), [(4, ":".into())]);
+            assert!(subs(&mut f, "at a:b").is_empty(), "only between digits");
+        }
+    }
+
+    /// Arrow ligatures as programming fonts have them (`->`, `=>`, `<->`), from the Inter font
+    /// in the sources of a crate some Rust project on this machine may have fetched.
+    #[test]
+    fn arrow_ligatures_of_inter() {
+        let src = std::env::var_os("HOME")
+            .map(|h| Path::new(&h).join(".cargo/registry/src"))
+            .and_then(|d| std::fs::read_dir(d).ok());
+        let font = src
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|r| std::fs::read_dir(r.path()).ok())
+            .flatten()
+            .flatten()
+            .filter(|c| c.file_name().to_string_lossy().starts_with("cosmic-text-"))
+            .map(|c| c.path().join("fonts/InterVariable.ttf"))
+            .find(|p| p.is_file());
+        let Some(mut f) = font.as_deref().and_then(with_mono) else {
+            eprintln!("SKIP arrow_ligatures_of_inter: no Inter font file on this machine");
+            return;
+        };
+        assert_eq!(
+            subs(&mut f, "a -> b => c <-> d"),
+            [(2, "->".into()), (7, "=>".into()), (12, "<->".into())]
+        );
+        assert!(f.set_features(&["-calt".into()]).is_empty());
+        assert!(subs(&mut f, "a -> b => c <-> d").is_empty());
+    }
+
+    /// A mark the font cannot attach (Menlo has no anchor for a second one) goes over its base,
+    /// not into the next cell.
+    #[test]
+    fn unattached_marks_stay_on_their_base() {
+        let mut f = Fonts::new("Menlo", 28.0, None);
+        let grid = f.grid();
+        let plain = f.raster_cluster('a', &['\u{323}'], REGULAR, 1, &grid);
+        let both = f.raster_cluster('\u{1EA1}', &['\u{308}'], REGULAR, 1, &grid);
+        let (Some(plain), Some(both)) = (plain, both) else {
+            eprintln!("SKIP unattached_marks_stay_on_their_base: no face shapes it");
+            return;
+        };
+        assert!(
+            both.left >= -2 && both.left + both.w as i32 <= grid.cell.w as i32 + 2,
+            "ink from {} to {} in a {} px cell",
+            both.left,
+            both.left + both.w as i32,
+            grid.cell.w
+        );
+        assert!(both.top > plain.top, "the dieresis is above the letter");
+    }
+
     #[test]
     fn feature_specs_parse() {
         let t = |s: &[u8; 4]| swash::tag_from_bytes(s);
@@ -1907,7 +2226,8 @@ mod tests {
         ];
         let ink = |f: &mut Fonts, style: Style| -> u64 {
             let (face, g) = f.resolve('H', style).unwrap();
-            let r = f.raster_cell(face, g, style, 1).unwrap();
+            let grid = f.grid();
+            let r = f.raster_cell(face, g, style, 1, &grid).unwrap();
             r.data.iter().map(|&v| v as u64).sum()
         };
         f.set_weight(Some(300.0));
@@ -1982,10 +2302,10 @@ mod tests {
         assert!(fonts.faces[face].color, "expected colour emoji face");
 
         let fam = fonts
-            .raster_cluster('👨', &zwj, REGULAR, 2)
+            .raster_cluster('👨', &zwj, REGULAR, 2, &fonts.grid())
             .expect("family emoji raster");
         let man = fonts
-            .raster_cluster('👨', &[], REGULAR, 2)
+            .raster_cluster('👨', &[], REGULAR, 2, &fonts.grid())
             .expect("man emoji raster");
 
         assert!(fam.color);
@@ -2008,10 +2328,10 @@ mod tests {
     fn cluster_combining_acute_has_ink_above_base() {
         let mut fonts = Fonts::new("Menlo", 28.0, None);
         let base_r = fonts
-            .raster_cluster('e', &[], REGULAR, 1)
+            .raster_cluster('e', &[], REGULAR, 1, &fonts.grid())
             .expect("'e' raster");
         let acc_r = fonts
-            .raster_cluster('e', &['\u{0301}'], REGULAR, 1)
+            .raster_cluster('e', &['\u{0301}'], REGULAR, 1, &fonts.grid())
             .expect("e+U+0301 raster");
 
         assert!(!acc_r.color);
@@ -2162,7 +2482,7 @@ mod tests {
         assert_ne!(gid, 0);
 
         let r = fonts
-            .raster_cluster('\u{1f1f0}', &flag, REGULAR, 2)
+            .raster_cluster('\u{1f1f0}', &flag, REGULAR, 2, &fonts.grid())
             .expect("KR flag raster");
         assert!(r.color);
         assert!(r.w > 0 && r.h > 0);
@@ -2176,16 +2496,16 @@ mod tests {
             return;
         }
         let wave_base = fonts
-            .raster_cluster('\u{1f44b}', &[], REGULAR, 2)
+            .raster_cluster('\u{1f44b}', &[], REGULAR, 2, &fonts.grid())
             .expect("wave raster");
         let wave_tone = fonts
-            .raster_cluster('\u{1f44b}', &['\u{1f3fd}'], REGULAR, 2)
+            .raster_cluster('\u{1f44b}', &['\u{1f3fd}'], REGULAR, 2, &fonts.grid())
             .expect("wave+tone raster");
         assert!(wave_tone.color);
         assert_ne!(wave_tone.data, wave_base.data);
 
         let keycap = fonts
-            .raster_cluster('1', &['\u{fe0f}', '\u{20e3}'], REGULAR, 2)
+            .raster_cluster('1', &['\u{fe0f}', '\u{20e3}'], REGULAR, 2, &fonts.grid())
             .expect("keycap 1 raster");
         assert!(keycap.color);
         assert!(keycap.w > 0 && keycap.h > 0);

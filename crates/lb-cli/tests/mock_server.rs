@@ -68,7 +68,7 @@ fn respond(method: &str, params: &Value) -> Result<Value, (&'static str, String)
     })
 }
 
-fn serve(mut s: UnixStream, log: Log) {
+fn serve(mut s: UnixStream, log: Log, info: &Value) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 65536];
     loop {
@@ -85,7 +85,15 @@ fn serve(mut s: UnixStream, log: Log) {
                 log.lock().unwrap().push(req.clone());
                 let id = req["id"].clone();
                 let method = req["method"].as_str().unwrap_or("").to_string();
-                match respond(&method, &req["params"]) {
+                let answer = respond(&method, &req["params"]).map(|mut r| {
+                    if method == "server.info"
+                        && let (Some(r), Some(extra)) = (r.as_object_mut(), info.as_object())
+                    {
+                        r.extend(extra.clone());
+                    }
+                    r
+                });
+                match answer {
                     Ok(r) => send(&mut s, &json!({"id": id, "result": r})),
                     Err((code, msg)) => send(
                         &mut s,
@@ -102,6 +110,10 @@ fn serve(mut s: UnixStream, log: Log) {
                     return; // close: lb events exits
                 }
                 if method == "server.stop" {
+                    // Nobody answers there any more, like after a real stop.
+                    if let Some(p) = s.local_addr().ok().as_ref().and_then(|a| a.as_pathname()) {
+                        let _ = std::fs::remove_file(p);
+                    }
                     return;
                 }
             }
@@ -111,6 +123,11 @@ fn serve(mut s: UnixStream, log: Log) {
 }
 
 fn start() -> Mock {
+    start_with(json!({}))
+}
+
+/// A mock whose `server.info` has these fields on top.
+fn start_with(info: Value) -> Mock {
     // Short path: Unix socket paths are limited to ~104 bytes on macOS.
     let home = std::env::temp_dir().join(format!("lbm{}-{}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&home).unwrap();
@@ -119,8 +136,8 @@ fn start() -> Mock {
     let l2 = log.clone();
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
-            let l = l2.clone();
-            std::thread::spawn(move || serve(s, l));
+            let (l, info) = (l2.clone(), info.clone());
+            std::thread::spawn(move || serve(s, l, &info));
         }
     });
     Mock { home, log }
@@ -352,4 +369,65 @@ fn not_running_status_and_fast_roundtrip() {
     }
     eprintln!("lb ls round trip (best of 10): {best:?}");
     assert!(best < Duration::from_millis(50), "{best:?}");
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// A server started before an upgrade: what it does not know is explained, and an option it
+/// would silently ignore is refused.
+#[test]
+fn an_older_server_is_named_in_the_error() {
+    let m = start(); // server.info says 0.4.0
+    let o = lb(&m.home, &["call", "nope"]);
+    let e = stderr(&o);
+    assert!(!o.status.success());
+    for want in [
+        "unknown method nope",
+        "Ladybird 0.4.0",
+        lb_proto::VERSION,
+        "lb kill-server",
+    ] {
+        assert!(e.contains(want), "{want:?} missing in {e}");
+    }
+    let o = lb(&m.home, &["wait", "p1", "--until", "prompt"]);
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("does not know --until"),
+        "{}",
+        stderr(&o)
+    );
+    let sent = m.log.lock().unwrap();
+    assert!(!sent.iter().any(|r| r["method"] == "wait"), "{sent:?}");
+    drop(sent);
+    // The same version: only the server's own words.
+    let m = start_with(json!({ "version": lb_proto::VERSION }));
+    let e = stderr(&lb(&m.home, &["call", "nope"]));
+    assert!(
+        e.contains("unknown method nope") && !e.contains("kill-server"),
+        "{e}"
+    );
+}
+
+/// Stopping a server that cannot save would throw away changes it already accepted.
+#[test]
+fn a_server_that_cannot_save_is_not_stopped_without_force() {
+    let m = start_with(json!({ "save_error": "layout: No space left on device" }));
+    for args in [&["kill-server"][..], &["server", "stop"]] {
+        let o = lb(&m.home, args);
+        assert!(!o.status.success());
+        let e = stderr(&o);
+        assert!(e.contains("No space left") && e.contains("--force"), "{e}");
+    }
+    let stopped = |m: &Mock| {
+        let log = m.log.lock().unwrap();
+        log.iter().any(|r| r["method"] == "server.stop")
+    };
+    assert!(!stopped(&m));
+    let o = lb(&m.home, &["server", "status"]);
+    assert!(stdout(&o).contains("No space left"), "{}", stdout(&o));
+    let o = lb(&m.home, &["kill-server", "--force"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stopped(&m));
 }

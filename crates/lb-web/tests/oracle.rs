@@ -199,6 +199,16 @@ fn erase_and_clear_modes() {
 }
 
 /// Deterministic fuzz over a token set of common sequences.
+/// Snapshots of states no output can rebuild start with a part only lb_term reads.
+#[test]
+fn exact_part_of_a_snapshot_is_ignored() {
+    let bytes = b"one\r\n\x1b[1;1r\x1b[2;4HZZ";
+    let mut t = Terminal::new(4, 2, 2000);
+    t.feed(bytes);
+    assert!(t.snapshot().starts_with(b"\x1b]7711;snap=1;"));
+    check(4, 2, bytes, "exact part");
+}
+
 #[test]
 fn fuzz_against_lb_term() {
     let tokens: &[&str] = &[

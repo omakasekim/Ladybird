@@ -2,8 +2,8 @@
 //! scrollback (for absolute line numbers, used by OSC 133 blocks and search) and records the
 //! xterm modifyOtherKeys level, which alacritty ignores. Every other call is forwarded as is.
 
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::Column;
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
@@ -12,6 +12,7 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use crate::Listener;
+use crate::grapheme::Joined;
 use crate::modestate::ModeState;
 
 /// Per-terminal state the wrapper maintains.
@@ -30,8 +31,11 @@ pub(crate) struct Extra {
     /// Rightmost column the fast path wrote on the current line (a hint for how much of the
     /// next recycled scrollback row to pre-load; never affects results).
     pub line_max: usize,
-    /// The primary scrollback was cleared (ED 3) during this parse.
+    /// The primary scrollback was cleared (ED 3, RIS) during this parse.
     pub history_cleared: bool,
+    /// The view was scrolled back when this parse began: lines the primary screen had stored and
+    /// dropped by then, and the scroll offset ([`Counting::hold_view`]).
+    pub held: Option<(u64, usize)>,
     /// Grapheme clustering (on by default): emoji ZWJ sequences, VS16, skin tones and flags
     /// form one cell cluster (see `grapheme.rs`).
     pub graphemes: bool,
@@ -44,71 +48,55 @@ pub(crate) struct Counting<'a> {
     pub mode: &'a mut ModeState,
     /// Images (kitty graphics, sixel, iTerm2); see `graphics/`.
     pub gfx: &'a mut crate::graphics::Graphics,
-    /// Compressed cold scrollback (`cold.rs`).
-    pub cold: &'a mut crate::cold::Cold,
 }
 
 impl Counting<'_> {
-    /// Before a call that may recycle `n` rows of a full scrollback: save them (and the rest
-    /// of a block) to the cold store first. One comparison when nothing is due.
-    #[inline(always)]
-    fn archive_due(&mut self, n: usize) {
-        if self.extra.evicted + n as u64 >= self.cold.archive_at
-            && self.term.grid().history_size() + n > self.cold.max_hot
-        {
-            self.archive(n);
-        }
-    }
-
-    /// A line feed at a full scrollback is about to recycle the oldest hot row: move it to the
-    /// cold store first.
-    #[inline(always)]
-    fn save_oldest(&mut self) {
-        if self.cold.limit == 0 {
-            return;
-        }
-        let abs = self.extra.evicted as i64;
-        if !self.cold.is_empty() && self.cold.end_abs() > abs {
-            return;
-        }
-        let g = self.term.grid_mut();
-        let top = alacritty_terminal::index::Line(-(g.history_size() as i32));
-        // O(1): the row moves to the cold store; a spare takes its place and is reset by
-        // the scroll. The compressor thread encodes it later.
-        self.cold.take_row(abs, &mut g[top]);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn archive(&mut self, n: usize) {
-        if self.term.mode().contains(TermMode::ALT_SCREEN) {
-            return;
-        }
-        let upto = self.extra.evicted + (n + crate::cold::SAFETY) as u64;
-        crate::cold::archive(self.term, self.extra.evicted, self.cold, upto);
-    }
-
-    /// Before a call that may scroll the whole screen: is the cursor on the last line with a
-    /// full scrollback on the primary screen?
+    /// Whether one more line at the cursor scrolls the screen and drops the oldest line of a
+    /// full scrollback: the cursor is on the last row of a scroll region that starts at the top
+    /// of the primary screen (alacritty feeds the history from such a region, full screen or not).
     #[inline(always)]
     fn at_full_bottom(&self) -> bool {
         let g = self.term.grid();
-        g.cursor.point.line.0 == g.screen_lines() as i32 - 1
+        let r = &self.mode.scroll_region;
+        g.cursor.point.line.0 + 1 == r.end as i32
+            && r.start == 0
             && self.extra.limit > 0
             && g.history_size() >= self.extra.limit
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
     #[inline(always)]
-    fn after_lf(&mut self, was_bottom: bool) {
-        // Cursor stayed on the last line: the screen scrolled (unless a scroll region with
-        // top > 0 is set; those do not feed history either way, an accepted approximation).
-        if was_bottom && self.term.grid().cursor.point.line.0 == self.term.screen_lines() as i32 - 1
-        {
+    fn after_lf(&mut self, evicts: bool) {
+        if evicts {
             self.extra.evicted += 1;
             self.warm_next_recycled_row();
         }
         self.extra.line_max = 0;
+    }
+
+    /// Before a call that moves `n` rows of the primary screen into the scrollback: count the
+    /// oldest lines it drops.
+    #[inline]
+    fn count_pushed(&mut self, n: usize) {
+        if self.extra.limit > 0 && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            let hist = self.term.grid().history_size();
+            self.extra.evicted += (hist + n).saturating_sub(self.extra.limit) as u64;
+        }
+    }
+
+    /// Rows ED 2 moves into the scrollback: up to the last one with content (the rule of
+    /// alacritty's `Grid::clear_viewport`, which counts a blank screen without history as one).
+    fn used_rows(&self) -> usize {
+        let g = self.term.grid();
+        let used = (0..g.screen_lines())
+            .rev()
+            .find(|&l| !g[Line(l as i32)].is_clear())
+            .map_or(0, |l| l + 1);
+        if used == 0 && g.history_size() == 0 {
+            1
+        } else {
+            used
+        }
     }
 
     /// With a full scrollback, the next scroll recycles the oldest history row and clears it.
@@ -124,14 +112,7 @@ impl Counting<'_> {
         if g.history_size() < self.extra.limit {
             return;
         }
-        // With cold scrollback that row moves to the cold store and a spare row is reset in
-        // its place: warm the spare.
-        // With cold scrollback that row moves to the cold store and a spare is reset in its
-        // place; warming the spare measured slower than not warming at all.
-        if self.cold.limit > 0 {
-            return;
-        }
-        let row = &g[alacritty_terminal::index::Line(-(g.history_size() as i32))];
+        let row = &g[Line(-(g.history_size() as i32))];
         let len = row.len();
         let end = (self.extra.line_max * 2 + 8).min(len);
         // `Row::reset` also reads the last cell (to compare its background with the template).
@@ -144,10 +125,57 @@ impl Counting<'_> {
         std::hint::black_box(acc);
     }
 
+    /// Whether printing `c` with the cursor in the last column, or with a wrap pending, wraps to
+    /// the next line first.
+    #[inline]
+    fn wraps_before(&self, c: char) -> bool {
+        let needs_wrap = self.term.grid().cursor.input_needs_wrap;
+        self.term.mode().contains(TermMode::LINE_WRAP)
+            && match crate::fast::char_width(c) {
+                Some(0) | None => false,
+                Some(2) => true,
+                Some(_) => needs_wrap,
+            }
+    }
+
     #[inline]
     pub(crate) fn sync_history(&mut self) {
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.extra.main_history = self.term.grid().history_size();
+        }
+    }
+
+    /// Before parsing: note where a scrolled-back view is.
+    #[inline]
+    pub(crate) fn begin(&mut self) {
+        let g = self.term.grid();
+        let offset = g.display_offset();
+        self.extra.held =
+            (offset > 0).then(|| (self.extra.evicted + g.history_size() as u64, offset));
+    }
+
+    /// After parsing (or before the screens are switched): a scrolled-back view keeps showing
+    /// the same lines. alacritty moves it along with the history, but also when a region below
+    /// the top of the screen scrolls, which adds nothing to the history: the view drifted, in the
+    /// end past the oldest line, and reading it panicked.
+    #[inline]
+    pub(crate) fn end(&mut self) {
+        self.sync_history();
+        if let Some((lines, offset)) = self.extra.held.take() {
+            self.hold_view(lines, offset);
+        }
+    }
+
+    #[cold]
+    fn hold_view(&mut self, lines: u64, offset: usize) {
+        let g = self.term.grid_mut();
+        let hist = g.history_size();
+        let added = (self.extra.evicted + hist as u64).saturating_sub(lines) as usize;
+        let want = (offset + added).min(hist);
+        let now = g.display_offset();
+        // 0: scrolled down by the program (ED 3, RIS).
+        if now != want && now > 0 {
+            g.scroll_display(Scroll::Delta(want as i32 - now as i32));
         }
     }
 }
@@ -161,32 +189,29 @@ impl Handler for Counting<'_> {
         if !self.mode.xt.irm_busy && self.term.mode().contains(TermMode::INSERT) {
             return crate::xterm::insert_input(self, c);
         }
-        if self.term.grid().cursor.input_needs_wrap && self.at_full_bottom() {
-            self.save_oldest();
-        }
-        if self.extra.graphemes {
-            // Widening a cluster in the last column wraps it to the next line, which may scroll
-            // a full scrollback: count that eviction like an autowrap.
-            let last_col = {
-                let g = self.term.grid();
-                g.cursor.point.column.0 + 1 >= g.columns()
-            };
-            let full = last_col && self.at_full_bottom();
-            if crate::grapheme::join(self.term, c) {
-                if full && self.term.grid().cursor.point.column.0 <= 2 {
-                    self.extra.evicted += 1;
-                }
-                return;
-            }
-        }
-        if self.term.grid().cursor.input_needs_wrap && self.at_full_bottom() {
-            self.term.input(c);
+        // A char in the last column of the last row may wrap and scroll a full scrollback, and so
+        // does one with a wrap pending elsewhere (a wider screen moves the cursor to column 0).
+        let may_wrap = {
             let g = self.term.grid();
-            if g.cursor.point.column.0 <= 2 {
-                self.extra.evicted += 1;
-                // Autowrap scrolled the screen: pre-load the next recycled row, as after LF.
-                self.warm_next_recycled_row();
+            g.cursor.input_needs_wrap || g.cursor.point.column.0 + 1 >= g.columns()
+        };
+        let full = may_wrap && self.at_full_bottom();
+        if self.extra.graphemes {
+            // Widening a cluster in the last column wraps it to the next line.
+            match crate::grapheme::join(self.term, c) {
+                Joined::No => {}
+                Joined::InPlace => return,
+                Joined::Wrapped => {
+                    self.extra.evicted += u64::from(full);
+                    return;
+                }
             }
+        }
+        if full && self.wraps_before(c) {
+            self.term.input(c);
+            self.extra.evicted += 1;
+            // Autowrap scrolled the screen: pre-load the next recycled row, as after LF.
+            self.warm_next_recycled_row();
         } else {
             self.term.input(c);
         }
@@ -195,9 +220,6 @@ impl Handler for Counting<'_> {
     #[inline(always)]
     fn linefeed(&mut self) {
         let b = self.at_full_bottom();
-        if b {
-            self.save_oldest();
-        }
         self.term.linefeed();
         self.after_lf(b);
     }
@@ -205,24 +227,17 @@ impl Handler for Counting<'_> {
     #[inline(always)]
     fn newline(&mut self) {
         let b = self.at_full_bottom();
-        if b {
-            self.save_oldest();
-        }
         self.term.newline();
         self.after_lf(b);
     }
 
     #[inline(always)]
     fn scroll_up(&mut self, n: usize) {
-        self.archive_due(n.min(self.extra.limit));
-        let g = self.term.grid();
-        let full = self.extra.limit > 0
-            && g.history_size() >= self.extra.limit
-            && !self.term.mode().contains(TermMode::ALT_SCREEN);
-        self.term.scroll_up(n);
-        if full {
-            self.extra.evicted += n as u64;
+        let r = &self.mode.scroll_region;
+        if r.start == 0 {
+            self.count_pushed(n.min(r.end));
         }
+        self.term.scroll_up(n);
     }
 
     #[inline(always)]
@@ -242,6 +257,10 @@ impl Handler for Counting<'_> {
 
     #[inline(always)]
     fn set_title(&mut self, a0: Option<String>) {
+        self.mode.title = a0
+            .as_deref()
+            .map(|t| crate::osc::clean_text(t).trim().to_owned())
+            .unwrap_or_default();
         self.term.set_title(a0)
     }
     #[inline(always)]
@@ -344,6 +363,11 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn delete_lines(&mut self, a0: usize) {
+        // DL on the first row of a region at the top of the screen feeds the history.
+        let r = &self.mode.scroll_region;
+        if r.start == 0 && r.end > 0 && self.term.grid().cursor.point.line.0 == 0 {
+            self.count_pushed(a0.min(r.end));
+        }
         self.term.delete_lines(a0);
         crate::xterm::to_left_margin(self)
     }
@@ -382,10 +406,11 @@ impl Handler for Counting<'_> {
         if matches!(a0, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.extra.evicted += self.term.grid().history_size() as u64;
             self.extra.history_cleared = true;
-            self.cold.clear();
-        } else if matches!(a0, ClearMode::All) {
+        } else if matches!(a0, ClearMode::All)
+            && self.term.grid().history_size() + self.term.screen_lines() > self.extra.limit
+        {
             // ED 2 on the primary screen pushes the screen into history.
-            self.archive_due(self.term.screen_lines());
+            self.count_pushed(self.used_rows());
         }
         crate::graphics::on_clear_screen(self, &a0);
         let (above, below) = (
@@ -415,6 +440,11 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn reset_state(&mut self) {
+        // RIS drops the scrollback, like ED 3 (the alternate screen is left by it).
+        self.sync_history();
+        self.extra.evicted += self.extra.main_history as u64;
+        self.extra.main_history = 0;
+        self.extra.history_cleared = true;
         self.gfx.reset();
         self.mode.reset();
         self.term.reset_state();
@@ -455,23 +485,26 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn set_private_mode(&mut self, a0: PrivateMode) {
-        if crate::xterm::private_mode(self, &a0, true) {
-            return;
+        // May switch to the alternate screen: note the primary history and view first.
+        self.end();
+        if !crate::xterm::private_mode(self, &a0, true) {
+            if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+                self.mode.set_scrolling_region(1, None);
+            }
+            self.term.set_private_mode(a0);
         }
-        if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
-            self.mode.set_scrolling_region(1, None);
-        }
-        self.term.set_private_mode(a0)
+        self.begin();
     }
     #[inline(always)]
     fn unset_private_mode(&mut self, a0: PrivateMode) {
-        if crate::xterm::private_mode(self, &a0, false) {
-            return;
+        self.end();
+        if !crate::xterm::private_mode(self, &a0, false) {
+            if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+                self.mode.set_scrolling_region(1, None);
+            }
+            self.term.unset_private_mode(a0);
         }
-        if matches!(a0, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
-            self.mode.set_scrolling_region(1, None);
-        }
-        self.term.unset_private_mode(a0)
+        self.begin();
     }
     #[inline(always)]
     fn report_private_mode(&mut self, a0: PrivateMode) {
@@ -530,11 +563,13 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn push_title(&mut self) {
-        self.term.push_title()
+        self.mode.push_title();
     }
     #[inline(always)]
     fn pop_title(&mut self) {
-        self.term.pop_title()
+        if let Some(t) = self.mode.titles.pop() {
+            self.set_title((!t.is_empty()).then_some(t));
+        }
     }
     #[inline(always)]
     fn text_area_size_pixels(&mut self) {

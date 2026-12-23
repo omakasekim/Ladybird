@@ -16,6 +16,11 @@
 //! message (an echo is one small message, so it wakes at once) or every [`WAKE_EVERY`] while a
 //! big message is being parsed, and never again until the UI has [`collect`](PaneTerm::collect)ed.
 //!
+//! Memory: once a pane has been quiet for [`IDLE_AFTER`], its parse thread compresses old
+//! scrollback in small steps (`Terminal::compact_step`), releasing the lock in between. A view
+//! that stops being scrolled back or selected is compressed again the same way. Panes that parse
+//! inline are left as they are.
+//!
 //! Flow control: with an ack function ([`PaneTerm::set_ack`]) every byte this pane consumes is
 //! reported as it is parsed (inline or on the parse thread), and also bytes it throws away (pane
 //! closed, held output dropped), so the server's credit for the pane tracks parse speed.
@@ -24,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use lb_term::{TermEvent, Terminal};
+use lb_term::{SnapshotReader, TermEvent, Terminal};
 use parking_lot::{Mutex, MutexGuard};
 
 /// Bytes parsed per lock hold on the parse thread.
@@ -35,6 +40,12 @@ pub const QUEUE_LIMIT: usize = 16 * 1024 * 1024;
 /// Longest the UI goes without a wake while one large message is being parsed.
 pub const WAKE_EVERY: Duration = Duration::from_millis(2);
 
+/// Quiet time before old scrollback is compressed.
+pub const IDLE_AFTER: Duration = Duration::from_secs(2);
+/// Rows compressed per lock hold (well under a millisecond), and the pause between two holds.
+const COMPACT_ROWS: usize = 256;
+const COMPACT_PAUSE: Duration = Duration::from_millis(1);
+
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// Flow-control credit: `(bytes consumed, the parser is idle now)`.
 pub type AckFn = Box<dyn Fn(usize, bool) + Send + Sync>;
@@ -43,6 +54,8 @@ enum Msg {
     Data(Vec<u8>),
     /// Throw the state away, then parse these bytes (a resync snapshot).
     Reset(Vec<u8>),
+    /// The UI left something to compress (see [`Shared::idle`]).
+    Idle,
 }
 
 struct Shared {
@@ -61,6 +74,8 @@ struct Shared {
     queued: AtomicUsize,
     /// Messages fully parsed.
     parsed: AtomicU64,
+    /// The parse thread will look for old scrollback to compress once the pane is quiet.
+    idle: AtomicBool,
     /// The pane is gone: the parser drops what is still queued.
     closed: AtomicBool,
     /// Flow-control credit for consumed bytes.
@@ -115,11 +130,12 @@ impl Drop for PaneTerm {
 /// See [`PaneTerm::clone_handle`].
 pub struct TermHandle {
     sh: Arc<Shared>,
+    tx: Option<mpsc::Sender<Msg>>,
 }
 
 impl TermHandle {
     pub fn lock(&self) -> TermGuard<'_> {
-        lock_shared(&self.sh)
+        lock_shared(&self.sh, self.tx.as_ref())
     }
 
     /// Like [`lock`](Self::lock) but gives up after `wait` (the parse thread holds the lock and
@@ -134,12 +150,13 @@ impl TermHandle {
         self.sh.owner.store(me, Ordering::Release);
         Some(TermGuard {
             g,
-            owner: &self.sh.owner,
+            sh: &self.sh,
+            tx: self.tx.as_ref(),
         })
     }
 }
 
-fn lock_shared(sh: &Shared) -> TermGuard<'_> {
+fn lock_shared<'a>(sh: &'a Shared, tx: Option<&'a mpsc::Sender<Msg>>) -> TermGuard<'a> {
     let me = thread_token();
     assert!(
         sh.owner.load(Ordering::Acquire) != me,
@@ -147,16 +164,15 @@ fn lock_shared(sh: &Shared) -> TermGuard<'_> {
     );
     let g = sh.term.lock();
     sh.owner.store(me, Ordering::Release);
-    TermGuard {
-        g,
-        owner: &sh.owner,
-    }
+    TermGuard { g, sh, tx }
 }
 
 /// UI-side lock on the terminal (see the module docs).
 pub struct TermGuard<'a> {
     g: MutexGuard<'a, Terminal>,
-    owner: &'a AtomicU64,
+    sh: &'a Shared,
+    /// The parse thread's queue, if the pane has one.
+    tx: Option<&'a mpsc::Sender<Msg>>,
 }
 
 impl std::ops::Deref for TermGuard<'_> {
@@ -174,7 +190,14 @@ impl std::ops::DerefMut for TermGuard<'_> {
 
 impl Drop for TermGuard<'_> {
     fn drop(&mut self) {
-        self.owner.store(0, Ordering::Release);
+        // Scrolled back down or deselected, say: there may be something to compress again.
+        if let Some(tx) = self.tx
+            && self.g.wants_compaction()
+            && !self.sh.idle.swap(true, Ordering::AcqRel)
+        {
+            let _ = tx.send(Msg::Idle);
+        }
+        self.sh.owner.store(0, Ordering::Release);
     }
 }
 
@@ -190,6 +213,7 @@ impl PaneTerm {
                 events: Mutex::new(Vec::new()),
                 queued: AtomicUsize::new(0),
                 parsed: AtomicU64::new(0),
+                idle: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 ack: std::sync::OnceLock::new(),
             }),
@@ -205,7 +229,7 @@ impl PaneTerm {
     /// # Panics
     /// If this thread already holds this pane's lock (a deadlock otherwise).
     pub fn lock(&self) -> TermGuard<'_> {
-        lock_shared(&self.sh)
+        lock_shared(&self.sh, self.tx.as_ref())
     }
 
     /// A lock-only handle to the same terminal (lets a `&mut self` method hold the lock while it
@@ -213,6 +237,7 @@ impl PaneTerm {
     pub fn clone_handle(&self) -> TermHandle {
         TermHandle {
             sh: self.sh.clone(),
+            tx: self.tx.clone(),
         }
     }
 
@@ -321,9 +346,11 @@ impl PaneTerm {
             Msg::Data(d) => t.feed_into(&d, evs),
             Msg::Reset(d) => {
                 t.reset();
-                t.feed_into(&d, evs);
+                evs.append(&mut t.feed_snapshot(&d));
                 self.sh.reset.store(true, Ordering::Release);
             }
+            // Only sent to a parse thread.
+            Msg::Idle => {}
         }
         drop(t);
         self.sh.ack(n, true);
@@ -382,6 +409,7 @@ impl PaneTerm {
 fn msg_len(m: &Msg) -> usize {
     match m {
         Msg::Data(d) | Msg::Reset(d) => d.len(),
+        Msg::Idle => 0,
     }
 }
 
@@ -397,7 +425,29 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
             wake();
         }
     };
-    while let Ok(msg) = rx.recv() {
+    // How long to wait for output before compressing some old scrollback; `None`: there is none.
+    let mut idle: Option<Duration> = None;
+    loop {
+        let msg = match idle {
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => return,
+            },
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let mut t = sh.term.lock();
+                    let more = t.compact_step(COMPACT_ROWS);
+                    if !more {
+                        sh.idle.store(false, Ordering::Release);
+                    }
+                    MutexGuard::unlock_fair(t);
+                    idle = more.then_some(COMPACT_PAUSE);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            },
+        };
         if sh.closed.load(Ordering::Acquire) {
             sh.ack(msg_len(&msg), true);
             continue;
@@ -405,29 +455,49 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
         let (reset, data) = match msg {
             Msg::Data(d) => (false, d),
             Msg::Reset(d) => (true, d),
+            Msg::Idle => {
+                idle = Some(IDLE_AFTER);
+                continue;
+            }
         };
+        // A snapshot is fed in pieces too; it starts with a part for the terminal itself.
+        let mut snapshot = reset.then(|| SnapshotReader::new(&data));
         let mut off = 0;
         loop {
             let end = (off + CHUNK).min(data.len());
+            let mut more = end < data.len();
             {
                 let mut t = sh.term.lock();
-                if reset && off == 0 {
-                    t.reset();
+                match &mut snapshot {
+                    Some(r) => {
+                        if off == 0 {
+                            t.reset();
+                        }
+                        more = r.step(&mut t, CHUNK, &mut evs);
+                    }
+                    None => t.feed_into(&data[off..end], &mut evs),
                 }
-                t.feed_into(&data[off..end], &mut evs);
+                if !more {
+                    let wants = t.wants_compaction();
+                    sh.idle.store(wants, Ordering::Release);
+                    idle = wants.then_some(IDLE_AFTER);
+                }
                 MutexGuard::unlock_fair(t);
             }
             if reset && off == 0 {
                 sh.reset.store(true, Ordering::Release);
             }
+            // The last piece accounts for whatever was not output.
+            let end = if more { end } else { data.len() };
             sh.queued.fetch_sub(end - off, Ordering::AcqRel);
             sh.ack(end - off, false);
             if !evs.is_empty() {
                 sh.events.lock().append(&mut evs);
             }
             off = end;
-            if off >= data.len() || sh.closed.load(Ordering::Acquire) {
+            if !more || sh.closed.load(Ordering::Acquire) {
                 // Closed mid-message: the rest is consumed too.
+                sh.queued.fetch_sub(data.len() - off, Ordering::AcqRel);
                 sh.ack(data.len() - off, false);
                 break;
             }
@@ -529,6 +599,42 @@ mod tests {
         waits.sort();
         let median = waits[waits.len() / 2];
         assert!(median < Duration::from_millis(10), "median wait {median:?}");
+    }
+
+    /// A quiet pane compresses its old scrollback, also after the UI held it back.
+    #[test]
+    fn quiet_panes_compress_old_scrollback() {
+        fn frozen(p: &PaneTerm, want: impl Fn(usize) -> bool) -> usize {
+            let end = Instant::now() + IDLE_AFTER + Duration::from_secs(20);
+            loop {
+                let n = p.lock().frozen_rows();
+                if want(n) || Instant::now() > end {
+                    return n;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let mut t = Terminal::new(40, 5, 3000);
+        t.set_replies(false);
+        let mut p = PaneTerm::new(t);
+        p.start_parser("idle", Arc::new(|| {}));
+        let mut evs = Vec::new();
+        let text: String = (0..3000).map(|i| format!("line {i}\r\n")).collect();
+        p.push(text.into_bytes(), &mut evs);
+        assert!(p.wait_idle(Duration::from_secs(10)));
+        assert!(frozen(&p, |n| n > 2000) > 2000);
+        // Scrolled to the top all of it is needed; at the bottom again it is not.
+        {
+            let mut t = p.lock();
+            t.scroll_to_top();
+            assert_eq!(t.row_text(0), "line 0");
+            assert_eq!(t.frozen_rows(), 0);
+        }
+        std::thread::sleep(IDLE_AFTER + Duration::from_millis(300));
+        assert_eq!(p.lock().frozen_rows(), 0, "the view needs the rows");
+        p.lock().scroll_to_bottom();
+        assert!(frozen(&p, |n| n > 2000) > 2000);
+        assert_eq!(p.lock().history_size(), 2996);
     }
 
     fn counting_ack(p: &PaneTerm) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {

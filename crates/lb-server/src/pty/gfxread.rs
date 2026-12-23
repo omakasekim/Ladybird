@@ -201,7 +201,9 @@ fn submit(rt: Arc<PaneRt>) {
     let p = pool();
     let mut q = p.q.lock();
     q.ready.push_back(rt);
-    if q.idle > 0 {
+    // An idle worker counts until it has woken up, so one may be promised to an earlier pane
+    // already: only as many idle workers as panes waiting are enough.
+    if q.idle >= q.ready.len() {
         drop(q);
         p.cv.notify_one();
         return;
@@ -228,7 +230,7 @@ fn submit(rt: Arc<PaneRt>) {
             }
         }
     }
-    // Otherwise every worker is busy and will pick it up.
+    // Otherwise every worker is busy or on its way, and one will pick it up.
 }
 
 fn worker(p: &'static Pool) {
@@ -374,6 +376,34 @@ mod tests {
         tx.send(()).unwrap();
         wait_for(&cs, &mut slow_acc, b"IMGafter".len());
         assert_eq!(slow_acc, b"IMGafter");
+    }
+
+    /// Two panes asking at once while one worker idles: the wake-up of the first is not enough
+    /// for both, so the second gets a worker of its own.
+    #[test]
+    fn one_idle_worker_is_not_promised_twice() {
+        for round in 0..20 {
+            let warm = PaneRt::new(9100 + round * 3, 80, 24, false);
+            assert!(push_pty(&warm, Data::Fake(Box::new(Vec::new)), 1));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (!idle(&warm) || pool().q.lock().idle == 0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let slow = PaneRt::new(9101 + round * 3, 80, 24, false);
+            let fast = PaneRt::new(9102 + round * 3, 80, 24, false);
+            let cf = sub(&fast);
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let job = Data::Fake(Box::new(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(20));
+                Vec::new()
+            }));
+            assert!(push_pty(&slow, job, 1));
+            assert!(push_pty(&fast, Data::Fake(Box::new(|| b"x".to_vec())), 2));
+            let mut acc = Vec::new();
+            wait_for(&cf, &mut acc, 1);
+            assert_eq!(acc, b"x", "round {round}");
+            tx.send(()).unwrap();
+        }
     }
 
     #[test]

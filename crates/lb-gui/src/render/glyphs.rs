@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::atlas::{Alloc, Packer, Slot};
 use super::boxdraw;
-use super::text::{Fit, Fonts, Raster, ShapedCluster, Style, UiWeight};
+use super::text::{Fit, Fonts, Grid, Raster, ShapedCluster, Style, UiWeight};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphEntry {
@@ -40,6 +40,9 @@ pub struct Upload {
     pub data: Vec<u8>,
 }
 
+/// Monospace UI glyph variant: size bits, bold, two cells.
+type MonoKey = (u32, bool, bool);
+
 type ShapedKey = (usize, Style, u32, Fit, Vec<(u16, i32, i32)>);
 
 pub struct GlyphCache {
@@ -49,11 +52,19 @@ pub struct GlyphCache {
     cells: HashMap<(char, Style, bool), Option<GlyphEntry>>,
     clusters: HashMap<String, Vec<(Style, bool, Option<GlyphEntry>)>>,
     cluster_key: String,
-    ligatures: HashMap<(usize, u16, Style, u32), Option<GlyphEntry>>,
+    /// (face, glyph, style, cells, size bits).
+    ligatures: HashMap<(usize, u16, Style, u32, u32), Option<GlyphEntry>>,
     /// Shaped complex-script clusters (text/complex.rs): face, style, cells, fit, then the
     /// glyph ids with their positions in quarter pixels.
     shaped: HashMap<ShapedKey, Option<GlyphEntry>>,
     ui: HashMap<(u32, u16, u32, u8), Option<GlyphEntry>>,
+    /// Monospace UI text at sizes other than the panes': single characters, then sequences.
+    mono_chars: HashMap<(char, MonoKey), Option<GlyphEntry>>,
+    mono_seqs: HashMap<MonoKey, HashMap<String, Option<GlyphEntry>>>,
+    /// Grids of the monospace UI sizes in use (size bits, grid).
+    grids: Vec<(u32, Grid)>,
+    /// Draw programming ligatures in monospace UI text too (the panes' setting).
+    pub ui_ligatures: bool,
     uploads: Vec<Upload>,
     mask_grow: Option<u32>,
     color_grow: Option<u32>,
@@ -73,6 +84,10 @@ impl GlyphCache {
             ligatures: HashMap::new(),
             shaped: HashMap::new(),
             ui: HashMap::new(),
+            mono_chars: HashMap::new(),
+            mono_seqs: HashMap::new(),
+            grids: Vec::new(),
+            ui_ligatures: false,
             uploads: Vec::new(),
             mask_grow: None,
             color_grow: None,
@@ -103,6 +118,9 @@ impl GlyphCache {
         self.ligatures.clear();
         self.shaped.clear();
         self.ui.clear();
+        self.mono_chars.clear();
+        self.mono_seqs.clear();
+        self.grids.clear();
         self.mask.clear();
         self.color.clear();
         self.uploads.clear();
@@ -184,9 +202,9 @@ impl GlyphCache {
         } else {
             match self.fonts.resolve(c, style) {
                 Some((face, g)) => {
-                    let r = self
-                        .fonts
-                        .raster_cell(face, g, style, if wide { 2 } else { 1 });
+                    let grid = self.fonts.grid();
+                    let cells = if wide { 2 } else { 1 };
+                    let r = self.fonts.raster_cell(face, g, style, cells, &grid);
                     r.and_then(|r| self.place(r))
                 }
                 None => None,
@@ -222,9 +240,10 @@ impl GlyphCache {
             return e;
         }
         let cells = if wide { 2 } else { 1 };
+        let grid = self.fonts.grid();
         let e = self
             .fonts
-            .raster_cluster(base, zerowidth, style, cells)
+            .raster_cluster(base, zerowidth, style, cells, &grid)
             .and_then(|r| self.place(r))
             .or_else(|| self.cell(base, style, wide));
         let owned = key.clone();
@@ -251,13 +270,26 @@ impl GlyphCache {
         style: Style,
         cells: u32,
     ) -> Option<GlyphEntry> {
-        let key = (face, glyph, style, cells);
+        let grid = self.fonts.grid();
+        self.ligature_at(face, glyph, style, cells, &grid)
+    }
+
+    /// [`ligature`](Self::ligature) at the size of `grid`.
+    pub fn ligature_at(
+        &mut self,
+        face: usize,
+        glyph: u16,
+        style: Style,
+        cells: u32,
+        grid: &Grid,
+    ) -> Option<GlyphEntry> {
+        let key = (face, glyph, style, cells, grid.size.to_bits());
         if let Some(e) = self.ligatures.get(&key) {
             return *e;
         }
         let e = self
             .fonts
-            .raster_ligature(face, glyph, style, cells)
+            .raster_ligature(face, glyph, style, cells, grid)
             .and_then(|r| self.place(r));
         self.ligatures.insert(key, e);
         e
@@ -293,6 +325,68 @@ impl GlyphCache {
             .raster_shaped(face, cl, style, cells, fit)
             .and_then(|r| self.place(r));
         self.shaped.insert(key, e);
+        e
+    }
+
+    /// The cell grid of monospace UI text at `size` physical px (kept per size; the UI uses a
+    /// handful).
+    pub fn mono_grid(&mut self, size: f32) -> Grid {
+        let k = size.to_bits();
+        if let Some((_, g)) = self.grids.iter().find(|(s, _)| *s == k) {
+            return *g;
+        }
+        let g = self.fonts.grid_at(size);
+        if self.grids.len() >= 16 {
+            self.grids.clear();
+        }
+        self.grids.push((k, g));
+        g
+    }
+
+    /// Glyph for one cluster of monospace UI text (`render::mono`) on `grid`. At the panes' own
+    /// size this is the panes' glyph, from the same cache entry.
+    pub fn mono(
+        &mut self,
+        cluster: &str,
+        cells: usize,
+        bold: bool,
+        grid: &Grid,
+    ) -> Option<GlyphEntry> {
+        let mut it = cluster.chars();
+        let base = it.next()?;
+        let single = it.next().is_none();
+        let wide = cells >= 2;
+        if single && grid.size == self.fonts.size {
+            if base.is_whitespace() || base.is_control() {
+                return None;
+            }
+            let style = Style {
+                bold,
+                italic: false,
+            };
+            return self.cell(base, style, wide);
+        }
+        let key: MonoKey = (grid.size.to_bits(), bold, wide);
+        let hit = if single {
+            self.mono_chars.get(&(base, key))
+        } else {
+            self.mono_seqs.get(&key).and_then(|m| m.get(cluster))
+        };
+        if let Some(e) = hit {
+            return *e;
+        }
+        let e = self
+            .fonts
+            .raster_mono(cluster, cells as u32, bold, grid)
+            .and_then(|r| self.place(r));
+        if single {
+            self.mono_chars.insert((base, key), e);
+        } else {
+            self.mono_seqs
+                .entry(key)
+                .or_default()
+                .insert(cluster.to_owned(), e);
+        }
         e
     }
 

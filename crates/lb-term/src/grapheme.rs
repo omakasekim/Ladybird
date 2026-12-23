@@ -92,12 +92,24 @@ fn damage_line_span(term: &mut Term<Listener>, line: Line, left: usize, right: u
     cursor.input_needs_wrap = saved_wrap;
 }
 
+/// What [`join`] did with a char.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Joined {
+    /// Not part of the previous cluster: print it.
+    No,
+    /// Added to the previous cell's cluster.
+    InPlace,
+    /// Added, and the cluster (now wide) moved from the last column to the next line, which may
+    /// have scrolled the screen.
+    Wrapped,
+}
+
 /// Widen a narrow cell at `(line, x)` to 2 columns, updating neighbouring wide-char spacers,
-/// cursor position, wrap state and damage.
-fn widen(term: &mut Term<Listener>, line: Line, x: usize) {
+/// cursor position, wrap state and damage. Returns true when it wrapped to the next line.
+fn widen(term: &mut Term<Listener>, line: Line, x: usize) -> bool {
     let cols = term.columns();
     if cols < 2 {
-        return;
+        return false;
     }
     if x + 1 < cols {
         let mut clear_prev_leading = false;
@@ -138,13 +150,13 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize) {
             cursor.input_needs_wrap = true;
         }
         damage_line_span(term, line, x, damage_right);
-        return;
+        return false;
     }
 
     // Narrow cell is in the last column: wrap it to the next line just like alacritty does for a
     // wide char that does not fit.
     if !term.mode().contains(TermMode::LINE_WRAP) {
-        return;
+        return false;
     }
 
     let cluster = {
@@ -187,14 +199,15 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize) {
         cursor.input_needs_wrap = true;
     }
     damage_line_span(term, new_line, 0, damage_right);
+    true
 }
 
-/// Called before `Term::input(c)`. Returns true when `c` joined the previous cell's cluster
-/// (and so must not be printed on its own).
+/// Called before `Term::input(c)`: add `c` to the previous cell's cluster when it belongs there
+/// (it must not be printed on its own then).
 #[inline]
-pub(crate) fn join(term: &mut Term<Listener>, c: char) -> bool {
+pub(crate) fn join(term: &mut Term<Listener>, c: char) -> Joined {
     let Some(prev_col) = prev_cell_col(term) else {
-        return false;
+        return Joined::No;
     };
     let line = term.grid().cursor.point.line;
     let (base, is_wide, zw_empty, zw_last) = {
@@ -209,16 +222,18 @@ pub(crate) fn join(term: &mut Term<Listener>, c: char) -> bool {
     };
 
     let Some(should_widen) = join_rule(base, is_wide, zw_empty, zw_last, c) else {
-        return false;
+        return Joined::No;
     };
 
     term.grid_mut()[line][Column(prev_col)].push_zerowidth(c);
     if should_widen {
-        widen(term, line, prev_col);
+        if widen(term, line, prev_col) {
+            return Joined::Wrapped;
+        }
     } else {
         damage_line_span(term, line, prev_col, prev_col);
     }
-    true
+    Joined::InPlace
 }
 
 #[cfg(test)]

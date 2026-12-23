@@ -14,6 +14,7 @@
 //! a prompt must be answered.
 
 use super::Ctx;
+use super::rich::{self, Rich};
 use super::style::*;
 use super::widgets::{self, ButtonKind, Edit, TextInput};
 use crate::i18n::{self, K};
@@ -192,11 +193,18 @@ impl SshPromptView {
         let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
         let title_h = ceil_grid(title_lh);
         let line_h = ceil_grid(lh);
-        let mut wrapped: Vec<String> = Vec::new();
-        for l in &pr.lines {
-            for (a, b) in super::ai::wrap(cx.p, cx.m, l, FONT_SM, Weight::Regular, inner_w) {
-                wrapped.push(l[a..b].to_string());
-            }
+        // Fingerprints and paths are set in the terminal font.
+        let codes: Vec<rich::Code> = pr.lines.iter().map(|l| rich::code_words(l)).collect();
+        let text = |i: usize| Rich {
+            text: &pr.lines[i],
+            code: &codes[i],
+            size: FONT_SM,
+            weight: Weight::Regular,
+        };
+        let mut wrapped: Vec<(usize, (usize, usize))> = Vec::new();
+        for i in 0..pr.lines.len() {
+            let lines = text(i).wrap(cx.p, cx.m, inner_w);
+            wrapped.extend(lines.into_iter().map(|l| (i, l)));
         }
         wrapped.truncate(MAX_LINES);
         let hint = match &pr.kind {
@@ -237,17 +245,9 @@ impl SshPromptView {
             inner.w,
         );
         cy += title_h + GAP;
-        for l in &wrapped {
-            if !l.is_empty() {
-                cx.p.text(
-                    inner.x,
-                    cy + ((line_h - lh) * 0.5).round(),
-                    l,
-                    FONT_SM,
-                    Weight::Regular,
-                    cx.t.text_muted,
-                );
-            }
+        for &(i, l) in &wrapped {
+            let at = (inner.x, cy + ((line_h - lh) * 0.5).round());
+            text(i).draw(cx.p, cx.m, at, l, cx.t.text_muted, None);
             cy += line_h;
         }
         if let Some(hint) = &hint {

@@ -409,7 +409,11 @@ fn read_only_mode() {
             "pending_prompts",
             "plan_status",
             "search_history",
-            "search_scrollback"
+            "search_scrollback",
+            // These read git without hooks, fsmonitor or external diff (worktree::read_command).
+            "fleet_list",
+            "fleet_show",
+            "fleet_compare"
         ]
     );
     let r = m.request(

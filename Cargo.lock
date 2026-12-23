@@ -2128,14 +2128,14 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lb_ai"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "lb_cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2149,6 +2149,7 @@ dependencies = [
  "lb_proto",
  "lb_remote",
  "lb_server",
+ "libc",
  "pollster",
  "regex",
  "rustix 1.1.7",
@@ -2165,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "lb_common"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2173,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "lb_config"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "lb_common",
  "lb_proto",
@@ -2185,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "lb_conformance"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "lb_term",
  "libc",
@@ -2193,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "lb_fuzz"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "lb_common",
  "lb_config",
@@ -2208,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "lb_gui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -2252,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "lb_proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2260,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "lb_remote"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2280,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "lb_server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2313,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "lb_term"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -2336,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "lb_web"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "lb_term",
  "miniz_oxide 0.8.9",
@@ -4099,8 +4100,6 @@ dependencies = [
 [[package]]
 name = "russh"
 version = "0.66.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25af06e8bdcf60aef54e1aae1f26aa586eabdd7692c5167e15f7d5906c9963ec"
 dependencies = [
  "aes",
  "bitflags 2.13.2",

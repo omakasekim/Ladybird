@@ -25,7 +25,22 @@ every 2 seconds, also with an atomic rename. This covers a crash, `kill -9`, pow
   - anything else becomes a shell, with `(was running: …)` shown dimmed. Ladybird never
     re-runs an arbitrary command silently.
 
-`ladybirdd --no-restore` starts empty and keeps the files.
+`ladybirdd --no-restore` starts empty and keeps the saved sessions in `state.json.old`.
+
+### When something goes wrong
+
+- **The disk is full or the folder cannot be written.** Everything keeps running from memory and saving
+  is retried every 5 seconds. The activity list, `lb server status` and `lb doctor` show the error, and
+  `lb kill-server` refuses to stop a server with unsaved changes unless you pass `--force`.
+- **`state.json` is damaged.** It is kept as `state.json.bad`. Its copy `state.json.prev` takes over and
+  the journal continues it, so normally nothing is missing.
+- **`state.journal` is damaged.** Changes up to the damage are used, later ones may be missing, and the
+  file is kept as `state.journal.bad`. A last record cut short by a crash is normal and not reported:
+  it was never confirmed to anyone.
+- **`history.db`, `shares.json` or the TLS files are damaged.** They are kept with `.bad` in the name
+  and new ones are started. Clients that pinned the old certificate refuse the new one.
+- **A program is gone** (uninstalled, renamed). The pane opens your default shell and says why. If that
+  does not start either, the pane stays and can be restarted.
 
 ### On-disk format
 
@@ -36,6 +51,18 @@ meta op as `[pane, entry]` pairs. Both fields are additive, so v0.5 servers igno
 load the rest. Layout environment values are never written to `state.json` or the journal. A
 re-run pane from an `init.lua` layout looks its env up again in the current config by layout
 name and pane path.
+
+## Undoing a close
+
+The GUI closes tabs, panes and sessions with `undo_s` (setting `undo_close_s`, 8 seconds; 0 turns it
+off). They leave the session at once, but their programs keep running and their output is kept until the
+time is up. `close.undo` (⇧⌘T, or *Undo* in the notice) puts the last one back where it was, with its
+programs, scrollback, splits and ratios. When the tab or the session is gone too, they are made again.
+
+- When the time is up the programs are ended as a normal close ends them. Quitting the GUI does not
+  shorten the time.
+- A closed pane cannot be typed into, read or listed meanwhile, and a restart of `ladybirdd` ends it.
+- Closing from the CLI (`lb kill` and similar) is immediate, as before.
 
 ## Declaring layouts in init.lua
 
@@ -79,7 +106,7 @@ ladybird.layout("dev", {
 | `focus` | tab, pane | The active tab and pane. |
 
 Mistakes are reported when init.lua loads, with the path, for example
-`layout "dev": tabs[0].layout.children[1]: unknown key `comand``. At most 256 panes per layout.
+`layout "dev": tabs[0].layout.children[1]: unknown key `comand` (expected one of: ...)`. At most 256 panes per layout.
 
 ## Commands
 
@@ -88,6 +115,7 @@ lb layout list                     # init.lua ("config") and saved layouts
 lb layout show NAME                # the spec, as JSON
 lb layout load NAME [--name S] [--run | --no-run] [--new]
 lb layout save NAME [--session S] [--force]
+lb layout rename NAME TO           # saved layouts only
 lb layout rm NAME                  # saved layouts only
 ```
 
@@ -111,6 +139,13 @@ lb layout rm NAME                  # saved layouts only
   "layout": <spec> }`. The spec has the same shape as the Lua table above. A server refuses
   files with a newer `version`.
 
+### In the GUI
+
+*Layouts…* (`layouts.open` in the palette or the Shell menu) lists them with a drawing of the tabs
+and splits, and *Save session as layout…* (`layouts.save`) saves the current session. Before a layout
+opens, the panel says whether commands will run and how many. *Open and run* starts them and
+*Open without running* starts none, the same as `--run` and `--no-run`.
+
 From Lua (an action, a key binding):
 
 ```lua
@@ -127,8 +162,11 @@ ladybird.bind("cmd+shift+1", "dev")
 | `layout.list` | `{}` | `{ layouts: [{ name, source: "config"\|"saved", tabs, panes, saved_at?, error?, shadows_file? }] }` |
 | `layout.get` | `{ name }` | `{ name, source, spec }` |
 | `layout.save` | `{ name, session?, force? }` | `{ name, path, tabs, panes, redacted }` |
-| `layout.load` | `{ name, session_name?, run?, new? }` | `{ session, created, source, panes, failed, warnings }` |
+| `layout.load` | `{ name, session_name?, run?, new? }` | `{ session, created, source }`, plus `panes, failed, warnings` when it was created (not when the session was already open) |
+| `layout.rename` | `{ name, to }` | `{ name, renamed }`; saved layouts only, never replaces another |
 | `layout.delete` | `{ name }` | `{ name, deleted }` |
+| `pane.close`, `tab.close`, `session.kill` | `{ …, undo_s? }` | with `undo_s` (seconds): `{ undo, undo_s }` |
+| `close.undo` | `{ undo? }` | `{ session, tab, pane, panes }`; without `undo`, the last close; `not_found` when the time is up |
 
 Errors: `bad_request` (bad name or spec), `not_found`, `conflict` (the file exists without
 `force`, or the name belongs to init.lua).
@@ -138,4 +176,6 @@ Errors: `bad_request` (bad name or spec), `not_found`, `conflict` (the file exis
 - `crates/lb-config/src/layout.rs`: parsing, error paths, limits, cwd resolution, `ladybird.layout` from init.lua.
 - `crates/lb-server/tests/workspace.rs`: load (tabs, splits, ratios, cwd, env, pinned titles, `run = false`, idempotent load, `new`), save round trip (no env, secrets redacted, 0600, conflicts, version check), `restore = "rerun"` after `kill -9` and after a graceful restart, with env re-resolved and never on disk, and a `kill -9` storm during saves and loads (`LB_WS_ITERS`, default 6): every acknowledged load comes back with its layout and titles, and no layout file is ever torn.
 - `crates/lb-server/src/workspace.rs`: restore entries survive a journal record and old snapshots; redaction.
+- `crates/lb-server/tests/close_undo.rs`: a closed pane, tab and session come back with their process and scrollback; the time runs out; nothing can reach a closed pane. Unit tests in `src/closed.rs`.
+- `crates/lb-gui/src/chrome/layouts_tests.rs`: what the picker says will run, and what its buttons send.
 - `crates/lb-cli/tests/layouts.rs`: `lb layout list/show/load/save/rm` end to end, across a server restart.

@@ -1214,6 +1214,10 @@ impl CopyMode {
         }
         let rows = usize::from(t.rows());
         let cursor = self.cursor;
+        if let Some((_, a)) = self.visual {
+            // A selection works on grid rows: decompress the ones it covers.
+            t.ensure_line(a.abs.min(cursor.abs));
+        }
         t.term_mut().selection = sel;
         if t.abs_line_to_viewport(cursor.abs).is_none() {
             if cursor.abs < t.viewport_to_abs(0) {

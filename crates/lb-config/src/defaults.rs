@@ -44,9 +44,24 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("tab.close", "Close tab"),
     ("tab.next", "Next tab"),
     ("tab.prev", "Previous tab"),
-    ("tab.goto", "Go to tab N"),
+    (
+        "tab.goto",
+        "Go to tab N (args: { index }; 0 is the first, -1 the last)",
+    ),
+    ("tab.rename", "Rename the tab"),
     ("session.new", "New session"),
     ("session.picker", "Switch session"),
+    ("session.rename", "Rename the session"),
+    ("session.close", "Close the session and its panes"),
+    (
+        "close.undo",
+        "Bring back the last closed pane, tab or session (for `undo_close_s` seconds)",
+    ),
+    (
+        "layouts.open",
+        "Workspace layouts: preview, open, save, rename, delete",
+    ),
+    ("layouts.save", "Save the session as a layout"),
     ("palette.open", "Command palette"),
     ("activity.toggle", "Activity list"),
     ("sidebar.toggle", "Sidebar"),
@@ -101,6 +116,9 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("context.copy", "Copy context (output, cwd, selection)"),
     ("context.send", "Send context to another pane"),
     ("config.reload", "Reload config"),
+    ("config.edit", "Open init.lua in your editor"),
+    ("server.log", "Open the server log in your editor"),
+    ("app.quit", "Quit Ladybird (sessions keep running)"),
     (
         "runbook.open",
         "Run a Markdown runbook near the focused pane, step by step, with a side panel",
@@ -112,6 +130,10 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     (
         "domain.pick",
         "New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell",
+    ),
+    (
+        "fleet.open",
+        "Fleets: what several agents made of one task, side by side; look at one, merge it, clean up",
     ),
     (
         "agents.overview",
@@ -136,6 +158,14 @@ pub const PALETTE_ONLY: &[&str] = &[
     "review.open",
     "domain.pick",
     "agents.overview",
+    "fleet.open",
+    "tab.rename",
+    "session.rename",
+    "session.close",
+    "layouts.open",
+    "layouts.save",
+    "config.edit",
+    "server.log",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -179,6 +209,7 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
         b(&ks("r"), "pane.restart"),
         b(&k("t"), "tab.new"),
         b(&ks("w"), "tab.close"),
+        b(&ks("t"), "close.undo"),
         b(&ks("]"), "tab.next"),
         b(&ks("["), "tab.prev"),
         b("ctrl+tab", "tab.next"),
@@ -211,6 +242,7 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
         b(&ks("c"), "context.copy"),
         b(&ks("s"), "context.send"),
         b(&ks(","), "config.reload"),
+        b(&k("q"), "app.quit"),
     ];
     // Keyboard selection: wezterm's keys on Linux; on macOS cmd+shift (cmd+x stays cut and
     // cmd+shift+space belongs to the scratchpad recipe).

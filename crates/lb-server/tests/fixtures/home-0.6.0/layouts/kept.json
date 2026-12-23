@@ -1,0 +1,42 @@
+{
+  "format": "ladybird-layout",
+  "layout": {
+    "session": "alpha",
+    "tabs": [
+      {
+        "layout": {
+          "children": [
+            {
+              "cwd": "/private/tmp/lbfix/work"
+            },
+            {
+              "cwd": "/private/tmp/lbfix/work",
+              "focus": true
+            }
+          ],
+          "ratios": [
+            0.5,
+            0.5
+          ],
+          "split": "row"
+        }
+      },
+      {
+        "focus": true,
+        "layout": {
+          "command": [
+            "sleep",
+            "9999"
+          ],
+          "cwd": "/private/tmp/lbfix/work",
+          "label": "worker",
+          "run": false
+        },
+        "title": "worker"
+      }
+    ]
+  },
+  "name": "kept",
+  "saved_at": 1798023184,
+  "version": 1
+}

@@ -1,4 +1,4 @@
-//! `lb layout list|show|save|load|rm`: workspace layouts (docs/sessions.md).
+//! `lb layout list|show|save|load|rename|rm`: workspace layouts (docs/sessions.md).
 
 use crate::Ctx;
 use anyhow::Result;
@@ -39,6 +39,9 @@ pub enum LayoutCmd {
         #[arg(long)]
         new: bool,
     },
+    /// Rename a saved layout.
+    #[command(alias = "mv")]
+    Rename { name: String, to: String },
     /// Delete a saved layout.
     #[command(alias = "delete")]
     Rm { name: String },
@@ -105,6 +108,15 @@ pub fn run(ctx: &Ctx, cmd: LayoutCmd) -> Result<i32> {
             if r["failed"].as_array().is_some_and(|f| !f.is_empty()) {
                 return Ok(1);
             }
+        }
+        LayoutCmd::Rename { name, to } => {
+            let r = conn.call("layout.rename", json!({ "name": name, "to": to }))?;
+            ctx.out(&r, || {
+                format!(
+                    "renamed layout {name} to {}",
+                    r["name"].as_str().unwrap_or("?")
+                )
+            })?;
         }
         LayoutCmd::Rm { name } => {
             let r = conn.call("layout.delete", json!({ "name": name }))?;

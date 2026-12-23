@@ -5,7 +5,7 @@ use super::style::*;
 use super::text::Measurer;
 use super::widgets::{self, ButtonKind};
 use crate::i18n::{self, K};
-use crate::model::{Intent, PasteConfirm};
+use crate::model::{Confirm, Intent, PasteConfirm};
 use crate::ui::{Key, Painter, Rect, Weight};
 use std::fmt::Write as _;
 
@@ -112,25 +112,135 @@ fn wrap_lines<'a>(
     (lines, count)
 }
 
-/// Centred confirmation modal for large pastes.
-/// Caller draws the scrim and routes full input/keys to `cx`.
-pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
-    let mut decision: Option<bool> = None;
-    if cx.keys {
+/// The two buttons of a dialog: which one has the keyboard. Tab and the arrows move, Enter and
+/// Space press it, Esc cancels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Buttons {
+    /// The keyboard is on the button that goes ahead.
+    pub yes: bool,
+    /// Moved with the keyboard: show where it is.
+    ring: bool,
+}
+
+impl Buttons {
+    /// Starting on Cancel is shown: the other button is the coloured one.
+    pub fn new(yes: bool) -> Buttons {
+        Buttons { yes, ring: !yes }
+    }
+
+    fn keys(&mut self, cx: &Ctx) -> Option<bool> {
+        if !cx.keys {
+            return None;
+        }
         for k in &cx.input.keys {
             match k {
-                Key::Escape => {
-                    decision = Some(false);
-                    break;
-                }
-                Key::Enter => {
-                    decision = Some(true);
-                    break;
-                }
-                _ => {}
+                Key::Escape => return Some(false),
+                Key::Enter => return Some(self.yes),
+                Key::Tab => self.yes = !self.yes,
+                Key::Left => self.yes = false,
+                Key::Right => self.yes = true,
+                _ => continue,
+            }
+            self.ring = true;
+        }
+        (cx.input.text == " ").then_some(self.yes)
+    }
+
+    /// Cancel, then the button that goes ahead, at the right end of `row`.
+    fn draw(&self, cx: &mut Ctx, row: Rect, yes: &str) -> Option<bool> {
+        let t = cx.t;
+        let mut width = |s: &str| {
+            let w = cx.m.width(cx.p, s, FONT, Weight::Medium);
+            (w + 28.0).round().max(BTN_W)
+        };
+        let (yw, nw) = (width(yes), width(i18n::t(K::Cancel)));
+        let (yes_r, rest) = row.take_right(yw);
+        let (_, rest) = rest.take_right(BTN_GAP);
+        let (no_r, _) = rest.take_right(nw);
+        let mut out = None;
+        for (r, label, kind, on) in [
+            (no_r, i18n::t(K::Cancel), ButtonKind::Secondary, false),
+            (yes_r, yes, ButtonKind::Primary, true),
+        ] {
+            if widgets::button(cx.p, cx.m, cx.input, r, label, kind, t) {
+                out = Some(on);
+            }
+            if self.ring && self.yes == on {
+                widgets::focus_ring(cx.p, r, RADIUS_SM, t);
             }
         }
+        out
     }
+}
+
+/// A yes/no question (`AppState::confirm`).
+pub fn confirm(cx: &mut Ctx, c: &Confirm, b: &mut Buttons) {
+    let mut answer = b.keys(cx);
+    let w = DIALOG_MAX_W.min(cx.window.w - WIN_MARGIN_X).max(0.0);
+    let inner_w = (w - PAD * 2.0).max(0.0);
+    let title =
+        cx.m.wrap(cx.p, &c.title, FONT_LG, Weight::Medium, inner_w, 2);
+    let body = cx.m.wrap(cx.p, &c.body, FONT, Weight::Regular, inner_w, 4);
+    let h = PAD
+        + title.len() as f32 * 20.0
+        + TITLE_BODY_GAP
+        + body.len() as f32 * 20.0
+        + PREVIEW_BTN_GAP
+        + BTN_H
+        + PAD;
+    let x = cx.window.x + (cx.window.w - w) * 0.5;
+    let top = MIN_TOP.min((cx.window.h - h).max(0.0) * 0.5);
+    let y = cx.window.y + ((cx.window.h - h) / 3.0).max(top);
+    let panel = Rect::new(x, y, w, h).snap();
+    widgets::panel(cx.p, panel, cx.t);
+    let inner = panel.inset(PAD, PAD);
+    let mut y = inner.y;
+    for (a, e) in title {
+        let s = &c.title[a..e];
+        cx.m.draw_fit(
+            cx.p,
+            inner.x,
+            y,
+            s,
+            FONT_LG,
+            Weight::Medium,
+            cx.t.text,
+            inner_w,
+        );
+        y += 20.0;
+    }
+    y += TITLE_BODY_GAP;
+    for (a, e) in body {
+        let s = &c.body[a..e];
+        cx.m.draw_fit(
+            cx.p,
+            inner.x,
+            y,
+            s,
+            FONT,
+            Weight::Regular,
+            cx.t.text_muted,
+            inner_w,
+        );
+        y += 20.0;
+    }
+    let row = Rect::new(inner.x, inner.bottom() - BTN_H, inner.w, BTN_H);
+    let clicked = b.draw(cx, row, &c.yes);
+    if answer.is_none() {
+        answer = clicked;
+    }
+    if answer.is_none() && cx.input.clicked && !panel.contains(cx.input.mouse) {
+        answer = Some(false);
+    }
+    if let Some(yes) = answer {
+        cx.out.push(Intent::Confirm(yes));
+    }
+}
+
+/// Centred confirmation modal for large pastes.
+/// Caller draws the scrim and routes full input/keys to `cx`.
+pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm, b: &mut Buttons) {
+    let mut decision = b.keys(cx);
 
     let w = DIALOG_MAX_W.min(cx.window.w - WIN_MARGIN_X).max(0.0);
     let inner_w = (w - PAD * 2.0).max(0.0);
@@ -147,7 +257,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
         cx.m,
         &pc.preview,
         FONT_SM,
-        Weight::Regular,
+        Weight::Mono,
         preview_text_w,
     );
     let preview_h = PREVIEW_PAD * 2.0 + (line_count.max(1) as f32) * preview_line_h;
@@ -219,7 +329,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
                 ty,
                 line,
                 FONT_SM,
-                Weight::Regular,
+                Weight::Mono,
                 cx.t.text_muted,
                 preview_inner.w,
             );
@@ -229,7 +339,7 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
                 ty,
                 line,
                 FONT_SM,
-                Weight::Regular,
+                Weight::Mono,
                 cx.t.text_muted,
             );
         }
@@ -238,37 +348,14 @@ pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm) {
     cx.p.pop_clip();
     cy += preview_h + PREVIEW_BTN_GAP;
 
-    // Right-aligned button row: Secondary "Cancel" then Primary "Paste".
-    let btn_row = Rect::new(inner.x, cy, inner.w, BTN_H);
-    let (paste_rect, rest) = btn_row.take_right(BTN_W);
-    let (_, rest) = rest.take_right(BTN_GAP);
-    let (cancel_rect, _) = rest.take_right(BTN_W);
-
-    let cancel_clicked = widgets::button(
-        cx.p,
-        cx.m,
-        cx.input,
-        cancel_rect,
-        i18n::t(K::Cancel),
-        ButtonKind::Secondary,
-        cx.t,
-    );
-    let paste_clicked = widgets::button(
-        cx.p,
-        cx.m,
-        cx.input,
-        paste_rect,
-        i18n::t(K::Paste),
-        ButtonKind::Primary,
-        cx.t,
-    );
-
+    // Right-aligned button row: "Cancel" then "Paste".
+    let row = Rect::new(inner.x, cy, inner.w, BTN_H);
+    let clicked = b.draw(cx, row, i18n::t(K::Paste));
     if decision.is_none() {
-        if paste_clicked {
-            decision = Some(true);
-        } else if cancel_clicked || (cx.input.clicked && !panel_rect.contains(cx.input.mouse)) {
-            decision = Some(false);
-        }
+        decision = clicked;
+    }
+    if decision.is_none() && cx.input.clicked && !panel_rect.contains(cx.input.mouse) {
+        decision = Some(false);
     }
 
     if let Some(accepted) = decision {
@@ -301,7 +388,7 @@ mod tests {
                 window: Rect::new(0., 0., 1000., 700.),
                 redraw_in: None,
             };
-            paste_confirm(&mut cx, pc);
+            paste_confirm(&mut cx, pc, &mut Buttons::new(true));
         }
         (rec, out)
     }
@@ -492,6 +579,56 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(rec.count_shadows(), 1);
         assert_eq!(rec.clip_depth, 0);
+    }
+
+    #[test]
+    fn a_question_starts_on_the_safe_button_and_moves_with_tab() {
+        let c = Confirm {
+            title: "Close server?".into(),
+            body: "It is still working.".into(),
+            yes: "Close".into(),
+            danger: true,
+        };
+        let t = Resolved::default();
+        let mut m = Measurer::default();
+        let st = fixture();
+        let mut b = Buttons::new(!c.danger);
+        let mut frame = |input: &Input| {
+            let mut rec = Recorder::default();
+            let mut out = Vec::new();
+            let mut cx = Ctx {
+                p: &mut rec,
+                m: &mut m,
+                input,
+                state: &st,
+                t: &t,
+                out: &mut out,
+                keys: true,
+                window: Rect::new(0., 0., 440., 300.),
+                redraw_in: None,
+            };
+            confirm(&mut cx, &c, &mut b);
+            (rec, out)
+        };
+        let key = |k: Key| Input {
+            keys: vec![k],
+            ..Default::default()
+        };
+        let (rec, out) = frame(&Input::default());
+        assert!(rec.has_text("Close server?") && rec.has_text("Close") && out.is_empty());
+        let (_, out) = frame(&key(Key::Enter));
+        assert_eq!(out, [Intent::Confirm(false)], "Enter alone loses nothing");
+        frame(&key(Key::Tab));
+        let (_, out) = frame(&key(Key::Enter));
+        assert_eq!(out, [Intent::Confirm(true)]);
+        frame(&key(Key::Left));
+        let (_, out) = frame(&Input {
+            text: " ".into(),
+            ..Default::default()
+        });
+        assert_eq!(out, [Intent::Confirm(false)]);
+        let (_, out) = frame(&key(Key::Escape));
+        assert_eq!(out, [Intent::Confirm(false)]);
     }
 
     #[test]

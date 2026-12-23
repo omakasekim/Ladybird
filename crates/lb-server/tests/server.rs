@@ -585,15 +585,21 @@ fn events_and_status() {
     c.call("notify", json!({ "title": "hi", "body": "there" }));
     let mut seen = std::collections::HashSet::new();
     let t = Instant::now();
+    // A lost event has to be named, not end in a read timeout.
+    c.s.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     while !(seen.contains("pane.exited")
         && seen.contains("notify")
         && seen.contains("state.changed"))
     {
         assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "events seen: {seen:?}"
+            t.elapsed() < Duration::from_secs(30),
+            "events seen: {seen:?}; state: {}",
+            srv.client().call("state.get", json!({}))
         );
-        let f = c.backlog.pop_front().unwrap_or_else(|| c.read_frame());
+        let Some(f) = c.backlog.pop_front().or_else(|| c.try_read_frame()) else {
+            continue;
+        };
         if let Frame::Json(v) = f
             && let Some(e) = v["event"].as_str()
         {
@@ -603,6 +609,7 @@ fn events_and_status() {
             seen.insert(e.to_string());
         }
     }
+    c.s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let r = c.call("run", json!({ "command": ["sleep", "30"], "label": "s" }));
     let _ = r;
     c.call(

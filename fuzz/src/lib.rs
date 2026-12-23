@@ -3,7 +3,9 @@
 //! Every target is `fn(&[u8])` and must never panic, hang or allocate without bound on any input.
 //! Targets that have an oracle assert it (a panic is a finding):
 //! - `term_feed`: lb_term (forked vte parser + fast path + OSC pre-scan) against stock alacritty;
-//! - `snapshot`: `snapshot()` replayed into a fresh terminal reproduces text and cursor;
+//! - `snapshot`: `snapshot()` replayed into a fresh terminal gives exactly the same terminal;
+//! - `cold`: a terminal that compresses its scrollback equals one that does not, for every
+//!   reader and after every operation (0.7.0);
 //! - `proto_frame`: decode/encode round trip;
 //! - `upload_name`: sanitised names never escape `uploads/`;
 //! - `links`: ranges are in bounds, on char boundaries, sorted and disjoint;
@@ -14,6 +16,7 @@
 //! by `tests/corpus.rs` on every `cargo test`.
 
 pub mod redteam;
+pub mod scrollback;
 pub mod targets;
 pub mod v6;
 
@@ -26,6 +29,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("proto_json", targets::proto_json),
     ("term_feed", targets::term_feed),
     ("snapshot", targets::snapshot),
+    ("cold", scrollback::cold),
     ("graphics", targets::graphics),
     ("kitty_keys", targets::kitty_keys),
     ("links", targets::links),

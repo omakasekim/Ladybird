@@ -228,6 +228,8 @@ pub struct CellSpace {
     pub ch: f32,
     /// Clip rect (x0, y0, x1, y1): the pane's content area.
     pub clip: [f32; 4],
+    /// Only what ends on row 0: the line sliding in above the view (term/scroll.rs).
+    pub first_row: bool,
 }
 
 /// Which images to emit.
@@ -303,6 +305,9 @@ pub fn push_images(
         return;
     }
     for vp in term.visible_images() {
+        if space.first_row && vp.row + i64::from(vp.placement.rows) != 1 {
+            continue;
+        }
         let below = vp.placement.z < 0;
         if below != (layer == Layer::Below) {
             continue;
@@ -364,7 +369,8 @@ fn push_placeholders(
     if !g.placements().iter().any(|p| p.virtual_) {
         return;
     }
-    for r in 0..term.rows() as usize {
+    let rows = if space.first_row { 1 } else { term.rows() };
+    for r in 0..usize::from(rows) {
         let cells = term.placeholder_cells(r);
         for pc in cells {
             let Some(vp) = g.virtual_placement(pc.image_id, pc.placement_id) else {

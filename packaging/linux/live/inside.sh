@@ -2,7 +2,7 @@
 # Runs inside the ladybird-live container (see run.sh): Xvfb :99, then one scenario that
 # drives the real GUI with xdotool and saves frames to /out/<scenario>-NN-<name>.png.
 #
-#   inside.sh SCENARIO      (all | smoke | backends | text | chrome | korean | clipboard | ime)
+#   inside.sh SCENARIO      (see run.sh)
 #
 # /opt/ladybird/bin holds ladybird, ladybirdd and lb (bind-mounted read-only).
 set -uo pipefail
@@ -298,14 +298,163 @@ sc_ime() {
     lb capture p1 >"$out/ime-capture.txt" 2>/dev/null
     check hangul_typed grep -q '^안녕하세요' "$out/ime-capture.txt"
     stop_gui
+    # The engine stays in Hangul mode: without this every later scenario types Hangul.
+    ibus exit >>/tmp/ibus.log 2>&1
+    unset GTK_IM_MODULE QT_IM_MODULE XMODIFIERS
+    sleep 0.5
+}
+
+# The server dies and the disk fills up under a running window (docs/platforms.md "Full disk and
+# crashes"). /small is a 6 MiB tmpfs (run.sh), so no real disk is touched.
+panes() { lb ls 2>/dev/null | grep -o '\bp[0-9]\+\b' | sort -u | wc -l | tr -d ' '; }
+wait_for() { # wait_for SECONDS CMD...
+    local t=$1; shift
+    for _ in $(seq $((t * 5))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done
+    return 1
+}
+sc_faults() {
+    start_gui || return 1
+    focus
+    line 'echo before the crash'
+    key ctrl+shift+d; sleep 0.8
+    line 'echo right pane'
+    key ctrl+shift+t; sleep 0.8
+    line 'echo second tab'
+    sleep 1
+    local before old
+    before=$(panes)
+    old=$(lb --json server status | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')
+    shot before-kill
+    kill -9 "$old"
+    sleep 0.3
+    shot offline
+    # The window starts a new server by itself and shows the same tabs and splits.
+    wait_for 20 sh -c "lb --json server status | grep -v '\"pid\": *$old\\b' | grep -q '\"pid\"'"
+    check server_restarted sh -c "[ \"\$(lb --json server status | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"pid\"])')\" != $old ]"
+    sleep 2
+    check panes_restored test "$(panes)" = "$before"
+    focus; line 'echo typed after the crash'
+    sleep 0.5
+    shot after-kill
+    check typing_works sh -c "for p in \$(lb ls | grep -o '\bp[0-9]*\b' | sort -u); do lb capture \$p; done | grep -q '^typed after the crash'"
+    stop_gui
+
+    [ -d /small ] || { log 'no /small tmpfs: full disk not tested'; return 0; }
+    export TMPDIR=/small
+    H=$(mktemp -d /small/lbhome.XXXX); unset TMPDIR
+    export LADYBIRD_HOME=$H
+    ladybird >"$out/$scenario-full.log" 2>&1 &
+    GUI_PID=$!
+    W=$(timeout 30 xdotool search --sync --onlyvisible --class dev.ladybird.Ladybird | head -1)
+    xdotool windowmove "$W" 0 0 windowsize "$W" 1280 800 windowfocus --sync "$W" 2>/dev/null
+    wait_for 10 lb ls; sleep 1.5
+    cat /dev/zero >/small/ballast 2>/dev/null
+    check disk_is_full sh -c "[ \"\$(df --output=avail /small | tail -1)\" -lt 64 ]"
+    focus
+    key ctrl+shift+d; sleep 0.8
+    line 'echo on a full disk'
+    # Far more state than the last free block could hold.
+    for i in $(seq 40); do lb new "full$i" >/dev/null 2>&1; done
+    check save_error_shown wait_for 15 sh -c "lb server status | grep -q 'saving *FAILS'"
+    check stop_refused sh -c "! lb kill-server 2>/dev/null"
+    before=$(panes)
+    key ctrl+shift+j
+    shot full-disk
+    key ctrl+shift+j
+    rm /small/ballast
+    check saving_recovers wait_for 20 sh -c "! lb server status | grep -q FAILS"
+    kill -9 "$(lb --json server status | python3 -c 'import json,sys; print(json.load(sys.stdin)["pid"])')"
+    sleep 1
+    wait_for 20 lb ls; sleep 2
+    check nothing_lost test "$(panes)" = "$before"
+    check no_panic sh -c "! grep -qi panick $out/$scenario-*.log"
+    stop_gui
+}
+
+# One task for several agents (docs/fleet.md), from the panel: merge one, meet a conflict, stop
+# one, clean up. The agents are fixtures/agent.sh. Needs git (Dockerfile); its repository is in /tmp.
+fleet_panel() { key ctrl+shift+p; sleep 0.5; typ fleets; sleep 0.5; key Return; sleep 1; }
+attempt_is() { # attempt_is ATTEMPT EXPR: a Python expression over the attempt `a`
+    lb --json fleet list --all | python3 -c 'import json,sys
+a=[a for f in json.load(sys.stdin)["fleets"] for a in f["attempts"] if a["id"]==sys.argv[1]][0]
+sys.exit(not eval(sys.argv[2]))' "$1" "$2"
+}
+sc_fleet() {
+    command -v git >/dev/null || { log 'no git in the image: fleet not tested'; return 0; }
+    local repo=/tmp/fleet-repo kinds
+    export JOBS=/tmp/fleet-jobs
+    rm -rf "$repo" "$JOBS"; mkdir -p "$repo" "$JOBS"
+    git config --global user.name demo; git config --global user.email demo@example.org
+    git -C "$repo" init -q -b main
+    printf 'one\ntwo\n' >"$repo/list.txt"; git -C "$repo" add .; git -C "$repo" commit -qm start
+    echo 'echo three >>list.txt; git commit -qam "Add three"' >"$JOBS/claude-1"
+    echo 'echo drei >>list.txt; echo note >notes.txt' >"$JOBS/claude-2"
+    echo 'sleep 600' >"$JOBS/codex-1"
+    start_gui || return 1
+    focus
+    key ctrl+shift+p; sleep 0.5; typ fleets
+    shot palette-without
+    key Escape; sleep 0.3
+    kinds=/live/fixtures/agent.sh
+    check started lb fleet run 'Add the third line' --cwd "$repo" -a 'claude*2' -a codex \
+        --bin "claude=$kinds" --bin "codex=$kinds" --check 'test -f notes.txt'
+    check done_1 wait_for 20 attempt_is claude-1 'a["state"]=="done" and a["check"]["state"]=="failed"'
+    check done_2 wait_for 20 attempt_is claude-2 'a["state"]=="done" and a["check"]["state"]=="passed"'
+    focus; fleet_panel
+    shot panel
+    # Clean up, Merge, Review: Tab twice is Merge.
+    key Tab Tab Return
+    shot merge-question
+    key Return
+    check merged wait_for 10 attempt_is claude-1 'a["merged"] and not a["merged"]["files"]'
+    check main_has_it grep -qx three "$repo/list.txt"
+    sleep 0.5
+    shot merged
+    key Down Tab Tab Return; sleep 0.5
+    shot commit-question
+    key Return; sleep 1.5
+    shot conflict
+    check conflict_left_main_alone sh -c "[ -z \"\$(git -C $repo status --porcelain -uno)\" ] && ! grep -q drei $repo/list.txt"
+    # The running one: Clean up, Stop. The question starts on Cancel.
+    key Down Tab Tab Return; sleep 0.5
+    shot stop-question
+    key Return; sleep 0.5
+    check cancel_stops_nothing attempt_is codex-1 'a["state"]=="running"'
+    key Tab Tab Return; sleep 0.5; key Tab Return
+    check stopped wait_for 10 attempt_is codex-1 'a["state"]=="stopped"'
+    # Cleaning up keeps the unmerged one, and asks once more before it takes that too.
+    key Tab Return; sleep 0.5; key Return; sleep 1.5
+    shot force-question
+    check unmerged_kept attempt_is claude-2 'not a["cleaned"]'
+    key Tab Return
+    check cleaned wait_for 10 attempt_is claude-2 'a["cleaned"]'
+    check no_worktrees_left sh -c "[ \"\$(git -C $repo worktree list | wc -l)\" = 1 ]"
+    sleep 0.5
+    shot cleaned
+    check no_panic sh -c "! grep -qi panick $out/$scenario-*.log"
+    stop_gui
+
+    [ -d /small ] || { log 'no /small tmpfs: full disk not tested'; return 0; }
+    # No room for the worktrees: the run is refused or every attempt fails, and nothing is left.
+    H=$(mktemp -d /tmp/lbhome.XXXX); export LADYBIRD_HOME=$H
+    local small=/small/repo
+    rm -rf /small/*; git init -q -b main "$small"
+    head -c 1500000 /dev/urandom >"$small/big"; git -C "$small" add .; git -C "$small" commit -qm big
+    dd if=/dev/zero of=/small/ballast bs=1k count=$(( $(df --output=avail /small | tail -1) - 600 )) 2>/dev/null
+    lb fleet run 'No room' --cwd "$small" -a 'claude*2' --bin "claude=$kinds" -w -t 20 >"$out/$scenario-full-disk.txt" 2>&1
+    check full_disk_fails test $? -ne 0
+    check full_disk_says_why grep -qi 'disk full' "$out/$scenario-full-disk.txt"
+    check full_disk_leaves_nothing sh -c "[ \"\$(git -C $small worktree list | wc -l)\" = 1 ] && [ -z \"\$(git -C $small branch --list 'lb/*')\" ]"
+    rm -f /small/ballast; rm -rf "$small"
+    lb kill-server >/dev/null 2>&1
 }
 
 convert -size 240x120 gradient:'#e0405a'-'#3060e0' -gravity center -pointsize 28 \
     -fill white -annotate 0 'kitty/sixel' /tmp/img.png 2>/dev/null
 
 case "$scenario" in
-    all) for s in smoke backends text chrome korean clipboard ime images bidi; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
-    smoke|backends|text|chrome|korean|clipboard|ime|images|bidi) "sc_$scenario" ;;
+    all) for s in smoke backends text chrome korean clipboard ime images bidi faults fleet; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
+    smoke|backends|text|chrome|korean|clipboard|ime|images|bidi|faults|fleet) "sc_$scenario" ;;
     *) echo "unknown scenario: $scenario" >&2; exit 2 ;;
 esac
 exit $fail

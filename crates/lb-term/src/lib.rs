@@ -16,8 +16,10 @@
 
 pub mod bidi;
 mod cold;
+mod compact;
 mod counting;
 mod emoji;
+mod exact;
 mod fast;
 mod grapheme;
 pub mod graphics;
@@ -45,7 +47,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Config, Term, TermDamage};
 use alacritty_terminal::vte::ansi::{self, CursorShape as VteCursorShape, NamedColor, Rgb};
 use lb_proto::model::StatusState;
@@ -54,6 +56,9 @@ use vt::Processor;
 
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
+pub use exact::SnapshotReader;
+#[doc(hidden)]
+pub use exact::row_eq as same_cells;
 pub use osc::{clean_text, shell_join, shell_split};
 pub use viewmap::ViewRow;
 
@@ -163,6 +168,12 @@ impl EventListener for Listener {
             }
         }
     }
+}
+
+/// A line offset as a grid line number (out-of-range values clamp; readers clamp to what is
+/// stored).
+fn grid_line(l: i64) -> i32 {
+    l.clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2)) as i32
 }
 
 #[derive(Clone, Copy)]
@@ -460,22 +471,11 @@ pub struct Terminal {
     gfx: graphics::Graphics,
     /// View-only folds (GUI): the viewport row map, see viewmap.rs.
     view: viewmap::ViewState,
-    /// Compressed cold scrollback and the viewport rows decoded from it (cold.rs).
+    /// Compressed scrollback rows, older than the grid's (cold.rs, compact.rs).
     cold: cold::Cold,
-    cold_view: ColdView,
-}
-
-/// Viewport scrolled above the hot history: the cold rows on screen, decoded.
-#[derive(Default)]
-struct ColdView {
-    /// Cold lines above the hot top that the viewport shows (0 = not in the cold region).
-    c: usize,
-    /// Decoded rows from the anchor down (min(c, rows) of them).
-    rows: Vec<Vec<Cell>>,
-    /// (anchor, cold version, cols, rows decoded) of `rows`.
-    key: (i64, u64, usize, usize),
-    /// The view changed since the last reset_damage.
-    dirty: bool,
+    /// Compress old rows when idle ([`Terminal::compact_step`]).
+    compress: bool,
+    slack: compact::Slack,
 }
 
 /// Largest OSC 52 clipboard write accepted (decoded bytes); bigger ones are dropped.
@@ -492,16 +492,9 @@ impl Terminal {
     /// assert_eq!(t.text(true, Some(1)), "four");
     /// ```
     pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Terminal {
-        Terminal::with_cold(cols, rows, scrollback_lines, cold::enabled())
-    }
-
-    /// [`new`](Self::new) with compressed cold scrollback forced on or off (A/B tests).
-    #[doc(hidden)]
-    pub fn with_cold(cols: u16, rows: u16, scrollback_lines: usize, cold_on: bool) -> Terminal {
         let listener = Listener::default();
-        let cold = cold::Cold::new(scrollback_lines, cold_on);
         let config = Config {
-            scrolling_history: cold.max_hot,
+            scrolling_history: scrollback_lines,
             kitty_keyboard: true,
             ..Config::default()
         };
@@ -521,7 +514,7 @@ impl Terminal {
             cell_px: (8, 16),
             replies: true,
             extra: counting::Extra {
-                limit: cold.max_hot,
+                limit: scrollback_lines,
                 graphemes: true,
                 ..Default::default()
             },
@@ -530,19 +523,16 @@ impl Terminal {
             marks: Vec::new(),
             gfx: graphics::Graphics::with_listener(gfx_listener),
             view: viewmap::ViewState::default(),
-            cold,
-            cold_view: ColdView::default(),
+            cold: cold::Cold::default(),
+            compress: true,
+            slack: compact::Slack::new(size.rows),
         }
     }
 
     /// Throw away all state (keeps size and settings). Used before feeding a resync snapshot.
     pub fn reset(&mut self) {
-        let mut t = Terminal::with_cold(
-            self.cols(),
-            self.rows(),
-            self.scrollback,
-            self.cold.limit > 0,
-        );
+        let mut t = Terminal::new(self.cols(), self.rows(), self.scrollback);
+        t.compress = self.compress;
         t.query_colors = self.query_colors;
         t.cell_px = self.cell_px;
         t.replies = self.replies;
@@ -621,9 +611,7 @@ impl Terminal {
         }
         if !self.gfx.placements().is_empty() {
             let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
-            // Images live in the hot rows only (cold rows are text).
-            let first = self.first_abs_line() + self.cold_span() as i64;
-            self.gfx.prune(first, alt);
+            self.gfx.prune(self.first_stored_line(), alt);
         }
     }
 
@@ -723,30 +711,27 @@ impl Terminal {
 
     #[inline]
     fn advance(&mut self, bytes: &[u8]) {
-        // Scrolled back: keep the same line at the top while rows go cold (alacritty alone
-        // keeps it only until its ring is full).
-        let view_top = (self.display_offset() > 0 && self.cold.limit > 0)
-            .then(|| self.top_abs() - self.display_offset() as i64);
         let mut h = counting::Counting {
             term: &mut self.term,
             extra: &mut self.extra,
             mode: &mut self.mode_state,
             gfx: &mut self.gfx,
-            cold: &mut self.cold,
         };
+        h.begin();
         self.parser.advance(&mut h, bytes);
-        h.sync_history();
+        h.end();
+        self.after_parse();
+    }
+
+    /// History bookkeeping after a parse.
+    #[inline]
+    fn after_parse(&mut self) {
         if std::mem::take(&mut self.extra.history_cleared) {
+            self.cold.clear();
+            self.slack.changed();
             self.drop_cleared_blocks();
         }
-        if let Some(v) = view_top
-            && !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && self.top_abs() - self.display_offset() as i64 != v
-        {
-            self.set_display_offset(self.top_abs() - v);
-        } else if self.cold.anchor.is_some() || self.cold_view.c > 0 {
-            self.refresh_cold_view();
-        }
+        self.trim_frozen();
     }
 
     /// Differential-test reference: parse with *upstream* vte (`parser`) instead of the fork,
@@ -766,22 +751,17 @@ impl Terminal {
             extra: &mut self.extra,
             mode: &mut self.mode_state,
             gfx: &mut self.gfx,
-            cold: &mut self.cold,
         };
+        h.begin();
         parser.advance(&mut h, bytes);
-        h.sync_history();
-        if std::mem::take(&mut self.extra.history_cleared) {
-            self.drop_cleared_blocks();
-        }
-        if self.cold.anchor.is_some() || self.cold_view.c > 0 {
-            self.refresh_cold_view();
-        }
+        h.end();
+        self.after_parse();
         self.drain_events(out);
     }
 
     /// Forget finished command blocks whose lines are gone (cleared scrollback).
     fn drop_cleared_blocks(&mut self) {
-        let first = self.first_abs_line();
+        let first = self.first_stored_line();
         self.shell
             .blocks
             .retain(|b| b.output_end.unwrap_or(i64::MAX) >= first);
@@ -916,13 +896,11 @@ impl Terminal {
             extra: &mut self.extra,
             mode: &mut self.mode_state,
             gfx: &mut self.gfx,
-            cold: &mut self.cold,
         };
+        h.begin();
         self.parser.stop_sync(&mut h);
-        h.sync_history();
-        if self.cold.anchor.is_some() || self.cold_view.c > 0 {
-            self.refresh_cold_view();
-        }
+        h.end();
+        self.after_parse();
         self.after_graphics();
         self.drain_events(&mut out);
         out
@@ -933,10 +911,35 @@ impl Terminal {
             cols: usize::from(cols.max(2)),
             rows: usize::from(rows.max(1)),
         };
-        self.term.resize(size);
+        let (old_cols, old_rows) = (self.term.columns(), self.term.screen_lines());
+        if (size.cols, size.rows) != (old_cols, old_rows) {
+            // Rows that reflow or move onto the screen must be in the grid.
+            if size.cols != old_cols {
+                self.thaw(usize::MAX);
+            } else if size.rows > old_rows {
+                self.thaw_to(size.rows - old_rows);
+            }
+            if size.rows < old_rows && self.extra.limit > 0 {
+                // A shorter screen pushes the rows above the cursor into the history.
+                let (hist, cur) = compact::on_primary(&mut self.term, |t| {
+                    let g = t.grid();
+                    (g.history_size(), g.cursor.point.line.0.max(0) as usize)
+                });
+                let pushed = (cur + 1).saturating_sub(size.rows);
+                self.extra.evicted += (hist + pushed).saturating_sub(self.extra.limit) as u64;
+            }
+            self.term.resize(size);
+            if size.cols != old_cols {
+                compact::mark_written(&mut self.term);
+            }
+            // Also while the alternate screen is up: its history changed all the same.
+            self.extra.main_history =
+                compact::on_primary(&mut self.term, |t| t.grid().history_size());
+            self.trim_frozen();
+            self.slack.resized();
+        }
         self.mode_state.resize(size.cols, size.rows);
         self.view.clear();
-        self.refresh_cold_view();
     }
 
     pub fn cols(&self) -> u16 {
@@ -947,9 +950,19 @@ impl Terminal {
         self.term.screen_lines() as u16
     }
 
-    /// Lines of scrollback currently stored (hot and cold).
+    /// Lines of scrollback currently stored (none on the alternate screen).
     pub fn history_size(&self) -> usize {
-        self.term.history_size() + self.cold_span()
+        self.term.history_size() + self.frozen_above()
+    }
+
+    /// Frozen lines above the active grid.
+    #[inline]
+    fn frozen_above(&self) -> usize {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            0
+        } else {
+            self.cold.len()
+        }
     }
 
     pub fn scrollback_limit(&self) -> usize {
@@ -1002,20 +1015,13 @@ impl Terminal {
             return match v.get(row) {
                 Some(r) if r.hidden == 0 => match self.abs_to_grid_line(r.abs) {
                     Some(l) => &grid[Line(l)][..],
-                    None => self.cold_line_cells(r.abs),
+                    None => &[],
                 },
                 _ => &[],
             };
         }
         if row >= grid.screen_lines() {
             return &[];
-        }
-        let c = self.cold_view.c;
-        if c > 0 {
-            if row < c {
-                return self.cold_view.rows.get(row).map_or(&[], |r| &r[..]);
-            }
-            return &grid[Line((row - c) as i32 - grid.display_offset() as i32)][..];
         }
         let line = Line(row as i32 - grid.display_offset() as i32);
         &grid[line][..]
@@ -1073,7 +1079,7 @@ impl Terminal {
         if col > 0 && grid[p].flags.contains(CellFlags::WIDE_CHAR_SPACER) {
             col -= 1;
         }
-        let row = p.line.0 + (grid.display_offset() + self.cold_view.c) as i32;
+        let row = p.line.0 + grid.display_offset() as i32;
         let style = self.term.cursor_style();
         let row = match &self.view.rows {
             Some(v) => {
@@ -1108,10 +1114,8 @@ impl Terminal {
 
     /// Damage since the last [`reset_damage`](Self::reset_damage). Call that after drawing.
     pub fn damage(&mut self) -> Damage<'_> {
-        let full =
-            std::mem::take(&mut self.view.full_damage) | std::mem::take(&mut self.cold_view.dirty);
-        // Folded or cold view: a damaged line may sit on any row.
-        let mapped = self.view.rows.is_some() || self.cold_view.c > 0;
+        let full = std::mem::take(&mut self.view.full_damage);
+        let mapped = self.view.rows.is_some();
         match self.term.damage() {
             TermDamage::Full => Damage::Full,
             _ if full => Damage::Full,
@@ -1129,15 +1133,14 @@ impl Terminal {
 
     pub fn reset_damage(&mut self) {
         self.view.full_damage = false;
-        self.cold_view.dirty = false;
         self.term.reset_damage();
     }
 
     // ---- scrolling ----------------------------------------------------------------------
 
-    /// Lines scrolled up into history (0 = at the bottom), cold rows included.
+    /// Lines scrolled up into history (0 = at the bottom).
     pub fn display_offset(&self) -> usize {
-        self.term.grid().display_offset() + self.cold_view.c
+        self.term.grid().display_offset()
     }
 
     /// Scroll the view: positive = up (towards history).
@@ -1165,136 +1168,45 @@ impl Terminal {
         self.set_display_offset((top - abs).max(0));
     }
 
-    /// Total scroll position (clamped to hot + cold history). Past the hot history the view
-    /// shows decoded cold rows above the hot top.
+    /// Total scroll position, clamped to the history. Frozen rows it reaches are thawed.
     fn set_display_offset(&mut self, want: i64) {
-        let hot = self.term.grid().history_size() as i64;
-        let want = want.clamp(0, hot + self.cold_span() as i64);
-        if want <= hot || self.term.mode().contains(TermMode::ALT_SCREEN) {
-            self.cold.anchor = None;
-            let cur = self.term.grid().display_offset() as i64;
-            self.term
-                .scroll_display(Scroll::Delta((want.min(hot) - cur) as i32));
-        } else {
-            self.term.scroll_display(Scroll::Top);
-            self.cold.anchor = Some(self.hot_first_abs() - (want - hot));
+        let want = want.clamp(0, self.history_size() as i64);
+        if want > self.term.grid().history_size() as i64 {
+            self.thaw_to(want as usize);
         }
-        self.refresh_cold_view();
+        let cur = self.term.grid().display_offset() as i64;
+        self.term.scroll_display(Scroll::Delta((want - cur) as i32));
     }
 
-    /// Lines between the oldest cold row and the hot top (gaps included).
-    fn cold_span(&self) -> usize {
-        if self.cold.is_empty() {
-            0
-        } else {
-            (self.hot_first_abs() - self.cold.first_abs()).max(0) as usize
-        }
-    }
-
-    /// Oldest absolute line in alacritty's grid (primary screen).
-    fn hot_first_abs(&self) -> i64 {
-        self.extra.evicted as i64
-    }
-
-    /// Re-derive the cold part of the viewport after scrolling, output or a resize.
-    fn refresh_cold_view(&mut self) {
-        let grid = self.term.grid();
-        let hot = grid.history_size();
-        let valid = self.cold.anchor.is_some()
-            && !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && grid.display_offset() == hot
-            && !self.cold.is_empty();
-        let anchor = match self.cold.anchor {
-            Some(a) if valid => a.max(self.cold.first_abs()),
-            _ => {
-                self.cold.anchor = None;
-                if self.cold_view.c > 0 {
-                    self.cold_view.c = 0;
-                    self.cold_view.rows.clear();
-                    self.cold_view.dirty = true;
-                }
-                return;
-            }
-        };
-        let c = (self.hot_first_abs() - anchor).max(0) as usize;
-        if c == 0 {
-            self.cold.anchor = None;
-            if self.cold_view.c > 0 {
-                self.cold_view.c = 0;
-                self.cold_view.rows.clear();
-                self.cold_view.dirty = true;
-            }
-            return;
-        }
-        self.cold.anchor = Some(anchor);
-        let cols = grid.columns();
-        let n = c.min(grid.screen_lines());
-        let key = (anchor, self.cold.version, cols, n);
-        if key != self.cold_view.key || self.cold_view.c != c {
-            self.cold
-                .decode_range(anchor, anchor + n as i64, cols, &mut self.cold_view.rows);
-            self.cold_view.key = key;
-            self.cold_view.dirty = true;
-        }
-        self.cold_view.c = c;
-    }
-
-    /// Cells of a cold line on screen (folded views), empty when not decoded.
-    fn cold_line_cells(&self, abs: i64) -> &[Cell] {
-        if self.cold_view.c == 0 {
-            return &[];
-        }
-        let i = abs - self.cold_view.key.0;
-        if i < 0 {
-            return &[];
-        }
-        self.cold_view.rows.get(i as usize).map_or(&[], |r| &r[..])
-    }
-
-    /// Cells of any stored absolute line, padded or cut to the current width: hot lines are
-    /// borrowed from the grid, cold ones (cold scrollback) decompressed on access. `None` when
-    /// the line is not stored. For many cold lines, [`cold_lines`](Self::cold_lines) decodes a
-    /// range in one pass.
+    /// Cells of any stored absolute line: lines in the grid are borrowed, compressed ones
+    /// decoded. `None` when the line is not stored. For many compressed lines,
+    /// [`cold_lines`](Self::cold_lines) decodes a range in one pass.
     pub fn line_cells(&self, abs: i64) -> Option<std::borrow::Cow<'_, [Cell]>> {
-        let top = self.top_abs();
         if let Some(l) = self.abs_to_grid_line(abs) {
-            debug_assert_eq!(i64::from(l), abs - top);
             return Some(std::borrow::Cow::Borrowed(&self.term.grid()[Line(l)][..]));
         }
         let mut v = self.cold_lines(abs, abs + 1);
         v.pop().map(std::borrow::Cow::Owned)
     }
 
-    /// Decoded cold lines `from..to` (absolute, exclusive, clamped to the cold range), one Vec
-    /// of `cols` cells per line (lines lost in a gap read as blank).
+    /// Decoded compressed lines `from..to` (absolute, exclusive, clamped to the compressed
+    /// range), one Vec of `cols` cells per line.
     pub fn cold_lines(&self, from: i64, to: i64) -> Vec<Vec<Cell>> {
-        let mut out = Vec::new();
-        if self.cold.is_empty() || self.term.mode().contains(TermMode::ALT_SCREEN) {
-            return out;
+        if self.frozen_above() == 0 {
+            return Vec::new();
         }
-        let from = from.max(self.cold.first_abs());
-        let to = to.min(self.hot_first_abs());
-        if from < to {
-            self.cold
-                .decode_range(from, to, self.term.columns(), &mut out);
+        let first = self.first_abs_line();
+        let from = (from - first).max(0) as usize;
+        let to = (to - first).clamp(0, self.cold.len() as i64) as usize;
+        if from >= to {
+            return Vec::new();
         }
-        out
+        self.cold.decode(from..to, self.term.columns())
     }
 
-    /// Oldest absolute line in alacritty's grid (lines before it are cold).
+    /// Oldest absolute line in alacritty's grid (lines before it are compressed).
     pub fn hot_first_line(&self) -> i64 {
         self.top_abs() - self.term.grid().history_size() as i64
-    }
-
-    /// Bytes of compressed cold scrollback (memory reports).
-    pub fn cold_bytes(&self) -> usize {
-        self.cold.heap_bytes()
-    }
-
-    /// Compress waiting cold scrollback rows now, on this thread (they are otherwise
-    /// compressed in the background once output pauses).
-    pub fn compact_scrollback(&mut self) {
-        self.cold.compact();
     }
 
     /// Clear the screen and scrollback (like ⌘K).
@@ -1329,9 +1241,15 @@ impl Terminal {
         self.top_abs() + i64::from(self.term.grid().cursor.point.line.0)
     }
 
-    /// Oldest absolute line still stored.
+    /// Oldest absolute line of the active screen still stored (on the alternate screen, which
+    /// has no scrollback, its first row).
     pub fn first_abs_line(&self) -> i64 {
-        self.top_abs() - self.term.history_size() as i64 - self.cold_span() as i64
+        self.top_abs() - self.history_size() as i64
+    }
+
+    /// Oldest absolute line of the primary screen still stored, whichever screen is active.
+    fn first_stored_line(&self) -> i64 {
+        self.extra.evicted as i64 - self.cold.len() as i64
     }
 
     /// Command blocks, oldest first (OSC 133). Includes the open block, if any.
@@ -1344,7 +1262,7 @@ impl Terminal {
     /// assert_eq!(b[0].exit_code, Some(1));
     /// ```
     pub fn blocks(&self) -> Vec<Block> {
-        let first = self.first_abs_line();
+        let first = self.first_stored_line();
         let mut v: Vec<Block> = self
             .shell
             .blocks
@@ -1361,7 +1279,7 @@ impl Terminal {
     /// Like [`blocks`](Self::blocks) without cloning: finished blocks oldest first, then the
     /// open one (per-frame use in the GUI).
     pub fn blocks_iter(&self) -> impl DoubleEndedIterator<Item = &Block> + '_ {
-        let first = self.first_abs_line();
+        let first = self.first_stored_line();
         self.shell
             .blocks
             .iter()
@@ -1375,7 +1293,7 @@ impl Terminal {
     /// open block becomes the open one when nothing was seen here yet, so its 133;D lands.
     /// Returns how many were taken.
     pub fn import_blocks(&mut self, blocks: &[Block], delta: i64) -> usize {
-        let first = self.first_abs_line();
+        let first = self.first_stored_line();
         let newest = self
             .shell
             .blocks
@@ -1464,118 +1382,26 @@ impl Terminal {
     /// `start..=end`, each with its first absolute line. A line wrapping past `end` is finished
     /// (up to 64 more rows). Returns the absolute line after the last row read, so a caller can
     /// read a big scrollback in chunks and drop the lock between them.
-    pub fn for_each_line_abs(&self, start: i64, end: i64, mut f: impl FnMut(i64, &str)) -> i64 {
+    pub fn for_each_line_abs(&self, start: i64, end: i64, f: impl FnMut(i64, &str)) -> i64 {
         let top = self.top_abs();
-        let mut first = self.first_abs_line().max(start);
-        let hot_first = self.hot_first_abs();
-        if first < hot_first && !self.cold.is_empty() {
-            // Cold rows first (decoded block by block), then the hot grid.
-            let cols = self.term.columns();
-            // Up to 64 rows past `end` finish a wrapped line, as in the hot grid.
-            let to = (end + 65).min(hot_first);
-            let mut buf = String::new();
-            let mut open: Option<i64> = None;
-            let mut expect = first;
-            let mut stop = false;
-            self.cold.rows(first, to, cols, |abs, cells| {
-                if stop || (open.is_none() && abs > end) {
-                    stop = true;
-                    return;
-                }
-                if abs != expect
-                    && let Some(s) = open.take()
-                {
-                    f(s, buf.trim_end());
-                    buf.clear();
-                }
-                expect = abs + 1;
-                let s = *open.get_or_insert(abs);
-                snapshot::push_row_text(cells, &mut buf);
-                if !snapshot::wraps(cells) {
-                    f(s, buf.trim_end());
-                    buf.clear();
-                    open = None;
-                }
-            });
-            first = if stop { expect } else { to };
-            if let Some(s) = open {
-                // A logical line running on into the hot rows: finish it there.
-                let grid = self.term.grid();
-                let bottom = grid.screen_lines() as i32 - 1;
-                let mut l = (hot_first - top) as i32;
-                let stop = l + 64;
-                if expect == hot_first {
-                    while l <= bottom && l <= stop {
-                        let row = &grid[Line(l)][..];
-                        snapshot::push_row_text(row, &mut buf);
-                        l += 1;
-                        if !snapshot::wraps(row) {
-                            break;
-                        }
-                    }
-                    first = top + i64::from(l);
-                }
-                f(s, buf.trim_end());
-            }
-            if first > end {
-                return first;
-            }
-        }
-        let next =
-            snapshot::for_each_line(&self.term, (first - top) as i32, (end - top) as i32, top, f);
-        next as i64 + top
+        let next = snapshot::for_each_line(
+            &mut self.rows_view(),
+            grid_line(start.saturating_sub(top)),
+            grid_line(end.saturating_sub(top)),
+            top,
+            f,
+        );
+        i64::from(next) + top
     }
 
     /// Text of absolute lines `start..=end`, soft-wraps joined.
     pub fn text_abs(&self, start: i64, end: i64) -> String {
         let top = self.top_abs();
-        let hot_first = self.hot_first_abs();
-        if start >= hot_first || self.cold.is_empty() {
-            return snapshot::text_lines(&self.term, (start - top) as i32, (end - top) as i32);
-        }
-        let (mut out, wrapped) = self.cold_text(start, (end + 1).min(hot_first));
-        if end >= hot_first {
-            if !wrapped && !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&snapshot::text_lines(
-                &self.term,
-                (hot_first - top) as i32,
-                (end - top) as i32,
-            ));
-        }
-        out
-    }
-
-    /// Text of cold lines `from..to` (exclusive), wraps joined, lines trimmed. Also whether the
-    /// last row read soft-wraps into the next one.
-    fn cold_text(&self, from: i64, to: i64) -> (String, bool) {
-        let mut out = String::new();
-        let mut line_start = 0;
-        let mut wrapped = false;
-        let mut expect: Option<i64> = None;
-        self.cold.rows(from, to, self.term.columns(), |abs, cells| {
-            if wrapped && expect.is_some_and(|e| e != abs) {
-                // A gap (lost lines) ends the open line.
-                let t = out[line_start..].trim_end().len() + line_start;
-                out.truncate(t);
-                out.push('\n');
-                line_start = out.len();
-            }
-            expect = Some(abs + 1);
-            snapshot::push_row_text(cells, &mut out);
-            wrapped = snapshot::wraps(cells);
-            if !wrapped {
-                let t = out[line_start..].trim_end().len() + line_start;
-                out.truncate(t);
-                out.push('\n');
-                line_start = out.len();
-            }
-        });
-        if !wrapped && out.ends_with('\n') {
-            out.pop();
-        }
-        (out, wrapped)
+        snapshot::text_lines(
+            &mut self.rows_view(),
+            grid_line(start.saturating_sub(top)),
+            grid_line(end.saturating_sub(top)),
+        )
     }
 
     fn on_mark(&mut self, kind: osc::MarkKind, out: &mut Vec<TermEvent>) {
@@ -1621,12 +1447,10 @@ impl Terminal {
                     self.on_mark(osc::MarkKind::PromptStart, out);
                 }
                 let command = self.shell.cmd_at.map(|(l, c)| {
-                    let top = self.top_abs();
                     // A command line spans a few rows at most; cap it so a missing or late C
                     // never turns into a scan of the whole output.
                     let last = line.clamp(l, l + MAX_COMMAND_LINES - 1);
-                    let mut t =
-                        snapshot::text_lines(&self.term, (l - top) as i32, (last - top) as i32);
+                    let mut t = self.text_abs(l, last);
                     // Drop the prompt part on the first line.
                     let skip: usize = t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
                     t.replace_range(..skip, "");
@@ -1669,18 +1493,22 @@ impl Terminal {
 
     // ---- selection ----------------------------------------------------------------------
 
-    fn point(&self, row: usize, col: usize) -> Point {
+    /// The grid point under a viewport cell.
+    fn point(&mut self, row: usize, col: usize) -> Point {
+        let on = self.view.rows.as_ref().filter(|v| !v.is_empty());
+        let on = on.map(|v| v[row.min(v.len() - 1)]);
+        if let Some(r) = on.filter(|r| r.hidden > 0) {
+            // A fold is drawn without the lines in it: they may still be compressed.
+            self.thaw_to((self.top_abs() - r.abs).max(0) as usize);
+        }
         let grid = self.term.grid();
         let col = col.min(grid.columns().saturating_sub(1));
-        if let Some(v) = self.view.rows.as_ref().filter(|v| !v.is_empty()) {
-            let r = v[row.min(v.len() - 1)];
+        if let Some(r) = on {
             let hist = grid.history_size() as i64;
             let line = (r.abs - self.top_abs()).clamp(-hist, grid.screen_lines() as i64 - 1);
             return Point::new(Line(line as i32), Column(col));
         }
         let row = row.min(grid.screen_lines().saturating_sub(1));
-        // Cold rows on screen are clamped to the hot top (selection covers hot rows only).
-        let row = row.saturating_sub(self.cold_view.c);
         Point::new(Line(row as i32 - grid.display_offset() as i32), Column(col))
     }
 
@@ -1700,6 +1528,7 @@ impl Terminal {
             SelectionKind::Block => SelectionType::Block,
         };
         let p = self.point(row, col);
+        let p = self.settle(ty, p);
         self.term.selection = Some(Selection::new(
             ty,
             p,
@@ -1708,10 +1537,29 @@ impl Terminal {
     }
 
     pub fn selection_update(&mut self, row: usize, col: usize, right_half: bool) {
-        let p = self.point(row, col);
+        let mut p = self.point(row, col);
+        if let Some(ty) = self.term.selection.as_ref().map(|s| s.ty) {
+            p = self.settle(ty, p);
+        }
         if let Some(sel) = self.term.selection.as_mut() {
             sel.update(p, if right_half { Side::Right } else { Side::Left });
         }
+    }
+
+    /// A selection of type `ty` is about to have an end at `p` (a grid point on screen): thaw
+    /// what it can grow to. Line selections follow soft wraps upwards; a word selection on a
+    /// bracket looks for its partner in the whole scrollback. Grid lines count from the
+    /// screen, so `p` stays valid.
+    fn settle(&mut self, ty: SelectionType, p: Point) -> Point {
+        if self.cold.is_empty() {
+            return p;
+        }
+        match ty {
+            SelectionType::Simple | SelectionType::Block => {}
+            SelectionType::Lines => self.ensure_line(self.top_abs() + i64::from(p.line.0)),
+            SelectionType::Semantic => self.thaw(usize::MAX),
+        }
+        p
     }
 
     pub fn selection_clear(&mut self) {
@@ -1727,6 +1575,7 @@ impl Terminal {
         if a > b {
             return false;
         }
+        self.ensure_line(a);
         let top = self.top_abs();
         let mut sel = Selection::new(
             SelectionType::Simple,
@@ -1743,6 +1592,9 @@ impl Terminal {
 
     /// Select everything (history + screen).
     pub fn select_all(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.thaw(usize::MAX);
+        }
         let top = self.term.topmost_line();
         let bottom = self.term.bottommost_line();
         let mut sel = Selection::new(
@@ -1755,12 +1607,64 @@ impl Terminal {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        self.term.selection_to_string().filter(|s| !s.is_empty())
+        let ty = self.term.selection.as_ref()?.ty;
+        let r = self.selection_range()?;
+        let mut text = if ty == SelectionType::Block {
+            let lines: Vec<String> = (r.start.line.0..=r.end.line.0)
+                .map(|l| {
+                    let at = |c| Point::new(Line(l), c);
+                    let t = self.bounds_text(at(r.start.column), at(r.end.column));
+                    t.trim_end().to_owned()
+                })
+                .collect();
+            lines.join("\n")
+        } else {
+            self.bounds_text(r.start, r.end)
+        };
+        if ty == SelectionType::Lines {
+            text.push('\n');
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Text from `start` to `end`, both included. A wide char that wrapped left a blank cell in
+    /// the last column; when `end` is that cell the wide char belongs to the text. alacritty then
+    /// adds a character of the line above instead of the one below, at the top of the scrollback
+    /// even one that is no longer stored.
+    fn bounds_text(&self, start: Point, end: Point) -> String {
+        let grid = self.term.grid();
+        let last = self.term.last_column();
+        let spacer = grid[end.line][last]
+            .flags
+            .contains(Flags::LEADING_WIDE_CHAR_SPACER);
+        if end.column < last || !spacer || last.0 == 0 {
+            return self.term.bounds_to_string(start, end);
+        }
+        let before = Point::new(end.line, last - 1);
+        let mut text = self.term.bounds_to_string(start, before);
+        if end.line.0 + 1 < grid.screen_lines() as i32 {
+            let wide = &grid[end.line + 1i32][Column(0)];
+            text.push(wide.c);
+            text.extend(wide.zerowidth().into_iter().flatten());
+        }
+        text
+    }
+
+    /// The selected cells. alacritty gets a block selection wrong that starts and ends in the
+    /// same column, dragged upwards from the left half to the right half: the range comes out
+    /// inverted, past the last column even, and reading its text panicked.
+    fn selection_range(&self) -> Option<alacritty_terminal::selection::SelectionRange> {
+        let mut r = self.term.selection.as_ref()?.to_range(&self.term)?;
+        if r.is_block && r.start.column > r.end.column {
+            r.start.column -= 1;
+            r.end.column = r.start.column;
+        }
+        Some(r)
     }
 
     /// Absolute lines covered by the selection (for "selection with file:line context").
     pub fn selection_abs_lines(&self) -> Option<(i64, i64)> {
-        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let range = self.selection_range()?;
         let top = self.top_abs();
         Some((
             top + i64::from(range.start.line.0),
@@ -1770,7 +1674,7 @@ impl Terminal {
 
     /// Current selection in viewport coordinates, for drawing.
     pub fn selection_rect(&self) -> Option<SelectionRect> {
-        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let range = self.selection_range()?;
         if let Some(v) = &self.view.rows {
             // Folded view: the display rows of the first and last selected lines.
             let top = self.top_abs();
@@ -1801,7 +1705,7 @@ impl Terminal {
                 block: range.is_block,
             });
         }
-        let off = (self.term.grid().display_offset() + self.cold_view.c) as i32;
+        let off = self.term.grid().display_offset() as i32;
         Some(SelectionRect {
             start: (range.start.line.0 + off, range.start.column.0),
             end: (range.end.line.0 + off, range.end.column.0),
@@ -1814,28 +1718,7 @@ impl Terminal {
     /// Plain text. `scrollback`: include history. `lines`: keep only the last N lines.
     /// Trailing blank lines are dropped; soft-wrapped lines are joined.
     pub fn text(&self, scrollback: bool, lines: Option<usize>) -> String {
-        if !scrollback || self.cold.is_empty() {
-            return snapshot::text(&self.term, scrollback, lines);
-        }
-        let (mut s, wrapped) = self.cold_text(self.cold.first_abs(), self.hot_first_abs());
-        if !wrapped {
-            s.push('\n');
-        }
-        s.push_str(&snapshot::text(&self.term, true, None));
-        let t = s.trim_end().len();
-        s.truncate(t);
-        if let Some(n) = lines {
-            let count = s.lines().count();
-            if count > n {
-                let skip = count - n;
-                let idx = s
-                    .match_indices('\n')
-                    .nth(skip - 1)
-                    .map_or(0, |(i, _)| i + 1);
-                s.replace_range(..idx, "");
-            }
-        }
-        s
+        snapshot::text(&mut self.rows_view(), scrollback, lines)
     }
 
     /// The last `n` non-empty-trailing rows of the screen as text (used by the status
@@ -1856,8 +1739,12 @@ impl Terminal {
     /// b.feed(&a.snapshot());
     /// assert_eq!(b.text(true, None), a.text(true, None));
     /// ```
+    ///
+    /// The few states output cannot rebuild are described by a private OSC in front (exact.rs),
+    /// which [`feed_snapshot`](Self::feed_snapshot) applies and everything else ignores. An
+    /// open synchronized update, and an escape sequence or image transfer cut short, come last,
+    /// so the output that follows completes them.
     pub fn snapshot(&mut self) -> Vec<u8> {
-        let sync = self.in_sync_update();
         // Images: transmitted first, placements re-created at their lines, virtual ones last.
         let top = self.top_abs();
         let mut prelude = Vec::new();
@@ -1881,6 +1768,7 @@ impl Terminal {
             )
         };
         self.gfx.snapshot_modes(&mut prelude);
+        self.gfx.snapshot_unfinished(&mut trailer);
         let gfx = &self.gfx;
         let at_line = move |line: i32, alt: bool, out: &mut Vec<u8>| {
             let l = if alt {
@@ -1897,16 +1785,33 @@ impl Terminal {
             at_line: &at_line,
             trailer: &trailer,
         };
-        let hot_first = self.hot_first_abs();
-        snapshot::snapshot_with_cold(
+        let o = snapshot::snapshot(
             &mut self.term,
             &self.title,
             self.extra.modify_other_keys,
-            sync,
             &self.mode_state,
             &hooks,
-            Some((&self.cold, hot_first)),
-        )
+            &self.cold,
+        );
+        let drawing = [
+            &o.bytes[..o.images.start],
+            &o.bytes[o.images.end..o.trailer],
+        ];
+        let mut out = exact::header(self, &drawing, o.bytes.len(), o.unsure);
+        if out.is_empty() {
+            out = o.bytes;
+        } else {
+            out.extend_from_slice(&o.bytes);
+        }
+        match self.mode_state.xt.single_shift {
+            Some(alacritty_terminal::vte::ansi::CharsetIndex::G2) => {
+                out.extend_from_slice(b"\x1bN")
+            }
+            Some(_) => out.extend_from_slice(b"\x1bO"),
+            None => {}
+        }
+        self.unfinished(&mut out);
+        out
     }
 }
 

@@ -3,6 +3,8 @@
 # Vendored code note:
 # - crates/lb-term/src/vt is a vendored fork of `vte` (MIT; notice kept in
 #   crates/lb-term/src/vt/LICENSE-MIT).
+# - vendor/russh is russh 0.66.2 (Apache-2.0; text kept in vendor/russh/LICENSE-APACHE) with a
+#   patch. Advisories are not matched to it: check them by hand (vendor/russh/LADYBIRD.md).
 # - `alacritty_terminal` is licensed under Apache-2.0.
 
 [graph]

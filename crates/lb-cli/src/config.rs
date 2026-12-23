@@ -36,7 +36,18 @@ pub fn run(ctx: &Ctx, cmd: ConfigCmd) -> Result<i32> {
                 None => cfg.clone(),
             };
             ctx.out(&v, || human_value(&v))?;
-            Ok(if key.is_some() && v.is_null() { 1 } else { 0 })
+            // An empty line alone does not say whether the key is wrong or just not set.
+            match key.filter(|_| v.is_null()) {
+                None => Ok(0),
+                Some(k) if lb_common::settings::find(&k).is_some() => {
+                    lb_common::errln!("lb: {k} is not set (the default applies)");
+                    Ok(0)
+                }
+                Some(k) => {
+                    lb_common::errln!("lb: unknown setting {k} (lb config docs lists them)");
+                    Ok(1)
+                }
+            }
         }
         ConfigCmd::Set { key, value } => set(ctx, &key, parse_value(&value)),
         ConfigCmd::Unset { key } => set(ctx, &key, Value::Null),
@@ -102,18 +113,19 @@ pub fn parse_value(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.to_string()))
 }
 
-/// Dotted lookup in a `config.get` result: `theme` and `font.*` are top-level fields, every
-/// other key is a setting (`padding`, `font_ligatures`); `font.ligatures` and `font.fallback`
-/// map to their settings keys.
+/// Dotted lookup in a `config.get` result: `theme` and `font.family` / `font.size` are top-level
+/// fields, every other key is a setting. Keys of the settings reference work under the name used
+/// there (`text.bidi`, `font.ligatures`), whatever name the server keeps them under.
 pub fn lookup(cfg: &Value, key: &str) -> Option<Value> {
-    let alias = match key {
-        "font.ligatures" => "settings.font_ligatures",
-        "font.fallback" => "settings.font_fallback",
-        _ => key,
-    };
+    if let Some(v) = lb_common::settings::find(key)
+        .zip(cfg.get("settings"))
+        .and_then(|(o, s)| o.read(s))
+    {
+        return Some(v.clone());
+    }
     let mut cur = cfg;
     let mut found = true;
-    for part in alias.split('.') {
+    for part in key.split('.') {
         match cur.get(part) {
             Some(v) => cur = v,
             None => {
@@ -195,6 +207,18 @@ mod tests {
         assert_eq!(lookup(&cfg, "font.ligatures"), Some(json!(true)));
         assert_eq!(lookup(&cfg, "a.b"), Some(json!(1)));
         assert_eq!(lookup(&cfg, "nope"), None);
+        // Every option of the settings reference reads back from the server's defaults, except
+        // the ones in tables that have no default there.
+        let cfg = serde_json::to_value(
+            lb_config::Config::defaults(lb_config::Platform::Other).to_result(),
+        )
+        .unwrap();
+        for o in lb_common::settings::OPTIONS {
+            let table = o.key.split('.').next().unwrap_or("");
+            if !lb_common::settings::TABLES.contains(&table) {
+                assert!(lookup(&cfg, o.key).is_some(), "{}", o.key);
+            }
+        }
     }
 
     #[test]

@@ -264,7 +264,10 @@ pub struct Server {
     pub state_dirty: Notify,
     /// Write-ahead journal of the model (crash-only persistence).
     pub journal: Arc<crate::journal::Journal>,
+    /// Wakes [`scroll_flusher`]: scrollback to save or to compress.
     pub scroll_dirty: Notify,
+    /// A pane was closed: give its memory back at the next round of [`scroll_flusher`].
+    freed: AtomicBool,
     pub tick: Notify,
     pub ticker_idle: AtomicBool,
     pub config: RwLock<ConfigState>,
@@ -284,6 +287,14 @@ pub struct Server {
     last_osa: Mutex<Option<Instant>>,
     /// Attention settings (attention.rs, v0.6).
     pub attn: crate::attention::Shared,
+    /// Closed panes that can still be brought back (closed.rs, v0.7).
+    pub closed: crate::closed::Closed,
+    /// Is saving to disk working (journal.rs, v0.7).
+    pub save: crate::journal::SaveHealth,
+    /// One task, several agents (fleet/mod.rs).
+    pub fleets: crate::fleet::Fleets,
+    /// Notices raised while no client was listening (`tell`).
+    notices: Mutex<Vec<(String, String)>>,
 }
 
 impl Server {
@@ -296,6 +307,7 @@ impl Server {
             socket: std::path::PathBuf::from(crate::windows::pipe_name(&home)),
             uploads: upload::Uploads::new(home.join("uploads")),
             shares: crate::share::Shares::load(&home),
+            fleets: crate::fleet::Fleets::load(&home),
             home,
             token,
             started_at: now_s(),
@@ -312,6 +324,7 @@ impl Server {
             state_dirty: Notify::new(),
             journal,
             scroll_dirty: Notify::new(),
+            freed: AtomicBool::new(false),
             tick: Notify::new(),
             ticker_idle: AtomicBool::new(true),
             config: RwLock::new(ConfigState::default()),
@@ -325,6 +338,9 @@ impl Server {
             rt,
             last_osa: Mutex::new(None),
             attn: Default::default(),
+            closed: Default::default(),
+            save: Default::default(),
+            notices: Default::default(),
         }
     }
 
@@ -388,6 +404,20 @@ impl Server {
             .unwrap_or_else(pty::default_shell_argv)
     }
 
+    /// Setting `scrollback_lines` (panes started from now on).
+    fn scrollback_lines(&self) -> usize {
+        self.config
+            .read()
+            .result
+            .settings
+            .get("scrollback_lines")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map_or(pty::SCROLLBACK_LINES, |n| {
+                (n as usize).min(pty::MAX_SCROLLBACK_LINES)
+            })
+    }
+
     fn setting_bool(&self, key: &str, default: bool) -> bool {
         self.config
             .read()
@@ -414,7 +444,7 @@ impl Server {
                 // Share-token connections get a filtered view, or nothing.
                 if let Some(g) = c.grant.get() {
                     if let Some(m) = crate::share::scoped_event(self, g, kind, &data) {
-                        c.push_json(m);
+                        c.push_event(m, kind == "state.changed");
                     }
                     continue;
                 }
@@ -434,7 +464,7 @@ impl Server {
                         continue;
                     }
                 }
-                c.push_json(msg.clone());
+                c.push_event(msg.clone(), kind == "state.changed");
             }
         }
         if let Some(l) = self.lua.get()
@@ -442,6 +472,29 @@ impl Server {
         {
             l.emit(kind, &data);
         }
+    }
+
+    /// A notice about the server itself (saving broke, state was recovered). With no client
+    /// listening it waits for the first one ([`Server::take_notices`]).
+    pub fn tell(&self, title: &str, body: &str) {
+        let heard = self
+            .conns
+            .lock()
+            .iter()
+            .any(|c| c.grant.get().is_none() && c.wants("notify").is_some());
+        if !heard {
+            let mut n = self.notices.lock();
+            n.retain(|(t, _)| t != title);
+            if n.len() < 16 {
+                n.push((title.into(), body.into()));
+            }
+        }
+        self.notify(None, title, body);
+    }
+
+    /// Notices nobody has seen yet, for a client that just subscribed to `notify`.
+    pub fn take_notices(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.notices.lock())
     }
 
     pub fn notify(&self, pane: Option<&str>, title: &str, body: &str) {
@@ -507,6 +560,13 @@ impl Server {
 
     /// Insert a pane into the model (caller places it in a layout). Returns its number.
     pub fn meta_pane(&self, m: &mut Model, spec: &NewPane, num: u32) -> ApiResult<Pane> {
+        // `p7` always means pane 7: a label like that would catch what is meant for it once
+        // pane 7 is gone.
+        if let Some(l) = &spec.label
+            && lb_proto::model::pane_number(l).is_some()
+        {
+            return Err(ApiErr::bad("a label may not look like a pane id"));
+        }
         if let Some(l) = &spec.label
             && m.panes
                 .values()
@@ -565,7 +625,13 @@ impl Server {
         let Some(pane) = self.model.lock().panes.get(&num).cloned() else {
             return Err(ApiErr::not_found("pane vanished"));
         };
-        let rt = PaneRt::new(num, pane.cols, pane.rows, pane.agent.is_some());
+        let rt = PaneRt::with_scrollback(
+            num,
+            pane.cols,
+            pane.rows,
+            pane.agent.is_some(),
+            self.scrollback_lines(),
+        );
         if let Err(e) = pty::spawn_parser(self, &rt) {
             self.model.lock().remove_pane(num);
             return Err(ApiErr::internal(format!("thread: {e}")));
@@ -592,7 +658,7 @@ impl Server {
                 self.panes.lock().remove(&num);
                 self.model.lock().remove_pane(num);
                 self.changed();
-                Err(ApiErr::internal(format!("spawn failed: {e}")))
+                Err(ApiErr::internal(crate::limits::explain_spawn(&e)))
             }
         }
     }
@@ -608,7 +674,10 @@ impl Server {
     ) -> anyhow::Result<Option<u32>> {
         let mut argv = pty::resolve_argv(command.to_vec());
         // Only interactive shells get the integration (never `sh -c ...` or scripts).
-        if pty::is_interactive_shell(&argv) && self.setting_bool("shell_integration", true) {
+        if pty::is_interactive_shell(&argv)
+            && self.setting_bool("shell_integration", true)
+            && (shellint::installed(&self.home, &argv) || shellint::install(&self.home).is_ok())
+        {
             let (a, e) = shellint::inject(&self.home, &argv, &|k| std::env::var(k).ok());
             argv = a;
             env.extend(e);
@@ -636,6 +705,8 @@ impl Server {
             .pane_rt(num)
             .ok_or_else(|| ApiErr::not_found("no such pane"))?;
         rt.kill();
+        // Nothing about the old program is published from here on.
+        let mut done = rt.published.lock();
         let pane = {
             let mut m = self.model.lock();
             let p = m
@@ -663,23 +734,27 @@ impl Server {
             inner.tracker.on_restart();
             inner.tracker.set_agent(pane.agent.is_some());
             inner.attn.on_restart();
+            let last = inner.stamp();
+            done.status = last;
+            done.attention = last;
         }
         rt.wait_tx.send_modify(|w| {
             w.exit_code = None;
             w.state = StatusState::Idle;
             w.need = None;
         });
+        drop(done);
         crate::attention::with(self, &rt, |_| {});
         let pid = self
             .spawn_into(
                 &rt,
                 &pane.command,
                 &pane.cwd,
-                Vec::new(),
+                self.fleets.pane_env(&pane),
                 pane.cols,
                 pane.rows,
             )
-            .map_err(|e| ApiErr::internal(format!("spawn failed: {e}")))?;
+            .map_err(|e| ApiErr::internal(crate::limits::explain_spawn(&e)))?;
         let out = {
             let mut m = self.model.lock();
             m.panes.get_mut(&num).map(|p| {
@@ -694,6 +769,7 @@ impl Server {
     /// Close a pane: kill its process, remove it from the layout.
     pub fn close_pane(&self, num: u32) -> bool {
         let removed = self.model.lock().remove_pane(num);
+        self.closed.forget(num);
         if let Some(h) = self.history.get() {
             h.forget_pane(num);
         }
@@ -705,10 +781,13 @@ impl Server {
                 c.attached.lock().remove(&num);
                 c.drop_pane(num);
             }
+            self.freed.store(true, Ordering::Relaxed);
+            self.scroll_dirty.notify_one();
         }
         let _ = std::fs::remove_file(self.home.join("scrollback").join(format!("p{num}.bin")));
         if removed.is_some() || rt.is_some() {
             self.changed();
+            self.fleets.poke();
             true
         } else {
             false
@@ -717,53 +796,127 @@ impl Server {
 
     // ---------- status / term events ----------
 
-    pub fn set_status(
-        &self,
-        num: u32,
-        state: StatusState,
-        reason: Option<String>,
-        source: StatusSource,
-    ) {
-        let (id, status, previous) = {
-            let mut m = self.model.lock();
-            let Some(p) = m.panes.get_mut(&num) else {
-                return;
-            };
-            if p.status.state == state && p.status.reason == reason {
-                return;
-            }
-            let prev = p.status.clone();
-            p.status = Status {
-                state,
-                reason,
-                since: now_s(),
-                source,
-            };
-            (p.id.clone(), p.status.clone(), prev)
-        };
-        if let Some(rt) = self.pane_rt(num) {
-            rt.wait_tx.send_modify(|w| w.state = state);
+    /// `status.set`: what a program says about itself.
+    pub fn set_status(&self, rt: &PaneRt, state: StatusState, reason: Option<String>) {
+        let mut done = rt.published.lock();
+        {
+            let mut g = rt.inner.lock();
+            g.tracker.set_manual(state, reason.clone());
+            // States found before this one no longer count.
+            done.status = g.stamp();
         }
-        self.emit(
-            "pane.status",
-            json!({ "pane": id, "status": status, "previous": previous }),
-        );
-        self.changed();
+        self.store(rt, Some((state, reason, StatusSource::Protocol)), None);
     }
 
-    /// Publish a tracker state change (from output, ticks, markers, protocol).
-    pub fn on_tracked(&self, rt: &Arc<PaneRt>, t: Tracked) {
-        let (state, reason, source) = t;
-        if state == StatusState::Working && source == StatusSource::Heuristic {
-            self.check_foreground(rt);
+    /// Publish what a parse, a tick or the user changed in a pane.
+    ///
+    /// It was found under the pane lock and arrives here after that was let go, from several
+    /// threads. So something found earlier can come later, after the exit in the worst case,
+    /// and would then stay for good: it is dropped instead.
+    pub fn publish(
+        &self,
+        rt: &Arc<PaneRt>,
+        status: Option<Tracked>,
+        attention: Option<crate::attention::Change>,
+    ) {
+        if let Some(t) = &status {
+            if t.state == StatusState::Working && t.source == StatusSource::Heuristic {
+                self.check_foreground(rt);
+            }
+            if matches!(
+                t.state,
+                StatusState::Idle | StatusState::Done | StatusState::Failed
+            ) {
+                self.git_refresh(rt.num);
+            }
         }
-        if matches!(
-            state,
-            StatusState::Idle | StatusState::Done | StatusState::Failed
-        ) {
-            self.git_refresh(rt.num);
+        let mut done = rt.published.lock();
+        let status = status
+            .filter(|t| pty::newer(&mut done.status, t.stamp))
+            // Output says nothing about a program that has ended.
+            .filter(|_| {
+                let m = self.model.lock();
+                m.panes.get(&rt.num).is_some_and(|p| p.exit_code.is_none())
+            })
+            .map(|t| (t.state, t.reason, t.source));
+        let attention = attention.filter(|a| pty::newer(&mut done.attention, a.stamp));
+        self.store(rt, status, attention);
+    }
+
+    /// Publish the state a pane has now, whether it changed or not.
+    pub fn republish(&self, rt: &Arc<PaneRt>) {
+        let (status, attention) = {
+            let mut g = rt.inner.lock();
+            (tracked(&mut g), crate::attention::current(&mut g))
+        };
+        self.publish(rt, Some(status), Some(attention));
+    }
+
+    /// Put a pane's new state in the model, then wake `wait` once with all of it (it answers
+    /// from the model), then send the events. The caller holds `rt.published`, which keeps the
+    /// three in order between threads.
+    fn store(
+        &self,
+        rt: &PaneRt,
+        status: Option<(StatusState, Option<String>, StatusSource)>,
+        attention: Option<crate::attention::Change>,
+    ) {
+        let had_status = status.is_some();
+        let (status, news) = {
+            let mut m = self.model.lock();
+            let mut p = m.panes.get_mut(&rt.num);
+            let status = status.and_then(|(state, reason, source)| {
+                let p = p.as_mut()?;
+                if p.status.state == state && p.status.reason == reason {
+                    return None;
+                }
+                let new = Status {
+                    state,
+                    reason,
+                    since: now_s(),
+                    source,
+                };
+                Some((new.clone(), std::mem::replace(&mut p.status, new)))
+            });
+            let news = match (&attention, p) {
+                (Some(a), Some(p)) if p.attention != a.state => {
+                    p.attention = a.state.clone();
+                    true
+                }
+                _ => false,
+            };
+            (status, news)
+        };
+        if status.is_some() || attention.is_some() {
+            rt.wait_tx.send_modify(|w| {
+                if let Some((s, _)) = &status {
+                    w.state = s.state;
+                }
+                if let Some(a) = &attention {
+                    w.need = a.state.need;
+                    w.ends = a.ends;
+                }
+            });
         }
-        self.set_status(rt.num, state, reason, source);
+        if let Some((status, previous)) = &status {
+            self.emit(
+                "pane.status",
+                json!({ "pane": rt.id, "status": status, "previous": previous }),
+            );
+        }
+        if news && let Some(a) = &attention {
+            self.emit(
+                "pane.attention",
+                json!({ "pane": rt.id, "attention": a.state }),
+            );
+        }
+        if status.is_some() || news {
+            self.changed();
+        }
+        if had_status {
+            // Also without a change: it may have worked in between, too fast to be published.
+            self.fleets.poke();
+        }
     }
 
     /// Run `f` on the pane state; when it reports a tracker change, publish it.
@@ -771,10 +924,10 @@ impl Server {
         let t = {
             let mut g = rt.inner.lock();
             let inner = &mut *g;
-            f(inner).then(|| tracked(&inner.tracker))
+            f(inner).then(|| tracked(inner))
         };
-        if let Some(t) = t {
-            self.on_tracked(rt, t);
+        if t.is_some() {
+            self.publish(rt, t, None);
         }
     }
 
@@ -820,6 +973,9 @@ impl Server {
         let num = rt.num;
         let id = rt.id.as_str();
         match ev {
+            // A closed pane that can still be brought back stays silent.
+            TermEvent::Bell | TermEvent::Notify { .. } | TermEvent::ClipboardSet(_)
+                if !self.model.lock().panes.contains_key(&num) => {}
             TermEvent::Title(_) | TermEvent::ResetTitle if self.title_pinned(num) => {}
             TermEvent::Title(t) => {
                 if self.update(num, |p| std::mem::replace(&mut p.title, t.clone()) != t) {
@@ -885,6 +1041,8 @@ impl Server {
                 let v = if cmd.is_empty() { None } else { Some(cmd) };
                 self.update(num, |p| std::mem::replace(&mut p.resume, v.clone()) != v);
             }
+            // Program output: never a name that reads as another pane's id.
+            TermEvent::Label(l) if lb_proto::model::pane_number(&l).is_some() => {}
             TermEvent::Label(l) => {
                 let v = if l.is_empty() { None } else { Some(l) };
                 let mut m = self.model.lock();
@@ -947,32 +1105,70 @@ impl Server {
         if self.shutting.load(Ordering::SeqCst) || !rt.finish(epoch) {
             return;
         }
-        let state = {
+        let cfg = self.attn.get();
+        let mut done = rt.published.lock();
+        let (state, attention) = {
             let mut g = rt.inner.lock();
             g.attn.on_exit(code);
-            g.tracker.on_exit(code)
+            let state = g.tracker.on_exit(code);
+            let attention = crate::attention::refresh(&mut g, Instant::now(), &cfg);
+            // Whatever was found before the exit and is still on its way is out of date now.
+            let last = g.stamp();
+            done.status = last;
+            done.attention = last;
+            (state, attention)
         };
-        let (id, auto_close) = {
+        let status = crate::closed::exit_status(state, code);
+        let found = {
             let mut m = self.model.lock();
             let auto = m.shells.contains(&rt.num);
-            match m.panes.get_mut(&rt.num) {
-                Some(p) => {
-                    p.exit_code = Some(code);
-                    p.pid = None;
-                    (p.id.clone(), auto)
-                }
-                None => return,
-            }
+            m.panes.get_mut(&rt.num).map(|p| {
+                p.exit_code = Some(code);
+                p.pid = None;
+                let same = p.status.state == status.state && p.status.reason == status.reason;
+                let previous = (!same).then(|| std::mem::replace(&mut p.status, status.clone()));
+                let news = attention.as_ref().is_some_and(|a| {
+                    let news = p.attention != a.state;
+                    p.attention = a.state.clone();
+                    news
+                });
+                (auto, previous, news)
+            })
         };
+        if found.is_none() {
+            // Closed but not for good yet: remember how it ended for the undo.
+            self.closed.on_exit(rt.num, code, status.clone());
+        }
+        // `wait` answers from the model: everything about the exit is there before it is woken,
+        // once, with all of it.
         rt.wait_tx.send_modify(|w| {
             w.exit_code = Some(code);
             w.state = state;
+            if let Some(a) = &attention {
+                w.need = a.state.need;
+                w.ends = a.ends;
+            }
         });
-        let reason = (code != 0).then(|| format!("exit {code}"));
-        self.set_status(rt.num, state, reason, StatusSource::Exit);
+        let Some((auto_close, previous, attention_changed)) = found else {
+            return;
+        };
+        let id = &rt.id;
+        if let Some(previous) = previous {
+            self.emit(
+                "pane.status",
+                json!({ "pane": id, "status": status, "previous": previous }),
+            );
+        }
         self.emit("pane.exited", json!({ "pane": id, "exit_code": code }));
-        crate::attention::with(self, rt, |_| {});
+        if attention_changed && let Some(a) = &attention {
+            self.emit(
+                "pane.attention",
+                json!({ "pane": id, "attention": a.state }),
+            );
+        }
+        drop(done);
         self.changed();
+        self.fleets.poke();
         if auto_close {
             self.close_pane(rt.num);
         }
@@ -1024,11 +1220,45 @@ impl Server {
         self.journal.compact(&self.model)
     }
 
-    /// Write scrollback snapshots of panes that changed (all panes when `all`).
+    /// Record a save's result; tells the user when saving starts to fail and when it works again.
+    pub fn note_save(&self, what: crate::journal::Saved, r: std::io::Result<()>) {
+        use crate::journal::SaveChange;
+        match self.save.note(what, &r) {
+            Some(SaveChange::Broke) => {
+                let e = self.save.error().unwrap_or_default();
+                crate::log(&format!("cannot save: {e}"));
+                self.tell(
+                    "Ladybird cannot save",
+                    &format!(
+                        "{}: {e}. Everything keeps running, but new tabs, splits and output would \
+                         be lost if the server stopped now. Saving is retried every few seconds.",
+                        self.home.display()
+                    ),
+                );
+            }
+            Some(SaveChange::Fixed) => {
+                crate::log("saving works again");
+                // A client that never heard about the problem need not hear about the end of it.
+                let mut n = self.notices.lock();
+                let before = n.len();
+                n.retain(|(t, _)| t != "Ladybird cannot save");
+                let unheard = n.len() < before;
+                drop(n);
+                if !unheard {
+                    self.tell("Ladybird is saving again", "Nothing was lost.");
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Write scrollback snapshots of panes that changed (all panes when `all`). True when some
+    /// panes still need a flush: too soon for them, or the write failed.
     pub fn flush_scrollback(&self, all: bool) -> bool {
         let dir = self.home.join("scrollback");
         let rts: Vec<Arc<PaneRt>> = self.panes.lock().values().cloned().collect();
         let mut deferred = false;
+        let mut result: Option<std::io::Result<()>> = None;
         for rt in rts {
             if !all && !rt.flush_due() {
                 deferred |= rt.dirty.load(Ordering::Relaxed);
@@ -1040,12 +1270,41 @@ impl Server {
             let t = Instant::now();
             let snap = rt.snapshot_all();
             let data = trim_snapshot(&snap);
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = write_atomic(&dir.join(format!("{}.bin", rt.id)), data, 0o600);
+            let r = crate::make_private_dir(&dir)
+                .and_then(|_| write_atomic(&dir.join(format!("{}.bin", rt.id)), data, 0o600));
             drop(snap);
             rt.flushed(t.elapsed());
+            if r.is_err() {
+                rt.dirty.store(true, Ordering::Relaxed);
+                deferred = true;
+                result = Some(r);
+            } else if result.is_none() {
+                result = Some(r);
+            }
+        }
+        if let Some(r) = result {
+            self.note_save(crate::journal::Saved::Scrollback, r);
         }
         deferred
+    }
+
+    /// Compress the old scrollback of quiet panes, and give free memory back to the system
+    /// when that or a closed pane left some. Returns true when a busy pane is left for later.
+    fn save_memory(&self) -> bool {
+        let rts: Vec<Arc<PaneRt>> = self.panes.lock().values().cloned().collect();
+        let mut freed = self.freed.swap(false, Ordering::Relaxed);
+        let mut later = false;
+        let compress = self.setting_bool("scrollback_compress", true);
+        for rt in rts {
+            match rt.compact(compress) {
+                Some(did) => freed |= did,
+                None => later = true,
+            }
+        }
+        if freed {
+            crate::limits::release_free_memory();
+        }
+        later
     }
 
     /// Rebuild sessions from the last snapshot plus the journal, and respawn panes.
@@ -1054,15 +1313,33 @@ impl Server {
             return;
         };
         self.journal.set_loaded_gen(loaded.generation);
+        if let Some(text) = &loaded.recovered {
+            self.tell("Ladybird recovered your sessions", text);
+        }
         let mut model = loaded.model;
         if model.schema > crate::workspace::STATE_SCHEMA {
-            crate::log(&format!(
-                "state.json schema {} is newer than this server's {}; unknown fields are dropped",
+            // A downgrade. What this version does not know is dropped at the next save, so the
+            // newer file is kept for the way back.
+            let keep = format!("{}.v{}", crate::journal::SNAPSHOT, model.schema);
+            let copied = std::fs::copy(
+                self.home.join(crate::journal::SNAPSHOT),
+                self.home.join(&keep),
+            );
+            let text = format!(
+                "state.json was written by a newer Ladybird (schema {}, this server reads {}). \
+                 Settings only the newer version knows are ignored; {}.",
                 model.schema,
-                crate::workspace::STATE_SCHEMA
-            ));
+                crate::workspace::STATE_SCHEMA,
+                match copied {
+                    Ok(_) => format!("the newer file is kept as {keep}"),
+                    Err(e) => format!("keeping a copy failed: {e}"),
+                }
+            );
+            crate::log(&text);
+            self.tell("Older Ladybird server", &text);
         }
         model.schema = crate::workspace::STATE_SCHEMA;
+        model.version = model.version.max(1);
         // Repair layouts and drop dangling references.
         for s in &mut model.sessions {
             for t in &mut s.tabs {
@@ -1147,7 +1424,24 @@ impl Server {
                     }
                     (r, None) => r,
                 };
-                match resume {
+                // An agent whose worktree was deleted must not go on somewhere else.
+                let lost = p
+                    .lineage
+                    .as_ref()
+                    .and_then(|l| l.worktree.as_ref())
+                    .filter(|w| {
+                        !Path::new(&w.path).is_dir() && Path::new(&p.cwd).starts_with(&w.path)
+                    });
+                if let Some(w) = lost {
+                    hint.extend_from_slice(
+                        format!(
+                            "\x1b[31m(its worktree {} is gone)\x1b[0m\r\n",
+                            lb_term::clean_text(&w.path)
+                        )
+                        .as_bytes(),
+                    );
+                }
+                match resume.filter(|_| lost.is_none()) {
                     Some(cmd) => p.command = cmd,
                     None => {
                         hint.extend_from_slice(
@@ -1176,19 +1470,135 @@ impl Server {
             };
             plans.push((num, hint, env));
         }
-        *self.model.lock() = model;
         let dir = self.home.join("scrollback");
+        drop_orphans(&dir, &model);
+        *self.model.lock() = model;
         for (num, hint, env) in plans {
-            let mut prelude = std::fs::read(dir.join(format!("p{num}.bin"))).unwrap_or_default();
-            if !prelude.is_empty() {
+            let snapshot = std::fs::read(dir.join(format!("p{num}.bin"))).unwrap_or_default();
+            let mut prelude = Vec::new();
+            if !snapshot.is_empty() {
                 prelude.extend_from_slice(b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restored \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
             }
             prelude.extend_from_slice(&hint);
-            if let Err(e) = self.start_pane(num, env, Some(&prelude)) {
-                crate::log(&format!("restore p{num}: {}", e.message));
-            }
+            self.start_restored(num, env, snapshot, &prelude);
         }
         self.changed();
+    }
+
+    /// Start a restored pane. Unlike [`Server::start_pane`], a failure never removes the pane:
+    /// its place in the layout, its scrollback and its command are the user's. A program that is
+    /// gone (a shell uninstalled or moved by an upgrade) falls back to the default shell; when
+    /// even that fails (no file descriptors, no processes) the pane stays, says why, and can be
+    /// restarted.
+    fn start_restored(
+        self: &Arc<Self>,
+        num: u32,
+        mut env: Vec<(String, String)>,
+        snapshot: Vec<u8>,
+        prelude: &[u8],
+    ) {
+        let Some(pane) = self.model.lock().panes.get(&num).cloned() else {
+            return;
+        };
+        env.extend(self.fleets.pane_env(&pane));
+        let rt = PaneRt::with_scrollback(
+            num,
+            pane.cols,
+            pane.rows,
+            pane.agent.is_some(),
+            self.scrollback_lines(),
+        );
+        if let Err(e) = pty::spawn_parser(self, &rt) {
+            // No parse pool: no pane can work, but the model stays as saved.
+            crate::log(&format!("restore p{num}: thread: {e}"));
+            return;
+        }
+        if !snapshot.is_empty() || !prelude.is_empty() {
+            rt.inner.lock().attn.on_replay();
+        }
+        if pane.agent.is_some() {
+            rt.inner.lock().tracker.set_restored();
+        }
+        rt.restore(snapshot);
+        rt.inject(prelude);
+        self.panes.lock().insert(num, rt.clone());
+        let note = |what: &[String], e: &anyhow::Error, then: &str| {
+            crate::log(&format!("restore p{num}: {}: {e:#}", lb_shell_join(what)));
+            let text = lb_term::clean_text(&format!("{}: {e:#}", lb_shell_join(what)));
+            rt.inject(format!("\x1b[31m(could not start {text})\x1b[0m\r\n{then}").as_bytes());
+        };
+        let started =
+            match self.spawn_into(&rt, &pane.command, &pane.cwd, env, pane.cols, pane.rows) {
+                Ok(pid) => Ok((pid, None)),
+                Err(e) => {
+                    let shell = self.default_command();
+                    if shell == pane.command {
+                        Err(e)
+                    } else {
+                        note(&pane.command, &e, "");
+                        self.spawn_into(&rt, &shell, &pane.cwd, Vec::new(), pane.cols, pane.rows)
+                            .map(|pid| (pid, Some(shell)))
+                    }
+                }
+            };
+        let mut m = self.model.lock();
+        let Some(p) = m.panes.get_mut(&num) else {
+            return;
+        };
+        match started {
+            Ok((pid, shell)) => {
+                p.pid = pid;
+                let (id, cwd) = (p.id.clone(), p.cwd.clone());
+                if let Some(s) = shell {
+                    p.command = s;
+                    p.agent = None;
+                    m.shells.insert(num);
+                }
+                drop(m);
+                if let Some(g) = self.git.get() {
+                    g.request(&id, &cwd);
+                }
+            }
+            Err(e) => {
+                p.status = Status {
+                    state: StatusState::Failed,
+                    reason: Some("could not start".into()),
+                    since: now_s(),
+                    source: StatusSource::Exit,
+                };
+                p.exit_code = Some(127);
+                let cmd = p.command.clone();
+                drop(m);
+                rt.wait_tx.send_modify(|w| {
+                    w.exit_code = Some(127);
+                    w.state = StatusState::Failed;
+                });
+                note(
+                    &cmd,
+                    &e,
+                    "\x1b[2m(restart this pane to try again)\x1b[0m\r\n",
+                );
+            }
+        }
+    }
+}
+
+/// Scrollback of panes that were closed while the server went down (their file is normally
+/// deleted with the pane). Only numbers the model has already handed out: a file it does not
+/// know yet is left alone.
+fn drop_orphans(dir: &Path, m: &Model) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let num = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".bin"))
+            .and_then(lb_proto::model::pane_number);
+        if num.is_some_and(|n| n <= m.next_pane && !m.panes.contains_key(&n)) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -1395,9 +1805,12 @@ pub async fn scroll_flusher(srv: Arc<Server>) {
             return;
         }
         let s = srv.clone();
-        let deferred = tokio::task::spawn_blocking(move || s.flush_scrollback(false))
-            .await
-            .unwrap_or(false);
+        let deferred = tokio::task::spawn_blocking(move || {
+            let deferred = s.flush_scrollback(false);
+            s.save_memory() || deferred
+        })
+        .await
+        .unwrap_or(false);
         if deferred {
             // A pane whose snapshot is expensive (huge output) is flushed less often.
             srv.scroll_dirty.notify_one();
@@ -1419,8 +1832,7 @@ pub async fn ticker(srv: Arc<Server>) {
                 let mut g = rt.inner.lock();
                 let inner = &mut *g;
                 let changed = inner.tracker.tick_with_screen(now, &inner.term).is_some();
-                let a =
-                    crate::attention::refresh(inner, now, &acfg).map(|a| (a, inner.attn.ends()));
+                let a = crate::attention::refresh(inner, now, &acfg);
                 for d in [
                     inner.tracker.next_deadline(),
                     inner.attn.next_deadline(&inner.tracker, &acfg),
@@ -1430,15 +1842,15 @@ pub async fn ticker(srv: Arc<Server>) {
                 {
                     next = Some(next.map_or(d, |n| n.min(d)));
                 }
-                (changed.then(|| tracked(&inner.tracker)), a)
+                (changed.then(|| tracked(inner)), a)
             };
-            if let Some(t) = t {
-                srv.on_tracked(rt, t);
-            }
-            if let Some((a, ends)) = a {
-                crate::attention::publish(&srv, rt, a, ends);
+            if t.is_some() || a.is_some() {
+                srv.publish(rt, t, a);
             }
         }
+        // The wait has no end while every pane rests: a pane closed meanwhile must not be kept
+        // here with its whole history.
+        drop(rts);
         match next {
             Some(d) => {
                 srv.ticker_idle.store(false, Ordering::SeqCst);
@@ -1453,16 +1865,27 @@ pub async fn ticker(srv: Arc<Server>) {
     }
 }
 
-/// (state, reason, source) of a tracker.
-pub type Tracked = (StatusState, Option<String>, StatusSource);
+/// A pane's status as its tracker has it, to be published after the pane lock is let go.
+pub struct Tracked {
+    state: StatusState,
+    reason: Option<String>,
+    source: StatusSource,
+    stamp: u64,
+}
 
-pub fn tracked(t: &term::StatusTracker) -> Tracked {
-    let source = if t.from_protocol() {
-        StatusSource::Protocol
-    } else {
-        StatusSource::Heuristic
-    };
-    (t.state(), t.reason().map(String::from), source)
+pub fn tracked(inner: &mut PaneInner) -> Tracked {
+    let stamp = inner.stamp();
+    let t = &inner.tracker;
+    Tracked {
+        state: t.state(),
+        reason: t.reason().map(String::from),
+        source: if t.from_protocol() {
+            StatusSource::Protocol
+        } else {
+            StatusSource::Heuristic
+        },
+        stamp,
+    }
 }
 
 // ---------- Lua host ----------
@@ -1506,6 +1929,7 @@ pub fn spawn_lua(srv: &Arc<Server>) {
     lb_term::graphics::Budget::global().set_cap_setting(cfg.result.settings.get("graphics_max_mb"));
     srv.attn.reload(&cfg.result.settings);
     *srv.config.write() = cfg;
+    srv.scroll_dirty.notify_one();
     let _ = srv.lua.set(handle);
 }
 
@@ -1604,5 +2028,100 @@ mod resume_tests {
         assert!(!resume_allowed(&v(&["env", "tail"]), &tail, &tail));
         assert!(!resume_allowed(&v(&["claude", "a\nb"]), &claude, &claude));
         assert!(!resume_allowed(&[], &claude, &claude));
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+    use lb_proto::model::Need;
+
+    /// A bare server with one pane that runs a command.
+    fn pane(tag: &str) -> (tokio::runtime::Runtime, Server, Arc<PaneRt>, PathBuf) {
+        let home = std::env::temp_dir().join(format!("lb-publish-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.clone(), "t".into(), rt.handle().clone());
+        let spec = NewPane {
+            cwd: None,
+            command: Some(vec!["make".into()]),
+            env: Vec::new(),
+            label: None,
+            cols: 80,
+            rows: 24,
+        };
+        srv.meta_pane(&mut srv.model.lock(), &spec, 1).ok().unwrap();
+        let p = PaneRt::new(1, 80, 24, false);
+        srv.panes.lock().insert(1, p.clone());
+        (rt, srv, p, home)
+    }
+
+    /// What a parse of `out` finds, not published yet.
+    fn parse(
+        srv: &Server,
+        p: &PaneRt,
+        out: &[u8],
+    ) -> (Option<Tracked>, Option<crate::attention::Change>) {
+        let mut g = p.inner.lock();
+        let now = Instant::now();
+        let mut changed = false;
+        for ev in g.term.feed(out) {
+            g.attn.on_event(&ev);
+            changed |= match ev {
+                TermEvent::Bell => g.tracker.on_bell(now),
+                TermEvent::CommandStart { .. } => g.tracker.on_command_start(now),
+                TermEvent::CommandEnd { exit_code, .. } => g.tracker.on_command_end(now, exit_code),
+                _ => false,
+            };
+        }
+        changed |= g.tracker.on_output(now, out);
+        g.attn.on_output(now);
+        let a = crate::attention::refresh(&mut g, now, &srv.attn.get());
+        (changed.then(|| tracked(&mut g)), a)
+    }
+
+    /// A parse lets go of the pane before it publishes what it found. The exit can come in
+    /// between, and is final: status, attention and the count `wait { fresh }` compares.
+    #[test]
+    fn a_state_found_before_the_exit_never_replaces_it() {
+        let (_rt, srv, p, home) = pane("exit");
+        let srv = Arc::new(srv);
+        let (status, attention) = parse(&srv, &p, b"\x1b]133;C\x07building\r\n\x07");
+        assert!(status.is_some() && attention.is_some());
+        srv.on_exit(&p, p.generation(), 3);
+        srv.publish(&p, status, attention);
+        let m = srv.model.lock();
+        let x = &m.panes[&1];
+        assert_eq!(x.status.state, StatusState::Failed);
+        assert_eq!(x.attention.finished, Some(3));
+        assert_eq!((x.attention.need, x.attention.unread), (None, true));
+        let w = p.wait_tx.borrow().clone();
+        assert_eq!((w.exit_code, w.state), (Some(3), StatusState::Failed));
+        assert_eq!((w.need, w.ends), (None, 1));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The same between any two threads: what was found last stays, whoever publishes first.
+    #[test]
+    fn states_published_in_the_wrong_order_end_with_the_later_one() {
+        let (_rt, srv, p, home) = pane("order");
+        let first = parse(
+            &srv,
+            &p,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07a\r\n",
+        );
+        let second = parse(&srv, &p, b"\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(second.0.is_some() && second.1.is_some());
+        srv.publish(&p, second.0, second.1);
+        srv.publish(&p, first.0, first.1);
+        let want = tracked(&mut p.inner.lock());
+        let m = srv.model.lock();
+        let x = &m.panes[&1];
+        assert_eq!(x.status.state, want.state);
+        assert_eq!(x.attention.need, Some(Need::Prompt));
+        assert_eq!(x.attention.finished, Some(1));
+        assert_eq!(p.wait_tx.borrow().ends, 1);
+        assert_eq!(p.wait_tx.borrow().need, Some(Need::Prompt));
+        let _ = std::fs::remove_dir_all(home);
     }
 }

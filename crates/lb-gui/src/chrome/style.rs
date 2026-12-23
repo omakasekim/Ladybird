@@ -16,6 +16,8 @@ pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS: f32 = 8.0;
 pub const RADIUS_LG: f32 = 12.0;
 pub const HAIRLINE: f32 = 1.0;
+/// Width of the keyboard focus ring.
+pub const FOCUS_W: f32 = 2.0;
 pub const SHADOW_BLUR: f32 = 24.0;
 
 pub const FONT_XS: f32 = 11.0;

@@ -25,6 +25,12 @@ const KO: &[(&str, &str)] = &[
     ("Restart Pane", "패널 다시 시작"),
     ("Close Pane", "패널 닫기"),
     ("Close Tab", "탭 닫기"),
+    ("Undo Close", "닫기 취소"),
+    ("Layouts\u{2026}", "레이아웃\u{2026}"),
+    (
+        "Save Session as Layout\u{2026}",
+        "세션을 레이아웃으로 저장\u{2026}",
+    ),
     ("Edit", "편집"),
     ("Copy", "복사하기"),
     ("Paste", "붙여넣기"),

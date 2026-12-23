@@ -1,0 +1,766 @@
+//! The exact part of a snapshot: what no byte stream can say.
+//!
+//! A snapshot is terminal output that rebuilds the screen, so any terminal can show it. A few
+//! states cannot be reached by output that starts from an empty screen: half of a wide
+//! character left in the last column, a soft wrap on the last row of the screen, a pending wrap
+//! on a row that already wrapped, a cursor saved on the inactive screen. `snapshot.rs` writes
+//! the closest thing and says that it was not sure. [`snapshot`](Terminal::snapshot) then
+//! replays the bytes into a scratch terminal, compares the two ([`diff`]) and puts what differs
+//! in front, as a private OSC that everything else ignores:
+//!
+//! `ESC ] 7711 ; snap=1 ; <length of the output that follows> ; <base64> ESC \`
+//!
+//! [`SnapshotReader`] applies it after exactly that much output. Only a reader that was handed
+//! a snapshot looks for it, and only at its first byte, so a program cannot send one.
+
+use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::vte::ansi::{CharsetIndex, StandardCharset};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+
+use crate::cold::{decode_row, encode_row, get_len, put_len};
+use crate::compact::{Rows, on_primary};
+use crate::graphics::Placement;
+use crate::{TermEvent, Terminal};
+
+/// Start of the exact part.
+const HEAD: &[u8] = b"\x1b]7711;snap=1;";
+/// Largest exact part accepted, unpacked.
+const MAX_RAW: usize = 64 << 20;
+/// Cells it may hold (24 bytes each in memory).
+const MAX_CELLS: usize = 16 << 20;
+/// Bound of image positions, far above any scrollback.
+const LINES: i64 = 1 << 30;
+
+const SLOTS: [CharsetIndex; 4] = [
+    CharsetIndex::G0,
+    CharsetIndex::G1,
+    CharsetIndex::G2,
+    CharsetIndex::G3,
+];
+
+/// Same content for every reader (`extra` may be allocated and empty).
+pub(crate) fn cell_eq(a: &Cell, b: &Cell) -> bool {
+    a.c == b.c
+        && a.flags == b.flags
+        && a.fg == b.fg
+        && a.bg == b.bg
+        && ((a.extra.is_none() && b.extra.is_none())
+            || (a.zerowidth().unwrap_or(&[]) == b.zerowidth().unwrap_or(&[])
+                && a.underline_color() == b.underline_color()
+                && link_eq(a, b)))
+}
+
+/// Nothing in the cell's extra part: a cleared cluster leaves an empty list of zero-width chars.
+#[inline]
+pub(crate) fn no_extra(c: &Cell) -> bool {
+    c.extra.is_none()
+        || (c.zerowidth().is_none_or(<[char]>::is_empty)
+            && c.underline_color().is_none()
+            && c.hyperlink().is_none())
+}
+
+/// Links sent without an id get one from a counter shared by all terminals of the process:
+/// two terminals fed the same output number them differently.
+fn link_eq(a: &Cell, b: &Cell) -> bool {
+    let own = |id: &str| id.ends_with("_alacritty");
+    match (a.hyperlink(), b.hyperlink()) {
+        (Some(a), Some(b)) => a == b || (a.uri() == b.uri() && own(a.id()) && own(b.id())),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// [`cell_eq`] for whole rows.
+pub fn row_eq(a: &[Cell], b: &[Cell]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| cell_eq(a, b))
+}
+
+fn cursor_eq(a: &Cursor<Cell>, b: &Cursor<Cell>) -> bool {
+    a.point == b.point
+        && a.input_needs_wrap == b.input_needs_wrap
+        && a.charsets == b.charsets
+        && cell_eq(&a.template, &b.template)
+}
+
+/// Cursors of the two screens, as far as they matter later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// The active screen's.
+    Cursor,
+    /// The active screen's saved cursor.
+    Saved,
+    /// The primary screen's, while the alternate one is active (its saved cursor is the same).
+    Primary,
+    /// The alternate screen's saved cursor, while the primary one is active.
+    AltSaved,
+    /// The primary screen's saved cursor from before `CSI ? 47 h` (`xterm.rs`).
+    Before47,
+}
+
+const CURSORS: [Slot; 5] = [
+    Slot::Cursor,
+    Slot::Saved,
+    Slot::Primary,
+    Slot::AltSaved,
+    Slot::Before47,
+];
+
+/// Differences between a terminal and what its snapshot's output rebuilds.
+#[derive(Default)]
+pub(crate) struct Patch {
+    cols: usize,
+    rows: usize,
+    /// Primary history rows, when the count differs.
+    history: Option<usize>,
+    /// (alternate screen, grid line, cells).
+    lines: Vec<(bool, i32, Vec<Cell>)>,
+    cursors: Vec<(Slot, Option<Cursor<Cell>>)>,
+    /// `saved_origin`, `saved_gl` (`xterm.rs`).
+    saved: Option<([bool; 2], [CharsetIndex; 2])>,
+    /// The character REP repeats.
+    repeat: Option<char>,
+    /// Images whose top row is not a line of the snapshot (it left the scrollback) and those
+    /// placed relative to them. Lines count from the top of the screen.
+    images: Vec<Placement>,
+    /// Kitty image numbers (`I=`): (image id, number), oldest first.
+    numbers: Vec<(u32, u32)>,
+}
+
+impl Patch {
+    fn is_empty(&self) -> bool {
+        self.history.is_none()
+            && self.lines.is_empty()
+            && self.cursors.is_empty()
+            && self.saved.is_none()
+            && self.repeat.is_none()
+            && self.images.is_empty()
+            && self.numbers.is_empty()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        put_len(&mut o, self.cols);
+        put_len(&mut o, self.rows);
+        put_len(&mut o, self.history.map_or(0, |h| h + 1));
+        put_len(&mut o, self.lines.len());
+        for (alt, line, cells) in &self.lines {
+            o.push(u8::from(*alt));
+            put_line(&mut o, *line);
+            encode_row(cells, &mut o);
+        }
+        put_len(&mut o, self.cursors.len());
+        for (slot, c) in &self.cursors {
+            o.push(CURSORS.iter().position(|s| s == slot).unwrap_or(0) as u8);
+            let Some(c) = c else {
+                o.push(0);
+                continue;
+            };
+            o.push(1 | u8::from(c.input_needs_wrap) << 1);
+            put_line(&mut o, c.point.line.0);
+            put_len(&mut o, c.point.column.0);
+            let sets = SLOTS.iter().enumerate().fold(0, |m, (i, &s)| {
+                m | u8::from(c.charsets[s] != StandardCharset::Ascii) << i
+            });
+            o.push(sets);
+            encode_row(std::slice::from_ref(&c.template), &mut o);
+        }
+        match self.saved {
+            Some((origin, gl)) => {
+                o.push(1 | u8::from(origin[0]) << 1 | u8::from(origin[1]) << 2);
+                o.push(gl[0] as u8 | (gl[1] as u8) << 4);
+            }
+            None => o.push(0),
+        }
+        put_len(&mut o, self.repeat.map_or(0, |c| c as usize));
+        put_len(&mut o, self.images.len());
+        for p in &self.images {
+            o.push(u8::from(p.alt) | u8::from(p.parent.is_some()) << 1);
+            put_line(&mut o, p.line.clamp(-LINES, LINES) as i32);
+            let (of, of_id) = p.parent.unwrap_or_default();
+            for n in [
+                p.image_id,
+                p.id,
+                u32::from(p.col),
+                u32::from(p.cols),
+                u32::from(p.rows),
+            ]
+            .into_iter()
+            .chain(p.src)
+            .chain([u32::from(p.offset.0), u32::from(p.offset.1), of, of_id])
+            {
+                put_len(&mut o, n as usize);
+            }
+            for n in [p.z, p.rel.0, p.rel.1] {
+                put_line(&mut o, n);
+            }
+        }
+        put_len(&mut o, self.numbers.len());
+        for (id, number) in &self.numbers {
+            put_len(&mut o, *id as usize);
+            put_len(&mut o, *number as usize);
+        }
+        o
+    }
+
+    /// `None` for anything malformed or out of range.
+    fn decode(b: &[u8]) -> Option<Patch> {
+        let pos = &mut 0;
+        let mut p = Patch {
+            cols: get_len(b, pos),
+            rows: get_len(b, pos),
+            ..Patch::default()
+        };
+        if !(1..=usize::from(u16::MAX)).contains(&p.cols)
+            || !(1..=usize::from(u16::MAX)).contains(&p.rows)
+        {
+            return None;
+        }
+        p.history = get_len(b, pos).checked_sub(1);
+        let mut link = None;
+        for _ in 0..get_len(b, pos) {
+            let alt = get_byte(b, pos)? != 0;
+            let line = get_line(b, pos);
+            b.get(*pos)?;
+            if (p.lines.len() + 1) * p.cols > MAX_CELLS {
+                return None;
+            }
+            let mut cells = Vec::with_capacity(p.cols);
+            *pos = decode_row(b, *pos, p.cols, Some(&mut cells), &mut link);
+            p.lines.push((alt, line, cells));
+        }
+        for _ in 0..get_len(b, pos) {
+            let slot = *CURSORS.get(usize::from(get_byte(b, pos)?))?;
+            let flags = get_byte(b, pos)?;
+            if flags == 0 {
+                p.cursors.push((slot, None));
+                continue;
+            }
+            let mut c = Cursor::<Cell> {
+                input_needs_wrap: flags & 2 != 0,
+                ..Cursor::default()
+            };
+            let line = get_line(b, pos).clamp(0, p.rows as i32 - 1);
+            c.point = Point::new(Line(line), Column(get_len(b, pos).min(p.cols - 1)));
+            let sets = get_byte(b, pos)?;
+            for (i, &s) in SLOTS.iter().enumerate() {
+                if sets >> i & 1 != 0 {
+                    c.charsets[s] = StandardCharset::SpecialCharacterAndLineDrawing;
+                }
+            }
+            let mut cells = Vec::with_capacity(1);
+            *pos = decode_row(b, *pos, 1, Some(&mut cells), &mut link);
+            c.template = cells.pop()?;
+            p.cursors.push((slot, Some(c)));
+        }
+        let saved = get_byte(b, pos)?;
+        if saved != 0 {
+            let gl = get_byte(b, pos)?;
+            let slot = |n: u8| SLOTS[usize::from(n & 3)];
+            p.saved = Some(([saved & 2 != 0, saved & 4 != 0], [slot(gl), slot(gl >> 4)]));
+        }
+        p.repeat = u32::try_from(get_len(b, pos))
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|&c| !c.is_control() || c == '\x7f');
+        for _ in 0..get_len(b, pos) {
+            let flags = get_byte(b, pos)?;
+            let line = i64::from(get_line(b, pos)).clamp(-LINES, LINES);
+            let mut n = [0u32; 13];
+            for v in &mut n {
+                *v = u32::try_from(get_len(b, pos)).ok()?;
+            }
+            let small = |n: u32| u16::try_from(n).ok();
+            let (z, rel) = (get_line(b, pos), (get_line(b, pos), get_line(b, pos)));
+            p.images.push(Placement {
+                image_id: n[0],
+                id: n[1],
+                line,
+                col: small(n[2])?,
+                alt: flags & 1 != 0,
+                cols: small(n[3])?,
+                rows: small(n[4])?,
+                src: [n[5], n[6], n[7], n[8]],
+                offset: (small(n[9])?, small(n[10])?),
+                z,
+                virtual_: false,
+                parent: (flags & 2 != 0).then_some((n[11], n[12])),
+                rel,
+            });
+        }
+        for _ in 0..get_len(b, pos) {
+            b.get(*pos)?;
+            let mut n = || u32::try_from(get_len(b, pos)).ok();
+            p.numbers.push((n()?, n()?));
+        }
+        Some(p)
+    }
+
+    /// Make `t` the terminal the snapshot was taken of. Does nothing at another size: the
+    /// output alone is right there, as far as it can be.
+    fn apply(self, t: &mut Terminal) {
+        if (self.cols, self.rows) != (t.term.columns(), t.term.screen_lines()) {
+            return;
+        }
+        let alt = t.term.mode().contains(TermMode::ALT_SCREEN);
+        if self.history.is_some() || self.lines.iter().any(|l| !l.0) {
+            t.thaw(usize::MAX);
+        }
+        if let Some(want) = self.history {
+            let limit = t.scrollback;
+            let want = want.min(limit);
+            let had = on_primary(&mut t.term, |term| {
+                let g = term.grid_mut();
+                let had = g.history_size();
+                g.update_history(want);
+                if want > had {
+                    g.initialize_all();
+                }
+                g.update_history(limit);
+                had
+            });
+            // Lines dropped keep the numbers of the lines after them; lines added are older.
+            t.extra.evicted += had.saturating_sub(want) as u64;
+            if alt {
+                t.extra.main_history = want;
+            }
+            t.slack.changed();
+        }
+        let put = |g: &mut Grid<Cell>, line: i32, cells: &[Cell]| {
+            if line < g.screen_lines() as i32
+                && line >= -(g.history_size() as i32)
+                && cells.len() == g.columns()
+            {
+                g[Line(line)][..].clone_from_slice(cells);
+            }
+        };
+        if self.lines.iter().any(|l| l.0 != alt) {
+            on_primary(&mut t.term, |term| {
+                for (_, line, cells) in self.lines.iter().filter(|l| !l.0 && alt) {
+                    put(term.grid_mut(), *line, cells);
+                }
+            });
+        }
+        for (_, line, cells) in self.lines.iter().filter(|l| l.0 == alt) {
+            put(t.term.grid_mut(), *line, cells);
+        }
+        for (slot, c) in self.cursors {
+            match (slot, c) {
+                (Slot::Cursor, Some(c)) => t.term.grid_mut().cursor = c,
+                (Slot::Saved, Some(c)) => t.term.grid_mut().saved_cursor = c,
+                (Slot::Primary, Some(c)) if alt => {
+                    on_primary(&mut t.term, |term| term.grid_mut().cursor = c);
+                }
+                (Slot::AltSaved, Some(c)) if !alt => {
+                    t.mode_state.xt.alt_decsc = true;
+                    on_alternate(t, |g| g.saved_cursor = c);
+                }
+                (Slot::Before47, c) if alt => t.mode_state.xt.alt_saved = c,
+                _ => {}
+            }
+        }
+        if let Some((origin, gl)) = self.saved {
+            t.mode_state.xt.saved_origin = origin;
+            t.mode_state.xt.saved_gl = gl;
+        }
+        if let Some(c) = self.repeat {
+            t.parser.set_repeatable(c);
+        }
+        let top = t.top_abs();
+        for mut p in self.images {
+            if !p.alt {
+                p.line += top;
+            }
+            t.gfx.restore_placement(p);
+        }
+        t.gfx.set_numbers(&self.numbers);
+        t.view.full_damage = true;
+    }
+}
+
+fn get_byte(b: &[u8], pos: &mut usize) -> Option<u8> {
+    let v = b.get(*pos).copied();
+    *pos += 1;
+    v
+}
+
+fn put_line(o: &mut Vec<u8>, l: i32) {
+    put_len(o, ((l << 1) ^ (l >> 31)) as u32 as usize);
+}
+
+fn get_line(b: &[u8], pos: &mut usize) -> i32 {
+    let v = get_len(b, pos) as u32;
+    (v >> 1) as i32 ^ -((v & 1) as i32)
+}
+
+/// Reach the alternate grid while the primary screen is active. Its cells are lost, as they
+/// are whenever that screen is entered; the primary screen keeps its state.
+pub(crate) fn on_alternate<R>(t: &mut Terminal, f: impl FnOnce(&mut Grid<Cell>) -> R) -> R {
+    let term = &mut t.term;
+    let saved = term.grid().saved_cursor.clone();
+    let selection = term.selection.take();
+    term.swap_alt();
+    let r = f(term.grid_mut());
+    term.swap_alt();
+    term.grid_mut().saved_cursor = saved;
+    term.selection = selection;
+    r
+}
+
+/// Compare the rows of the active screens of `a` and `b`; `lines` gets those of `a` that differ.
+fn diff_rows(a: &mut Rows<'_>, b: &mut Rows<'_>, alt: bool, p: &mut Patch) {
+    if a.top() != b.top() {
+        p.history = Some(-a.top() as usize);
+    }
+    let blank = vec![Cell::default(); a.grid.columns()];
+    for l in a.top()..=a.bottom() {
+        let row = a.row(l);
+        let other = if l >= b.top() { b.row(l) } else { &blank[..] };
+        if !row_eq(row, other) {
+            p.lines.push((alt, l, row.to_vec()));
+        }
+    }
+}
+
+/// One cursor of two terminals; `None` where there is none.
+type CursorPair = (Slot, Option<Cursor<Cell>>, Option<Cursor<Cell>>);
+
+/// What to change in `b` to make it `a`: rows, cursors and what DECSC saved. Both have the same
+/// size and the same screen active.
+pub(crate) fn diff(a: &mut Terminal, b: &mut Terminal) -> Patch {
+    let mut p = Patch {
+        cols: a.term.columns(),
+        rows: a.term.screen_lines(),
+        ..Patch::default()
+    };
+    let alt = a.term.mode().contains(TermMode::ALT_SCREEN);
+    let mut cursors: Vec<CursorPair> = Vec::new();
+    {
+        let (cold_a, cold_b) = (&a.cold, &b.cold);
+        let term_b = &mut b.term;
+        on_primary(&mut a.term, |ta| {
+            on_primary(term_b, |tb| {
+                let (mut ra, mut rb) = (Rows::new(ta, Some(cold_a)), Rows::new(tb, Some(cold_b)));
+                diff_rows(&mut ra, &mut rb, false, &mut p);
+                if alt {
+                    let of = |r: &Rows<'_>| Some(r.grid.cursor.clone());
+                    cursors.push((Slot::Primary, of(&ra), of(&rb)));
+                }
+            });
+        });
+    }
+    if alt {
+        let (mut ra, mut rb) = (Rows::new(&a.term, None), Rows::new(&b.term, None));
+        diff_rows(&mut ra, &mut rb, true, &mut p);
+        cursors.push((
+            Slot::Before47,
+            a.mode_state.xt.alt_saved.clone(),
+            b.mode_state.xt.alt_saved.clone(),
+        ));
+    } else if a.mode_state.xt.alt_decsc || b.mode_state.xt.alt_decsc {
+        let of = |t: &mut Terminal| Some(on_alternate(t, |g| g.saved_cursor.clone()));
+        cursors.push((Slot::AltSaved, of(a), of(b)));
+    }
+    let (ga, gb) = (a.term.grid(), b.term.grid());
+    cursors.push((
+        Slot::Saved,
+        Some(ga.saved_cursor.clone()),
+        Some(gb.saved_cursor.clone()),
+    ));
+    cursors.push((
+        Slot::Cursor,
+        Some(ga.cursor.clone()),
+        Some(gb.cursor.clone()),
+    ));
+    for (slot, a, b) in cursors {
+        let same = match (&a, &b) {
+            (Some(a), Some(b)) => cursor_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            p.cursors.push((slot, a));
+        }
+    }
+    let saved = |t: &Terminal| (t.mode_state.xt.saved_origin, t.mode_state.xt.saved_gl);
+    if saved(a) != saved(b) {
+        p.saved = Some(saved(a));
+    }
+    p
+}
+
+/// The exact part for `output` (the bytes that rebuild `t`), empty when they do it all.
+/// `drawing`: the ranges of `output` without image data, enough to rebuild the text. `check`:
+/// `snapshot.rs` wrote something it was not sure of.
+pub(crate) fn header(t: &mut Terminal, drawing: &[&[u8]], len: usize, check: bool) -> Vec<u8> {
+    let mut p = Patch {
+        cols: t.term.columns(),
+        rows: t.term.screen_lines(),
+        ..Patch::default()
+    };
+    if check {
+        let mut scratch = Terminal::new(t.cols(), t.rows(), t.scrollback);
+        scratch.set_replies(false);
+        scratch.extra.graphemes = t.extra.graphemes;
+        for part in drawing {
+            for piece in part.chunks(256 << 10) {
+                scratch.advance(piece);
+                scratch.compact();
+            }
+        }
+        let same_screen = |t: &Terminal| t.term.mode().contains(TermMode::ALT_SCREEN);
+        if same_screen(&scratch) == same_screen(t) {
+            p = diff(t, &mut scratch);
+            // The newest lines matter most.
+            let over = p.lines.len().saturating_sub(MAX_CELLS / p.cols);
+            p.lines.drain(..over);
+        }
+    }
+    p.repeat = t.parser.repeatable();
+    p.images = t.gfx.unanchored(t.first_stored_line(), t.top_abs(), p.rows);
+    p.numbers = t.gfx.numbers();
+    if p.is_empty() {
+        return Vec::new();
+    }
+    let mut raw = p.encode();
+    while raw.len() > MAX_RAW && !p.lines.is_empty() {
+        p.lines.drain(..p.lines.len().div_ceil(2));
+        raw = p.encode();
+    }
+    let packed = lz4_flex::block::compress_prepend_size(&raw);
+    let mut out = HEAD.to_vec();
+    out.extend_from_slice(format!("{len};").as_bytes());
+    out.extend_from_slice(B64.encode(packed).as_bytes());
+    out.extend_from_slice(b"\x1b\\");
+    out
+}
+
+/// Split a snapshot with an exact part into that part, the length of the output it covers and
+/// the output.
+fn split(bytes: &[u8]) -> Option<(Patch, usize, &[u8])> {
+    let rest = bytes.strip_prefix(HEAD)?;
+    let end = memchr::memchr(0x1b, rest)?;
+    let output = rest[end..].strip_prefix(b"\x1b\\")?;
+    let (len, data) = rest[..end].split_at(memchr::memchr(b';', &rest[..end])?);
+    let len: usize = std::str::from_utf8(len).ok()?.parse().ok()?;
+    let packed = B64.decode(&data[1..]).ok()?;
+    let (size, packed) = lz4_flex::block::uncompressed_size(&packed).ok()?;
+    if size > MAX_RAW || len > output.len() {
+        return None;
+    }
+    let raw = lz4_flex::block::decompress(packed, size).ok()?;
+    Some((Patch::decode(&raw)?, len, output))
+}
+
+/// Feeds a snapshot to a terminal, in pieces if the caller wants to release a lock in between.
+///
+/// ```
+/// use lb_term::{SnapshotReader, Terminal};
+/// let mut a = Terminal::new(20, 3, 100);
+/// a.feed(b"one\r\ntwo");
+/// let snapshot = a.snapshot();
+/// let mut b = Terminal::new(20, 3, 100);
+/// let mut r = SnapshotReader::new(&snapshot);
+/// let mut events = Vec::new();
+/// while r.step(&mut b, 4096, &mut events) {}
+/// assert_eq!(b.text(true, None), a.text(true, None));
+/// ```
+pub struct SnapshotReader<'a> {
+    rest: &'a [u8],
+    /// The exact part, and the output left before it applies.
+    patch: Option<(Patch, usize)>,
+}
+
+impl<'a> SnapshotReader<'a> {
+    pub fn new(snapshot: &'a [u8]) -> SnapshotReader<'a> {
+        match split(snapshot) {
+            Some((patch, len, output)) => SnapshotReader {
+                rest: output,
+                patch: Some((patch, len)),
+            },
+            None => SnapshotReader {
+                rest: snapshot,
+                patch: None,
+            },
+        }
+    }
+
+    /// Feed about `max` more bytes; events go to `out`. Returns whether there is more to feed.
+    pub fn step(&mut self, t: &mut Terminal, max: usize, out: &mut Vec<TermEvent>) -> bool {
+        let max = max.max(1);
+        let n = match &mut self.patch {
+            Some((_, left)) => {
+                let n = max.min(*left);
+                *left -= n;
+                n
+            }
+            None => max.min(self.rest.len()),
+        };
+        let (now, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        if !now.is_empty() {
+            t.feed_into(now, out);
+        }
+        if let Some((p, _)) = self.patch.take_if(|(_, left)| *left == 0) {
+            p.apply(t);
+        }
+        !self.rest.is_empty() || self.patch.is_some()
+    }
+}
+
+impl Terminal {
+    /// Feed a [`snapshot`](Self::snapshot) (and any output appended to it) to a new or reset
+    /// terminal of the same size: it is then in exactly the state of the terminal the
+    /// snapshot was taken of. Feeding it as plain output ([`feed`](Self::feed)) comes as close
+    /// as output can.
+    pub fn feed_snapshot(&mut self, snapshot: &[u8]) -> Vec<TermEvent> {
+        let mut out = Vec::new();
+        let mut r = SnapshotReader::new(snapshot);
+        while r.step(self, usize::MAX, &mut out) {}
+        out
+    }
+
+    /// The first difference between two terminals in anything a program or a user could notice,
+    /// now or after more output; `None` when there is none. With `numbers`, absolute line
+    /// numbers count too. For tests; needs `&mut` to look at both screens.
+    #[doc(hidden)]
+    pub fn difference(&mut self, other: &mut Terminal, numbers: bool) -> Option<String> {
+        let (a, b) = (self, other);
+        macro_rules! same {
+            ($what:literal, $t:ident => $e:expr) => {{
+                let of = |$t: &Terminal| $e;
+                let (x, y) = (of(a), of(b));
+                if x != y {
+                    return Some(format!("{}: {x:?} / {y:?}", $what));
+                }
+            }};
+        }
+        same!("size", t => (t.cols(), t.rows()));
+        same!("modes", t => *t.term.mode());
+        same!("title", t => t.title.clone());
+        same!("saved titles", t => t.mode_state.titles.clone());
+        same!("modifyOtherKeys", t => t.extra.modify_other_keys);
+        same!("cursor style", t => {
+            let s = t.term.cursor_style();
+            (s.shape, s.blinking)
+        });
+        same!("colours", t => {
+            let c = t.term.colors();
+            (0..259).filter_map(|i| c[i].map(|c| (i, c.r, c.g, c.b))).collect::<Vec<_>>()
+        });
+        same!("tab stops", t => t.mode_state.tabs.clone());
+        same!("scroll region", t => t.mode_state.scroll_region.clone());
+        same!("charset in GL", t => t.mode_state.active_charset);
+        same!("SGR pixels", t => t.mode_state.xt.sgr_pixels);
+        same!("bidi modes", t => t.mode_state.xt.bidi);
+        same!("single shift", t => t.mode_state.xt.single_shift);
+        same!("keyboard stacks", t => t.mode_state.xt.kbd.clone());
+        same!("sixel display", t => t.gfx.sixel_display);
+        same!("unfinished input", t => {
+            let mut v = Vec::new();
+            t.unfinished(&mut v);
+            String::from_utf8_lossy(&v).into_owned()
+        });
+        same!("synchronized update", t => t.in_sync_update());
+        if a.parser.repeatable().is_some() && !a.in_sync_update() {
+            same!("repeatable char", t => t.parser.repeatable());
+        }
+        same!("history", t => t.history_size());
+        let p = diff(a, b);
+        if let Some((alt, line, cells)) = p.lines.first() {
+            let mut why = format!("line {line} (alternate: {alt}): {}", describe(cells));
+            if *alt == b.term.mode().contains(TermMode::ALT_SCREEN) {
+                let mut rows = b.rows_view();
+                why.push_str(" / ");
+                why.push_str(&describe(rows.row(*line)));
+            }
+            return Some(why);
+        }
+        if let Some((slot, c)) = p.cursors.first() {
+            return Some(format!("{slot:?} cursor should be {c:?}"));
+        }
+        if let Some(s) = p.saved {
+            return Some(format!("saved origin and charset should be {s:?}"));
+        }
+        if numbers {
+            same!("line numbers", t => (t.first_abs_line(), t.top_abs(), t.first_stored_line()));
+            same!("display offset", t => t.display_offset());
+        }
+        let images = |t: &Terminal| {
+            let top = if numbers { 0 } else { t.top_abs() };
+            let mut v: Vec<_> = t
+                .gfx
+                .placements()
+                .iter()
+                .map(|p| {
+                    (
+                        p.alt,
+                        if p.alt { p.line } else { p.line - top },
+                        p.col,
+                        p.cols,
+                        p.rows,
+                    )
+                })
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        same!("image numbers", t => t.gfx.numbers());
+        let (x, y) = (images(a), images(b));
+        (x != y).then(|| format!("images: {x:?} / {y:?}"))
+    }
+
+    /// REP after anything but the character it repeats is undefined, and a snapshot does not
+    /// keep that character: drop it, so that two terminals can be compared (tests).
+    #[doc(hidden)]
+    pub fn forget_stale_repeat(&mut self) {
+        self.parser.forget_stale_repeat();
+    }
+
+    /// See [`Processor::unfinished`](crate::vt::ansi::Processor::unfinished).
+    pub(crate) fn unfinished(&self, out: &mut Vec<u8>) {
+        let xt = &self.mode_state.xt;
+        let request;
+        let dcs = match &xt.rqss {
+            // DECRQSS: the first bytes, and their count as far as it matters.
+            Some((buf, n)) => {
+                let n = usize::from(*n).min(buf.len() + 1);
+                let mut r = b"\x1bP$q".to_vec();
+                r.extend(buf.iter().chain(b"?").take(n));
+                request = r;
+                Some(&request[..])
+            }
+            None => self.gfx.unfinished_sixel(),
+        };
+        self.parser.unfinished(dcs, out);
+    }
+}
+
+/// Cells that are not blank, for a failing test.
+fn describe(row: &[Cell]) -> String {
+    row.iter()
+        .enumerate()
+        .filter(|(_, c)| !cell_eq(c, &Cell::default()))
+        .map(|(i, c)| {
+            let mut s = format!("{i}:{:?}", c.c);
+            if !c.flags.is_empty() {
+                s.push_str(&format!("{:?}", c.flags));
+            }
+            if c.fg != Cell::default().fg || c.bg != Cell::default().bg {
+                s.push_str(&format!("<{:?},{:?}>", c.fg, c.bg));
+            }
+            if let Some(z) = c.zerowidth().filter(|z| !z.is_empty()) {
+                s.push_str(&format!("+{z:?}"));
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+#[path = "exact_tests.rs"]
+mod tests;

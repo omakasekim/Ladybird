@@ -23,6 +23,47 @@ pub struct ServerView {
     pub conn: Conn,
     pub sessions: Vec<Session>,
     pub panes: BTreeMap<String, Pane>,
+    pub link: Link,
+}
+
+/// How the way to a remote server is doing (net/ping.rs). Stays empty for this machine.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Link {
+    pub rtt_ms: Option<f32>,
+    /// An answer is overdue.
+    pub stalled: bool,
+    /// It was online before: when it is not now, it is being connected again.
+    pub seen: bool,
+}
+
+impl AppState {
+    /// The way to `server`, as predictive echo sees it.
+    pub fn link_of(&self, server: &str) -> crate::term::predict::Link {
+        use crate::term::predict::Link;
+        match self.servers.get(server) {
+            Some(s) if s.id != crate::app::LOCAL => Link::Remote(s.link.rtt_ms),
+            _ => Link::Local,
+        }
+    }
+}
+
+impl ServerView {
+    /// The connection in a word or two for the quiet places (sidebar, status bar): "42 ms",
+    /// "reconnecting"; empty for a server that is simply there.
+    pub fn link_text(&self) -> std::borrow::Cow<'static, str> {
+        use crate::i18n::{self, K};
+        match &self.conn {
+            Conn::Online if self.link.stalled => i18n::t(K::NotAnswering).into(),
+            Conn::Online => match self.link.rtt_ms {
+                None => "".into(),
+                Some(ms) if ms < 1.0 => "<1 ms".into(),
+                Some(ms) => format!("{ms:.0} ms").into(),
+            },
+            Conn::Connecting => i18n::t(K::Connecting).into(),
+            Conn::Offline(_) if self.link.seen => i18n::t(K::Reconnecting).into(),
+            Conn::Offline(_) => i18n::t(K::Offline).into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +99,225 @@ pub struct Overlays {
     pub review: bool,
     /// Agents overview (`agents.overview`, chrome/agents.rs, v0.6).
     pub agents: bool,
+    /// Layout picker (`layouts.open`, chrome/layouts.rs, v0.7).
+    pub layouts: bool,
+    /// Fleets (`fleet.open`, chrome/fleet.rs, v0.7).
+    pub fleet: bool,
+}
+
+/// A yes/no question (chrome/dialogs.rs, v0.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirm {
+    pub title: String,
+    pub body: String,
+    /// The button that goes ahead.
+    pub yes: String,
+    /// Going ahead loses something: the keyboard starts on Cancel.
+    pub danger: bool,
+}
+
+/// Workspace layouts of one server, for the layout picker and the palette (v0.7).
+#[derive(Clone, Debug, Default)]
+pub struct LayoutsView {
+    pub server: ServerId,
+    pub items: Vec<LayoutItem>,
+    /// `layout.list` in flight.
+    pub loading: bool,
+    /// Why the list or the last request failed.
+    pub error: Option<String>,
+    /// Bumped on every change so lists rebuild.
+    pub generation: u64,
+}
+
+/// One `layout.list` entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutItem {
+    pub name: String,
+    /// A saved file; otherwise defined in init.lua (read-only here).
+    pub saved: bool,
+    pub tabs: usize,
+    pub panes: usize,
+    /// Unix seconds.
+    pub saved_at: Option<u64>,
+    /// The file cannot be read.
+    pub error: Option<String>,
+    /// From `layout.get`: what the preview draws.
+    pub shape: Option<LayoutShape>,
+}
+
+/// What a layout opens: its session name and the splits of every tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutShape {
+    pub session: Option<String>,
+    pub tabs: Vec<(String, LayoutNode)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutNode {
+    Split {
+        /// Side by side; otherwise stacked.
+        row: bool,
+        /// One per child, positive.
+        ratios: Vec<f32>,
+        children: Vec<LayoutNode>,
+    },
+    Pane {
+        /// Label or title.
+        name: Option<String>,
+        command: Option<String>,
+        /// The command starts when the layout is opened as written.
+        runs: bool,
+        /// Secrets were cut from the command: it never runs.
+        redacted: bool,
+    },
+}
+
+impl LayoutItem {
+    pub fn parse(v: &serde_json::Value) -> Option<LayoutItem> {
+        let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64);
+        Some(LayoutItem {
+            name: v.get("name")?.as_str()?.to_owned(),
+            saved: v.get("source").and_then(|s| s.as_str()) == Some("saved"),
+            tabs: n("tabs").unwrap_or(0) as usize,
+            panes: n("panes").unwrap_or(0) as usize,
+            saved_at: n("saved_at"),
+            error: v.get("error").and_then(|e| e.as_str()).map(str::to_owned),
+            shape: None,
+        })
+    }
+
+    /// The session it opens (or goes to, when one of that name exists).
+    pub fn session(&self) -> &str {
+        self.shape
+            .as_ref()
+            .and_then(|s| s.session.as_deref())
+            .unwrap_or(&self.name)
+    }
+}
+
+impl LayoutShape {
+    /// From a `layout.get` spec. Anything unexpected becomes a plain pane: this is a drawing,
+    /// the server checks the layout itself.
+    pub fn parse(v: &serde_json::Value) -> LayoutShape {
+        let text = |v: &serde_json::Value, k: &str| {
+            v.get(k)
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        LayoutShape {
+            session: text(v, "session"),
+            tabs: v
+                .get("tabs")
+                .and_then(|t| t.as_array())
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let node = t.get("layout").unwrap_or(&serde_json::Value::Null);
+                    (
+                        text(t, "title").unwrap_or_default(),
+                        LayoutNode::parse(node, 0),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// (commands that start when opened as written, commands that could be started).
+    pub fn commands(&self) -> (usize, usize) {
+        fn walk(n: &LayoutNode, out: &mut (usize, usize)) {
+            match n {
+                LayoutNode::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+                LayoutNode::Pane {
+                    command,
+                    runs,
+                    redacted,
+                    ..
+                } => {
+                    if command.is_some() && !redacted {
+                        out.1 += 1;
+                        out.0 += usize::from(*runs);
+                    }
+                }
+            }
+        }
+        let mut out = (0, 0);
+        self.tabs.iter().for_each(|(_, n)| walk(n, &mut out));
+        out
+    }
+}
+
+impl LayoutNode {
+    fn parse(v: &serde_json::Value, depth: usize) -> LayoutNode {
+        if let Some(children) = v.get("children").and_then(|c| c.as_array())
+            && !children.is_empty()
+            && depth < 16
+        {
+            let ratios: Vec<f32> = v
+                .get("ratios")
+                .and_then(|r| r.as_array())
+                .map(|r| {
+                    r.iter()
+                        .map(|x| x.as_f64().unwrap_or(0.0) as f32)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|r| r.len() == children.len() && r.iter().all(|x| *x > 0.0))
+                .unwrap_or_else(|| vec![1.0; children.len()]);
+            return LayoutNode::Split {
+                row: v.get("split").and_then(|s| s.as_str()) != Some("column"),
+                ratios,
+                children: children
+                    .iter()
+                    .map(|c| LayoutNode::parse(c, depth + 1))
+                    .collect(),
+            };
+        }
+        let text = |k: &str| {
+            v.get(k)
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let command = match v.get("command") {
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(serde_json::Value::Array(a)) => {
+                let argv: Vec<&str> = a.iter().filter_map(|x| x.as_str()).collect();
+                Some(lb_common::settings::join_command(&argv))
+            }
+            _ => None,
+        }
+        .filter(|c| !c.is_empty());
+        let redacted = v.get("redacted").and_then(|r| r.as_bool()).unwrap_or(false);
+        LayoutNode::Pane {
+            name: text("label").or_else(|| text("title")),
+            runs: command.is_some()
+                && !redacted
+                && v.get("run").and_then(|r| r.as_bool()).unwrap_or(true),
+            command,
+            redacted,
+        }
+    }
+}
+
+/// What the layout picker asks the server for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutOp {
+    /// `run`: start every command / none; None does what the layout says.
+    Load {
+        name: String,
+        run: Option<bool>,
+    },
+    Save {
+        name: String,
+        force: bool,
+    },
+    Rename {
+        name: String,
+        to: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 /// One `history.search` entry (newest first in [`HistoryView::rows`]).
@@ -152,6 +412,28 @@ pub struct AppState {
     pub ai: Option<AiView>,
     /// Last screen line per agent pane, from `attention.list` (agents overview, v0.6).
     pub agent_lines: BTreeMap<(ServerId, String), String>,
+    /// One task given to several agents (v0.7).
+    pub fleets: crate::chrome::fleet::Fleets,
+    /// Installed font families, fixed-width ones first (settings, v0.7). Empty until the font
+    /// database is loaded.
+    pub fonts: std::sync::Arc<Vec<FontName>>,
+    /// An open yes/no question (v0.7).
+    pub confirm: Option<Confirm>,
+    /// Workspace layouts (layout picker, palette; v0.7).
+    pub layouts: LayoutsView,
+    /// Host aliases of ~/.ssh/config, read when the palette opens (v0.7).
+    pub hosts: std::sync::Arc<Vec<String>>,
+    /// Setting `reduce_motion` (or the system's): nothing moves or pulses (v0.7).
+    pub reduce_motion: bool,
+    /// Setting `increase_contrast` (or the system's; v0.7).
+    pub contrast: bool,
+}
+
+/// An installed font family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontName {
+    pub name: String,
+    pub mono: bool,
 }
 
 /// The "Explain last failure" overlay: a local model's streamed answer (chrome/ai.rs).
@@ -244,7 +526,7 @@ pub enum ContextWhat {
 }
 
 /// Everything the chrome (or keybindings) can ask the core to do.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     /// Built-in or Lua action by name (ARCHITECTURE "Built-in action names").
     Action {
@@ -265,6 +547,8 @@ pub enum Intent {
     #[allow(dead_code)] // part of the chrome contract; the core handles it
     ToggleSidebar,
     SetTheme(String),
+    /// Show a theme without choosing it (`None`: back to the chosen one).
+    PreviewTheme(Option<String>),
     SetFontSize(f32),
     AddServer {
         name: String,
@@ -292,6 +576,9 @@ pub enum Intent {
     SearchStep(i32),
     SearchClose,
     PasteConfirm(bool),
+    /// Answer to `AppState::confirm`.
+    Confirm(bool),
+    Layout(LayoutOp),
     /// Copy (to = None: clipboard) or send (to = server, pane id) the chosen context.
     Context {
         what: ContextWhat,
@@ -353,4 +640,8 @@ pub enum Overlay {
     Review,
     /// Agents overview (v0.6).
     Agents,
+    /// Layout picker (v0.7).
+    Layouts,
+    /// Fleets of agents (v0.7).
+    Fleet,
 }

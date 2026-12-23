@@ -14,7 +14,7 @@
 //! Goldens are platform-specific (system fonts, GPU rasterisation): a platform without its
 //! directory, or without a GPU adapter, skips with a message. See docs/goldens.md.
 
-mod scenes;
+pub mod scenes;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,12 +25,17 @@ use crate::model::AppState;
 use crate::render::text::Fonts;
 use crate::render::{Batch, Renderer};
 use crate::term::{PaneView, ViewStyle};
-use crate::ui::{Input, Painter, Rect};
+use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
 
 /// A channel may differ by this much before a pixel counts as different.
 pub const CHANNEL_TOL: u8 = 24;
 /// At most this fraction of pixels may differ.
 pub const MAX_DIFF_FRACTION: f64 = 0.002;
+/// Side of the squares (px) that are also checked on their own, one every half side. A small
+/// control is far less than `MAX_DIFF_FRACTION` of a window, but not of the square it is in.
+pub const TILE: u32 = 16;
+/// At most this many pixels of one tile may differ.
+pub const MAX_TILE_DIFF: usize = 8;
 
 /// Extra drawing on the overlay layer of one scene.
 #[derive(Clone, Debug, Default)]
@@ -54,10 +59,25 @@ pub struct Scene {
     pub feeds: HashMap<String, Vec<u8>>,
     pub mode: Mode,
     pub ligatures: bool,
+    /// Physical px every pane is scrolled up by a trackpad.
+    pub scrolled: f32,
     /// Part of the frame (logical px) kept in the golden; `None` = the whole window.
     pub crop: Option<Rect>,
     /// UI language (English unless set).
     pub locale: crate::i18n::Locale,
+    /// The chrome frames up to the one that is kept (the last).
+    pub frames: Vec<Input>,
+    /// Leave out this text or icon of the chrome (counted in drawing order), to check that the
+    /// comparison notices.
+    pub omit: Option<usize>,
+}
+
+/// One frame with the mouse outside the window.
+pub fn still() -> Vec<Input> {
+    vec![Input {
+        mouse: (-1e6, -1e6),
+        ..Default::default()
+    }]
 }
 
 pub struct Image {
@@ -182,12 +202,35 @@ pub struct Diff {
     pub pixels: usize,
     pub total: usize,
     pub max_delta: u8,
+    /// Differing pixels in the worst tile, and its top left corner.
+    pub tile: usize,
+    pub tile_at: (u32, u32),
 }
 
 impl Diff {
     pub fn ok(&self) -> bool {
-        (self.pixels as f64) <= self.total as f64 * MAX_DIFF_FRACTION
+        (self.pixels as f64) <= self.total as f64 * MAX_DIFF_FRACTION && self.tile <= MAX_TILE_DIFF
     }
+}
+
+/// The fullest `TILE` square of counts taken in squares of half its side, `cols` in a row.
+fn worst_tile(half: &[usize], cols: usize) -> (usize, (u32, u32)) {
+    let at = |x: usize, y: usize| {
+        if x < cols {
+            half.get(y * cols + x).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    };
+    let mut worst = (0, (0, 0));
+    for i in 0..half.len() {
+        let (x, y) = (i % cols, i / cols);
+        let n = at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1);
+        if n > worst.0 {
+            worst = (n, (x as u32 * TILE / 2, y as u32 * TILE / 2));
+        }
+    }
+    worst
 }
 
 /// Pixels whose largest channel difference is over `CHANNEL_TOL`; `None` when the sizes differ.
@@ -197,29 +240,37 @@ pub fn compare(a: &Image, b: &Image) -> Option<(Diff, Image)> {
     }
     let mut pixels = 0;
     let mut max_delta = 0;
+    let cols = a.w.div_ceil(TILE / 2).max(1) as usize;
+    let mut half = vec![0; cols * a.h.div_ceil(TILE / 2) as usize];
     let mut vis = Vec::with_capacity(a.rgb.len());
-    for (pa, pb) in a
+    for (i, (pa, pb)) in a
         .rgb
         .as_chunks::<3>()
         .0
         .iter()
         .zip(b.rgb.as_chunks::<3>().0)
+        .enumerate()
     {
         let d = (0..3).map(|i| pa[i].abs_diff(pb[i])).max().unwrap_or(0);
         max_delta = max_delta.max(d);
         if d > CHANNEL_TOL {
             pixels += 1;
+            let (x, y) = (i as u32 % a.w, i as u32 / a.w);
+            half[(y / (TILE / 2)) as usize * cols + (x / (TILE / 2)) as usize] += 1;
             vis.extend_from_slice(&[255, 0, 255]);
         } else {
             // Faded actual, so the differences stand out.
             vis.extend(pa.iter().map(|c| c / 4));
         }
     }
+    let (tile, tile_at) = worst_tile(&half, cols);
     Some((
         Diff {
             pixels,
             total: (a.w * a.h) as usize,
             max_delta,
+            tile,
+            tile_at,
         },
         Image {
             w: a.w,
@@ -261,6 +312,52 @@ pub fn render(scene: &mut Scene) -> anyhow::Result<Image> {
     let r = render_frame(scene);
     crate::i18n::set(prev);
     r
+}
+
+/// Draws everything except the `nth` text or icon.
+struct Without<'a> {
+    p: &'a mut dyn Painter,
+    nth: usize,
+}
+
+impl Without<'_> {
+    fn skip(&mut self) -> bool {
+        let this = self.nth == 0;
+        self.nth = self.nth.wrapping_sub(1);
+        this
+    }
+}
+
+impl Painter for Without<'_> {
+    fn rect(&mut self, r: Rect, radius: f32, fill: Rgba) {
+        self.p.rect(r, radius, fill);
+    }
+    fn border(&mut self, r: Rect, radius: f32, width: f32, color: Rgba) {
+        self.p.border(r, radius, width, color);
+    }
+    fn shadow(&mut self, r: Rect, radius: f32, blur: f32, color: Rgba) {
+        self.p.shadow(r, radius, blur, color);
+    }
+    fn text(&mut self, x: f32, y: f32, text: &str, size: f32, weight: Weight, color: Rgba) -> f32 {
+        if self.skip() {
+            return self.p.measure(text, size, weight).0;
+        }
+        self.p.text(x, y, text, size, weight, color)
+    }
+    fn measure(&mut self, text: &str, size: f32, weight: Weight) -> (f32, f32) {
+        self.p.measure(text, size, weight)
+    }
+    fn icon(&mut self, r: Rect, icon: Icon, color: Rgba) {
+        if !self.skip() {
+            self.p.icon(r, icon, color);
+        }
+    }
+    fn push_clip(&mut self, r: Rect) {
+        self.p.push_clip(r);
+    }
+    fn pop_clip(&mut self) {
+        self.p.pop_clip();
+    }
 }
 
 fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
@@ -344,6 +441,13 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
                 cm.key(&mut t, CmIn::ch(c));
             }
             copy_view = Some(cm.view(&t));
+        }
+        if scene.scrolled != 0.0 {
+            let now = std::time::Instant::now();
+            v.scroll.pixels(scene.scrolled, now);
+            let shared = v.term.clone_handle();
+            let refresh = std::time::Duration::from_millis(8);
+            v.glide(&mut shared.lock(), cell.h, false, now, refresh);
         }
         v.set_ligatures(scene.ligatures || r.glyphs.fonts.features_shape_runs());
         v.build(&mut r.glyphs, &st, focused, true, &[]);
@@ -437,12 +541,20 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
     // Chrome (and its modals).
     let mut chrome_b = Batch::default();
     {
-        let mut p = crate::render::painter::UiPainter::new(&mut r.glyphs, &mut chrome_b.insts, s);
-        let input = Input {
-            mouse: (-1e6, -1e6),
-            ..Default::default()
-        };
-        chrome.draw(&mut p, &input, &scene.state, &cl);
+        for input in &scene.frames {
+            chrome_b.insts.clear();
+            let mut p =
+                crate::render::painter::UiPainter::new(&mut r.glyphs, &mut chrome_b.insts, s);
+            let mut without;
+            let p: &mut dyn Painter = match scene.omit {
+                None => &mut p,
+                Some(nth) => {
+                    without = Without { p: &mut p, nth };
+                    &mut without
+                }
+            };
+            chrome.draw(p, input, &scene.state, &cl);
+        }
     }
     core.mark_all();
     over.mark_all();
@@ -463,6 +575,21 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
     Ok(Image { w, h, rgb })
+}
+
+/// What the chrome of `scene` says, without a GPU (translation test, i18n/fit_tests.rs).
+pub fn texts(scene: &mut Scene) -> Vec<String> {
+    let mut rec = crate::chrome::testing::Recorder::default();
+    let win = Rect::new(0.0, 0.0, scene.size.0, scene.size.1);
+    let prev = crate::i18n::current();
+    crate::i18n::set(scene.locale);
+    let cl = scene.chrome.layout(win, &scene.state);
+    for input in &scene.frames {
+        rec.clear();
+        scene.chrome.draw(&mut rec, input, &scene.state, &cl);
+    }
+    crate::i18n::set(prev);
+    rec.texts().into_iter().map(str::to_owned).collect()
 }
 
 /// Renders every scene and compares (or, with `LB_GOLDENS=update`, writes) its golden.
@@ -532,8 +659,9 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
             Some((d, vis)) if !d.ok() => {
                 let _ = vis.save(&scratch.join(format!("{}.diff.png", sc.name)));
                 Some(format!(
-                    "{}: {} of {} pixels differ (max channel delta {})",
-                    sc.name, d.pixels, d.total, d.max_delta
+                    "{}: {} of {} pixels differ (max channel delta {}), {} of them in one \
+                     {TILE}x{TILE} square at {:?}",
+                    sc.name, d.pixels, d.total, d.max_delta, d.tile, d.tile_at
                 ))
             }
             Some(_) => None,

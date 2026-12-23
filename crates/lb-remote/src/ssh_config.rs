@@ -457,10 +457,10 @@ impl SshConfig {
                             .collect();
                     }
                     ("connecttimeout", Some(v)) if hc.connect_timeout.is_none() => {
-                        hc.connect_timeout = v.parse().ok()
+                        hc.connect_timeout = seconds(v)
                     }
                     ("serveraliveinterval", Some(v)) if hc.server_alive_interval.is_none() => {
-                        hc.server_alive_interval = v.parse().ok()
+                        hc.server_alive_interval = seconds(v)
                     }
                     ("forwardagent", Some(v)) if !seen_fa => {
                         seen_fa = true;
@@ -491,6 +491,31 @@ impl SshConfig {
 
 fn yes(v: &str) -> bool {
     v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")
+}
+
+/// A time as OpenSSH writes them: seconds, or numbers with units (`90`, `1m30s`, `2h`).
+fn seconds(v: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut n: Option<u64> = None;
+    for c in v.chars() {
+        if let Some(d) = c.to_digit(10) {
+            n = Some(n.unwrap_or(0).checked_mul(10)?.checked_add(d.into())?);
+            continue;
+        }
+        let unit = match c.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 604_800,
+            _ => return None,
+        };
+        total = total.checked_add(n.take()?.checked_mul(unit)?)?;
+    }
+    match n {
+        Some(n) => total.checked_add(n),
+        None => (!v.is_empty()).then_some(total),
+    }
 }
 
 fn parse_match(args: &[String]) -> Cond {
@@ -690,6 +715,27 @@ Host *
         assert_eq!(h.server_alive_interval, Some(30));
         assert!(!h.identities_only);
         assert_eq!(h.proxy_jump, None);
+    }
+
+    #[test]
+    fn times() {
+        for (v, want) in [
+            ("0", Some(0)),
+            ("90", Some(90)),
+            ("30s", Some(30)),
+            ("1m30s", Some(90)),
+            ("1M30", Some(90)),
+            ("2h", Some(7200)),
+            ("", None),
+            ("m", None),
+            ("5x", None),
+            ("-1", None),
+            ("none", None),
+            ("99999999999999999999", None),
+            ("9999999999999999999w", None),
+        ] {
+            assert_eq!(seconds(v), want, "{v:?}");
+        }
     }
 
     #[test]

@@ -22,18 +22,26 @@ The scenes are in `goldens/scenes.rs`:
 |---|---|
 | `chrome` | tab bar, sidebar, status bar, a three-pane split (row + column), ANSI styles |
 | `text` | Arabic and Hebrew (bidi), mixed direction, ligature candidates, emoji, CJK, combining marks, box drawing, truecolor/256 colours |
+| `shapes` | box, block, shade, braille, sextant, octant, wedge and Powerline characters drawn as figures that show a seam or a gap where cells meet badly |
+| `styles` | underline styles and colours, strikethrough, CJK, emoji sequences, symbols and combining marks between `\|` characters that show a wrong cell fit |
+| `scrolled` | a pane scrolled by a trackpad to the middle of a line (dark only) |
 | `images` | kitty images: an opaque gradient and a translucent disc (natural size, aspect) |
 | `palette`, `domains`, `settings`, `activity`, `search` | command palette, "New tab on host" picker, settings, activity popover, find field |
 | `review`, `runbook`, `ai` | review overlay with a diff, runbook panel with step states, "Explain last failure" |
+| `review-split`, `review-code` | the diff side by side in a wide window; close up at 1.5x (dark) and 2x (light) with changed words, wide characters and long lines |
 | `copymode`, `hints` | copy mode with a visual selection, quick-select labels |
 | `attention`, `agents` | attention badges in the sidebar and on background tabs, the agents overview |
+| `fleet`, `fleet-ko` | the fleet panel: finished, failed and running attempts, buttons (`fleet-ko` light only) |
 | `ssh`, `ssh-changed` | SSH prompt overlay: unknown host key (dark), masked passphrase (light), changed host key |
 | `narrow-*` | a 440x300 window: overflowing tabs, the AI and review overlays squeezed |
 | `*-ko` | Korean UI strings |
+| `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, picker, history, settings pages, layouts, questions, notices, empty window, first run; each in one theme and one language |
+| `ui-contrast` | `increase_contrast` with the sidebar and a list open |
 
-Every scene except `narrow-*`, `*-ko` and `ssh-changed` comes in `-dark` (Ladybird Night) and `-light`
+Every scene except `narrow-*`, `*-ko`, `ui-*` and `ssh-changed` comes in `-dark` (Ladybird Night) and `-light`
 (Ladybird Day). `chrome` and `text` also come at 2x (`@2x`), cropped to their top-left corner
-to keep the PNGs small.
+to keep the PNGs small. `shapes` and `styles` are cropped too and also come at 1.5x, where cells have
+odd sizes, and in one theme at 2x.
 
 ## Running
 
@@ -42,7 +50,8 @@ cargo test -p lb_gui goldens::                       # compare
 LB_GOLDENS=update cargo test -p lb_gui goldens::     # regenerate tests/goldens/<os>/
 LB_GOLDENS_ONLY=review-dark,text-dark@2x ...         # only these scenes
 LB_GOLDENS_OUT=/some/dir ...                         # also write every full frame there
-LB_GOLDENS_EXTRA=1 ...                               # more 2x scenes (not stored; use with OUT)
+LB_GOLDENS_EXTRA=1 ...                               # more 2x scenes, and every surface in both themes,
+                                                     # languages and sizes (not stored; use with OUT)
 ```
 
 A mismatch fails the test with one line per scene and writes `<scene>.actual.png` and
@@ -53,8 +62,12 @@ Look at them before regenerating: a golden should change only when the change is
 
 - A pixel differs when one of its channels is more than 24 levels off (`CHANNEL_TOL`).
 - A scene fails when more than 0.2 % of its pixels differ (`MAX_DIFF_FRACTION`).
+- It also fails when more than 8 pixels differ within one 16x16 square (`MAX_TILE_DIFF`, squares every
+  8 px), because a small control is lost in the share of the whole window. The smallest ones, a
+  one-digit badge or an icon, are 19 pixels or more. `a_missing_control_is_noticed` leaves out each
+  text and icon of the `chrome` scene in turn and expects the comparison to fail.
 - Stored goldens are quantized to 17 levels per channel (error at most 8, `QUANT_ERR`) and saved
-  as indexed PNGs when they have at most 256 colours, so the 42 goldens take about 550 KB.
+  as indexed PNGs when they have at most 256 colours, so the goldens take about 1.2 MB in all.
 
 `rendering_is_deterministic` renders the same scene twice and requires identical pixels.
 
@@ -65,3 +78,6 @@ Goldens depend on the system fonts and the GPU's rasteriser, so they are per pla
 passes. Another Mac with different system font versions may differ; regenerate there if so.
 What these tests do not cover: presenting to a real window (the Metal surface, its colour
 space and the compositor), animations over time, and the mouse hover states.
+
+Scrolling by pixels has its own test, `render::scroll_tests`: at any offset a pane must show exactly
+the pixels that a taller pane shows there. `render::boxdraw` tests check joins at many cell sizes.

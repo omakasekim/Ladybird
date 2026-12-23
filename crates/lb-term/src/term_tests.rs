@@ -175,10 +175,16 @@ fn sync_update_is_visible_and_snapshotted() {
     assert!(t.in_sync_update());
     assert!(t.sync_deadline().is_some());
     let snap = t.snapshot();
-    assert!(snap.ends_with(b"\x1b[?2026h"));
-    t.feed(b"\x1b[?2026l");
-    assert!(!t.in_sync_update());
-    assert_eq!(t.row_text(0), "ab");
+    // The output held back comes with it: it is not on the screen yet.
+    assert!(snap.ends_with(b"\x1b[?2026hab"));
+    let mut u = Terminal::new(10, 3, 0);
+    u.feed(&snap);
+    for t in [&mut t, &mut u] {
+        assert_eq!(t.row_text(0), "");
+        t.feed(b"\x1b[?2026l");
+        assert!(!t.in_sync_update());
+        assert_eq!(t.row_text(0), "ab");
+    }
 }
 
 #[test]
@@ -355,4 +361,168 @@ fn for_each_line_abs_joins_wraps_and_chunks() {
     let (wl, _) = all.iter().find(|(_, t)| t.starts_with("abc")).unwrap();
     let (tl, _) = all.iter().find(|(_, t)| t == "tail").unwrap();
     assert_eq!(tl - wl, 3);
+}
+
+/// Scrolled back while a program scrolls a region below a fixed header: nothing enters the
+/// history, so the view must not move (it used to, in the end past the history: a panic).
+#[test]
+fn view_stays_while_a_lower_region_scrolls() {
+    for alternate in [false, true] {
+        let mut t = Terminal::new(20, 6, 100);
+        for i in 0..30 {
+            t.feed(format!("line {i}\r\n").as_bytes());
+        }
+        t.scroll(10);
+        let (offset, seen) = (t.display_offset(), t.row_text(0));
+        assert_eq!(offset, 10);
+        if alternate {
+            t.feed(b"\x1b[?1049h\x1b[2;5r\x1b[5;1H");
+            for i in 0..200 {
+                t.feed(format!("\r\napp {i}").as_bytes());
+            }
+            t.feed(b"\x1b[r\x1b[?1049l");
+        } else {
+            t.feed(b"\x1b[2;5r\x1b[5;1H");
+            for i in 0..200 {
+                t.feed(format!("\r\napp {i}").as_bytes());
+            }
+            assert_eq!(t.display_offset(), offset);
+            assert_eq!(t.row_text(0), seen);
+        }
+        for r in 0..6 {
+            t.row_text(r);
+        }
+        assert!(t.display_offset() <= t.history_size());
+        // Lines that do enter the history still carry the view along.
+        t.scroll_to_bottom();
+        t.feed(b"\x1b[r\x1b[6;1H");
+        t.scroll(3);
+        let seen = t.row_text(0);
+        t.feed(b"\r\nnew\r\nnew");
+        assert_eq!(t.row_text(0), seen);
+        assert_eq!(t.display_offset(), 5);
+    }
+}
+
+/// Block selections dragged in every direction, also within one column.
+#[test]
+fn block_selection_in_every_direction() {
+    let mut t = Terminal::new(10, 4, 10);
+    t.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+    for (from, to) in [
+        ((0, 1), (2, 3)),
+        ((2, 3), (0, 1)),
+        ((2, 1), (0, 3)),
+        ((0, 3), (2, 1)),
+    ] {
+        // The halves that take in both columns whole.
+        let right = |a: (usize, usize), b: (usize, usize)| a.1 > b.1;
+        t.selection_start(SelectionKind::Block, from.0, from.1, right(from, to));
+        t.selection_update(to.0, to.1, right(to, from));
+        assert_eq!(
+            t.selection_text().as_deref(),
+            Some("bcd\nhij\nnop"),
+            "{from:?} {to:?}"
+        );
+        assert!(t.selection_rect().is_some());
+    }
+    for (a, b) in [(false, true), (true, false), (false, false), (true, true)] {
+        for (from, to) in [(2, 0), (0, 2), (1, 1)] {
+            t.selection_start(SelectionKind::Block, from, 2, a);
+            t.selection_update(to, 2, b);
+            let (text, rect) = (t.selection_text(), t.selection_rect());
+            if a == b {
+                assert!(text.is_none_or(|t| t.trim().is_empty()), "{from} {to} {a}");
+            } else {
+                let rows = from.max(to) - from.min(to) + 1;
+                assert_eq!(text.map(|t| t.lines().count()), Some(rows), "{from} {to}");
+                assert!(rect.is_some());
+            }
+        }
+    }
+}
+
+/// Rows recycled after a change of width come back blank, not with an old line's colours.
+#[test]
+fn no_old_colours_after_a_width_change() {
+    for (before, after) in [(10, 24), (24, 10)] {
+        let mut t = Terminal::new(before, 4, 6);
+        for _ in 0..20 {
+            t.feed(b"\x1b[41mred text that wraps around\x1b[K\x1b[0m\r\n");
+        }
+        t.resize(after, 4);
+        for _ in 0..20 {
+            t.feed(b"x\r\n");
+        }
+        for r in 0..3 {
+            let cells = t.row_cells(r);
+            assert_eq!(cells[0].c, 'x');
+            let blank = &Cell::default();
+            assert!(cells[1..].iter().all(|c| c == blank), "row {r}");
+        }
+    }
+}
+
+/// A wider screen can leave the cursor in column 0 with a wrap pending. The character that wraps
+/// there scrolls a full scrollback like any other, and must be counted.
+#[test]
+fn lines_are_counted_after_a_wrap_pending_in_column_0() {
+    for c in ["x", "한"] {
+        // The second has room, so nothing is dropped and its count is right by itself.
+        let mut full = Terminal::new(2, 1, 8);
+        let mut roomy = Terminal::new(2, 1, 1000);
+        for t in [&mut full, &mut roomy] {
+            for i in 0..20 {
+                t.feed(format!("{i}\r\n").as_bytes());
+            }
+            t.feed(b"aaaaaa");
+            t.resize(3, 1);
+        }
+        let before = (full.cursor_abs_line(), roomy.cursor_abs_line());
+        assert!(full.term().grid().cursor.input_needs_wrap);
+        assert_eq!(full.term().grid().cursor.point.column.0, 0);
+        for t in [&mut full, &mut roomy] {
+            t.feed(c.as_bytes());
+        }
+        assert_eq!(roomy.cursor_abs_line() - before.1, 1, "{c}");
+        assert_eq!(full.cursor_abs_line() - before.0, 1, "{c}");
+    }
+}
+
+/// A selection that ends on the blank a wrapped wide char left in the last column.
+#[test]
+fn selection_ending_before_a_wrapped_wide_char() {
+    let mut t = Terminal::new(4, 5, 10);
+    t.feed("up\r\nabc한\u{301}글\r\nend".as_bytes());
+    for (kind, want) in [
+        (SelectionKind::Simple, "bc한\u{301}"),
+        (SelectionKind::Block, "bc한\u{301}"),
+    ] {
+        t.selection_start(kind, 1, 1, false);
+        t.selection_update(1, 3, true);
+        assert_eq!(t.selection_text().as_deref(), Some(want), "{kind:?}");
+    }
+    // Only the blank, and from the line above.
+    t.selection_start(SelectionKind::Simple, 1, 3, false);
+    t.selection_update(1, 3, true);
+    assert_eq!(t.selection_text().as_deref(), Some("한\u{301}"));
+    t.selection_start(SelectionKind::Simple, 0, 0, false);
+    t.selection_update(1, 3, true);
+    assert_eq!(t.selection_text().as_deref(), Some("up\nabc한\u{301}"));
+    // Past it nothing is added twice.
+    t.selection_start(SelectionKind::Simple, 1, 0, false);
+    t.selection_update(2, 3, true);
+    assert_eq!(t.selection_text().as_deref(), Some("abc한\u{301}글"));
+    t.selection_start(SelectionKind::Lines, 1, 0, false);
+    t.selection_update(1, 3, true);
+    assert_eq!(t.selection_text().as_deref(), Some("abc한\u{301}글\n"));
+    // On the oldest line stored there is no line above.
+    let mut t = Terminal::new(4, 2, 1);
+    t.feed("zzzz\r\nyyyy\r\nabc한".as_bytes());
+    t.feed("\r\n".as_bytes());
+    t.scroll_to_top();
+    assert_eq!(t.row_text(0), "abc");
+    t.selection_start(SelectionKind::Simple, 0, 0, false);
+    t.selection_update(0, 3, true);
+    assert_eq!(t.selection_text().as_deref(), Some("abc한"));
 }

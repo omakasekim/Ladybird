@@ -43,7 +43,7 @@ const CALL_BUDGET: Duration = Duration::from_secs(30);
 const UI_TIMEOUT_S: u64 = 120;
 
 /// Collected while init.lua runs.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Builder {
     keymap: Vec<Binding>,
     modes: std::collections::BTreeMap<String, Vec<Binding>>,
@@ -56,6 +56,8 @@ struct Builder {
     layouts: std::collections::BTreeMap<String, crate::layout::LayoutSpec>,
     handlers: Vec<String>,
     anon: u32,
+    /// Mistakes that would otherwise do nothing in silence.
+    warnings: Vec<String>,
 }
 
 /// Shared between the Lua callbacks and the runtime.
@@ -158,6 +160,21 @@ pub(crate) fn format_error(e: &mlua::Error) -> String {
     s
 }
 
+/// Set `k`. Tables whose keys are settings of their own (`ai`, `attention`, `history`) keep the
+/// keys the new table does not mention, so the Settings panel turning on `ai.enabled` does not
+/// drop init.lua's `ai.model`.
+fn set_merged(settings: &mut serde_json::Map<String, Value>, k: String, v: Value) {
+    if lb_common::settings::TABLES.contains(&k.as_str())
+        && let (Some(Value::Object(old)), Value::Object(new)) = (settings.get_mut(&k), &v)
+    {
+        for (key, val) in new {
+            old.insert(key.clone(), val.clone());
+        }
+        return;
+    }
+    settings.insert(k, v);
+}
+
 fn opt_str(t: &Table, k: &str) -> mlua::Result<Option<String>> {
     t.get::<Option<String>>(k)
 }
@@ -203,6 +220,12 @@ fn install_api(
                     }
                     "font" => {
                         if let LV::Table(f) = v {
+                            unknown_keys(
+                                &sh,
+                                &f,
+                                "font",
+                                &["family", "size", "fallback", "ligatures", "features", "weight"],
+                            );
                             let family = opt_str(&f, "family")?;
                             let size: Option<f32> = f.get("size")?;
                             if let Some(s) = size
@@ -268,6 +291,7 @@ fn install_api(
                         let LV::Table(tt) = v else {
                             return Err(lua_err("text must be a table { bidi = ... }"));
                         };
+                        unknown_keys(&sh, &tt, "text", &["bidi"]);
                         let bidi = opt_str(&tt, "bidi")?;
                         if let Some(b) = &bidi
                             && !matches!(b.as_str(), "implicit" | "off")
@@ -288,6 +312,7 @@ fn install_api(
                                 "graphics must be a table { max_mb = ..., animation = ... }",
                             ));
                         };
+                        unknown_keys(&sh, &gt, "graphics", &["max_mb", "animation"]);
                         let max_mb: Option<f64> = gt.get("max_mb")?;
                         if let Some(m) = max_mb
                             && !(0.0..=65536.0).contains(&m)
@@ -313,9 +338,17 @@ fn install_api(
                             }
                         });
                     }
+                    // `["font.size"] = 20`: nothing reads a dotted key here.
+                    _ if k.contains('.') => {
+                        let (table, key) = k.split_once('.').unwrap_or((&k, ""));
+                        let hint = format!(
+                            "setting \"{k}\" is ignored: write {table} = {{ {key} = ... }}"
+                        );
+                        sh.with_builder(|b| b.warnings.push(hint));
+                    }
                     _ => {
                         let jv = to_json(lua, v)?;
-                        sh.with_builder(|b| b.settings.insert(k, jv));
+                        sh.with_builder(|b| set_merged(&mut b.settings, k, jv));
                     }
                 }
             }
@@ -421,6 +454,11 @@ fn install_api(
             };
             list.push(f)?;
             sh.with_builder(|b| {
+                if !crate::reference::EVENTS.contains(&kind.as_str()) {
+                    b.warnings.push(format!(
+                        "ladybird.on(\"{kind}\"): the server has no such event"
+                    ));
+                }
                 if !b.handlers.contains(&kind) {
                     b.handlers.push(kind);
                 }
@@ -682,17 +720,38 @@ struct State {
 /// Build a fresh Lua state and evaluate init.lua, then settings.lua (overrides). Returns the
 /// state (for actions) even when a file failed; an error in settings.lua never discards init.lua's
 /// config, and errors from both files are joined with `"; "`.
-fn build(home: &Path, host: Arc<dyn Host>, platform: Platform) -> (State, Config, Option<String>) {
-    let (state, config, errors) = build_with_errors(home, host, platform);
-    let error = (!errors.is_empty()).then(|| errors.join("; "));
-    (state, config, error)
+fn build(
+    home: &Path,
+    host: Arc<dyn Host>,
+    platform: Platform,
+    last_good: Option<&Builder>,
+) -> Built {
+    let (state, config, errors, init) = build_with_errors(home, host, platform, last_good);
+    Built {
+        state,
+        config,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
+        init,
+    }
 }
 
+/// What [`build`] made.
+struct Built {
+    state: State,
+    config: Config,
+    error: Option<String>,
+    /// What init.lua set, when all of it ran.
+    init: Option<Builder>,
+}
+
+/// `last_good`: what init.lua set the last time it loaded. While the file is broken (a save in
+/// the middle of an edit), that stays in effect, with settings.lua still applied on top.
 fn build_with_errors(
     home: &Path,
     host: Arc<dyn Host>,
     platform: Platform,
-) -> (State, Config, Vec<String>) {
+    last_good: Option<&Builder>,
+) -> (State, Config, Vec<String>, Option<Builder>) {
     let lua = mlua::Lua::new();
     let shared = Arc::new(Shared {
         builder: Mutex::new(Builder {
@@ -710,13 +769,20 @@ fn build_with_errors(
     if let Err(e) = install_api(&lua, &shared, home, platform) {
         errors.push(format!("internal: {}", format_error(&e)));
     }
+    let mut init = None;
     if errors.is_empty() {
         eval_config_file(&lua, &shared, home, "init.lua", &mut errors);
+        if errors.is_empty() {
+            init = Some(shared.with_builder(|b| b.clone()));
+        } else if let Some(good) = last_good {
+            shared.with_builder(|b| b.clone_from(good));
+        }
         eval_config_file(&lua, &shared, home, "settings.lua", &mut errors);
     }
     shared.loaded.store(true, Ordering::Relaxed);
-    let config = finish(&shared, platform);
-    (State { lua, shared }, config, errors)
+    let mut config = finish(&shared, platform);
+    config.overrides = crate::overrides::keys(&crate::overrides::read(home));
+    (State { lua, shared }, config, errors, init)
 }
 
 fn eval_config_file(
@@ -752,6 +818,15 @@ fn eval_config_file(
     }
 }
 
+/// Warn about keys of the settings table `name` that nothing reads (`font = { wieght = 3 }`).
+fn unknown_keys(sh: &Shared, t: &Table, name: &str, known: &[&str]) {
+    for (k, _) in t.pairs::<String, LV>().flatten() {
+        if !known.contains(&k.as_str()) {
+            sh.with_builder(|b| b.warnings.push(format!("unknown setting \"{name}.{k}\"")));
+        }
+    }
+}
+
 fn finish(shared: &Shared, platform: Platform) -> Config {
     let mut c = Config::defaults(platform);
     shared.with_builder(|b| {
@@ -771,7 +846,7 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
             c.font.size = s;
         }
         for (k, v) in std::mem::take(&mut b.settings) {
-            c.settings.insert(k, v);
+            set_merged(&mut c.settings, k, v);
         }
         c.resume_rules = std::mem::take(&mut b.resume_rules);
         c.layouts = std::mem::take(&mut b.layouts);
@@ -779,7 +854,7 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
     });
     // Warnings: bindings to unknown actions.
     let known = |a: &str| c.actions.iter().any(|x| x.name == a) || a.starts_with("lua.bind.");
-    let mut warnings = Vec::new();
+    let mut warnings = shared.with_builder(|b| std::mem::take(&mut b.warnings));
     for b in c.keymap.iter().chain(c.modes.values().flatten()) {
         if !known(&b.action) {
             warnings.push(format!(
@@ -794,13 +869,14 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
 
 /// See [`Config::load`].
 pub(crate) fn load_once(home: &Path) -> (Config, Option<String>) {
-    let (_state, config, err) = build(home, Arc::new(NullHost), Platform::current());
-    (config, err)
+    let b = build(home, Arc::new(NullHost), Platform::current(), None);
+    (b.config, b.error)
 }
 
 /// Evaluate `init.lua` and `settings.lua`, keeping each file's error separate.
 pub(crate) fn load_once_errors(home: &Path) -> (Config, Vec<String>) {
-    let (_state, config, errs) = build_with_errors(home, Arc::new(NullHost), Platform::current());
+    let (_state, config, errs, _) =
+        build_with_errors(home, Arc::new(NullHost), Platform::current(), None);
     (config, errs)
 }
 
@@ -855,10 +931,10 @@ impl Lua {
         let spawned = std::thread::Builder::new()
             .name("ladybird-lua".into())
             .spawn(move || {
-                let (state, config, err) = build(&home, host.clone(), platform);
-                set_handlers(&handlers2, &config);
-                let _ = init_tx.send((config, err));
-                lua_thread(rx, state, home, host, platform, handlers2);
+                let b = build(&home, host.clone(), platform, None);
+                set_handlers(&handlers2, &b.config);
+                let _ = init_tx.send((b.config, b.error));
+                lua_thread(rx, (b.state, b.init), home, host, platform, handlers2);
             });
         let fallback = || {
             (
@@ -882,7 +958,7 @@ fn set_handlers(h: &Mutex<Vec<String>>, c: &Config) {
 
 fn lua_thread(
     rx: Receiver<Cmd>,
-    mut state: State,
+    (mut state, mut last_good): (State, Option<Builder>),
     home: PathBuf,
     host: Arc<dyn Host>,
     platform: Platform,
@@ -910,14 +986,17 @@ fn lua_thread(
         };
         match cmd {
             Cmd::Reload { reply } => {
-                let (new_state, config, err) = build(&home, host.clone(), platform);
-                if err.is_none() {
-                    state = new_state;
-                } else {
-                    // Keep the old state's actions if the new file is broken, but report it.
+                let b = build(&home, host.clone(), platform, last_good.as_ref());
+                // With a broken init.lua the old state stays: its actions and handlers are the
+                // ones in `last_good`.
+                if b.init.is_some() || last_good.is_none() {
+                    state = b.state;
                 }
-                set_handlers(&handlers, &config);
-                let _ = reply.send((config, err));
+                if b.init.is_some() {
+                    last_good = b.init;
+                }
+                set_handlers(&handlers, &b.config);
+                let _ = reply.send((b.config, b.error));
             }
             Cmd::Action {
                 name,

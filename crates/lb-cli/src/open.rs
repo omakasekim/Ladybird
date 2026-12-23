@@ -86,24 +86,23 @@ fn open_path(ctx: &Ctx, file: &str, line: Option<u32>, col: Option<u32>) -> Resu
 }
 
 pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
+    // The token goes in the fragment: a browser never sends it, so it is in no log or Referer.
     let url = match ctx.remote() {
-        Some(r) => {
-            let base = r.replacen("ws://", "http://", 1);
-            let base = base
-                .trim_end_matches('/')
-                .trim_end_matches("/ws")
-                .to_string();
+        Some(_) => {
+            let base = crate::share::web_base(ctx, None, "", 0);
             match ctx.token() {
-                Some(t) => format!("{base}/?token={t}"),
-                None => format!("{base}/"),
+                Some(t) => format!("{base}/app#token={t}"),
+                None => format!("{base}/app"),
             }
         }
         None => {
             let home = ctx.home()?;
-            drop(home::connect_or_start(&home)?);
+            // A server that is starting takes connections before it has written server.json;
+            // it answers after.
+            home::connect_or_start(&home)?.call("server.info", json!({}))?;
             let sf = home::read_server_file(&home)
                 .ok_or_else(|| anyhow!("server.json missing in {}", home.display()))?;
-            format!("http://127.0.0.1:{}/?token={}", sf.port, sf.token)
+            format!("http://127.0.0.1:{}/app#token={}", sf.port, sf.token)
         }
     };
     if browser {
@@ -111,7 +110,7 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
         return Ok(0);
     }
     if ctx.remote().is_some() {
-        bail!("the GUI connects to remote servers from its sidebar; use --browser for a URL");
+        bail!("add a remote server to the GUI in Settings > Servers; use --browser for a URL");
     }
     let gui = home::find_sibling("ladybird");
     #[cfg(target_os = "macos")]

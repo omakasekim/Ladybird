@@ -10,7 +10,7 @@ lb share create --session main --read-only --web       # a viewer link
 ```
 
 ```
-share 3fa2c1d0: controller, pane p3, expires in 1h
+share 3fa2c1d0: controller, pane p3, expires in 60m
 token lbs_…
 connect: lb --server wss://my-mac.local:7711 --fingerprint sha256:… --token lbs_… attach <pane>
 browser: https://my-mac.local:7711/app#token=lbs_…
@@ -220,13 +220,13 @@ Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for 
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 235,158 B | 75,452 B |
-| lb_web.js (wasm-bindgen glue) | 19,975 B | 4,805 B |
+| lb_web_bg.wasm | 235,158 B | 75,451 B |
+| lb_web.js (wasm-bindgen glue) | 19,975 B | 4,803 B |
 | app.js | 64,798 B | 21,703 B |
 | app.css + index.html | 11,179 B | 3,597 B |
 | sw.js + manifest.json + icon.svg | 2,704 B | 1,372 B |
 | icon-192.png + icon-512.png | 7,389 B | 6,196 B |
-| **total** | 341,203 B | **113,125 B** |
+| **total** | 341,203 B | **113,122 B** |
 
 That is 44 % of the budget (v0.4.0: 75,071 B). The wasm grew by the kitty mirror and the mouse
 encoder. wasm-opt was not available, so it was not run; `build.sh` runs it when it is

@@ -364,6 +364,15 @@ fn handlers_exec_and_reload() {
         rx.recv_timeout(Duration::from_secs(5))
             .is_ok_and(|r| r.is_ok())
     );
+    // What the file set before it broke stays in effect, and settings.lua still applies.
+    assert!(_c.actions.iter().any(|a| a.name == "cap"));
+    overrides::set(&h, "font.size", json!(17)).unwrap_or_else(|e| panic!("{e}"));
+    let (c, err) = lua.reload();
+    assert!(err.is_some_and(|e| e.contains("init.lua:1")));
+    assert_eq!(c.font.size, 17.0);
+    assert!(c.actions.iter().any(|a| a.name == "cap"));
+    assert_eq!(c.overrides, ["font.size"]);
+    overrides::set(&h, "font.size", Value::Null).unwrap_or_else(|e| panic!("{e}"));
     // Fixed file reloads cleanly.
     std::fs::write(h.join("init.lua"), "ladybird.set { theme = 'Dracula' }")
         .unwrap_or_else(|e| panic!("{e}"));
@@ -430,6 +439,65 @@ fn settings_lua_overrides_init_lua_and_maps_font_keys() {
     );
     assert_eq!(c.settings["font_weight"], json!(450.0));
     assert_eq!(c.settings["theme_dark"], json!("Tokyo Night"));
+}
+
+#[test]
+fn one_key_of_a_table_keeps_the_others() {
+    let h = home(
+        "table-merge",
+        &[(
+            "init.lua",
+            r#"ladybird.set { ai = { model = "llama3" }, attention = { patterns = { "ok?" } } }"#,
+        )],
+    );
+    overrides::set(&h, "ai.enabled", json!(true)).unwrap();
+    overrides::set(&h, "attention.stall_after", json!(90)).unwrap();
+    overrides::set(&h, "history.private", json!(true)).unwrap();
+    let (c, err) = Config::load(&h);
+    assert_eq!(err, None);
+    assert_eq!(c.settings["ai"]["enabled"], json!(true));
+    assert_eq!(c.settings["ai"]["model"], json!("llama3"), "from init.lua");
+    assert_eq!(
+        c.settings["ai"]["endpoint"],
+        json!("http://127.0.0.1:11434"),
+        "the default"
+    );
+    assert_eq!(c.settings["attention"]["patterns"], json!(["ok?"]));
+    assert_eq!(c.settings["attention"]["stall_after"], json!(90));
+    assert_eq!(c.settings["history"]["retention_days"], json!(365));
+    assert_eq!(
+        c.overrides,
+        ["ai.enabled", "attention.stall_after", "history.private"]
+    );
+}
+
+#[test]
+fn the_settings_schema_covers_every_default() {
+    use lb_common::settings::{OPTIONS, find_flat};
+    let defaults = Value::Object(default_settings());
+    // Every default is an option (or a table of options), and its value passes its own check.
+    for (k, v) in default_settings() {
+        if lb_common::settings::TABLES.contains(&k.as_str()) {
+            let keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            for s in keys {
+                assert!(
+                    lb_common::settings::find(&format!("{k}.{s}")).is_some(),
+                    "{k}.{s} is not in lb_common::settings::OPTIONS"
+                );
+            }
+        } else {
+            assert!(
+                find_flat(&k).is_some(),
+                "{k} is not in lb_common::settings::OPTIONS"
+            );
+        }
+    }
+    for o in OPTIONS {
+        if let Some(v) = o.read(&defaults) {
+            assert_eq!(check::validate(o.key, v), Ok(()), "{}", o.key);
+        }
+    }
+    assert_eq!(lb_common::settings::HINT_KINDS, keyboard::HINT_KINDS);
 }
 
 #[test]

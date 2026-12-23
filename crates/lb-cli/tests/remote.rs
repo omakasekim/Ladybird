@@ -605,6 +605,42 @@ fn explicit_fingerprint() {
     );
 }
 
+/// The printed address works for a server that listens on loopback only (its `.local` name would
+/// lead to an address nothing listens on), and the note says who can use it.
+#[test]
+fn share_link_of_a_tls_server_on_loopback() {
+    let tmp = TempDir::new();
+    let client = tmp.path().join("c");
+    std::fs::create_dir_all(&client).unwrap();
+    let srv = TlsServer::start(tmp.path(), "a", 0);
+    let create = ["share", "create", "--read-only", "--web"];
+    let o = run_lb(&srv.home, &[&["--json"], &create[..]].concat());
+    assert!(o.status.success(), "stderr={}", stderr_str(&o));
+    let v: Value = serde_json::from_str(&stdout_str(&o)).unwrap();
+    let (url, token) = (v["url"].as_str().unwrap(), v["token"].as_str().unwrap());
+    assert_eq!(url, srv.wss_url());
+    assert_eq!(
+        v["web_url"],
+        format!("https://{}/app#token={token}", srv.host_port()).as_str()
+    );
+    let o = run_lb(
+        &client,
+        &[
+            "--server",
+            url,
+            "--fingerprint",
+            v["fingerprint"].as_str().unwrap(),
+            "--token",
+            token,
+            "ls",
+        ],
+    );
+    assert!(o.status.success(), "stderr={}", stderr_str(&o));
+    let o = run_lb(&srv.home, &create);
+    let out = stdout_str(&o);
+    assert!(out.contains("only listens on loopback;"), "{out}");
+}
+
 #[test]
 fn connect_registers() {
     let tmp = TempDir::new();
@@ -1034,4 +1070,84 @@ fn two_servers_clipboard() {
 
     sub_a.stop();
     sub_b.stop();
+}
+
+/// A server that cannot start says why at once, not "did not come up" after a timeout.
+#[test]
+fn a_server_that_cannot_start_says_why() {
+    ladybirdd_bin();
+    let d = TempDir::new();
+    // The lock file cannot be opened: a directory has its name.
+    std::fs::create_dir_all(d.path().join("ladybirdd.lock")).unwrap();
+    std::fs::write(d.path().join("server.log"), "an old line\n").unwrap();
+    let t = Instant::now();
+    let o = Command::new(lb_bin())
+        .arg("ls")
+        .env("LADYBIRD_HOME", d.path())
+        .env("LADYBIRD_NO_OSASCRIPT", "1")
+        .env_remove("LADYBIRD_NO_AUTOSTART")
+        .env_remove("LADYBIRD_SERVER")
+        .output()
+        .unwrap();
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(
+        e.contains("ladybirdd stopped right away") && e.contains("cannot write in"),
+        "{e}"
+    );
+    assert!(!e.contains("an old line"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+/// A started server leaves nothing in the home that others can read, and the browser link keeps
+/// the owner token out of the request line (proxies and logs see that).
+#[test]
+fn a_started_server_keeps_its_token_and_files_private() {
+    /// Stops the server that `lb` started, also when an assertion fails.
+    struct Stop<'a>(&'a Path);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(lb_bin())
+                .args(["kill-server", "--force"])
+                .env("LADYBIRD_HOME", self.0)
+                .env("HOME", self.0)
+                .output();
+        }
+    }
+    let home = TempDir::new();
+    let _stop = Stop(home.path());
+    ladybirdd_bin();
+    let lb = |args: &[&str]| {
+        let o = Command::new(lb_bin())
+            .args(args)
+            .env("LADYBIRD_HOME", home.path())
+            .env("HOME", home.path())
+            .env("LADYBIRD_NO_OSASCRIPT", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let link = lb(&["open", "--browser"]);
+    let mut open = Vec::new();
+    for e in std::fs::read_dir(home.path()).unwrap() {
+        let e = e.unwrap();
+        // Files are replaced by renaming a temporary one, which may be gone again.
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_file() && m.permissions().mode() & 0o077 != 0 {
+            open.push(e.file_name());
+        }
+    }
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(home.path().join("server.json")).unwrap()).unwrap();
+    lb(&["kill-server"]);
+    assert_eq!(
+        link.trim(),
+        format!(
+            "http://127.0.0.1:{}/app#token={}",
+            file["port"],
+            file["token"].as_str().unwrap()
+        )
+    );
+    assert!(open.is_empty(), "others can read {open:?}");
 }

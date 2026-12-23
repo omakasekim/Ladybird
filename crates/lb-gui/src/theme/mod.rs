@@ -204,7 +204,7 @@ impl Resolved {
             hairline: col(&t.ui.border, &base.ui.border),
             text: fg,
             text_muted: muted,
-            text_faint: mix(muted, bg, 0.38),
+            text_faint: mix(muted, bg, 0.14),
             accent,
             accent_text: pick_text_on(accent),
             hover: with_alpha(fg, if dark { 0.06 } else { 0.05 }),
@@ -212,7 +212,7 @@ impl Resolved {
             selected: with_alpha(fg, if dark { 0.085 } else { 0.07 }),
             scrim: with_alpha(BLACK, if dark { 0.38 } else { 0.14 }),
             shadow: with_alpha(BLACK, if dark { 0.5 } else { 0.16 }),
-            focus_ring: with_alpha(accent, 0.55),
+            focus_ring: with_alpha(accent, 0.85),
             idle: mix(muted, bg, 0.3),
             working: col(&t.ui.working, &base.ui.working),
             waiting,
@@ -225,6 +225,39 @@ impl Resolved {
             hint_bg: accent,
             hint_text: pick_text_on(accent),
         }
+    }
+
+    /// The same colours, further apart (setting `increase_contrast`): secondary text comes
+    /// close to the main text, lines and fills show clearly, the focus ring is solid.
+    pub fn with_more_contrast(mut self) -> Resolved {
+        let strong = |c: Rgba, on: Rgba, want: f32| {
+            // Toward black or white, whichever is further from the background.
+            let to = if luminance(on) < 0.4 { WHITE } else { BLACK };
+            (0..=10)
+                .map(|i| mix(c, to, i as f32 / 10.0))
+                .find(|c| contrast(*c, on) >= want)
+                .unwrap_or(to)
+        };
+        let on = self.surface2;
+        self.text = strong(self.text, on, 12.0);
+        self.text_muted = strong(self.text_muted, on, 7.0);
+        self.text_faint = strong(self.text_faint, on, 4.6);
+        self.hairline = strong(self.hairline, self.surface, 3.0);
+        self.idle = strong(self.idle, on, 3.0);
+        for c in [
+            &mut self.working,
+            &mut self.waiting,
+            &mut self.done,
+            &mut self.failed,
+            &mut self.link,
+        ] {
+            *c = strong(*c, on, 4.6);
+        }
+        self.focus_ring = strong(self.accent, self.surface, 3.0);
+        let fill = |a: f32| with_alpha(self.fg, a);
+        (self.hover, self.pressed, self.selected) = (fill(0.12), fill(0.22), fill(0.18));
+        self.scrim = with_alpha(BLACK, if self.dark { 0.6 } else { 0.35 });
+        self
     }
 
     /// Colour for a pane status.
@@ -296,6 +329,37 @@ mod tests {
                 t.name
             );
             assert_eq!(r.ansi.len(), 16);
+        }
+    }
+
+    /// Faint text still says something (where a pane is, when it ran), and a focus ring has to
+    /// be found: 3:1 is what WCAG asks of a control's outline.
+    #[test]
+    fn faint_text_and_focus_rings_can_be_seen() {
+        let over = |c: Rgba, on: Rgba| mix(on, with_alpha(c, 1.0), c.0[3]);
+        for t in presets::all() {
+            let r = Resolved::from_theme(&t);
+            for on in [r.bg, r.surface, r.surface2, r.chrome_bg, r.sidebar] {
+                let n = &t.name;
+                let (faint, muted) = (contrast(r.text_faint, on), contrast(r.text_muted, on));
+                assert!(faint >= 3.3 && faint < muted, "{n} faint {faint}");
+                let ring = contrast(over(r.focus_ring, on), on);
+                assert!(ring >= 3.0, "{n} ring {ring}");
+            }
+        }
+    }
+
+    #[test]
+    fn more_contrast_is_readable_everywhere() {
+        for t in presets::all() {
+            let r = Resolved::from_theme(&t).with_more_contrast();
+            for on in [r.bg, r.surface, r.surface2, r.chrome_bg, r.sidebar] {
+                let n = &t.name;
+                assert!(contrast(r.text_muted, on) >= 6.0, "{n} muted");
+                assert!(contrast(r.text_faint, on) >= 4.0, "{n} faint");
+                assert!(contrast(r.failed, on) >= 4.0, "{n} failed");
+                assert!(contrast(r.focus_ring, on) >= 2.6, "{n} ring");
+            }
         }
     }
 

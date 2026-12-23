@@ -3,10 +3,10 @@
 Ladybird is configured with embedded Lua 5.4 (no system Lua installation required). Files live under `$LADYBIRD_HOME` (default `~/.ladybird`):
 
 - `init.lua` -- optional user config. Edit this file for keymaps, modes, actions, event handlers and settings.
-- `settings.lua` -- written by the GUI Settings panel and loaded immediately after `init.lua`, so its values override `init.lua`. Ladybird never modifies `init.lua`.
+- `settings.lua` -- written by the GUI Settings panel and loaded immediately after `init.lua`, so its values override `init.lua`. Ladybird never modifies `init.lua`. Every setting below can be changed in the panel; "Reset" there removes the value from this file again.
 - `themes/*.json` -- custom themes in the same JSON format as built-in themes. A user theme with the same name as a built-in theme replaces it.
 
-Changes hot reload on save (or via `config.reload`). Validate your configuration with `lb config check`. Errors include the file and line number (for example `init.lua:12: ...` or `settings.lua:4: ...`); a broken `settings.lua` does not discard `init.lua`.
+Changes hot reload on save (or via `config.reload`). Validate your configuration with `lb config check`. Errors include the file and line number (for example `init.lua:12: ...` or `settings.lua:4: ...`); a broken `settings.lua` does not discard `init.lua`, and while `init.lua` is broken the last version that loaded stays in effect.
 
 ## Lua API
 
@@ -19,7 +19,7 @@ All functions live on the global `ladybird` table:
 | `ladybird.unbind(keys)` | Remove a binding, including a default one. |
 | `ladybird.mode(name, bindings)` | Define a key mode from a list of `{ keys, action, args? }` entries. Enter with `mode.enter { name }` and leave with `mode.exit`. |
 | `ladybird.action(name, description, fn)` | Register a custom palette action receiving `(ctx, args)` where `ctx` has `session`, `tab`, `pane` and `args`. |
-| `ladybird.on(event, fn)` | Subscribe to server events (`pane.status`, `pane.exited`, `pane.title`, `pane.cwd`, `pane.bell`, `notify`, `state.changed`, or `"*"`). |
+| `ladybird.on(event, fn)` | Subscribe to server events (`pane.status`, `pane.exited`, `pane.title`, `pane.cwd`, `pane.bell`, `pane.attention`, `notify`, `state.changed`, `config.changed`, `fleet.changed`, or `"*"`). |
 | `ladybird.run { command, label?, cwd?, split?, env?, session? }` | Start a command in a new tab or split and return `{ pane }`. Also accepts a command string. |
 | `ladybird.send(target, text)` | Type text into a pane identified by id or label. |
 | `ladybird.capture(target, opts?)` | Return text from a pane (`{ scrollback?, lines?, block? }`). |
@@ -29,6 +29,10 @@ All functions live on the global `ladybird` table:
 | `ladybird.resume_rule(program, argv)` | Set the command used to restart `program` after session restore. |
 | `ladybird.layout(name, spec)` | Declare a workspace layout (tabs, splits, cwd, commands, env, titles) for `lb layout load`; see docs/sessions.md. |
 | `ladybird.state()` | Return the full `state.get` result from the server. |
+| `ladybird.call(method, params)` | Call any server method (`lb api` lists them) and return its result. |
+| `ladybird.after(seconds, fn)`, `ladybird.every(seconds, fn)`, `ladybird.cancel(id)` | Timers; the first two return an id. See docs/recipes.md. |
+| `ladybird.trust`, `ladybird.recipes`, `ladybird.reload()`, `ladybird.sha256(s)` | Helpers for recipes and project files; see docs/recipes.md. |
+| `ladybird.home`, `ladybird.version`, `ladybird.platform` | `$LADYBIRD_HOME`, the Ladybird version, and `macos` or `linux`. |
 
 `font.fallback` and `font.ligatures` can be configured inside `ladybird.set { font = { ... } }`, and are stored under `settings.font_fallback` and `settings.font_ligatures` in `Config`.
 
@@ -50,21 +54,27 @@ All functions live on the global `ladybird` table:
 | `graphics.max_mb` | number | `512` | Image memory (kitty, sixel, iTerm2) of all panes together in MiB, in the server and in the GUI; the least recently used images are freed first. 0 keeps only the per-pane caps. Set with ladybird.set { graphics = { max_mb = ... } } (stored in settings.graphics_max_mb). See docs/graphics.md. |
 | `graphics.animation` | string | `"focused"` | When animated images (kitty frames, GIFs) play: "focused" (only while the window has focus), "always", or "off" (first frame). Only images on screen animate. Stored in settings.graphics_animation. |
 | `locale` | string | `"auto"` | GUI language: "auto" (system preferred languages, then LANG), "en" or "ko". |
-| `padding` | number | `8` | Inner terminal pane padding in logical px (range 0..=64). |
-| `line_height` | number | `1.2` | Line height multiplier relative to font size (range 0.8..=3.0). |
-| `scrollback_lines` | number | `10000` | Maximum lines retained in pane scrollback (>= 0). |
+| `padding` | number | `8` | Space around the text of a pane in logical px (range 0..=64); the sides get 2 px more, for the command marks. |
+| `line_height` | number | `1.0` | Line height as a multiple of the font's own (range 0.8..=3.0). |
+| `scrollback_lines` | number | `10000` | Lines of scrollback kept per pane (0..=1000000). New panes only. |
+| `scrollback_compress` | bool | `true` | Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Output is never slowed down by it: lines are compressed once a pane has paused, and only then. |
 | `shell` | argv\|null | `nil` | Default pane command as an argv table; nil launches $SHELL as a login shell. |
 | `shell_integration` | bool | `true` | Enable shell integration hooks for prompts, cwd and command blocks. |
 | `paste_confirm_bytes` | number | `5242880` | Confirm pastes larger than this many bytes (>= 0). |
-| `open_handler` | string\|null | `nil` | Command template for opening files (e.g. "zed {file}:{line}:{col}"); nil uses $VISUAL/$EDITOR. |
+| `open_handler` | string\|null | `nil` | Command template for opening files (e.g. "zed {file}:{line}:{col}"); nil uses $VISUAL/$EDITOR when that is a graphical editor, else the system default app. |
 | `status_bar` | bool | `false` | Show the bottom status bar. |
-| `confirm_close_running` | bool | `true` | Ask for confirmation before closing a pane with a running process. |
+| `confirm_close_running` | bool | `false` | Ask before closing a pane, tab or session where a command or an agent is still running. |
+| `undo_close_s` | number | `8` | Seconds a pane, tab or session closed in the GUI can be brought back with everything still running (`close.undo`); 0 ends it at once (range 0..=60). |
+| `reduce_motion` | string | `"auto"` | Less motion in the GUI (no pulsing dots, no gliding or blinking cursor, scrolling by whole lines): "auto" follows the system setting, "on" or "off". |
+| `increase_contrast` | string | `"auto"` | Stronger borders and text in the GUI chrome: "auto" follows the system setting, "on" or "off". |
 | `copy_on_select` | bool | `false` | Copy text to the clipboard as soon as it is selected. |
 | `option_as_alt` | bool | `true` | Treat the macOS Option key as Alt/Meta in the terminal. |
 | `cursor_blink` | bool | `false` | Blink the terminal cursor. |
 | `cursor_smooth` | bool | `false` | Glide the cursor to its new cell over about 90 ms (big jumps snap). |
+| `smooth_scroll` | bool | `true` | Scroll the scrollback by pixels: a trackpad moves the rows with your fingers, a wheel notch glides. Programs still get whole lines. Off when reduce_motion is on. |
 | `block_marks` | string | `"failed"` | Gutter marks next to command blocks: "failed" (failed commands only), "all" (every command, coloured by exit status) or "off". |
 | `block_header` | string | `"auto"` | Sticky header with the command whose prompt scrolled away: "auto" (while scrolled back or while it runs), "always" or "off". |
+| `predictive_echo` | string | `"auto"` | Show what you type before the server's echo arrives, fainter and underlined until it is confirmed: "auto" (remote panes, while the connection is slow), "always" (every pane) or "never". See ssh.md. |
 | `notifications` | bool | `false` | Desktop (OS) notifications when a background pane needs you or fails. Off by default; in-app badges, the activity list and the agents overview work either way. See attention.md. |
 | `attention` | table | `{ input_after = 2, stall_after = 30, patterns = {} }` | Agent awareness: seconds of quiet before a running command's cursor line is checked for an input prompt, seconds before it counts as stalled, and extra case-insensitive substrings that mean an agent asks you something. See attention.md. |
 | `bold_is_bright` | bool | `false` | Render bold ANSI colours 0-7 using the bright 8-15 palette. |
@@ -72,6 +82,7 @@ All functions live on the global `ladybird` table:
 | `hint_kinds` | list of strings | `{ "url", "path", "uuid", "ip", "hash", "number" }` | Built-in quick-select kinds labelled by hints.select / hints.open (see Quick select below). |
 | `hint_patterns` | list of tables | `{}` | Extra quick-select patterns: { name, regex, open? }; open is an http(s)/mailto URL template where {0} is the match. |
 | `ai` | table | `{ enabled = false, endpoint = "http://127.0.0.1:11434", model = "qwen2.5:1.5b", max_context_lines = 200, allow_remote = false }` | Opt-in local model help (lb ask, lb explain, palette "Explain last failure"). Off by default; the endpoint must be loopback unless allow_remote = true. Also: api = "auto"\|"ollama"\|"openai", timeout_s = 60. See SECURITY.md "Local AI". |
+| `history` | table | `{ enabled = true, private = false, output_lines = 20, default_excludes = true, exclude = {}, retention_days = 365, max_mb = 256 }` | Command history behind `lb history` and the history picker (see Command history below). |
 
 ## Command history
 
@@ -84,7 +95,7 @@ All functions live on the global `ladybird` table:
 | `output_lines` | number | `20` | Output lines kept from the head and the tail of each command (max 500). |
 | `default_excludes` | bool | `true` | Redact well-known secrets (tokens, keys, passwords in URLs) before storing. |
 | `exclude` | list of strings | `{}` | Extra regexes: matching commands are not recorded, matching output is redacted. |
-| `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). |
+| `retention_days` | number | `365` | Drop entries older than this (0 = keep forever). After a clock jump of over 180 days nothing expires for a week. |
 | `max_mb` | number | `256` | Size cap of `history.db` in MiB (at least 1). |
 
 A command typed with a leading space is never recorded.
@@ -113,9 +124,15 @@ A command typed with a leading space is never recorded.
 | `tab.close` | Close tab |
 | `tab.next` | Next tab |
 | `tab.prev` | Previous tab |
-| `tab.goto` | Go to tab N |
+| `tab.goto` | Go to tab N (args: { index }; 0 is the first, -1 the last) |
+| `tab.rename` | Rename the tab |
 | `session.new` | New session |
 | `session.picker` | Switch session |
+| `session.rename` | Rename the session |
+| `session.close` | Close the session and its panes |
+| `close.undo` | Bring back the last closed pane, tab or session (for `undo_close_s` seconds) |
+| `layouts.open` | Workspace layouts: preview, open, save, rename, delete |
+| `layouts.save` | Save the session as a layout |
 | `palette.open` | Command palette |
 | `activity.toggle` | Activity list |
 | `sidebar.toggle` | Sidebar |
@@ -152,9 +169,13 @@ A command typed with a leading space is never recorded.
 | `context.copy` | Copy context (output, cwd, selection) |
 | `context.send` | Send context to another pane |
 | `config.reload` | Reload config |
+| `config.edit` | Open init.lua in your editor |
+| `server.log` | Open the server log in your editor |
+| `app.quit` | Quit Ladybird (sessions keep running) |
 | `runbook.open` | Run a Markdown runbook near the focused pane, step by step, with a side panel |
 | `ai.explain` | Explain the last failed command with a local model (only when ai.enabled; the suggested command is pasted, never run) |
 | `domain.pick` | New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell |
+| `fleet.open` | Fleets: what several agents made of one task, side by side; look at one, merge it, clean up |
 | `agents.overview` | Agents overview: every agent pane with its state, what it waits for, last line and time |
 
 ## Default keymap
@@ -171,6 +192,7 @@ A command typed with a leading space is never recorded.
 | `cmd+shift+r` | `pane.restart` | - |
 | `cmd+t` | `tab.new` | - |
 | `cmd+shift+w` | `tab.close` | - |
+| `cmd+shift+t` | `close.undo` | - |
 | `cmd+shift+]` | `tab.next` | - |
 | `cmd+shift+[` | `tab.prev` | - |
 | `ctrl+tab` | `tab.next` | - |
@@ -202,6 +224,7 @@ A command typed with a leading space is never recorded.
 | `cmd+shift+c` | `context.copy` | - |
 | `cmd+shift+s` | `context.send` | - |
 | `cmd+shift+,` | `config.reload` | - |
+| `cmd+q` | `app.quit` | - |
 | `cmd+shift+x` | `copy_mode.open` | - |
 | `cmd+shift+a` | `hints.select` | - |
 | `cmd+alt+left` | `pane.focus.left` | - |
@@ -236,6 +259,7 @@ A command typed with a leading space is never recorded.
 | `ctrl+alt+shift+r` | `pane.restart` | - |
 | `ctrl+shift+t` | `tab.new` | - |
 | `ctrl+alt+shift+w` | `tab.close` | - |
+| `ctrl+alt+shift+t` | `close.undo` | - |
 | `ctrl+alt+shift+]` | `tab.next` | - |
 | `ctrl+alt+shift+[` | `tab.prev` | - |
 | `ctrl+tab` | `tab.next` | - |
@@ -267,6 +291,7 @@ A command typed with a leading space is never recorded.
 | `ctrl+alt+shift+c` | `context.copy` | - |
 | `ctrl+alt+shift+s` | `context.send` | - |
 | `ctrl+alt+shift+,` | `config.reload` | - |
+| `ctrl+shift+q` | `app.quit` | - |
 | `ctrl+shift+x` | `copy_mode.open` | - |
 | `ctrl+shift+space` | `hints.select` | - |
 | `ctrl+alt+left` | `pane.focus.left` | - |

@@ -60,8 +60,8 @@ restart or a crash.
 
 **Agent aware**<br>
 Detects Claude Code, Codex, Gemini and aider. Status dots on tabs, a sidebar grouped by
-*needs you / working / done*, native notifications and a dock badge when something waits
-on you.
+*needs you / working / done*, and a dock badge when something waits on you. Desktop
+notifications are opt-in (`notifications = true`).
 
 </td>
 <td width="33%" valign="top">
@@ -156,6 +156,8 @@ with presence badges. `lb record` and `lb replay` use asciicast files
 **Parallel agents**<br>
 `lb agent spawn --worktree` gives each agent its own git worktree and branch. `lb plan` runs a
 TOML graph of agent and shell tasks that survives restarts ([`docs/plans.md`](docs/plans.md)).
+`lb fleet` gives one task to several agents and merges the best result
+([`docs/fleet.md`](docs/fleet.md)).
 
 </td>
 <td valign="top">
@@ -278,7 +280,7 @@ Kitty animation and relative placements, animated GIFs and one memory budget for
 
 **Documentation**<br>
 [CLI](docs/cli.md), [config](docs/config.md), [MCP](docs/mcp.md), [plans](docs/plans.md),
-[SSH](docs/ssh.md), [web](docs/web.md), [sharing](docs/sharing.md), [runbooks](docs/runbooks.md),
+[fleets](docs/fleet.md), [SSH](docs/ssh.md), [web](docs/web.md), [sharing](docs/sharing.md), [runbooks](docs/runbooks.md),
 [bidi](docs/bidi.md), [graphics](docs/graphics.md), [attention](docs/attention.md),
 [sessions](docs/sessions.md), [goldens](docs/goldens.md), [security](docs/SECURITY.md),
 [architecture](docs/ARCHITECTURE.md).
@@ -305,6 +307,29 @@ command again after a restart or reboot ([`docs/sessions.md`](docs/sessions.md))
 **SSH forwarding**<br>
 `lb ssh -L/-R/-A/-J`: port and agent forwarding, multi-hop ProxyJump, reconnects that keep
 forwards, and passphrase and host-key prompts inside the window ([`docs/ssh.md`](docs/ssh.md)).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Undo a close**<br>
+A closed tab, pane or session comes back with cmd+shift+t for a few seconds, its programs still
+running ([`docs/sessions.md`](docs/sessions.md#undoing-a-close)).
+
+</td>
+<td valign="top">
+
+**Slow connections**<br>
+Typed characters show at once on a slow remote pane, underlined until the server confirms them,
+and the round-trip time is in view ([`docs/ssh.md`](docs/ssh.md)).
+
+</td>
+<td valign="top">
+
+**Small histories**<br>
+The older scrollback of a quiet pane is compressed, and search, copy and reattaching still see
+every line ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#memory)).
 
 </td>
 </tr>
@@ -335,7 +360,7 @@ Then:
 
 ```sh
 lb run --label tests -- cargo test           # a new pane; `lb wait <TAB>` completes its name
-lb wait tests && lb capture tests --last-block
+lb wait tests && lb capture tests
 lb theme import ~/Downloads/Night.itermcolors --apply   # also Ghostty, kitty, Alacritty
 man lb                                       # or lb <command> --help
 ```
@@ -356,16 +381,17 @@ current pane. Every command takes `--json`. `lb` starts `ladybirdd` when it is n
 lb ls                                        # sessions, tabs, panes and their status
 lb run --label tests --split below -- cargo test
 lb wait tests                                # exits with the command's exit code
-lb capture tests --last-block                # just the last command's output
+lb capture tests -n 40                       # the last 40 lines of a pane
+lb capture shell --last-block                # a shell pane: just the last command's output
 lb send repl 'print(42)\n'                   # type into a pane (\n \e \x03 ... understood)
-lb diff worker                               # the unified diff from a pane's last command
+lb diff shell                                # a shell pane: the unified diff its last command printed
 lb status waiting --reason "need a decision" # report your own status
-lb notify "Build failed" "see pane tests"    # native notification
+lb notify "Build failed" "see pane tests"    # activity list; desktop too if notifications = true
 lb attach tests                              # TTY attach in any terminal; ctrl+\ detaches
 lb history --failed --here                   # commands that failed in this directory
 lb search 'panicked at'                      # regex over every pane's scrollback
 lb doctor                                    # check the install and $LADYBIRD_HOME
-lb open src/main.rs:42:9                     # open in your editor ($VISUAL / open_handler)
+lb open src/main.rs:42:9                     # open_handler, else a GUI editor in $VISUAL/$EDITOR, else the default app
 lb events --kind pane.status                 # JSON lines, for scripts
 lb do deploy.lua                             # run a Lua script in the server
 lb api                                       # every API method, self-documented
@@ -392,6 +418,9 @@ printf '\033]7711;status=done\007'                      # also: failed, idle
 printf '\033]7711;resume=claude --continue\007'         # how to restart me after a restore
 printf '\033]7711;label=indexer\007'
 ```
+
+`resume=` is accepted only when it names the program running in that pane. A shell can't set one, and
+neither can programs that relay other text, such as `ssh`, `curl` or `cat`.
 
 Programs that do not speak it still get sensible status: output means *working*, a bell or a
 permission prompt means *waiting*, quiet after work means *done*, a non-zero exit means *failed*.
@@ -493,8 +522,8 @@ Measured for 0.4.0 (see `docs/agents/*-v4.md`); the end-to-end table above was n
   p99): 172-549 → 7.8-37 ms. With a real `ladybirdd` end to end there is no measurable change.
 - Idle server wakeups in 4 s: 2-4 → 0 with no panes, 5-6 → 1 with one pane.
 - `lb` binary: 7.0 → 6.2 MB (opt-level "s").
-- Cold scrollback (compressed history) is opt-in with `LB_COLD=1`: it still slows feeding by
-  17-30%, so it is off by default.
+- Cold scrollback (compressed history) was opt-in: it still slowed feeding by 17-30%. 0.7.0
+  replaces it.
 
 ### 0.5.0 changes
 
@@ -513,6 +542,18 @@ Measured for 0.6.0 (see `docs/agents/*-v6.md`); the end-to-end table above was n
 - 42 golden-image scenes render and compare offscreen in about 4 s; the real-browser web
   suite runs 90 checks in about 4 minutes.
 - Web client: 113,122 B gzipped (was 112,627 B).
+
+### 0.7.0 changes
+
+Measured for 0.7.0 (see `docs/agents/*-v7.md`); the end-to-end table above was not re-run.
+
+- Memory of `ladybirdd`, 80x24 panes with 10,000 lines each (physical footprint, median of 5): 1 pane
+  26.5 → 5.2 MiB, 20 panes 410 → 36 MiB, 100 panes 2018 → 168 MiB. RSS hardly moves, since macOS leaves
+  freed pages in it. Compression runs when a pane is quiet; feeding costs the same with it on and off
+  (2.27 and 2.24 ms/MB), and the first 8 MB after a pause cost 7 ms more. docs/ARCHITECTURE.md
+  "Memory".
+- The same 20 panes on Linux (Debian 13 container, aarch64, PSS, median of 5): 390 MiB without compression,
+  38 MiB with it. RSS falls with it there (394 → 42 MiB).
 
 ## Architecture
 

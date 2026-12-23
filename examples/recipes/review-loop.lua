@@ -1,7 +1,7 @@
 -- recipes.review-loop: run the tests in a split; when they fail, hand the failing output to an
 -- agent pane, wait for the agent to finish, and run the tests again (up to opts.rounds times).
 --
---   require("recipes.review-loop").setup { test = "cargo test", key = "cmd+shift+t" }
+--   require("recipes.review-loop").setup { test = "cargo test", key = "cmd+shift+v" }
 --
 -- The tests run in a shell pane labelled "tests" (made on first use, below the current pane).
 -- With shell integration the last command block is sent; otherwise the last opts.lines lines.

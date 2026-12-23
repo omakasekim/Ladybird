@@ -134,7 +134,14 @@ impl Terminal {
             self.view.last = Some((false, last_line));
             walk_up(&folds, first, last_line, rows, &mut out);
         }
-        out.iter().any(|r| r.hidden > 0).then_some(out)
+        if !out.iter().any(|r| r.hidden > 0) {
+            return None;
+        }
+        // Folds pull older lines into view: they must be in the grid to be read as rows.
+        if let Some(r) = out.iter().find(|r| r.hidden == 0) {
+            self.thaw_to((self.top_abs() - r.abs).max(0) as usize);
+        }
+        Some(out)
     }
 
     /// Grid line of an absolute line, if it is stored.

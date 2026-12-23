@@ -45,8 +45,86 @@ function P.find(dir)
   return nil
 end
 
+-- Characters that take no room or change the direction of what follows.
+local function hidden(n)
+  return (n >= 0x80 and n < 0xA0) or n == 0xAD or n == 0x61C or (n >= 0x200B and n <= 0x200F)
+    or (n >= 0x2028 and n <= 0x202E) or (n >= 0x2060 and n <= 0x206F) or n == 0xFEFF
+    or (n >= 0xE0000 and n <= 0xE0FFF)
+end
+
+local function spelled(c) return ("\\x%02X"):format(c:byte()) end
+
+--- Text from a file nobody has approved yet, so that it reads as what it is: control, invisible
+--- and direction characters are spelled out, and long gaps (which push text out of sight) counted.
+function P.visible(s)
+  s = s:gsub("\t", "  "):gsub("%c", spelled)
+  if not utf8.len(s) then s = s:gsub("[\128-\255]", spelled) end
+  s = s:gsub(utf8.charpattern, function(c)
+    local n = utf8.codepoint(c)
+    if hidden(n) then return ("<U+%04X>"):format(n) end
+  end)
+  return (s:gsub((" "):rep(9) .. "+", function(gap) return (" <%d spaces> "):format(#gap) end))
+end
+
+local ROW, MAX_ROWS = 84, 1000
+
+-- One line of the file as rows of the prompt: never cut off, a long one goes on below.
+local function add_rows(rows, head, text)
+  text = P.visible(text)
+  local pad = (" "):rep(#head)
+  local at = 1
+  repeat
+    local to = utf8.offset(text, ROW + 1, at) or #text + 1
+    rows[#rows + 1] = head .. text:sub(at, to - 1)
+    head, at = pad .. "| ", to
+  until at > #text
+end
+
+local function described(p, root)
+  local cmd = p.command
+  if type(cmd) == "table" then
+    local words = {}
+    for i, w in ipairs(cmd) do words[i] = U.q(tostring(w)) end
+    cmd = table.concat(words, " ")
+  end
+  local text = (p.label and p.label .. ": " or "") .. (cmd or "(your shell)")
+  if p.cwd ~= root then
+    local inside = p.cwd:sub(1, #root + 1) == root .. "/"
+    text = text .. "  in " .. (inside and p.cwd:sub(#root + 2) or p.cwd)
+  end
+  local names = {}
+  for k in pairs(p.env or {}) do names[#names + 1] = tostring(k) end
+  table.sort(names)
+  for _, k in ipairs(names) do text = text .. "  " .. k .. "=" .. tostring(p.env[k]) end
+  return text
+end
+
+--- What the project file would run, as numbered rows: the commands of a ladybird.toml, or the
+--- text of a .ladybird.lua (a program: what it does can only be read, not listed).
+function P.review(rec, root)
+  local rows = {}
+  if rec.path:match("%.toml$") then
+    local ok = pcall(function()
+      local spec = P.normalize(TOML.decode(rec.source), root)
+      for i, p in ipairs(spec.panes) do add_rows(rows, i .. ". ", described(p, root)) end
+    end)
+    if ok then return rows end
+    rows = {}
+  end
+  local n = 0
+  for line in (rec.source:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n") do
+    n = n + 1
+    if #rows >= MAX_ROWS then
+      rows[#rows + 1] = "... and more: read the file before you trust it"
+      break
+    end
+    if line:match("%S") then add_rows(rows, n .. "  ", line) end
+  end
+  return rows
+end
+
 --- Read `path` and make sure it is trusted, asking with ui.pick when it is not.
---- opts.prompt = false: never ask (untrusted files are refused).
+--- opts.prompt = false: never ask (untrusted files are refused). opts.root: the repo root.
 --- Returns the trust record { path, sha256, status, source } or nil, reason.
 function P.confirm(path, opts)
   opts = opts or {}
@@ -56,10 +134,20 @@ function P.confirm(path, opts)
   if opts.prompt == false then return nil, "untrusted" end
   local what = rec.status == "changed" and "Project file changed since you trusted it: "
     or "Run this repo's project file? "
-  local choice = lb.ui.pick {
-    title = what .. rec.path .. " (sha256 " .. rec.sha256:sub(1, 12) .. ")",
-    items = P.trust_items,
-  }
+  local items = {}
+  for i, item in ipairs(P.trust_items) do items[i] = item end
+  local answers = #items
+  -- What it runs is listed below the answers. Those rows are for reading: picking one asks again.
+  for _, row in ipairs(P.review(rec, opts.root or U.dirname(rec.path))) do items[#items + 1] = row end
+  local choice, row
+  repeat
+    choice = lb.ui.pick {
+      title = what .. rec.path .. " (sha256 " .. rec.sha256:sub(1, 12) .. ")",
+      items = items,
+    }
+    row = false
+    for i = answers + 1, #items do row = row or items[i] == choice end
+  until not row
   if choice == P.trust_items[1] then
     lb.trust.allow(rec.path, rec.sha256)
     return rec
@@ -146,7 +234,7 @@ function P.open(ctx, opts)
   dir = opts.dir or dir
   local path, root = P.find(dir)
   if not path then return nil, "no .ladybird.lua or ladybird.toml in " .. tostring(dir) end
-  local rec, why = P.confirm(path, { prompt = opts.prompt })
+  local rec, why = P.confirm(path, { prompt = opts.prompt, root = root })
   if not rec then return nil, why end
   local spec = P.spec(rec, root)
   if not spec then return {}, "ran " .. rec.path end

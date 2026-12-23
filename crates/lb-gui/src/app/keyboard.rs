@@ -119,7 +119,8 @@ pub(crate) fn latin(c: char) -> char {
 }
 
 impl App {
-    fn say(&mut self, msg: String) {
+    /// Read out by a screen reader at the next frame.
+    pub(crate) fn say(&mut self, msg: String) {
         self.a11y.builder.announcer.say(msg, Instant::now());
     }
 

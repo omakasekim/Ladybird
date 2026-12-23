@@ -12,7 +12,7 @@
 //! - the recorded path must be a real directory: no symlink, canonical, the top level of a linked
 //!   worktree of the recorded repository;
 //! - a repository whose config can run programs during `git diff` (filters, fsmonitor, textconv,
-//!   includes, ...) is refused, and every git call goes through [`review_git`];
+//!   includes, ...) is refused, and every git call goes through [`read_command`];
 //! - lb never reads file contents itself, and escapes the control characters of diff lines before
 //!   they reach a terminal.
 
@@ -20,14 +20,18 @@ use crate::Ctx;
 use crate::worktree::{self, Worktree};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
+use lb_common::worktree::{config_is_risky, read_command};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Default `--max-bytes`: 8 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Largest `--context`: every line of any file `--max-bytes` lets through.
+pub const MAX_CONTEXT: u32 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ColorArg {
@@ -62,55 +66,40 @@ pub struct ReviewArgs {
     /// for `git apply`. Never use it on a terminal.
     #[arg(long)]
     pub raw: bool,
+    /// Lines of context around each change (default: git's 3).
+    #[arg(long, value_name = "N", requires = "target",
+          value_parser = clap::value_parser!(u32).range(..=MAX_CONTEXT as i64))]
+    pub context: Option<u32>,
+    /// Show only this file, by its path in the worktree. Repeat it to name both paths of a rename.
+    #[arg(long = "file", value_name = "PATH", requires = "target")]
+    pub files: Vec<String>,
+}
+
+impl ReviewArgs {
+    /// `lb review TARGET`.
+    pub fn of(target: &str) -> ReviewArgs {
+        ReviewArgs {
+            target: Some(target.to_string()),
+            all: false,
+            print: false,
+            color: ColorArg::Auto,
+            pager: None,
+            max_bytes: DEFAULT_MAX_BYTES,
+            into: None,
+            raw: false,
+            context: None,
+            files: Vec::new(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ git
-
-/// Every git command `lb review` runs. Command-line config wins over the repository's: no
-/// fsmonitor, hooks, pager or external diff, unquoted UTF-8 paths, no optional locks (an agent may
-/// be using the index). Environment that could point git elsewhere is removed.
-pub(crate) fn review_git(dir: &Path) -> Command {
-    let mut c = Command::new("git");
-    c.arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "diff.external=",
-            "-c",
-            "core.quotePath=false",
-            "--no-optional-locks",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .stdin(Stdio::null());
-    for k in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-    ] {
-        c.env_remove(k);
-    }
-    c
-}
 
 /// Flags of every `git diff` call.
 const DIFF_FLAGS: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
 fn git_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S], ok_codes: &[i32]) -> Result<Vec<u8>> {
-    let out = review_git(dir)
+    let out = read_command(dir)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -136,56 +125,6 @@ fn git_str(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&b).trim_end().to_string())
 }
 
-/// Copy of `lb_server::git::repo_config_is_risky` (crates/lb-server/src/git.rs; keep the two in
-/// step). Repo-local config that can make a read-only git command run a program: fsmonitor hooks,
-/// clean/smudge filter drivers (`git diff` filters files whose stat data changed), textconv /
-/// external diff, hooksPath, and includes (which could pull in any of these).
-pub(crate) fn repo_config_is_risky(root: &Path) -> bool {
-    const RISKY: &[&str] = &[
-        "fsmonitor",
-        "[filter",
-        "[include",
-        "textconv",
-        "external",
-        "hookspath",
-        "process",
-        "sshcommand",
-        "askpass",
-        "pager",
-        "editor",
-    ];
-    let dot_git = root.join(".git");
-    let mut dirs = vec![dot_git.clone()];
-    if dot_git.is_file() {
-        let Ok(text) = std::fs::read_to_string(&dot_git) else {
-            return true;
-        };
-        let Some(gd) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
-            return true;
-        };
-        let gd = root.join(gd.trim());
-        if let Ok(common) = std::fs::read_to_string(gd.join("commondir")) {
-            dirs.push(gd.join(common.trim()));
-        }
-        dirs[0] = gd;
-    }
-    for d in dirs {
-        for name in ["config", "config.worktree"] {
-            match std::fs::read(d.join(name)) {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-                    if RISKY.iter().any(|k| text.contains(k)) {
-                        return true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return true,
-            }
-        }
-    }
-    false
-}
-
 /// A ref name from the command line or a record: no options, no whitespace or control chars.
 fn check_ref(what: &str, r: &str) -> Result<()> {
     if r.is_empty() || r.starts_with('-') || r.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -195,83 +134,15 @@ fn check_ref(what: &str, r: &str) -> Result<()> {
     Ok(())
 }
 
-fn canon(p: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(p).ok()
-}
-
-/// [redteam] The recorded worktree must still be what lb created: a real directory (no symlink
-/// at it or between the repository and it), at its canonical path, the top level of a linked
-/// worktree of the recorded repository, whose config cannot run programs.
+/// [redteam] The recorded worktree must still be what lb created (`lb_common::worktree::verify`),
+/// and its repository's config must not be able to run programs.
 pub(crate) fn verify(w: &Worktree) -> Result<()> {
-    let repo = Path::new(&w.repo);
-    let wt = Path::new(&w.path);
-    if !repo.is_absolute() || !wt.is_absolute() {
-        bail!("the record of {} has a relative path", w.name);
-    }
-    if wt == repo {
-        bail!("{} is the main checkout, not a worktree lb created", w.path);
-    }
-    let mut cur = PathBuf::new();
-    for c in wt.components() {
-        cur.push(c);
-        let under_repo = cur.starts_with(repo) && cur != repo;
-        if (under_repo || cur == wt)
-            && std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            bail!(
-                "refusing to review {}: {} is a symlink",
-                w.path,
-                cur.display()
-            );
-        }
-    }
-    let Ok(meta) = std::fs::symlink_metadata(wt) else {
-        bail!("worktree {} is gone", w.path);
-    };
-    if !meta.is_dir() {
-        bail!("worktree {} is not a directory", w.path);
-    }
-    if canon(wt).as_deref() != Some(wt) {
-        bail!(
-            "refusing to review {}: it is not its canonical path",
-            w.path
-        );
-    }
-    if canon(repo).as_deref() != Some(repo) {
-        bail!(
-            "refusing to review {}: the repository {} moved or is a symlink",
-            w.path,
-            w.repo
-        );
-    }
-    if repo_config_is_risky(wt) || repo_config_is_risky(repo) {
+    lb_common::worktree::verify(w).map_err(|e| anyhow!("refusing to review {}: {e}", w.path))?;
+    if config_is_risky(Path::new(&w.path)) || config_is_risky(Path::new(&w.repo)) {
         bail!(
             "refusing to review {}: the repository's git config sets filters, fsmonitor, textconv, \
              includes or similar, which can run programs during git diff; review it with git yourself",
             w.path
-        );
-    }
-    check_ref("branch", &w.branch)?;
-    let top = git_str(wt, &["rev-parse", "--show-toplevel"])?;
-    if canon(Path::new(&top)).as_deref() != Some(wt) {
-        bail!(
-            "refusing to review {}: git's top level there is {top}",
-            w.path
-        );
-    }
-    let common = |d: &Path| -> Result<Option<PathBuf>> {
-        let s = git_str(
-            d,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        Ok(canon(Path::new(&s)))
-    };
-    let (a, b) = (common(wt)?, common(repo)?);
-    if a.is_none() || a != b {
-        bail!(
-            "refusing to review {}: it is not a worktree of {}",
-            w.path,
-            w.repo
         );
     }
     Ok(())
@@ -521,7 +392,7 @@ fn stream_git<S: AsRef<OsStr>>(
     ok_codes: &[i32],
     col: &mut Collect,
 ) -> Result<()> {
-    let mut child = review_git(dir)
+    let mut child = read_command(dir)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -555,17 +426,34 @@ fn notice(col: &mut Collect, msg: &str) {
     col.push(format!("# lb review: {}\n", sanitize_line(msg)).as_bytes());
 }
 
+/// `--file` paths: relative, inside the worktree.
+fn check_files(files: &[String]) -> Result<()> {
+    for f in files {
+        if !safe_untracked(Path::new(f)) || f.contains('\0') {
+            bail!("--file {f:?} is not a path inside the worktree");
+        }
+    }
+    Ok(())
+}
+
 /// The diff of a verified worktree: commits and uncommitted changes since the merge base, then
-/// each untracked file as a new file.
-fn diff(w: &Worktree, f: &Facts, max: u64) -> Result<(Vec<u8>, bool, u64)> {
+/// each untracked file as a new file. Limited to `--file` paths when there are any.
+fn diff(w: &Worktree, f: &Facts, a: &ReviewArgs) -> Result<(Vec<u8>, bool, u64)> {
+    check_files(&a.files)?;
     let wt = Path::new(&w.path);
     let mb = f.merge_base.as_deref().unwrap_or_default();
-    let mut col = Collect::new(max);
-    let mut args: Vec<&str> = vec!["diff"];
-    args.extend_from_slice(DIFF_FLAGS);
-    args.extend([mb, "--"]);
+    let mut col = Collect::new(a.max_bytes);
+    let mut args: Vec<String> = vec!["diff".into()];
+    args.extend(DIFF_FLAGS.iter().map(|s| (*s).to_string()));
+    if let Some(n) = a.context {
+        args.push(format!("-U{n}"));
+    }
+    args.extend([mb.to_string(), "--".into()]);
+    // Literal: `*` or `:(top)` in a file name is never a pattern.
+    args.extend(a.files.iter().map(|p| format!(":(literal){p}")));
     stream_git(wt, &args, &[], &mut col)?;
-    for name in &f.untracked {
+    let wanted = |name: &Path| a.files.is_empty() || a.files.iter().any(|p| Path::new(p) == name);
+    for name in f.untracked.iter().filter(|n| wanted(n)) {
         let shown = name.to_string_lossy();
         if !safe_untracked(name) {
             notice(
@@ -601,9 +489,11 @@ fn diff(w: &Worktree, f: &Facts, max: u64) -> Result<(Vec<u8>, bool, u64)> {
 // ------------------------------------------------------------------ output
 
 /// One diff line made safe for a terminal: C0 controls (except tab) and DEL as `^X`, C1 controls
-/// as U+FFFD. A diff of a hostile file must not move the cursor, set titles or write clipboards.
+/// as U+FFFD, bidi controls as `<U+202E>` (they reorder what is read, not what is run). A diff of a
+/// hostile file must not move the cursor, set titles, write clipboards or hide a command.
 pub(crate) fn sanitize_line(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.chars().any(|c| c != '\t' && c.is_control()) {
+    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}');
+    if !s.chars().any(|c| c != '\t' && (c.is_control() || bidi(c))) {
         return std::borrow::Cow::Borrowed(s);
     }
     let mut o = String::with_capacity(s.len() + 8);
@@ -616,6 +506,7 @@ pub(crate) fn sanitize_line(s: &str) -> std::borrow::Cow<'_, str> {
                 o.push(char::from(c as u8 + 0x40));
             }
             c if c.is_control() => o.push('\u{FFFD}'),
+            c if bidi(c) => o.push_str(&format!("<U+{:04X}>", c as u32)),
             c => o.push(c),
         }
     }
@@ -750,6 +641,12 @@ fn open_pane(ctx: &Ctx, w: &Worktree, a: &ReviewArgs) -> Result<Option<Value>> {
     if let Some(i) = &a.into {
         cmd.push_str(&format!(" --into {}", shell_quote(i)));
     }
+    if let Some(n) = a.context {
+        cmd.push_str(&format!(" --context {n}"));
+    }
+    for p in &a.files {
+        cmd.push_str(&format!(" --file={}", shell_quote(p)));
+    }
     cmd.push_str(&format!(" | {pager}"));
     // A free label: review-NAME, review-NAME-2, ...
     let st = conn.call("state.get", json!({}))?;
@@ -788,13 +685,9 @@ pub fn run(ctx: &Ctx, a: ReviewArgs) -> Result<i32> {
         let mut recs = worktree::records(ctx);
         if !a.all
             && let Ok(cwd) = std::env::current_dir()
-            && let Ok(common) = git_str(
-                &cwd,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-            && let Some(common) = canon(Path::new(&common))
+            && let Ok(here) = worktree::main_repo(&cwd)
         {
-            recs.retain(|r| canon(&Path::new(&r.repo).join(".git")).as_ref() == Some(&common));
+            recs.retain(|r| Path::new(&r.repo) == here);
         }
         let rows: Vec<Value> = recs
             .iter()
@@ -804,6 +697,7 @@ pub fn run(ctx: &Ctx, a: ReviewArgs) -> Result<i32> {
         ctx.out(&v, || table(&rows))?;
         return Ok(0);
     };
+    check_files(&a.files)?;
     let (w, pane) = worktree::resolve(ctx, &target)?;
     let mut f = empty_facts();
     facts(&w, a.into.as_deref(), &mut f)?;
@@ -819,7 +713,7 @@ pub fn run(ctx: &Ctx, a: ReviewArgs) -> Result<i32> {
         ctx.out(&res, || id)?;
         return Ok(0);
     }
-    let (bytes, truncated, total) = diff(&w, &f, a.max_bytes)?;
+    let (bytes, truncated, total) = diff(&w, &f, &a)?;
     if ctx.json_mode() {
         let v = json!({
             "worktree": entry(&w, pane.as_deref(), &f, None),

@@ -153,7 +153,7 @@ fn reference(l: &Layout, fg: [f32; 4], bg: [f32; 4]) -> Img {
             let Some((face, g)) = f.resolve(c, REGULAR) else {
                 continue;
             };
-            (x * s, 0.0, f.raster_cell(face, g, REGULAR, 1))
+            (x * s, 0.0, f.raster_cell(face, g, REGULAR, 1, &f.grid()))
         };
         let _ = frac;
         let Some(ras) = ras else { continue };

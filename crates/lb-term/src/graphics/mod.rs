@@ -157,6 +157,8 @@ pub struct VisiblePlacement<'a> {
 pub struct Policy {}
 
 struct Chunk {
+    /// The first command's control data as sent, with the `;` after it.
+    ctrl: Vec<u8>,
     cmd: kitty::Cmd,
     payload: Vec<u8>,
     overflow: bool,
@@ -164,9 +166,17 @@ struct Chunk {
 
 struct SixelState {
     dec: sixel::SixelDecoder,
+    /// The DCS as sent so far, for a snapshot taken in the middle of it. Dropped past
+    /// [`SIXEL_KEEP`].
+    raw: Option<Vec<u8>>,
 }
 
+/// Longest sixel string a snapshot can hand over unfinished.
+const SIXEL_KEEP: usize = 8 << 20;
+
 struct Multipart {
+    /// The `MultipartFile=` parameters as sent.
+    head: Vec<u8>,
     file: iterm::ItermFile,
     b64: Vec<u8>,
     overflow: bool,
@@ -628,6 +638,65 @@ impl Graphics {
         self.drop_orphans();
     }
 
+    /// Placements a snapshot cannot put at a line: `first..top + rows` are the primary
+    /// screen's lines, `top` its first screen row. With the ones placed relative to them; lines
+    /// come out relative to the top of the screen.
+    pub(crate) fn unanchored(&self, first: i64, top: i64, rows: usize) -> Vec<Placement> {
+        let rows = rows as i64;
+        let mut out: Vec<Placement> = Vec::new();
+        let lost = |p: &Placement| match p.alt {
+            true => !(0..rows).contains(&p.line),
+            false => !(first..top + rows).contains(&p.line),
+        };
+        for p in &self.placements {
+            if !p.virtual_ && p.parent.is_none() && lost(p) {
+                out.push(p.clone());
+            }
+        }
+        // Children after their parents (a child of a child comes in a later round).
+        let mut from = 0;
+        while from < out.len() {
+            let parents: Vec<(u32, u32)> = out[from..].iter().map(|p| (p.image_id, p.id)).collect();
+            from = out.len();
+            for p in &self.placements {
+                if p.parent.is_some_and(|k| parents.contains(&k)) && !out.contains(p) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        for p in &mut out {
+            if !p.alt {
+                p.line -= top;
+            }
+        }
+        out
+    }
+
+    /// Images with a kitty number, oldest first.
+    pub(crate) fn numbers(&self) -> Vec<(u32, u32)> {
+        let mut v: Vec<&Image> = self.images.values().filter(|i| i.number != 0).collect();
+        v.sort_unstable_by_key(|i| i.seq);
+        v.into_iter().map(|i| (i.id, i.number)).collect()
+    }
+
+    /// Put back the numbers of a snapshot's images: no command can give both an id and a number.
+    pub(crate) fn set_numbers(&mut self, numbers: &[(u32, u32)]) {
+        for &(id, number) in numbers {
+            if let Some(img) = self.images.get_mut(&id) {
+                self.generation += 1;
+                img.seq = self.generation;
+                img.number = number;
+            }
+        }
+    }
+
+    /// Put back a placement of a snapshot, if its image came along.
+    pub(crate) fn restore_placement(&mut self, p: Placement) {
+        if self.images.contains_key(&p.image_id) {
+            self.add_placement(p);
+        }
+    }
+
     /// Images no placement uses any more are freed (uppercase kitty deletes).
     fn free_unreferenced(&mut self, candidates: &[u32]) {
         for &id in candidates {
@@ -640,6 +709,45 @@ impl Graphics {
     pub(crate) fn dcs_put(&mut self, bytes: &[u8]) {
         if let Some(s) = self.sixel.as_mut() {
             s.dec.feed(bytes);
+            if let Some(raw) = s.raw.as_mut() {
+                if raw.len() + bytes.len() > SIXEL_KEEP {
+                    s.raw = None;
+                } else {
+                    raw.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+
+    /// The sixel string being read, from its `ESC P`, for a snapshot.
+    pub(crate) fn unfinished_sixel(&self) -> Option<&[u8]> {
+        self.sixel.as_ref()?.raw.as_deref()
+    }
+
+    /// Transfers in several commands (kitty chunks, iTerm2 multipart) that have not ended:
+    /// the commands sent so far, so that the rest completes them after a snapshot.
+    pub(crate) fn snapshot_unfinished(&self, out: &mut Vec<u8>) {
+        if let Some(ch) = self.chunk.as_ref().filter(|c| !c.overflow) {
+            let mut parts = ch.payload.chunks(4096);
+            out.extend_from_slice(b"\x1b_G");
+            out.extend_from_slice(&ch.ctrl);
+            out.extend_from_slice(parts.next().unwrap_or_default());
+            out.extend_from_slice(b"\x1b\\");
+            for p in parts {
+                out.extend_from_slice(b"\x1b_Gm=1;");
+                out.extend_from_slice(p);
+                out.extend_from_slice(b"\x1b\\");
+            }
+        }
+        if let Some(m) = self.multipart.as_ref().filter(|m| !m.overflow) {
+            out.extend_from_slice(b"\x1b]1337;");
+            out.extend_from_slice(&m.head);
+            out.push(0x07);
+            for p in m.b64.chunks(4096) {
+                out.extend_from_slice(b"\x1b]1337;FilePart=");
+                out.extend_from_slice(p);
+                out.push(0x07);
+            }
         }
     }
 
@@ -730,7 +838,8 @@ impl Graphics {
         }
         // Oldest first, so LRU order survives the round trip.
         for (img, fmt, payload, frames) in chosen.into_iter().rev() {
-            // Image numbers (`I=`) are not kept: `I` together with `i` is an error in kitty.
+            // Image numbers (`I=`) come with the exact part (exact.rs): `I` together with `i` is
+            // an error in kitty.
             let (w, h) = (img.data.width, img.data.height);
             let mut keys = format!("a=t,q=2,i={},f={fmt}", img.id);
             if fmt == 32 {
@@ -930,6 +1039,10 @@ pub(crate) fn dcs_hook(h: &mut Counting<'_>, params: &[u16], intermediates: &[u8
             max_side,
             Instant::now() + lim.decode_time,
         ),
+        raw: Some({
+            let p: Vec<String> = params.iter().map(u16::to_string).collect();
+            format!("\x1bP{}q", p.join(";")).into_bytes()
+        }),
     });
 }
 
@@ -1023,6 +1136,7 @@ pub(crate) fn osc_1337(h: &mut Counting<'_>, params: &[&[u8]]) {
         iterm::Osc1337::File(f) => iterm_show(h, f),
         iterm::Osc1337::MultipartStart(f) => {
             h.gfx.multipart = Some(Multipart {
+                head: params.join(&b';'),
                 file: f,
                 b64: Vec::new(),
                 overflow: false,

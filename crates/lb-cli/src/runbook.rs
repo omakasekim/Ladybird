@@ -150,8 +150,22 @@ fn stdin_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// The commands of every step, for a trust decision.
+/// The commands of every step, for a trust decision. The file is somebody else's: control and
+/// bidi characters are shown, never sent to the terminal, or a script could erase its own lines
+/// from the review.
 pub(crate) fn review_text(l: &Loaded) -> String {
+    let raw = review_raw(l);
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split('\n') {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&crate::review::sanitize_line(line));
+    }
+    out
+}
+
+fn review_raw(l: &Loaded) -> String {
     let mut s = format!(
         "{} ({} steps, sha256 {})\n",
         l.path.display(),
@@ -165,6 +179,16 @@ pub(crate) fn review_text(l: &Loaded) -> String {
         }
         for (k, v) in &st.env {
             attrs.push(format!("env={k}={v}"));
+        }
+        if let Some(t) = st.timeout {
+            attrs.push(format!("timeout={t}s"));
+        }
+        if st.expect_exit != [0] {
+            let codes: Vec<String> = st.expect_exit.iter().map(i32::to_string).collect();
+            attrs.push(format!("expect_exit={}", codes.join(",")));
+        }
+        if st.confirm {
+            attrs.push("confirm".into());
         }
         if st.skip {
             attrs.push("skip".into());
@@ -969,8 +993,11 @@ fn run_file(ctx: &Ctx, file: &Path, opts: RunOpts) -> Result<i32> {
     let mode = if opts.inline { "inline" } else { "pane" };
     let mut sc = Sidecar::new(&l.path, &l.sha256, &l.rb, mode, now_f());
     sc.runner_pid = Some(std::process::id());
-    sc.vars = vars
+    // With the values of the last run that these steps did not need: a later `--from` an earlier
+    // step still finds them.
+    sc.vars = prior_vars
         .iter()
+        .chain(&vars)
         .filter(|(k, _)| !rb::is_secret(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();

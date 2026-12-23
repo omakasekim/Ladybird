@@ -63,6 +63,7 @@ fn init_lua_save_hot_reloads_and_reports_errors() {
     assert!(err.contains("init.lua:2"), "{err}");
     let cfg = c.call("config.get", json!({}));
     assert_eq!(cfg["settings"]["config_error"], err.as_str());
+    assert_eq!(cfg["settings"]["padding"], 16, "the last working init.lua");
 
     // Writing an unrelated file in the home does not reload.
     std::fs::write(home.dir.join("init.lua"), "ladybird.set { padding = 24 }\n").unwrap();
@@ -104,6 +105,43 @@ fn config_set_writes_settings_lua_and_never_init_lua() {
     // Removing the override falls back to init.lua.
     c.call("config.set", json!({ "key": "theme", "value": null }));
     assert_eq!(c.call("config.get", json!({}))["theme"], "Ladybird Night");
+    // The keys set in settings.lua are listed, so the panel can offer to reset them.
+    let cfg = c.call("config.get", json!({}));
+    assert_eq!(cfg["settings"]["overrides"], json!(["font.size"]));
+    // A value that would keep the file from loading is refused before it is written.
+    let file = home.dir.join("settings.lua");
+    let before = std::fs::read(&file).unwrap();
+    for (key, value) in [
+        ("font.size", json!(400)),
+        ("text.bidi", json!("sideways")),
+        ("status_bar", json!("yes")),
+        ("history.exclude", json!(["("])),
+        ("ai", json!(1)),
+    ] {
+        let bad = c.call_raw("config.set", json!({ "key": key, "value": value }));
+        assert_eq!(bad["error"]["code"], "bad_request", "{key}: {bad}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // Scrollback length of new panes.
+    c.call(
+        "config.set",
+        json!({ "key": "scrollback_lines", "value": 50 }),
+    );
+    let r = c.call(
+        "session.create",
+        json!({ "command": ["sh", "-c", "seq 1 500; sleep 60"] }),
+    );
+    let p = r["pane"]["id"].as_str().unwrap().to_string();
+    c.wait_text(&p, "500", 10);
+    let text = c.call("pane.capture", json!({ "target": p, "scrollback": true }))["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.lines().count() <= 50 + 24 + 1,
+        "{}",
+        text.lines().count()
+    );
     // A bad key is a bad_request.
     let bad = c.call_raw("config.set", json!({ "key": "a..b", "value": 1 }));
     assert_eq!(bad["error"]["code"], "bad_request", "{bad}");

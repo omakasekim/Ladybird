@@ -205,6 +205,10 @@ pub fn records(body: &[u8]) -> (Vec<Batch>, Stop) {
     (out, stop)
 }
 
+/// A copy of `state.json`, written after every compaction: what [`load`] falls back to when
+/// `state.json` cannot be read. The journal continues it just as well.
+pub const PREVIOUS: &str = "state.json.prev";
+
 /// What [`load`] found.
 #[derive(Debug)]
 pub struct Loaded {
@@ -212,6 +216,8 @@ pub struct Loaded {
     pub generation: u64,
     pub replayed: usize,
     pub stop: Stop,
+    /// A state file was damaged. What happened and what may be missing, for the user.
+    pub recovered: Option<String>,
 }
 
 /// Generation recorded in a snapshot (0 for pre-journal `state.json`).
@@ -219,49 +225,172 @@ fn snapshot_gen(v: &Value) -> u64 {
     v.get("journal_gen").and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// Last good snapshot plus the journal replayed onto it. `None`: nothing to restore (no
-/// snapshot, or an unreadable one, which is moved aside as `state.json.bad`).
+/// A snapshot file: the model and its generation.
+fn read_snapshot(path: &Path) -> std::io::Result<(Model, u64)> {
+    parse(&std::fs::read(path)?)
+}
+
+fn parse(raw: &[u8]) -> std::io::Result<(Model, u64)> {
+    let v: Value = serde_json::from_slice(raw)?;
+    let generation = snapshot_gen(&v);
+    Ok((serde_json::from_value::<Model>(v)?, generation))
+}
+
+/// Rename `home/name` to `name.bad` (or `.bad.1` ... `.bad.9`, so an earlier one is not lost
+/// while there is a free name). Returns the new name.
+pub fn set_aside(home: &Path, name: &str) -> Option<String> {
+    let from = home.join(name);
+    std::fs::symlink_metadata(&from).ok()?;
+    let to = bad_name(home, name);
+    std::fs::rename(from, home.join(&to)).ok().map(|_| to)
+}
+
+fn bad_name(home: &Path, name: &str) -> String {
+    std::iter::once(format!("{name}.bad"))
+        .chain((1..9).map(|i| format!("{name}.bad.{i}")))
+        .find(|n| std::fs::symlink_metadata(home.join(n)).is_err())
+        .unwrap_or_else(|| format!("{name}.bad.9"))
+}
+
+/// A new 0600 file, without the fsync of `write_atomic` (nothing depends on it after a crash).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(bytes)
+}
+
+/// Like [`set_aside`], but the file itself stays in use.
+fn keep_damaged(home: &Path, name: &str, bytes: &[u8]) -> Option<String> {
+    let to = bad_name(home, name);
+    write_private(&home.join(&to), bytes).ok().map(|()| to)
+}
+
+/// Before a start that ignores the saved state (`--no-restore`): keep it as `state.json.old`
+/// and `state.journal.old` instead of overwriting it with the empty one.
+pub fn keep_old(home: &Path) {
+    if std::fs::symlink_metadata(home.join(SNAPSHOT)).is_err() {
+        return;
+    }
+    match std::fs::rename(home.join(SNAPSHOT), home.join("state.json.old")) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(home.join("state.journal.old"));
+            let _ = std::fs::rename(home.join(JOURNAL), home.join("state.journal.old"));
+            crate::log("starting empty; the saved sessions are kept in state.json.old");
+        }
+        Err(e) => crate::log(&format!("{SNAPSHOT}: {e}")),
+    }
+}
+
+/// Last good snapshot plus the journal replayed onto it. `None`: nothing to restore. A snapshot
+/// that cannot be read (damaged, or an I/O error: the next save would replace it either way) is
+/// moved aside, never overwritten, and its copy [`PREVIOUS`] takes its place.
 pub fn load(home: &Path) -> Option<Loaded> {
-    let raw = std::fs::read(home.join(SNAPSHOT)).ok()?;
-    let parsed = serde_json::from_slice::<Value>(&raw).and_then(|v| {
-        let generation = snapshot_gen(&v);
-        serde_json::from_value::<Model>(v).map(|m| (m, generation))
-    });
-    let (mut model, generation) = match parsed {
+    let mut trouble: Vec<String> = Vec::new();
+    let (mut model, generation) = match read_snapshot(&home.join(SNAPSHOT)) {
         Ok(x) => x,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            crate::log(&format!("{SNAPSHOT} unreadable ({e}); starting empty"));
-            let _ = std::fs::rename(home.join(SNAPSHOT), home.join("state.json.bad"));
-            let _ = std::fs::rename(home.join(JOURNAL), home.join("state.journal.bad"));
-            return None;
+            let kept = set_aside(home, SNAPSHOT).unwrap_or_else(|| SNAPSHOT.into());
+            let copy = std::fs::read(home.join(PREVIOUS)).and_then(|raw| Ok((parse(&raw)?, raw)));
+            let text = format!("{SNAPSHOT} could not be read ({e}) and is kept as {kept}.");
+            match copy {
+                Ok((snapshot, raw)) => {
+                    // Back in place at once, so a crash before the next save changes nothing.
+                    if let Err(e) = write_atomic(&home.join(SNAPSHOT), &raw, 0o600) {
+                        crate::log(&format!("{SNAPSHOT}: {e}"));
+                    }
+                    // The journal continues the copy, unless a crash came between the two.
+                    let complete = std::fs::read(home.join(JOURNAL))
+                        .is_ok_and(|j| lb_proto::wal::parse_header(&j) == Some(snapshot.1));
+                    trouble.push(format!(
+                        "{text} Your sessions come from its copy{}",
+                        if complete {
+                            "."
+                        } else {
+                            ", so the latest changes may be missing."
+                        }
+                    ));
+                    snapshot
+                }
+                Err(_) => {
+                    set_aside(home, JOURNAL);
+                    trouble.push(format!(
+                        "{text} There is no copy of it, so Ladybird started empty."
+                    ));
+                    Default::default()
+                }
+            }
         }
     };
     let mut replayed = 0;
     let mut stop = Stop::End;
-    if let Ok(j) = std::fs::read(home.join(JOURNAL))
-        && lb_proto::wal::parse_header(&j) == Some(generation)
-    {
-        let (batches, s) = records(&j[HEADER_LEN..]);
-        stop = s;
-        replayed = batches.len();
-        for b in batches {
-            for op in b.ops {
-                apply(&mut model, op);
+    if let Ok(j) = std::fs::read(home.join(JOURNAL)) {
+        let header = lb_proto::wal::parse_header(&j);
+        if header == Some(generation) {
+            let (batches, s) = records(&j[HEADER_LEN..]);
+            stop = s;
+            replayed = batches.len();
+            for b in batches {
+                for op in b.ops {
+                    apply(&mut model, op);
+                }
             }
+            if stop != Stop::End {
+                crate::log(&format!(
+                    "journal: replayed {replayed} records, stopped at a {} record",
+                    if stop == Stop::Torn { "torn" } else { "bad" }
+                ));
+            }
+        } else if header.is_none() {
+            // It is created together with its header, so even an empty one is damage.
+            stop = Stop::Bad;
         }
-        if stop != Stop::End {
-            crate::log(&format!(
-                "journal: replayed {replayed} records, stopped at a {} record",
-                if stop == Stop::Torn { "torn" } else { "bad" }
+        // A torn last record is what a crash leaves. Anything else is damage: the next save
+        // starts a new journal, so keep this one.
+        if stop == Stop::Bad {
+            let kept = if j.is_empty() {
+                None
+            } else {
+                keep_damaged(home, JOURNAL, &j)
+            };
+            trouble.push(format!(
+                "{JOURNAL} is damaged after {replayed} good changes, so later ones may be \
+                 missing.{}",
+                kept.map(|k| format!(" It is kept as {k}."))
+                    .unwrap_or_default()
             ));
         }
+    }
+    let recovered = (!trouble.is_empty()).then(|| trouble.join(" "));
+    if let Some(t) = &recovered {
+        crate::log(t);
     }
     Some(Loaded {
         model,
         generation,
         replayed,
         stop,
+        recovered,
     })
+}
+
+/// Copy the snapshot just written to [`PREVIOUS`]: a file of its own, so damage to one does not
+/// reach the other. Only a snapshot that reads back replaces the last copy. Best effort: without
+/// it a damaged `state.json` has no fallback, nothing else changes.
+fn keep_copy(home: &Path) {
+    let tmp = home.join(format!(".{PREVIOUS}.tmp{}.0", std::process::id()));
+    let copied = std::fs::read(home.join(SNAPSHOT))
+        .and_then(|raw| {
+            parse(&raw)?;
+            write_private(&tmp, &raw)
+        })
+        .and_then(|()| std::fs::rename(&tmp, home.join(PREVIOUS)));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// fsync. On macOS, plain `fsync` (survives a process crash and an OS crash); the snapshot,
@@ -490,6 +619,7 @@ impl Journal {
         inner.file = None;
         write_atomic(&self.home.join(SNAPSHOT), &bytes, 0o600)?;
         sync_dir(&self.home);
+        keep_copy(&self.home);
         // The snapshot now covers everything: from here a crash restores it alone.
         inner.generation = generation;
         inner.base = snapshot;
@@ -631,12 +761,24 @@ pub fn read_only(method: &str) -> bool {
         || method.ends_with(".get")
 }
 
+/// How long a failed save waits before it is tried again on its own (a new change tries at once).
+pub const RETRY: Duration = Duration::from_secs(5);
+
 /// The commit task: batches changes for at most [`BATCH`], or commits at once when a reply waits.
+/// A failed commit (full disk, read-only home) is retried every [`RETRY`] until it works, so
+/// changes made while saving was broken are not lost to a later crash.
 pub async fn writer(srv: Arc<Server>) {
-    let mut last = Instant::now() - BATCH;
+    let mut ready = Instant::now();
+    let mut failing = false;
     loop {
-        srv.journal.wake.notified().await;
-        let ready = last + BATCH;
+        if failing {
+            tokio::select! {
+                _ = srv.journal.wake.notified() => {}
+                _ = tokio::time::sleep(RETRY) => {}
+            }
+        } else {
+            srv.journal.wake.notified().await;
+        }
         let now = Instant::now();
         if ready > now {
             tokio::select! {
@@ -648,13 +790,83 @@ pub async fn writer(srv: Arc<Server>) {
             return;
         }
         let s = srv.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = s.journal.commit(&s.model) {
-                crate::log(&format!("journal commit: {e}"));
-            }
+        let ok = tokio::task::spawn_blocking(move || {
+            let r = s.journal.commit(&s.model);
+            let ok = r.is_ok();
+            s.note_save(Saved::Layout, r);
+            ok
         })
-        .await;
-        last = Instant::now();
+        .await
+        .unwrap_or(false);
+        failing = !ok;
+        ready = Instant::now() + BATCH;
+    }
+}
+
+/// What the server keeps on disk, for [`SaveHealth`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Saved {
+    /// `state.json` and its journal.
+    Layout,
+    Scrollback,
+    /// `history.db`.
+    History,
+    /// `server.json` (written once, at start).
+    ServerFile,
+    /// `fleets/*.json`.
+    Fleets,
+}
+
+impl Saved {
+    fn as_str(self) -> &'static str {
+        match self {
+            Saved::Layout => "layout",
+            Saved::Scrollback => "scrollback",
+            Saved::History => "command history",
+            Saved::ServerFile => "server.json",
+            Saved::Fleets => "fleets",
+        }
+    }
+}
+
+/// Whether saving works. A full disk must not be a line in a log nobody reads: `server.info` and
+/// `lb doctor` show [`SaveHealth::error`], and clients get one notification when saving breaks and
+/// one when it works again.
+#[derive(Default)]
+pub struct SaveHealth(Mutex<std::collections::BTreeMap<Saved, String>>);
+
+/// A change worth telling the user about.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveChange {
+    Broke,
+    Fixed,
+}
+
+impl SaveHealth {
+    pub fn error(&self) -> Option<String> {
+        let g = self.0.lock();
+        (!g.is_empty()).then(|| {
+            g.iter()
+                .map(|(k, e)| format!("{}: {e}", k.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
+
+    /// Record the result of one save. `Some` only when saving as a whole starts or stops failing.
+    pub fn note(&self, what: Saved, r: &std::io::Result<()>) -> Option<SaveChange> {
+        let mut g = self.0.lock();
+        let was_ok = g.is_empty();
+        match r {
+            Ok(()) => {
+                g.remove(&what);
+                (!was_ok && g.is_empty()).then_some(SaveChange::Fixed)
+            }
+            Err(e) => {
+                g.insert(what, e.to_string());
+                was_ok.then_some(SaveChange::Broke)
+            }
+        }
     }
 }
 
@@ -890,10 +1102,56 @@ mod tests {
         let l2 = load(&home).unwrap();
         assert_eq!(l2.generation, 1);
         assert_eq!(json(&l2.model), json(&m));
-        // Unreadable snapshot: moved aside, nothing restored.
+        // Unreadable snapshot: moved aside, its copy and the journal give back everything.
+        for _ in 0..5 {
+            mutate(&mut model.lock(), &mut r);
+            j.note_change();
+            j.commit(&model).unwrap();
+        }
+        let last = json(&model.lock());
+        assert_ne!(last, json(&m));
         std::fs::write(home.join(SNAPSHOT), b"{not json").unwrap();
-        assert!(load(&home).is_none());
+        let l3 = load(&home).unwrap();
+        assert_eq!(json(&l3.model), last);
+        let text = l3.recovered.unwrap();
+        assert!(text.contains("state.json.bad"), "{text}");
+        assert!(!text.contains("missing"), "{text}");
         assert!(home.join("state.json.bad").exists());
+        // The recovery is on disk: loading again finds nothing wrong.
+        let again = load(&home).unwrap();
+        assert_eq!((json(&again.model), again.recovered), (last, None));
+        // Damage inside the journal: what comes before it counts, and the file is kept.
+        let jp = home.join(JOURNAL);
+        let good = std::fs::read(&jp).unwrap();
+        let mut bytes = good.clone();
+        *bytes.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&jp, &bytes).unwrap();
+        let l = load(&home).unwrap();
+        assert!(l3.replayed > 1);
+        assert_eq!((l.stop, l.replayed), (Stop::Bad, l3.replayed - 1));
+        assert!(l.recovered.unwrap().contains("state.journal.bad"));
+        assert_eq!(
+            std::fs::read(home.join("state.journal.bad")).unwrap(),
+            bytes
+        );
+        // No header at all.
+        std::fs::write(&jp, vec![b'x'; good.len()]).unwrap();
+        let l = load(&home).unwrap();
+        assert_eq!(json(&l.model), json(&m));
+        assert!(l.recovered.unwrap().contains("state.journal.bad.1"));
+        std::fs::write(&jp, b"").unwrap();
+        let text = load(&home).unwrap().recovered.unwrap();
+        assert!(text.contains("may be missing") && !text.contains("kept as"));
+        // Both unreadable: empty, and it says so.
+        std::fs::write(home.join(SNAPSHOT), b"").unwrap();
+        std::fs::write(home.join(PREVIOUS), b"").unwrap();
+        let l4 = load(&home).unwrap();
+        assert!(l4.model.sessions.is_empty());
+        assert!(l4.recovered.unwrap().contains("started empty"));
+        assert!(home.join("state.json.bad.1").exists());
+        assert!(!home.join(SNAPSHOT).exists() && !home.join(JOURNAL).exists());
+        // No state at all: a first start.
+        assert!(load(&home).is_none());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

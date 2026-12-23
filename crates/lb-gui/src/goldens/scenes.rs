@@ -1,5 +1,5 @@
 //! The golden scenes: chrome, every overlay, complex text and images, in both themes and at
-//! 1x/2x. One test renders them all (one GPU device at a time) and lists every mismatch.
+//! 1x, 1.5x and 2x. One test renders them all (one GPU device at a time) and lists every mismatch.
 
 use std::collections::HashMap;
 
@@ -8,11 +8,14 @@ use lb_proto::model::{Node, SplitDir};
 
 use super::{Mode, Scene};
 use crate::chrome::Chrome;
+use crate::chrome::surfaces;
 use crate::chrome::testing::fixture;
+use crate::i18n::Locale;
 use crate::model::{AiView, AppState, UiRequest};
 use crate::ui::Rect;
 
 const SIZE: (f32, f32) = (720.0, 440.0);
+const NARROW: (f32, f32) = (440.0, 300.0);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Th {
@@ -41,7 +44,11 @@ fn base(th: Th, scale: f32) -> AppState {
 }
 
 fn scene(name: &str, th: Th, scale: f32, st: AppState) -> Scene {
-    let tag = if scale > 1.0 { "@2x" } else { "" };
+    let tag = if scale > 1.0 {
+        format!("@{scale}x")
+    } else {
+        String::new()
+    };
     Scene {
         name: format!("{name}-{}{tag}", th.tag()),
         state: st,
@@ -50,8 +57,11 @@ fn scene(name: &str, th: Th, scale: f32, st: AppState) -> Scene {
         feeds: HashMap::new(),
         mode: Mode::None,
         ligatures: false,
+        scrolled: 0.0,
         crop: None,
         locale: crate::i18n::Locale::En,
+        frames: super::still(),
+        omit: None,
     }
 }
 
@@ -122,6 +132,130 @@ const TEXT: &str = concat!(
     "Box:     ┌──┬──┐ ╭──╮ ▁▂▃▅▇█ ⣿\r\n",
     "         └──┴──┘ ╰──╯ ░▒▓ ●○◆\r\n",
     "\x1b[38;2;255;120;80mtruecolor\x1b[0m \x1b[48;5;24m 256 bg \x1b[0m \x1b[9mstrike\x1b[0m\r\n",
+);
+
+/// The character of a block pattern: bit 0 is the top left box, two columns, `rows` rows
+/// (3: sextants, 4: octants).
+fn block_char(bits: u32, rows: u32) -> char {
+    let known: &[(u32, char)] = if rows == 3 {
+        &[
+            (0, ' '),
+            (0b01_0101, '▌'),
+            (0b10_1010, '▐'),
+            (0b11_1111, '█'),
+        ]
+    } else {
+        &[
+            (0x00, ' '),
+            (0x01, '\u{1CEA8}'),
+            (0x02, '\u{1CEAB}'),
+            (0x03, '\u{1FB82}'),
+            (0x05, '▘'),
+            (0x0A, '▝'),
+            (0x0F, '▀'),
+            (0x14, '\u{1FBE6}'),
+            (0x28, '\u{1FBE7}'),
+            (0x3F, '\u{1FB85}'),
+            (0x40, '\u{1CEA3}'),
+            (0x50, '▖'),
+            (0x55, '▌'),
+            (0x5A, '▞'),
+            (0x5F, '▛'),
+            (0x80, '\u{1CEA0}'),
+            (0xA0, '▗'),
+            (0xA5, '▚'),
+            (0xAA, '▐'),
+            (0xAF, '▜'),
+            (0xC0, '▂'),
+            (0xF0, '▄'),
+            (0xF5, '▙'),
+            (0xFA, '▟'),
+            (0xFC, '▆'),
+            (0xFF, '█'),
+        ]
+    };
+    if let Some(&(_, c)) = known.iter().find(|(b, _)| *b == bits) {
+        return c;
+    }
+    let skipped = known.iter().filter(|(b, _)| *b < bits).count() as u32;
+    let first = if rows == 3 { 0x1FB00 } else { 0x1CD00 };
+    char::from_u32(first + bits - skipped).unwrap_or('?')
+}
+
+/// A ring drawn with 2 x `rows` boxes per cell, `cols` x `lines` cells.
+fn ring(cols: u32, lines: u32, rows: u32) -> Vec<String> {
+    let (w, h) = ((cols * 2) as f32, (lines * rows) as f32);
+    let inside = |x: u32, y: u32| {
+        let (dx, dy) = (
+            (x as f32 + 0.5) / w * 2.0 - 1.0,
+            (y as f32 + 0.5) / h * 2.0 - 1.0,
+        );
+        (0.3..=0.98).contains(&(dx * dx + dy * dy))
+    };
+    (0..lines)
+        .map(|l| {
+            (0..cols)
+                .map(|c| {
+                    let bits = (0..rows * 2)
+                        .filter(|i| inside(c * 2 + i % 2, l * rows + i / 2))
+                        .fold(0, |b, i| b | 1 << i);
+                    block_char(bits, rows)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Cell shapes that must join: boxes of every weight, dashes, rounded corners and diagonals,
+/// Powerline, wedges, shades, and pictures from sextants and octants.
+fn shapes_feed() -> Vec<u8> {
+    let mut out = String::new();
+    let (a, b) = (ring(12, 6, 3), ring(12, 6, 4));
+    let boxes = [
+        "┌─┬─┐┏━┳━┓╔═╦═╗╓─╥─╖",
+        "│ │ │┃ ┃ ┃║ ║ ║║ ║ ║",
+        "├─┼─┤┣━╋━┫╠═╬═╣╟─╫─╢",
+        "└─┴─┘┗━┻━┛╚═╩═╝╙─╨─╜",
+        "╭┄┄┄╮╭┅┅╮╱╲╱╲╱╲ ▕▔▔▏",
+        "╰╌╌╌╯╰╍╍╯╲╱╲╱╲╱ ▕▁▁▏",
+    ];
+    for i in 0..6 {
+        out.push_str(&format!(
+            "{}  \x1b[36m{}\x1b[0m \x1b[35m{}\x1b[0m\r\n",
+            boxes[i], a[i], b[i]
+        ));
+    }
+    // Powerline segments: each separator must meet its neighbour's background.
+    out.push_str(concat!(
+        "\x1b[30;44m main \x1b[34;42m\u{E0B0}\x1b[30;42m ~/code \x1b[32;45m\u{E0B4}",
+        "\x1b[30;45m x \x1b[0;35m\u{E0B0}\x1b[0m \x1b[33m\u{E0B6}\x1b[30;43m ok ",
+        "\x1b[31;43m\u{E0B2}\x1b[30;41m 12:00 \x1b[0m\x1b[31m\u{E0BC}\x1b[0m\r\n",
+    ));
+    // Wedges, triangles, eighths, shades and fills.
+    out.push_str("\u{1FB4A}\u{1FB4B}\u{1FB40}\u{1FB3F} \u{1FB48}\u{1FB52} ");
+    out.push_str("\u{1FB6C}\u{1FB6D}\u{1FB6E}\u{1FB6F} \u{1FB68}\u{1FB69}\u{1FB6A}\u{1FB6B} ");
+    out.push_str("\u{1FB82}\u{1FB83}\u{1FB84}\u{1FB85}\u{1FB86} ");
+    out.push_str("\u{1FB95}\u{1FB95}\u{1FB98}\u{1FB98}\u{1FB99}\u{1FB99}\u{1FB97}\u{1FB97} ");
+    out.push_str("░░▒▒▓▓██ \u{1FBA7}\u{1FBA6}\u{1FBA7}\u{1FBA6}\r\n");
+    out.push_str("▏▎▍▌▋▊▉█ ▁▂▃▄▅▆▇█ ▚▞▚▞ ⠁⠃⠇⡇⣇⣧⣷⣿⣿⡿⠿⠟⠛\r\n");
+    out.into_bytes()
+}
+
+/// Underline styles and colours (also under wide characters and emoji), then fallback text in
+/// the grid: each row's bars must line up.
+const STYLES: &str = concat!(
+    "\x1b[4msingle under\x1b[0m \x1b[4:2mdouble under\x1b[0m \x1b[4:3mcurly under\x1b[0m\r\n",
+    "\x1b[4:4mdotted under\x1b[0m \x1b[4:5mdashed under\x1b[0m \x1b[9mstrikethrough\x1b[0m\r\n",
+    "\x1b[4:3;58;2;255;80;80mred curl\x1b[0m \x1b[4:4;58;5;39mblue dots\x1b[0m ",
+    "\x1b[4:5;58;5;214morange\x1b[0m \x1b[4:2;58;5;35mgreen\x1b[0m\r\n",
+    "\x1b[4:3;58;5;203m한국어 日本\x1b[0m \x1b[4:4m漢字\x1b[0m \x1b[4:5m가나다\x1b[0m \x1b[1;4mbold\x1b[0m\r\n",
+    "|ab|cd|ef|gh|ij|kl|\r\n",
+    "|한|글|日|本|中|文|\r\n",
+    "|👍|👍🏽|👨\u{200d}👩\u{200d}👧|🇰🇷|🇯🇵|🏳️\u{200d}🌈|\r\n",
+    "|→ |⇒ |✓ |★ |⌘ |∑ |\r\n",
+    "|é |ñ |ạ̈|①|㈜|ﾊﾝ|\r\n",
+    "\x1b[2mfaint\x1b[0m \x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[1;3mboth\x1b[0m ",
+    "\x1b[7m reversed \x1b[0m \x1b[8mhidden\x1b[0m|\r\n",
 );
 
 /// Kitty graphics: an opaque gradient and a half-transparent disc.
@@ -217,6 +351,70 @@ rename to docs/new.md\n\
 diff --git a/logo.png b/logo.png\n\
 new file mode 100644\n\
 Binary files /dev/null and b/logo.png differ\n";
+    review_of("review", th, 1.0, DIFF)
+}
+
+/// The kinds of files people review: several languages, moved and rewritten lines, a long line.
+const REVIEW_CODE: &str = "diff --git a/crates/lb-term/src/scroll.rs b/crates/lb-term/src/scroll.rs\n\
+index 1111111..2222222 100644\n\
+--- a/crates/lb-term/src/scroll.rs\n\
++++ b/crates/lb-term/src/scroll.rs\n\
+@@ -12,15 +12,17 @@ impl Viewport {\n     \
+/// Rows above the live screen.\n     \
+#[inline]\n\
+-    pub fn scroll(&mut self, delta: i32) -> bool {\n\
+-        let next = self.offset + delta;\n\
++    pub fn scroll(&mut self, delta: i32, limit: usize) -> bool {\n\
++        let next = self.offset.saturating_add_signed(delta as isize);\n\
++        let next = next.min(limit);\n         \
+if next == self.offset {\n             \
+return false; // nothing moved\n         \
+}\n\
+-        println!(\"scrolled {}\", next);\n\
++        tracing::debug!(target: \"scroll\", offset = next, limit, \"scrolled to {} of {} (한글 로그)\", next, limit);\n         \
+self.offset = next;\n\
+@@ -70,6 +72,7 @@ mod tests {\n     \
+fn clamps_to_history() {\n\
+\t\tlet mut v = Viewport::new(80, 24);\n\
+-        assert_eq!(v.scroll(-1), false);\n\
++        assert!(!v.scroll(-1, HISTORY_MAX), \"the live screen is the end\");\n\
++        assert!(v.scroll(0x10, 0b1111));\n     \
+}\n\
+diff --git a/web/src/app.ts b/web/src/app.ts\n\
+--- a/web/src/app.ts\n\
++++ b/web/src/app.ts\n\
+@@ -1,3 +1,3 @@\n \
+import { connect } from \"./net\";\n\
+-const re = /a+/g;\n\
++const re = /[a-z]+/gi;\n \
+export default connect;\n\
+diff --git a/.github/workflows/a-rather-long-workflow-name-for-ci.yml b/.github/workflows/a-rather-long-workflow-name-for-ci.yml\n\
+new file mode 100644\n\
+--- /dev/null\n\
++++ b/.github/workflows/a-rather-long-workflow-name-for-ci.yml\n\
+@@ -0,0 +1,2 @@\n\
++name: ci\n\
++on: [push]\n";
+
+/// Side by side in a wide window.
+fn review_split(th: Th) -> Scene {
+    let mut sc = review_of("review-split", th, 1.0, REVIEW_CODE);
+    sc.size = (1500.0, 440.0);
+    sc
+}
+
+/// Unified at a fractional or double scale, scrolled sideways, cropped to the code.
+fn review_code(th: Th, scale: f32) -> Scene {
+    let mut sc = review_of("review-code", th, scale, REVIEW_CODE);
+    sc.chrome.review.show_files = Some(false);
+    if scale > 1.5 {
+        sc.chrome.review.hscroll = 8;
+    }
+    sc.crop = Some(Rect::new(0.0, 60.0, 560.0, 260.0));
+    sc
+}
+
+fn review_of(name: &str, th: Th, scale: f32, diff: &'static str) -> Scene {
     let wt = |name: &str| {
         serde_json::json!({
             "name": name, "label": format!("{name}-agent"), "pane": "p1",
@@ -227,7 +425,7 @@ Binary files /dev/null and b/logo.png differ\n";
     };
     let list = serde_json::json!({ "worktrees": [wt("fix-a"), wt("fix-b")] }).to_string();
     let diff = serde_json::json!({
-        "worktree": wt("fix-a"), "diff": DIFF, "truncated": false, "bytes": DIFF.len()
+        "worktree": wt("fix-a"), "diff": diff, "truncated": false, "bytes": diff.len()
     })
     .to_string();
     let runner: crate::review::Runner = std::sync::Arc::new(move |args: &[String]| {
@@ -237,7 +435,7 @@ Binary files /dev/null and b/logo.png differ\n";
             Ok(diff.clone())
         }
     });
-    let mut sc = single("review", th, 1.0, PROMPT.into());
+    let mut sc = single(name, th, scale, PROMPT.into());
     sc.state.overlays.review = true;
     sc.chrome.review.inline = true;
     sc.chrome
@@ -334,6 +532,36 @@ fn text(th: Th, scale: f32) -> Scene {
     sc
 }
 
+/// The grid corner that a feed of short rows covers.
+fn small(mut sc: Scene, w: f32, h: f32) -> Scene {
+    sc.crop = Some(Rect::new(0.0, 36.0, w, h));
+    sc
+}
+
+fn shapes(th: Th, scale: f32) -> Scene {
+    small(single("shapes", th, scale, shapes_feed()), 420.0, 160.0)
+}
+
+fn styles(th: Th, scale: f32) -> Scene {
+    small(single("styles", th, scale, STYLES.into()), 340.0, 176.0)
+}
+
+/// Scrolled up by a trackpad to the middle of a line: cut rows at both edges of the grid.
+fn scrolled() -> Scene {
+    let feed: String = (1..=30)
+        .map(|i| {
+            format!(
+                "\x1b[4{}m {i:2} \x1b[0m line {i} \x1b[4:3munder\x1b[0m\r\n",
+                i % 7 + 1
+            )
+        })
+        .collect();
+    let mut sc = single("scrolled", Th::Dark, 1.0, feed.into());
+    sc.size = (420.0, 180.0);
+    sc.scrolled = 60.0;
+    sc
+}
+
 fn image(th: Th) -> Scene {
     single("images", th, 1.0, images())
 }
@@ -411,7 +639,7 @@ fn narrow(what: &str) -> Scene {
     sc.state.overlays.review = rv;
     sc.state.status_bar = true;
     sc.name = format!("narrow-{what}");
-    sc.size = (440.0, 300.0);
+    sc.size = NARROW;
     sc
 }
 
@@ -527,15 +755,62 @@ fn ssh_changed() -> Scene {
     sc
 }
 
+/// A surface of chrome/surfaces.rs over a prompt.
+fn ui(name: &str, th: Th, locale: Locale, size: (f32, f32)) -> Scene {
+    // Some states hold text that the app words itself.
+    let prev = crate::i18n::current();
+    crate::i18n::set(locale);
+    let found = surfaces::all().into_iter().find(|s| s.name == name);
+    let s = found.unwrap_or_else(|| panic!("no surface {name:?}"));
+    let look = base(th, 1.0);
+    let mut sc = scene(name, th, 1.0, s.state);
+    sc.state.theme = look.theme;
+    sc.state.scale = look.scale;
+    sc.state.font_size = look.font_size;
+    (s.prepare)(&mut sc.chrome);
+    crate::i18n::set(prev);
+    sc.frames = s.frames;
+    sc.locale = locale;
+    sc.size = size;
+    sc.feeds.insert("p1".into(), PROMPT.into());
+    sc.feeds.insert("p2".into(), AGENT.into());
+    let ko = if locale == Locale::Ko { "-ko" } else { "" };
+    let narrow = if size.0 < SIZE.0 { "-narrow" } else { "" };
+    sc.name = format!("ui-{name}{ko}{narrow}-{}", th.tag());
+    sc
+}
+
+/// The fleet panel (`fleet.open`, v0.7).
+fn fleet(th: Th, locale: Locale) -> Scene {
+    let mut sc = ui("fleet", th, locale, SIZE);
+    let ko = if locale == Locale::Ko { "-ko" } else { "" };
+    sc.name = format!("fleet{ko}-{}", th.tag());
+    sc
+}
+
+/// `increase_contrast` with the sidebar and a list open.
+fn contrast(th: Th) -> Scene {
+    let mut sc = ui("sidebar", th, Locale::En, SIZE);
+    sc.state.contrast = true;
+    sc.state.overlays.activity = true;
+    sc.name = format!("ui-contrast-{}", th.tag());
+    sc
+}
+
 pub fn all() -> Vec<Scene> {
-    let mut v = Vec::new();
+    let mut v = vec![scrolled(), fleet(Th::Light, Locale::Ko)];
     for th in [Th::Dark, Th::Light] {
         v.push(chrome(th, 1.0));
         v.push(chrome(th, 2.0));
         v.push(text(th, 1.0));
         v.push(text(th, 2.0));
         v.push(palette(th));
+        v.push(shapes(th, 1.0));
+        v.push(shapes(th, 1.5));
+        v.push(styles(th, 1.0));
+        v.push(styles(th, 1.5));
         v.push(review(th));
+        v.push(review_split(th));
         v.push(runbook(th));
         v.push(ai(th));
         v.push(domains(th));
@@ -547,6 +822,7 @@ pub fn all() -> Vec<Scene> {
         v.push(search(th));
         v.push(attention(th));
         v.push(agents(th));
+        v.push(fleet(th, Locale::En));
         v.push(ssh(th));
     }
     if std::env::var_os("LB_GOLDENS_EXTRA").is_some() {
@@ -565,7 +841,44 @@ pub fn all() -> Vec<Scene> {
         ] {
             v.push(at2x(sc));
         }
+        for s in surfaces::all() {
+            v.push(ui(s.name, Th::Dark, Locale::En, (960.0, 620.0)));
+            v.push(ui(s.name, Th::Light, Locale::Ko, (960.0, 620.0)));
+            v.push(ui(s.name, Th::Dark, Locale::Ko, NARROW));
+            v.push(ui(s.name, Th::Light, Locale::En, NARROW));
+        }
     }
+    // Surfaces that the scenes above do not show, each in one theme and one language.
+    for (name, th, locale, size) in [
+        ("palette-search", Th::Dark, Locale::En, SIZE),
+        ("picker", Th::Light, Locale::En, SIZE),
+        ("history", Th::Light, Locale::Ko, SIZE),
+        ("settings-text", Th::Light, Locale::Ko, SIZE),
+        ("settings-servers", Th::Dark, Locale::En, SIZE),
+        ("settings-broken", Th::Light, Locale::En, SIZE),
+        ("settings", Th::Dark, Locale::Ko, NARROW),
+        ("layouts", Th::Dark, Locale::En, SIZE),
+        ("layouts-quiet", Th::Light, Locale::Ko, SIZE),
+        ("layouts-delete", Th::Light, Locale::En, NARROW),
+        ("layouts-empty", Th::Dark, Locale::En, SIZE),
+        ("rename", Th::Light, Locale::En, SIZE),
+        ("paste", Th::Dark, Locale::En, SIZE),
+        ("confirm", Th::Light, Locale::En, SIZE),
+        ("undo", Th::Dark, Locale::En, SIZE),
+        ("lost", Th::Light, Locale::En, SIZE),
+        ("empty", Th::Light, Locale::Ko, SIZE),
+        ("no-server", Th::Dark, Locale::En, SIZE),
+        ("welcome", Th::Light, Locale::En, SIZE),
+    ] {
+        v.push(ui(name, th, locale, size));
+    }
+    for th in [Th::Dark, Th::Light] {
+        v.push(contrast(th));
+    }
+    v.push(shapes(Th::Dark, 2.0));
+    v.push(styles(Th::Light, 2.0));
+    v.push(review_code(Th::Dark, 1.5));
+    v.push(review_code(Th::Light, 2.0));
     v.push(korean("palette"));
     v.push(korean("review"));
     v.push(narrow("chrome"));
@@ -598,6 +911,74 @@ fn rendering_is_deterministic() {
     assert_eq!(d.pixels, 0, "{d:?}");
 }
 
+/// A control that is not drawn fails the comparison, however small it is. The badge counts and
+/// icons of the sidebar are some twenty pixels, far below `MAX_DIFF_FRACTION` of the window: a
+/// golden without the sidebar's "Overview" button went unnoticed that way.
+#[test]
+fn a_missing_control_is_noticed() {
+    use crate::chrome::testing::{Op, Recorder};
+    for th in [Th::Dark, Th::Light] {
+        let mut sc = chrome(th, 1.0);
+        let Ok(full) = super::render(&mut sc) else {
+            println!("SKIP: no GPU adapter");
+            return;
+        };
+        let golden = full.quantized();
+        let mut rec = Recorder::default();
+        let cl = sc
+            .chrome
+            .layout(Rect::new(0.0, 0.0, sc.size.0, sc.size.1), &sc.state);
+        sc.chrome.draw(&mut rec, &super::still()[0], &sc.state, &cl);
+        let drawn: Vec<String> = rec
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Text(_, _, t, ..) => Some(t.clone()),
+                Op::Icon(_, i, _) => Some(format!("{i:?}")),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.iter().any(|t| t == "Overview"), "{drawn:?}");
+        for (nth, what) in drawn.iter().enumerate() {
+            // The dots between two words of the status bar are not controls.
+            if what.trim() == "·" {
+                continue;
+            }
+            let mut sc = chrome(th, 1.0);
+            sc.omit = Some(nth);
+            let img = super::render(&mut sc).expect("rendered before");
+            let (d, _) = super::compare(&img, &golden).expect("same size");
+            assert!(!d.ok(), "{} without {what:?}: {d:?}", sc.name);
+        }
+    }
+}
+
+#[test]
+fn differences_count_more_when_they_are_close_together() {
+    let blank = |w: u32, h: u32| super::Image {
+        w,
+        h,
+        rgb: vec![0; (w * h * 3) as usize],
+    };
+    let set = |img: &mut super::Image, x: u32, y: u32| {
+        let i = ((y * img.w + x) * 3) as usize;
+        img.rgb[i] = 255;
+    };
+    let n = super::MAX_TILE_DIFF as u32 + 1;
+    let (a, mut close, mut apart) = (blank(500, 401), blank(500, 401), blank(500, 401));
+    for i in 0..n {
+        // Across the border of two tiles, in the last rows.
+        set(&mut close, 124 + i, 400);
+        set(&mut apart, i * 50, 7);
+    }
+    let (d, _) = super::compare(&close, &a).expect("same size");
+    assert_eq!((d.pixels, d.tile), (n as usize, n as usize), "{d:?}");
+    assert!(!d.ok());
+    let (d, _) = super::compare(&apart, &a).expect("same size");
+    assert_eq!((d.pixels, d.tile), (n as usize, 1), "{d:?}");
+    assert!(d.ok());
+}
+
 #[test]
 fn compare_counts_pixels_over_the_tolerance() {
     let a = super::Image {
@@ -612,6 +993,7 @@ fn compare_counts_pixels_over_the_tolerance() {
     };
     let (d, _) = super::compare(&a, &b).expect("same size");
     assert_eq!((d.pixels, d.total, d.max_delta), (1, 2, 100));
+    assert_eq!((d.tile, d.tile_at), (1, (0, 0)));
     assert!(!d.ok());
     let c = super::Image {
         w: 1,
@@ -642,4 +1024,16 @@ fn quantized_goldens_stay_within_the_tolerance() {
     let back = super::Image::load(&path).expect("load");
     let _ = std::fs::remove_file(&path);
     assert_eq!((back.w, back.h, back.rgb), (q.w, q.h, q.rgb));
+}
+
+#[test]
+fn block_chars_match_the_patterns() {
+    for rows in [3, 4] {
+        let all: std::collections::HashSet<char> = (0..1u32 << (rows * 2))
+            .map(|b| block_char(b, rows))
+            .collect();
+        assert_eq!(all.len(), 1 << (rows * 2), "one character per pattern");
+    }
+    assert_eq!(block_char(0b10_1001, 3), '\u{1FB27}');
+    assert_eq!(block_char(0xFE, 4), '\u{1CDE5}');
 }

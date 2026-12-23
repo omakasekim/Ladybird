@@ -1,6 +1,6 @@
 # Plans and worktrees: many agents in parallel
 
-Two features make Ladybird a place to run many coding agents at once:
+Three features make Ladybird a place to run many coding agents at once:
 
 - **Worktree isolation.** Each agent gets its own git worktree and branch. Agents never edit the
   same checkout, and `claude --continue` (and the other resume rules) resume each agent's own
@@ -9,6 +9,7 @@ Two features make Ladybird a place to run many coding agents at once:
 - **Plans.** A TOML file describes a DAG of tasks: shell commands or agents with prompts. Tasks
   start in panes as their dependencies succeed, with timeouts, retries and success criteria. The
   plan survives a server restart.
+- **Fleets.** The same task for several agents, to pick the best result: docs/fleet.md.
 
 Everything uses the `git` CLI, plus `gh` for pull requests when it is installed. Hooks are shell
 commands given on the command line. There is no runtime.
@@ -30,6 +31,7 @@ that holds `--cwd` (default: the current directory). It works the same from insi
 worktree, which resolves to the main checkout. Details:
 
 - **Name.** The default name is the label, else the agent kind. A taken name gets `-2`, `-3`...
+  Agents that are started at the same moment never get the same one.
 - **Root.** The default root is `<repo>/.ladybird/worktrees`. Change it with `--worktree-root
   DIR` or `$LADYBIRD_WORKTREE_ROOT`; a relative path resolves against the repository. A
   relative root that goes through a symlink inside the repository (a cloned repo could commit
@@ -42,6 +44,14 @@ worktree, which resolves to the main checkout. Details:
 - **Record.** A copy is kept in `$LADYBIRD_HOME/worktrees/`, so `finish` also works by worktree
   name after the pane is closed.
 - **Rollback.** If the agent fails to start, the new worktree and branch are removed again.
+- **Submodules** are not checked out in a new worktree; the agent has to run
+  `git submodule update --init`. In a submodule, `--worktree` makes a worktree of that submodule.
+- **Bare repositories** work for spawning. There is no checkout to merge into: use `--pr`, or merge
+  yourself.
+- **Prompts** may begin with a dash (`--prompt=-x`, or a file) and have several lines; the agent gets
+  them as one argument.
+- **Git hooks.** `GIT_DIR`, `GIT_INDEX_FILE` and the like, which git sets for hooks, are ignored: lb
+  works on the repository of the directory you name.
 - **Local only.** `--worktree` needs a local server, because git runs on this machine.
 
 `lb agent finish TARGET` takes the pane id or label, or the worktree name. It closes the agent's
@@ -60,7 +70,11 @@ lineage names a worktree with no record (an imported session, a hand-made `run`)
 Uncommitted changes block `--merge` and `--pr` unless you pass `--commit [MSG]`, which runs
 `git add -A` and commits with MSG (default `lb: NAME`).
 
-All checks run before anything changes, so a refused finish leaves the repository as it was.
+All checks run before anything changes, so a refused finish leaves the repository as it was. A
+worktree that is on another branch or on a detached HEAD, or whose `.git` file is gone, is refused with
+what to do about it; commits that are only on its HEAD count as unmerged. A merge you have under way in
+the main checkout is never touched. If the worktree's directory was deleted by hand, `finish` works
+from its branch.
 
 ## Review
 
@@ -71,6 +85,8 @@ lb review                          # worktrees of this repo: +ins -del, files, c
 lb review --all                    # every worktree lb recorded
 lb review fix-parser               # the diff, in a pager pane to the right (inside Ladybird)
 lb review fix-parser --print       # the diff on stdout (also the default outside Ladybird)
+lb review fix-parser --context 20  # more unchanged lines around each change (default 3)
+lb review fix-parser --file src/a.rs   # only this file (repeat for more)
 lb --json review fix-parser        # {"worktree":{...},"diff":"...","truncated":false,"bytes":N}
 ```
 
@@ -78,7 +94,8 @@ The target is a pane id or label, or a worktree name, as for `finish`. The diff 
 `merge-base(INTO, lb/NAME)`, where INTO is `--into`, else the main checkout's branch, else the
 worktree's base. It covers the commits, uncommitted changes to tracked files, and untracked files
 that are not ignored (each shown as a new file). The pager is `--pager CMD`, else `delta` when it is
-installed, else `less -R`. The diff stops at `--max-bytes` (8 MiB by default), cut at a line, with a
+installed, else `less -R`. `--file` takes paths relative to the worktree and refuses ones that
+leave it; they are matched literally, not as patterns. The diff stops at `--max-bytes` (8 MiB by default), cut at a line, with a
 final `# lb review: diff truncated at N bytes (TOTAL bytes in all)` line.
 
 `lb review` refuses some worktrees and changes nothing in any of them:
@@ -99,16 +116,36 @@ final `# lb review: diff truncated at N bytes (TOTAL bytes in all)` line.
 
 `review.open` (palette "Review agent worktrees", or the **Review** chip on the sidebar's Agents
 row) opens a full-workspace overlay: the agent worktrees across the top, the changed files on the
-left (status letter, path, `+ins −del`), the diff on the right, unified or split, with syntax
-colouring from a small built-in lexer (Rust, C-family, Go, JS/TS, Python, shell, TOML/YAML/INI,
-JSON, Lua, SQL, Ruby). It runs `lb --json review` off the UI thread; it never runs git itself.
+left (status letter, path, `+ins −del`), the diff on the right in the terminal's own font. It runs
+`lb --json review` off the UI thread; it never runs git itself.
+
+- **Layout.** Side by side when each side has room for 70 columns of code, unified otherwise. `s`
+  or the button picks one for good. The file list hides in a narrow window; `f` brings it back.
+- **Changed words.** A removed line and the added line it became are matched up, and the words that
+  differ get a stronger tint. Lines that have little in common are left alone.
+- **Syntax colours** come from the theme's ANSI palette, moved until they read on the row they are
+  on (4.5:1, or what the theme's own text has if that is less). A small built-in lexer covers Rust, C, C++, Objective-C, C#, Go, Java,
+  Kotlin, Swift, Scala, Dart, Zig, Protobuf, JavaScript and TypeScript, Vue, Svelte and Astro,
+  Python, Ruby, PHP, Lua, Elixir, shell, PowerShell, Dockerfile, Make, SQL, GraphQL, HCL, Nix,
+  JSON, TOML, YAML, INI-like files, CSS, HTML and XML, and Markdown.
+- **Long lines** are never wrapped: `‹` and `›` mark what is cut off, and `h` / `l`, the arrow keys or
+  a sideways swipe move all lines together.
+- **More context.** Every hunk header says how many lines are hidden above it. `x`, or a click on
+  the header, fetches the file with 20, then 100, then all unchanged lines; `X` goes to all at once;
+  after that `x` goes back to 3. The line you were on stays where it was. Added, deleted and binary
+  files have no more to show.
+- Only the lines on screen are coloured and compared, so the size of a diff does not slow scrolling.
 
 | Key | Does |
 |---|---|
 | `j` / `k`, ↓ / ↑ | next / previous file |
 | `n` / `p` | next / previous change (hunk), on into the neighbouring file |
 | Enter | expand a long file (the first 400 lines show until then) |
+| Space, PageDown / PageUp, `g` / `G` | move through the diff |
+| `x` / `X` | more context / the whole file |
+| `h` / `l`, ← / → | sideways along long lines |
 | `s` | unified / split |
+| `f` | show or hide the file list |
 | `[` / `]`, Tab | previous / next worktree |
 | `a` | approve: `lb agent finish NAME --merge` (`--commit` when the worktree is dirty) |
 | `r` | request changes: type a message, it is typed into the agent's pane with Enter |
@@ -118,7 +155,7 @@ JSON, Lua, SQL, Ruby). It runs `lb --json review` off the UI thread; it never ru
 Approve, request changes and discard always open a confirmation that says what will happen
 (commits, files, uncommitted files lost); only Enter, `y` or its button runs it, Esc or `n`
 cancels. The message has control characters removed and is one line. Very large diffs are capped
-(5000 lines per file, 50 000 in all, 1000 characters per line) with a notice; the counts still
+(20 000 lines per file, 200 000 in all, 10 000 characters per line) with a notice; the counts still
 cover everything. Paths that are absolute or leave the worktree are flagged. Screen readers get
 the file list, the changes of the selected file and the buttons (English and Korean).
 
@@ -192,6 +229,8 @@ lines. Its pane is closed and the task runs again, up to `retries` times.
 **State.**
 - The runner is the `lb plan run` process (`--detach` puts it in the background, with its log in
   `plans/<id>.log`).
+- One runner per plan: it holds `plans/<id>.lock`, and `resume` is refused while another one runs.
+- Tasks open in the background; your focus stays where it is.
 - After every change it writes `$LADYBIRD_HOME/plans/<id>.json`. `lb plan status` only reads that
   file and needs no server.
 - `cancel` drops a `<id>.cancel` file, and the runner closes the running panes. If the runner is
@@ -201,10 +240,13 @@ lines. Its pane is closed and the task runs again, up to `retries` times.
 **Server restart.**
 - The runner notices a new server instance (`server.info` pid/started_at) and reconnects for up
   to 120 s.
-- Agent panes come back through their resume rule, keep their pane ids and are still watched.
+- Agent panes come back through their resume rule, keep their pane ids and are still watched. Resuming
+  brings the conversation back but does not go on with the task, so an agent that was cut off at work is
+  not counted as done: you get a notification, and the task goes on when you tell the agent to.
 - Command panes come back as shells, so those tasks run again. This counts as a rerun, not a
   retry.
-- If the runner itself died (a reboot, `kill`), `lb plan resume ID` continues from the state file.
+- If the runner itself died (a reboot, `kill`), `lb plan resume ID` continues from the state file. A
+  task that was just being started is found again, with its worktree and pane, instead of started twice.
 
 **Hooks.** These are shell commands passed on the command line:
 - `--on-task` runs when any task ends, with `LB_PLAN LB_TASK LB_STATE LB_PANE LB_LABEL LB_EXIT
@@ -222,6 +264,7 @@ lines. Its pane is closed and the task runs again, up to `retries` times.
 | `plan_run` | Starts a plan in the background from TOML text (`plan`) or a file (`path`) and returns its id | Not available |
 | `plan_status` | Returns the state of a plan, by `id` or the newest | Available |
 | `plan_cancel` | Cancels a plan | Not available |
+| `fleet_*` | One task for several agents (docs/fleet.md) | `fleet_list`, `fleet_show`, `fleet_compare` |
 
 See docs/mcp.md.
 

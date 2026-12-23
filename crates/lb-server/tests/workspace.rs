@@ -377,6 +377,50 @@ impl Raw {
 /// layouts/ is a complete layout, and every acknowledged `layout.load` is restored with its
 /// pinned titles and layout.
 #[test]
+fn layout_rename_moves_the_file_and_never_replaces_one() {
+    let home = Home::new("wsren");
+    write_init(&home, DEV);
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    c.call("session.create", json!({ "name": "work" }));
+    c.call("layout.save", json!({ "name": "one" }));
+    c.call("layout.save", json!({ "name": "two" }));
+    let code = |v: Value| v["error"]["code"].as_str().unwrap_or("ok").to_string();
+    for (name, to, want) in [
+        ("one", "two", "conflict"),
+        ("one", "dev", "conflict"),
+        ("dev", "other", "conflict"),
+        ("none", "other", "not_found"),
+        ("one", "../x", "bad_request"),
+        ("one", ".hidden", "bad_request"),
+    ] {
+        let e = c.call_raw("layout.rename", json!({ "name": name, "to": to }));
+        assert_eq!(code(e), want, "{name} -> {to}");
+    }
+    let spec = c.call("layout.get", json!({ "name": "one" }))["spec"].clone();
+    let r = c.call("layout.rename", json!({ "name": "one", "to": "three" }));
+    assert_eq!(r, json!({ "name": "three", "renamed": true }));
+    assert!(!home.dir.join("layouts/one.json").exists());
+    let g = c.call("layout.get", json!({ "name": "three" }));
+    assert_eq!(g["spec"], spec);
+    let raw = std::fs::read_to_string(home.dir.join("layouts/three.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap()["name"],
+        "three"
+    );
+    // Only the case changes: one file on a case-insensitive disk, still there afterwards.
+    c.call("layout.rename", json!({ "name": "three", "to": "Three" }));
+    let l = c.call("layout.list", json!({}));
+    let names: Vec<&str> = l["layouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Three", "dev", "two"]);
+}
+
+#[test]
 fn kill9_mid_write_never_tears_layouts_or_loses_acked_loads() {
     let home = Home::new("wskill");
     write_init(

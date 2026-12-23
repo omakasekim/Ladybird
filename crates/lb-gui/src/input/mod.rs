@@ -133,13 +133,51 @@ pub enum Outcome {
     None,
 }
 
-/// Defaults until the server config arrives (and the base the server's keymap is merged over).
+/// The default macOS keymap, for the moment before the server's config arrives (a test keeps it
+/// equal to lb-config's). Afterwards the config's keymap is the whole keymap.
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("cmd+t", "tab.new"),
-    ("cmd+w", "pane.close"),
     ("cmd+d", "split.right"),
     ("cmd+shift+d", "split.below"),
+    ("cmd+w", "pane.close"),
     ("cmd+shift+enter", "pane.zoom"),
+    ("cmd+shift+f", "pane.fork"),
+    ("cmd+shift+r", "pane.restart"),
+    ("cmd+t", "tab.new"),
+    ("cmd+shift+w", "tab.close"),
+    ("cmd+shift+t", "close.undo"),
+    ("cmd+shift+]", "tab.next"),
+    ("cmd+shift+[", "tab.prev"),
+    ("ctrl+tab", "tab.next"),
+    ("ctrl+shift+tab", "tab.prev"),
+    ("cmd+n", "session.new"),
+    ("cmd+o", "session.picker"),
+    ("cmd+p", "palette.open"),
+    ("cmd+shift+p", "palette.open"),
+    ("cmd+j", "activity.toggle"),
+    ("cmd+b", "sidebar.toggle"),
+    ("cmd+,", "settings.open"),
+    ("cmd+c", "copy"),
+    ("cmd+v", "paste"),
+    ("cmd+=", "font.bigger"),
+    ("cmd+plus", "font.bigger"),
+    ("cmd+-", "font.smaller"),
+    ("cmd+0", "font.reset"),
+    ("cmd+k", "clear"),
+    ("cmd+f", "search.open"),
+    ("cmd+y", "history.open"),
+    ("cmd+up", "block.prev"),
+    ("cmd+down", "block.next"),
+    ("cmd+shift+o", "block.copy_output"),
+    ("cmd+shift+b", "block.menu"),
+    ("cmd+shift+m", "block.select"),
+    ("cmd+shift+z", "block.fold"),
+    ("cmd+shift+h", "hints.open"),
+    ("cmd+shift+c", "context.copy"),
+    ("cmd+shift+s", "context.send"),
+    ("cmd+shift+,", "config.reload"),
+    ("cmd+q", "app.quit"),
+    ("cmd+shift+x", "copy_mode.open"),
+    ("cmd+shift+a", "hints.select"),
     ("cmd+alt+left", "pane.focus.left"),
     ("cmd+alt+right", "pane.focus.right"),
     ("cmd+alt+up", "pane.focus.up"),
@@ -148,35 +186,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+ctrl+right", "pane.resize.right"),
     ("cmd+ctrl+up", "pane.resize.up"),
     ("cmd+ctrl+down", "pane.resize.down"),
-    ("cmd+shift+]", "tab.next"),
-    ("cmd+shift+[", "tab.prev"),
-    ("ctrl+tab", "tab.next"),
-    ("ctrl+shift+tab", "tab.prev"),
-    ("cmd+c", "copy"),
-    ("cmd+v", "paste"),
-    ("cmd+f", "search.open"),
-    ("cmd+k", "clear"),
-    ("cmd+=", "font.bigger"),
-    ("cmd++", "font.bigger"),
-    ("cmd+-", "font.smaller"),
-    ("cmd+0", "font.reset"),
-    ("cmd+shift+p", "palette.open"),
-    ("cmd+p", "session.picker"),
-    ("cmd+n", "session.new"),
-    ("cmd+b", "sidebar.toggle"),
-    ("cmd+j", "activity.toggle"),
-    ("cmd+o", "session.picker"),
-    ("cmd+,", "settings.open"),
-    ("cmd+shift+u", "hints.open"),
-    ("cmd+shift+a", "hints.select"),
-    ("cmd+shift+x", "copy_mode.open"),
-    ("cmd+shift+c", "context.copy"),
-    ("cmd+up", "block.prev"),
-    ("cmd+down", "block.next"),
-    ("cmd+shift+b", "block.menu"),
-    ("cmd+shift+m", "block.select"),
-    ("cmd+shift+z", "block.fold"),
-    ("cmd+shift+f", "pane.fork"),
+    ("cmd+alt+shift+d", "split.left"),
+    ("cmd+alt+shift+u", "split.above"),
 ];
 
 pub struct Engine {
@@ -210,12 +221,11 @@ fn bound(b: &Binding) -> Option<Bound> {
 }
 
 impl Engine {
-    /// Defaults, overridden by the config's keymap (same keys replace, action "none" unbinds).
+    /// The config's keymap, or [`DEFAULTS`] while there is none. The config's already starts
+    /// from the platform's defaults with `ladybird.unbind` applied: adding ours to it would
+    /// bring back what the user removed. (Action "none" also unbinds.)
     pub fn load(&mut self, cfg: Option<&ConfigResult>) {
-        // DEFAULTS are macOS chords. Elsewhere the server's keymap already holds the platform's
-        // defaults (ctrl+shift+…), so seeding these too would bind Super+… and show "Super+D"
-        // as the palette hint for split.right; they only cover the moment before config arrives.
-        let seed = cfg.is_none() || cfg!(target_os = "macos");
+        let seed = cfg.is_none();
         let mut map: Vec<Bound> = DEFAULTS
             .iter()
             .filter(|_| seed)
@@ -232,9 +242,16 @@ impl Engine {
                 map.push(Bound {
                     seq,
                     action: "tab.goto".into(),
-                    args: serde_json::json!({ "index": i - 1 }),
+                    args: serde_json::json!({ "index": if i == 9 { -1 } else { i - 1 } }),
                 });
             }
+        }
+        if let Some(seq) = parse_seq("cmd+r").filter(|_| seed) {
+            map.push(Bound {
+                seq,
+                action: "mode.enter".into(),
+                args: serde_json::json!({ "name": "resize" }),
+            });
         }
         self.modes.clear();
         if let Some(cfg) = cfg {
@@ -440,14 +457,35 @@ mod tests {
             Outcome::Action("split.below".into(), Value::Null)
         );
         assert_eq!(e.key(&ch("cmd+k"), &[], None, now), Outcome::None);
-        // macOS keeps the built-in cmd defaults under the config; elsewhere the server's
-        // keymap is the whole keymap (it already carries the platform's defaults).
-        let goto = if cfg!(target_os = "macos") {
-            Outcome::Action("tab.goto".into(), serde_json::json!({"index": 2}))
-        } else {
-            Outcome::None
+        // The config's keymap is the whole keymap: a default it lacks was unbound.
+        assert_eq!(e.key(&ch("cmd+3"), &[], None, now), Outcome::None);
+    }
+
+    #[test]
+    fn defaults_are_the_servers() {
+        use lb_config::Platform;
+        let sorted = |v: Vec<Binding>| {
+            let mut v: Vec<String> = v
+                .iter()
+                .filter_map(bound)
+                .map(|b| {
+                    let keys: Vec<String> = b.seq.iter().map(chord_string).collect();
+                    let args = if b.args.is_null() {
+                        String::new()
+                    } else {
+                        b.args.to_string()
+                    };
+                    format!("{} {} {args}", keys.join(" "), b.action)
+                })
+                .collect();
+            v.sort();
+            v
         };
-        assert_eq!(e.key(&ch("cmd+3"), &[], None, now), goto);
+        let theirs = lb_config::default_keymap(Platform::Mac);
+        let n = theirs.len();
+        let theirs = sorted(theirs);
+        assert_eq!(theirs.len(), n, "a default chord the GUI cannot parse");
+        assert_eq!(sorted(Engine::default().effective()), theirs);
     }
 
     #[test]

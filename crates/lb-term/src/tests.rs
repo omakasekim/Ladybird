@@ -373,6 +373,23 @@ fn assert_round_trip(cols: u16, rows: u16, scrollback: usize, input: &[u8], ctx:
             escape_bytes(&snap_b)
         );
     }
+
+    // Read as a snapshot it is exact: no tolerance.
+    let mut d = Terminal::new(cols, rows, scrollback);
+    d.feed_snapshot(&snap);
+    if let Some(diff) = a.difference(&mut d, false) {
+        panic!(
+            "{ctx}: not exact!\n{diff}\nsize: {cols}x{rows} sb={scrollback}\ninput: {}\nsnap:  {}",
+            escape_bytes(input),
+            escape_bytes(&snap)
+        );
+    }
+    assert_eq!(
+        escape_bytes(&d.snapshot()),
+        escape_bytes(&snap),
+        "{ctx}: the snapshot of the rebuilt terminal differs\nsize: {cols}x{rows} sb={scrollback}\ninput: {}",
+        escape_bytes(input)
+    );
 }
 
 // ---- deterministic tests ----------------------------------------------------------------

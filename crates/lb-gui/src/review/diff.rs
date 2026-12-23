@@ -122,6 +122,14 @@ impl FileDiff {
         }
     }
 
+    /// Whether unchanged lines around the changes exist that `lb review --context` could show.
+    pub fn has_context(&self) -> bool {
+        !self.binary
+            && !self.unsafe_path
+            && !self.hunks.is_empty()
+            && !matches!(self.status, Status::Added | Status::Deleted)
+    }
+
     pub fn line_count(&self) -> usize {
         self.hunks.iter().map(|h| h.lines.len()).sum()
     }
@@ -155,9 +163,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            per_file: 5_000,
-            total: 50_000,
-            line_chars: 1_000,
+            per_file: 20_000,
+            total: 200_000,
+            line_chars: 10_000,
         }
     }
 }
@@ -175,19 +183,18 @@ pub fn safe_rel(p: &str) -> bool {
     !p.split(['/', '\\']).any(|c| c == "..")
 }
 
-/// Replaces control characters (except tab) with U+FFFD.
+/// Replaces control characters (except tab) and bidi overrides with U+FFFD: a line must not read
+/// differently from what it does ("Trojan Source").
 pub fn clean(s: &str) -> String {
-    if !s.chars().any(|c| c.is_control() && c != '\t') {
+    let bad = |c: char| {
+        (c.is_control() && c != '\t')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !s.chars().any(bad) {
         return s.to_string();
     }
     s.chars()
-        .map(|c| {
-            if c.is_control() && c != '\t' {
-                '\u{fffd}'
-            } else {
-                c
-            }
-        })
+        .map(|c| if bad(c) { '\u{fffd}' } else { c })
         .collect()
 }
 
@@ -311,14 +318,14 @@ fn parse_hunk_header(l: &str) -> Option<Hunk> {
 }
 
 fn cut_line(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return clean(s);
+    match s.char_indices().nth(max) {
+        Some((end, _)) => {
+            let mut out = clean(&s[..end]);
+            out.push('…');
+            out
+        }
+        None => clean(s),
     }
-    let mut out: String = s.chars().take(max).collect();
-    if out.len() < s.len() {
-        out.push('…');
-    }
-    clean(&out)
 }
 
 struct Parser {
@@ -773,12 +780,13 @@ diff --git \"a/tab\\there\" \"b/tab\\there\"
 
     #[test]
     fn long_lines_and_control_chars_are_cleaned() {
-        let long = "x".repeat(5000);
+        let max = Limits::default().line_chars;
+        let long = "x".repeat(max * 5);
         let d = p(&format!(
             "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+{long}\n+\x1b[31mred\x07\n"
         ));
         let l = &d.files[0].hunks[0].lines;
-        assert!(l[1].text.chars().count() <= 1001);
+        assert!(l[1].text.chars().count() <= max + 1);
         assert!(l[1].text.ends_with('…'));
         assert_eq!(l[2].text, "\u{fffd}[31mred\u{fffd}");
     }

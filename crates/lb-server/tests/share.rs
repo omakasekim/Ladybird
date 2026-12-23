@@ -126,13 +126,14 @@ impl Guest {
 }
 
 struct Setup {
-    _home: Home,
     srv: Server,
     owner: Client,
     port: u16,
     a: String,
     b: String,
     sa: String,
+    /// Last, so that it is deleted after the server stopped: it saves scrollback on the way out.
+    _home: Home,
 }
 
 /// Two sessions, each one `cat` pane (input echoes back as output).
@@ -582,4 +583,42 @@ fn pane_feed_is_sanitized() {
         .unwrap()
         .to_string();
     assert!(!text.contains("R"), "{text}");
+}
+
+/// A closed pane that can still be brought back takes no input from a guest either.
+#[test]
+fn a_guest_cannot_type_into_a_closed_pane() {
+    let mut s = setup("closedpane");
+    let r = s
+        .owner
+        .call("share.create", json!({ "pane": s.a, "label": "dave" }));
+    let mut g = Guest::connect(s.port, r["token"].as_str().unwrap());
+    let num = pane_num(&s.a);
+    g.send_input(num, b"while-open\n");
+    s.owner.wait_text(&s.a, "while-open", 10);
+    s.owner
+        .call("pane.close", json!({ "target": s.a, "undo_s": 30 }));
+    g.send_input(num, b"while-closed\n");
+    std::thread::sleep(Duration::from_millis(700));
+    s.owner.call("close.undo", json!({}));
+    let shown = s.owner.call("pane.capture", json!({ "target": s.a }))["text"].to_string();
+    assert!(shown.contains("while-open"), "{shown}");
+    assert!(!shown.contains("while-closed"), "{shown}");
+}
+
+/// A damaged list of shares is kept, not replaced by the next share.
+#[test]
+fn a_damaged_share_list_is_kept() {
+    let mut s = setup("badshares");
+    s.owner.call("share.create", json!({ "read_only": true }));
+    let home = s.srv.home.clone();
+    s.srv.stop();
+    std::fs::write(home.join("shares.json"), b"{\"version\": 1, \"sha").unwrap();
+    let srv = Server::start(&s._home);
+    let mut c = srv.client();
+    c.call("share.create", json!({ "read_only": true }));
+    assert_eq!(
+        std::fs::read(home.join("shares.json.bad")).unwrap(),
+        b"{\"version\": 1, \"sha"
+    );
 }

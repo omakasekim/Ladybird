@@ -350,6 +350,8 @@ fn a11y_lists_the_steps() {
         review: None,
         runbook: Some(snap),
         ssh: None,
+        settings: None,
+        ui: Default::default(),
     };
     let mut b = crate::a11y::Builder::default();
     let up = b.update(&ax, std::time::Instant::now());

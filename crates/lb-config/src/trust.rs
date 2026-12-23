@@ -61,30 +61,8 @@ fn save_store(home: &Path, files: Map<String, Value>) -> Result<(), String> {
     let body = serde_json::to_vec_pretty(&json!({ "version": 1, "files": files }))
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
-    let tmp = home.join(format!("trusted.json.{}.tmp", std::process::id()));
-    write_private(&tmp, &body).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, store_path(home)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("trusted.json: {e}")
-    })
-}
-
-#[cfg(unix)]
-fn write_private(p: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(p)?;
-    f.write_all(body)
-}
-
-#[cfg(not(unix))]
-fn write_private(p: &Path, body: &[u8]) -> std::io::Result<()> {
-    std::fs::write(p, body)
+    lb_common::fs::write_atomic(&store_path(home), &body, 0o600)
+        .map_err(|e| format!("trusted.json: {e}"))
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {

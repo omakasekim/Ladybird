@@ -43,14 +43,16 @@ fn main() {
             other => fail(&format!("unknown argument {other}")),
         }
     }
+    #[cfg(target_os = "macos")]
+    lb_server::use_lean_malloc();
     lb_server::crash::install(&opts.home, "ladybirdd");
     if let Err(e) = lb_server::run_blocking(opts) {
-        eprintln!("ladybirdd: {e:#}");
+        lb_common::errln!("ladybirdd: {e:#}");
         std::process::exit(1);
     }
 }
 
 fn fail(msg: &str) -> ! {
-    eprintln!("ladybirdd: {msg}\n\n{HELP}");
+    lb_common::errln!("ladybirdd: {msg}\n\n{HELP}");
     std::process::exit(2);
 }

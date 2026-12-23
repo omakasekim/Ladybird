@@ -35,6 +35,15 @@ pub fn text_w(text: &str, size: f32) -> f32 {
     cells as f32 * char_w(size)
 }
 
+/// Monospace text goes by clusters, as the real painter lays it out.
+fn width(text: &str, size: f32, weight: Weight) -> f32 {
+    if weight.is_mono() {
+        crate::render::mono::cells(text) as f32 * char_w(size)
+    } else {
+        text_w(text, size)
+    }
+}
+
 impl Recorder {
     pub fn texts(&self) -> Vec<&str> {
         self.ops
@@ -115,11 +124,11 @@ impl Painter for Recorder {
     fn text(&mut self, x: f32, y: f32, text: &str, size: f32, weight: Weight, color: Rgba) -> f32 {
         self.ops
             .push(Op::Text(x, y, text.to_string(), size, weight, color));
-        text_w(text, size)
+        width(text, size, weight)
     }
-    fn measure(&mut self, text: &str, size: f32, _weight: Weight) -> (f32, f32) {
+    fn measure(&mut self, text: &str, size: f32, weight: Weight) -> (f32, f32) {
         self.measures += 1;
-        (text_w(text, size), size * 1.3)
+        (width(text, size, weight), size * 1.3)
     }
     fn icon(&mut self, r: Rect, icon: Icon, color: Rgba) {
         self.ops.push(Op::Icon(r, icon, color));
@@ -133,6 +142,32 @@ impl Painter for Recorder {
         assert!(self.clip_depth >= 0, "unbalanced pop_clip");
         self.ops.push(Op::PopClip);
     }
+}
+
+/// One frame of a single overlay in a 1000x700 window; returns the ops and the intents.
+pub fn overlay_frame(
+    st: &AppState,
+    input: &crate::ui::Input,
+    draw: impl FnOnce(&mut super::Ctx),
+) -> (Recorder, Vec<crate::model::Intent>) {
+    let mut rec = Recorder::default();
+    let t = crate::theme::Resolved::default();
+    let mut m = super::text::Measurer::default();
+    let mut out = Vec::new();
+    let mut cx = super::Ctx {
+        p: &mut rec,
+        m: &mut m,
+        input,
+        state: st,
+        t: &t,
+        out: &mut out,
+        keys: true,
+        window: Rect::new(0.0, 0.0, 1000.0, 700.0),
+        redraw_in: None,
+    };
+    draw(&mut cx);
+    assert_eq!(rec.clip_depth, 0, "unbalanced clips");
+    (rec, out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -228,6 +263,7 @@ pub fn fixture() -> AppState {
             },
         ],
         panes: BTreeMap::new(),
+        link: Default::default(),
     };
     for p in [
         pane("p1", "claude", Waiting, Some(Agent::Claude)),
@@ -251,6 +287,7 @@ pub fn fixture() -> AppState {
             created_at: 1000,
         }],
         panes: BTreeMap::new(),
+        link: Default::default(),
     };
     remote
         .panes
@@ -330,6 +367,27 @@ pub fn fixture() -> AppState {
         block_info: None,
         ai: None,
         agent_lines: Default::default(),
+        fleets: Default::default(),
+        fonts: std::sync::Arc::new(
+            [
+                ("Cascadia Code", true),
+                ("JetBrains Mono", true),
+                ("Menlo", true),
+                ("Monaco", true),
+                ("Helvetica", false),
+                ("Times", false),
+            ]
+            .map(|(n, mono)| crate::model::FontName {
+                name: n.into(),
+                mono,
+            })
+            .to_vec(),
+        ),
+        confirm: None,
+        layouts: Default::default(),
+        hosts: Default::default(),
+        reduce_motion: false,
+        contrast: false,
     }
 }
 
@@ -340,4 +398,95 @@ fn local_status(state: StatusState) -> Status {
         since: 1000,
         source: StatusSource::Heuristic,
     }
+}
+
+/// Three layouts of the local server: two saved ones (one runs two commands, one is quiet) and
+/// one from init.lua whose session is open.
+pub fn layouts() -> crate::model::LayoutsView {
+    use crate::model::{LayoutItem, LayoutShape, LayoutsView};
+    use serde_json::json;
+    let item = |v: serde_json::Value, spec: serde_json::Value| {
+        let mut it = LayoutItem::parse(&v).expect("a layout entry");
+        it.shape = Some(LayoutShape::parse(&spec));
+        it
+    };
+    LayoutsView {
+        server: "local".into(),
+        items: vec![
+            item(
+                json!({ "name": "api", "source": "saved", "tabs": 2, "panes": 4, "saved_at": 1 }),
+                json!({ "session": "api", "tabs": [
+                    { "title": "code", "layout": { "split": "row", "ratios": [0.6, 0.4], "children": [
+                        { "label": "editor", "command": "nvim ." },
+                        { "split": "column", "ratios": [0.5, 0.5], "children": [
+                            { "command": ["cargo", "watch", "-x", "test"] },
+                            {}
+                        ] }
+                    ] } },
+                    { "title": "logs", "layout": { "title": "logs" } }
+                ] }),
+            ),
+            item(
+                json!({ "name": "docs", "source": "saved", "tabs": 1, "panes": 2, "saved_at": 1 }),
+                json!({ "tabs": [ { "layout": { "split": "column", "ratios": [0.7, 0.3], "children": [
+                    { "command": "vim notes.md", "run": false }, {}
+                ] } } ] }),
+            ),
+            item(
+                json!({ "name": "work", "source": "config", "tabs": 1, "panes": 1 }),
+                json!({ "session": "main", "tabs": [ { "layout": { "command": "make" } } ] }),
+            ),
+        ],
+        generation: 1,
+        ..Default::default()
+    }
+}
+
+/// Two fleets of the local server as `fleet.compare` tells them: `f2`, one attempt of each kind
+/// of end and one that still runs in pane p2, and the older `f1`, which is all done.
+pub fn fleets() -> super::fleet::Fleets {
+    use serde_json::json;
+    let tree = |name: &str| json!({ "name": name, "path": format!("/w/{name}"), "branch": name });
+    let f2 = json!({
+        "id": "f2", "state": "running", "created_at": 900, "into": "main",
+        "title": "Make the importer skip rows it cannot read, and say how many it skipped",
+        "check": "cargo test -p importer", "max_parallel": 3,
+        "attempts": [
+            {
+                "id": "claude-1", "n": 1, "kind": "claude", "options": "", "state": "done",
+                "worktree": tree("claude-1"), "elapsed_s": 412.3,
+                "check": { "state": "passed", "exit_code": 0, "tail": ["ok. 31 passed"] },
+                "work": { "commits": 2, "files": 3, "insertions": 84, "deletions": 12, "uncommitted": 0 },
+            },
+            {
+                "id": "claude-2", "n": 2, "kind": "claude", "options": "--model opus", "state": "done",
+                "worktree": tree("claude-2"), "elapsed_s": 655.0,
+                "check": { "state": "failed", "exit_code": 101,
+                    "tail": ["error: test failed, to rerun pass `-p importer`", ""] },
+                "work": { "commits": 1, "files": 5, "insertions": 140, "deletions": 38, "uncommitted": 1 },
+            },
+            {
+                "id": "codex-1", "n": 3, "kind": "codex", "state": "running", "pane": "p2",
+                "worktree": tree("codex-1"), "elapsed_s": 95.0,
+                "work": { "commits": 0, "files": 2, "insertions": 9, "deletions": 1, "uncommitted": 2 },
+            },
+            { "id": "codex-2", "n": 4, "kind": "codex", "state": "queued" },
+        ],
+        "shared": [
+            { "path": "src/import.rs", "attempts": ["claude-1", "claude-2", "codex-1"] },
+            { "path": "src/lib.rs", "attempts": ["claude-1", "claude-2"] },
+        ],
+        "shared_total": 2,
+    });
+    let f1 = json!({
+        "id": "f1", "state": "finished", "created_at": 100, "into": "main", "title": "Fix the typo",
+        "attempts": [{
+            "id": "gemini-1", "n": 1, "kind": "gemini", "state": "timed_out", "elapsed_s": 7300.0,
+            "worktree": tree("gemini-1"), "reason": "no result after 2h",
+            "work": { "commits": 0, "files": 0, "insertions": 0, "deletions": 0, "uncommitted": 0 },
+        }],
+    });
+    let mut out = super::fleet::Fleets::default();
+    out.listed("local", &json!({ "fleets": [f1, f2] }), 1000);
+    out
 }

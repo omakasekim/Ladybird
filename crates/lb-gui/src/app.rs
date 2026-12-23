@@ -5,10 +5,13 @@ mod actions;
 pub(crate) mod ai;
 mod attention;
 pub(crate) mod blocks;
+mod close;
 mod domains;
 mod events;
+mod fleet;
 mod ime;
 mod keyboard;
+mod layouts;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -21,7 +24,7 @@ mod sched;
 pub mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,6 +111,26 @@ pub(crate) enum Pending {
     Domain,
     /// `attention.list` for the agents overview's last lines (app/attention.rs).
     AgentLines,
+    /// `fleet.list`, `fleet.compare`, and what the fleet panel asked for (app/fleet.rs).
+    Fleets,
+    FleetCompare,
+    Fleet(fleet::Request),
+    /// `server.info` after connecting: says so when the server is another version.
+    Info,
+    /// `config.reload` asked for by the user: answered with a word.
+    Reload,
+    /// `config.set` of this key: a refusal is shown at its row in Settings.
+    ConfigSet(String),
+    /// A close that can be undone (app/close.rs); what was closed.
+    Close(String),
+    /// `close.undo`.
+    Undo,
+    /// Something asked for by name whose refusal must be said (a rename).
+    Told,
+    /// `layout.list`, `layout.get` of a name, and what the picker asked for (app/layouts.rs).
+    Layouts,
+    LayoutSpec(String),
+    LayoutOp(crate::model::LayoutOp),
     Ignore,
 }
 
@@ -197,6 +220,8 @@ pub struct App {
     pub(crate) badge: usize,
     /// Attention acks and overview refreshes (app/attention.rs).
     pub(crate) attn: attention::AttnState,
+    /// Fleet requests under way (app/fleet.rs).
+    pub(crate) fleet: fleet::FleetState,
     pub(crate) remotes: Vec<(String, String, String)>,
     pub(crate) search_query: Option<(String, bool, bool)>,
     pub(crate) pending_open: Option<(String, Option<u32>, Option<u32>)>,
@@ -216,6 +241,29 @@ pub struct App {
     pub(crate) blocks: blocks::State,
     /// SSH domain picker and native SSH questions (app/domains.rs).
     pub(crate) domains: domains::State,
+    /// Closed things that can still come back, newest last (app/close.rs).
+    undo: Vec<close::Undoable>,
+    /// What a yes to `state.confirm` does.
+    confirm_then: Option<close::Then>,
+    /// Leave the event loop at the end of this turn.
+    quit: bool,
+    /// The system's (reduce motion, increase contrast), read when the window gets focus.
+    system_a11y: (bool, bool),
+}
+
+/// No server and no window ever used this home: the first window shows its card. Whatever
+/// happens next leaves one of these files, so the card never comes back.
+fn first_run(home: &Path) -> bool {
+    const TRACES: &[&str] = &[
+        "server.json",
+        "server.log",
+        "state.json",
+        "state.journal",
+        "history.db",
+        "gui-recents.json",
+        "gui-servers.json",
+    ];
+    TRACES.iter().all(|f| !home.join(f).exists())
 }
 
 pub fn ladybird_home() -> PathBuf {
@@ -258,6 +306,13 @@ fn default_state() -> AppState {
         block_info: None,
         ai: None,
         agent_lines: Default::default(),
+        fleets: Default::default(),
+        fonts: Default::default(),
+        confirm: None,
+        layouts: Default::default(),
+        hosts: Default::default(),
+        reduce_motion: false,
+        contrast: false,
     }
 }
 
@@ -346,6 +401,7 @@ impl App {
             chrome: {
                 let mut c = Chrome::default();
                 c.set_recents_path(Some(home.join("gui-recents.json")));
+                c.empty.welcome = first_run(&home);
                 c
             },
             net,
@@ -404,6 +460,7 @@ impl App {
             term_events: Vec::new(),
             badge: 0,
             attn: Default::default(),
+            fleet: Default::default(),
             remotes: Vec::new(),
             search_query: None,
             pending_open: None,
@@ -419,6 +476,10 @@ impl App {
             blocks: Default::default(),
             domains: Default::default(),
             parse: parse::ParseState::new(),
+            undo: Vec::new(),
+            confirm_then: None,
+            quit: false,
+            system_a11y: (false, false),
         }
     }
 
@@ -434,6 +495,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                link: Default::default(),
             },
         );
         self.net.connect(
@@ -459,7 +521,7 @@ impl App {
                     self.add_registered(r);
                 }
             }
-            Err(e) => eprintln!("ladybird: {e}"),
+            Err(e) => lb_common::errln!("ladybird: {e}"),
         }
     }
 
@@ -473,7 +535,11 @@ impl App {
         fingerprint: Option<String>,
         save: bool,
     ) {
-        let id = format!("r{}", self.remotes.len() + 1);
+        // The next free one: removing a server must not make a new one take over a live id.
+        let id = (1..)
+            .map(|n| format!("r{n}"))
+            .find(|id| !self.state.servers.contains_key(id))
+            .unwrap_or_default();
         self.state.servers.insert(
             id.clone(),
             ServerView {
@@ -483,6 +549,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                link: Default::default(),
             },
         );
         self.net.connect(
@@ -513,6 +580,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                link: Default::default(),
             },
         );
         self.net.connect(id, r.endpoint);
@@ -538,17 +606,14 @@ impl App {
         crate::net::clip::send_targets(list, origin)
     }
 
-    pub(crate) fn save_remotes(&self) {
+    /// Writes gui-servers.json (it holds tokens: 0600 from the start, replaced in one step).
+    pub(crate) fn save_remotes(&mut self) {
         let path = self.home.join("gui-servers.json");
-        if let Ok(s) = serde_json::to_string(&self.remotes) {
-            let _ = std::fs::create_dir_all(&self.home);
-            if std::fs::write(&path, s).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-            }
+        let saved = serde_json::to_vec(&self.remotes)
+            .map_err(std::io::Error::other)
+            .and_then(|s| lb_remote::write_private(&path, &s));
+        if let Err(e) = saved {
+            self.notice(format!("{}: {e}", path.display()));
         }
     }
 
@@ -567,10 +632,62 @@ impl App {
         self.state.scale
     }
 
-    /// Terminal padding inside each pane, physical px.
+    /// A setting of the config in effect.
+    pub(crate) fn setting(&self, key: &str) -> Option<&serde_json::Value> {
+        self.state.config.as_ref()?.settings.get(key)
+    }
+
+    pub(crate) fn setting_on(&self, key: &str, default: bool) -> bool {
+        self.setting(key)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(default)
+    }
+
+    /// Terminal padding inside each pane, physical px: setting `padding` above and below, two
+    /// points more at the sides.
     pub(crate) fn pads(&self) -> (f32, f32) {
         let s = self.scale();
-        ((10.0 * s).round(), (8.0 * s).round())
+        let p = self
+            .setting("padding")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(8.0)
+            .clamp(0.0, 64.0) as f32;
+        let side = if p > 0.0 { p + 2.0 } else { 0.0 };
+        ((side * s).round(), (p * s).round())
+    }
+
+    /// The panes' colours for the current theme (setting `bold_is_bright`).
+    pub(crate) fn palette(&self) -> lb_term::palette::Palette {
+        let mut p = lb_term::palette::Palette::from_theme(&self.state.theme);
+        p.bold_is_bright = self.setting_on("bold_is_bright", p.bold_is_bright);
+        p
+    }
+
+    /// `reduce_motion` and `increase_contrast`: the setting, or the system's for "auto".
+    pub(crate) fn apply_a11y_settings(&mut self) {
+        let pick = |key: &str, system: bool| match self.setting(key).and_then(|v| v.as_str()) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => system,
+        };
+        let (still, contrast) = (
+            pick("reduce_motion", self.system_a11y.0),
+            pick("increase_contrast", self.system_a11y.1),
+        );
+        if (still, contrast) != (self.state.reduce_motion, self.state.contrast) {
+            self.state.reduce_motion = still;
+            self.state.contrast = contrast;
+            self.redraw();
+        }
+    }
+
+    /// Reads the system's accessibility display options (macOS; elsewhere the settings decide).
+    fn read_system_a11y(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.system_a11y = macos::accessibility_display();
+        }
+        self.apply_a11y_settings();
     }
 
     pub(crate) fn font_px(&self) -> f32 {
@@ -792,12 +909,7 @@ impl App {
     }
 
     fn cursor_blink_enabled(&self) -> bool {
-        self.state
-            .config
-            .as_ref()
-            .and_then(|c| c.settings.get("cursor_blink"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
+        self.setting_on("cursor_blink", false) && !self.state.reduce_motion
     }
 
     /// Build every batch and present.
@@ -835,6 +947,7 @@ impl App {
             .and_then(|c| c.settings.get("text_bidi"))
             .and_then(|v| v.as_str())
             != Some("off");
+        let predict = self.predict_mode();
         let resolved = self.chrome.theme(&self.state).clone();
         let focus_key = self.focused_key();
         let now = Instant::now();
@@ -849,7 +962,8 @@ impl App {
             .as_ref()
             .and_then(|c| c.settings.get("cursor_smooth"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && !self.state.reduce_motion;
         let blink = self.cursor_blink_enabled() && self.focused_window;
         let cursor_on = !blink || self.blink_on;
         let block_settings = self.block_settings();
@@ -857,15 +971,19 @@ impl App {
         let mut block_info = None;
         let mut block_tick = false;
         // Animated images (graphics2): only on-screen ones move; none = no wakeups.
-        let anim_mode = crate::render::image::AnimMode::from_setting(
-            self.state
-                .config
-                .as_ref()
-                .and_then(|c| c.settings.get("graphics_animation")),
-        );
+        let anim_mode = if self.state.reduce_motion {
+            crate::render::image::AnimMode::Off
+        } else {
+            crate::render::image::AnimMode::from_setting(self.setting("graphics_animation"))
+        };
         let anim_now = self.t0.elapsed().as_millis() as u64;
         let mut anim_next: Option<u64> = None;
+        // Predicted echo that gets no answer goes away by itself (term/predict.rs).
+        let mut predict_at: Option<Instant> = None;
+        // Rows scrolling by pixels: their next frame, none at rest.
+        let mut scroll_at: Option<Instant> = None;
         let order = self.visible_panes();
+        r.glyphs.ui_ligatures = ligatures || r.glyphs.fonts.features_shape_runs();
         for key in &order {
             if let Some(v) = self.panes.get_mut(key) {
                 // One short lock per pane per frame. If its parse thread holds it past
@@ -883,6 +1001,14 @@ impl App {
                 let focused = Some(key) == focus_key.as_ref() && self.focused_window;
                 // Command blocks: folds (view map), then marks/header (drawn in the over
                 // layer, app/blocks.rs) and the focused pane's status line.
+                // Smooth scrolling (term/scroll.rs) before anything reads the rows.
+                let cell_h = r.glyphs.fonts.cell.h;
+                let still = self.state.reduce_motion
+                    || self.hints.is_some()
+                    || self.copy.as_ref().is_some_and(|c| c.key == *key);
+                if let Some(due) = v.glide(&mut t, cell_h, still, now, self.frame_interval) {
+                    scroll_at = Some(scroll_at.map_or(due, |x: Instant| x.min(due)));
+                }
                 v.blocks.prepare(&mut t, &block_settings, now_ms);
                 if Some(key) == focus_key.as_ref() {
                     block_info = Some(blocks::info(&t, now_ms));
@@ -891,6 +1017,11 @@ impl App {
                 v.set_ligatures(ligatures || r.glyphs.fonts.features_shape_runs());
                 v.set_cursor_smooth(smooth);
                 v.set_bidi(bidi);
+                v.predict.configure(predict, self.state.link_of(&key.0));
+                v.predict.update(&t, now);
+                if let Some(d) = v.predict.deadline() {
+                    predict_at = Some(predict_at.map_or(d, |p: Instant| p.min(d)));
+                }
                 v.build_with(&mut t, &mut r.glyphs, &st, focused, cursor_on, &[]);
                 gliding |= v.cursor_animating();
                 let cell = r.glyphs.fonts.cell;
@@ -899,7 +1030,7 @@ impl App {
                 {
                     anim_next = Some(anim_next.map_or(due, |n| n.min(due)));
                 }
-                v.build_images_with(&t, &mut r.images, &cell, &st);
+                v.build_images_with(&mut t, &mut r.images, &cell, &st);
             }
         }
         // The image atlas filled up and was cleared while building a later pane: the quads of
@@ -919,8 +1050,8 @@ impl App {
                     }
                     let handle = v.term.clone_handle();
                     match handle.try_lock_for(parse::FRAME_LOCK_WAIT) {
-                        Some(t) if pass < 2 => {
-                            v.rebuild_images_with(&t, &mut r.images, &cell, &st);
+                        Some(mut t) if pass < 2 => {
+                            v.rebuild_images_with(&mut t, &mut r.images, &cell, &st);
                             again |= r.images.generation != atlas_gen;
                         }
                         _ => v.drop_images(),
@@ -957,22 +1088,6 @@ impl App {
                     Rect::new(rr.x / s, rr.y / s, rr.w / s, rr.h / s),
                     0.0,
                     resolved.hairline,
-                );
-            }
-            if self.layout.panes.is_empty() {
-                let msg = match self.state.servers.get(LOCAL).map(|v| &v.conn) {
-                    Some(Conn::Online) => "No sessions",
-                    Some(Conn::Offline(_)) => "Server offline, reconnecting…",
-                    _ => "Connecting…",
-                };
-                let (tw, th) = p.measure(msg, 13.0, ui::Weight::Regular);
-                p.text(
-                    ws.x + (ws.w - tw) / 2.0,
-                    ws.y + (ws.h - th) / 2.0,
-                    msg,
-                    13.0,
-                    ui::Weight::Regular,
-                    resolved.text_faint,
                 );
             }
         }
@@ -1034,6 +1149,7 @@ impl App {
         let intents = {
             let mut p = UiPainter::new(&mut r.glyphs, &mut self.chrome_batch.insts, s);
             let l = self.chrome_layout;
+            self.chrome.empty.hold = self.copy.is_some() || self.hints.is_some();
             self.chrome.draw(&mut p, &self.ui_in, &self.state, &l)
         };
         self.core_batch.mark_all();
@@ -1092,6 +1208,7 @@ impl App {
         self.ui_in.released = false;
         self.ui_in.right_clicked = false;
         self.ui_in.scroll = 0.0;
+        self.ui_in.scroll_x = 0.0;
         self.ui_in.keys.clear();
         self.ui_in.text.clear();
         // A RedrawIn alone schedules a later frame; only real intents redraw at once (otherwise
@@ -1108,23 +1225,49 @@ impl App {
                 t.min(now + Duration::from_millis(16))
             }));
         }
+        if let Some(t) = scroll_at {
+            self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
+        }
+        if let Some(t) = predict_at {
+            self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
+        }
         self.ime_area();
+        if let Some(s) = self.chrome.toast.say.take() {
+            self.say(s);
+        }
         self.a11y_frame();
     }
 
+    /// Where the input method shows its candidates: at the caret of the field being typed in,
+    /// else at the pane's cursor.
     fn ime_area(&self) {
+        if let Some(w) = &self.window
+            && self.chrome.wants_keyboard(&self.state)
+        {
+            if let Some(c) = self.chrome.caret() {
+                let s = self.scale() as f64;
+                w.set_ime_cursor_area(
+                    PhysicalPosition::new(c.x as f64 * s, c.y as f64 * s),
+                    PhysicalSize::new((c.w as f64 * s).max(1.0), c.h as f64 * s),
+                );
+            }
+            return;
+        }
         let (Some(w), Some(r), Some(key)) = (&self.window, &self.r, self.focused_key()) else {
             return;
         };
         let Some(v) = self.panes.get(&key) else {
             return;
         };
-        let cur = v.term.lock().cursor();
+        let mut cur = v.term.lock().cursor();
+        if let Some(p) = &v.predicted {
+            (cur.row, cur.col) = (Some(p.row), p.cursor);
+        }
         let Some(row) = cur.row else { return };
         let (st_pad, pad_y) = self.pads();
         let cell = r.glyphs.fonts.cell;
         let x = v.rect.x + st_pad + cur.col as f32 * cell.w;
-        let y = v.rect.y + pad_y + row as f32 * cell.h;
+        let y = v.rect.y + pad_y + v.shift + row as f32 * cell.h;
         w.set_ime_cursor_area(
             PhysicalPosition::new(x as f64, y as f64),
             PhysicalSize::new(cell.w as f64, cell.h as f64),
@@ -1320,6 +1463,7 @@ impl App {
         self.r = Some(r);
         self.system_dark = window.theme().map(|t| t == winit::window::Theme::Dark);
         self.window = Some(window);
+        self.read_system_a11y();
         self.apply_locale();
         #[cfg(target_os = "macos")]
         {
@@ -1437,12 +1581,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_none()
             && let Err(e) = self.create_window(el)
         {
-            eprintln!("ladybird: cannot open a window: {e:#}");
+            lb_common::errln!("ladybird: cannot open a window: {e:#}");
             el.exit();
         }
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
             UserEvent::Wake => self.pump(),
             UserEvent::Review => {
@@ -1452,6 +1596,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::FontDb(db) => {
                 self.db = Some(db.clone());
+                self.state.fonts = Arc::new(font_names(&db));
                 let family = self.state.config.as_ref().map(|c| c.font.family.clone());
                 let fallback = self.font_fallback();
                 if let Some(r) = &mut self.r {
@@ -1474,13 +1619,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.layout_tab = None;
                 self.redraw();
             }
-            UserEvent::Menu(action) => {
-                if action == "app.quit" {
-                    el.exit();
-                    return;
-                }
-                self.menu_action(&action);
-            }
+            UserEvent::Menu(action) => self.menu_action(&action),
             UserEvent::A11y(e) => self.a11y_event(e),
             UserEvent::Ai(generation, m) => self.ai_event(generation, m),
             UserEvent::BuildMenu => {
@@ -1502,12 +1641,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(w) = &self.window {
             self.a11y.process_event(w, &event);
         }
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => self.request_quit(),
             WindowEvent::RedrawRequested => {
                 // AppKit asked (expose, resize, occlusion): draw now.
                 self.last_frame = Instant::now();
@@ -1530,6 +1669,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(f) => {
                 self.focused_window = f;
+                if f {
+                    self.read_system_a11y();
+                }
                 self.ack_focused();
                 self.blink_on = true;
                 self.blink_at = Instant::now();
@@ -1606,6 +1748,10 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),
         }
+        // Decided in the frame just drawn (a click on Quit, the action).
+        if self.quit {
+            el.exit();
+        }
     }
 }
 
@@ -1617,14 +1763,30 @@ impl App {
         self.redraw();
     }
 
+    /// Setting `predictive_echo` (term/predict.rs).
+    fn predict_mode(&self) -> crate::term::predict::Mode {
+        crate::term::predict::Mode::from_setting(
+            self.state
+                .config
+                .as_ref()
+                .and_then(|c| c.settings.get("predictive_echo"))
+                .and_then(|v| v.as_str()),
+        )
+    }
+
     /// Typed text (IME commit) to the focused pane.
     pub(crate) fn send_text(&mut self, text: &str) {
         let Some(k) = self.focused_key() else { return };
         if let Some(v) = self.panes.get_mut(&k) {
-            v.term.lock().scroll_to_bottom();
+            let now = Instant::now();
+            {
+                let mut t = v.term.lock();
+                t.scroll_to_bottom();
+                v.scroll.stop();
+                v.predict.input(&t, text.as_bytes(), now);
+            }
             let num = v.num;
             self.net.input(&k.0, num, text.as_bytes());
-            let now = Instant::now();
             self.note_key_sent(&k, now);
             self.trace.key_at.get_or_insert(now);
         }
@@ -1666,6 +1828,25 @@ impl App {
             self.redraw();
         }
     }
+}
+
+/// Font families for the picker in Settings: monospaced ones first, each group by name.
+fn font_names(db: &fontdb::Database) -> Vec<crate::model::FontName> {
+    let mut by_name: std::collections::BTreeMap<String, bool> = Default::default();
+    for f in db.faces() {
+        if let Some((name, _)) = f.families.first()
+            // Hidden system families (".SF NS") are not for picking.
+            && !name.starts_with('.')
+        {
+            *by_name.entry(name.clone()).or_default() |= f.monospaced;
+        }
+    }
+    let mut v: Vec<crate::model::FontName> = by_name
+        .into_iter()
+        .map(|(name, mono)| crate::model::FontName { name, mono })
+        .collect();
+    v.sort_by_key(|f| (!f.mono, f.name.to_lowercase()));
+    v
 }
 
 /// The app as the destination of IME output (see app/ime.rs).

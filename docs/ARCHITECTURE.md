@@ -103,9 +103,9 @@ Introspection
 - `state.get` → `{ "sessions": [Session], "panes": { "p1": Pane, ... } }`.
 
 Sessions / tabs
-- `session.create { name?, cwd?, command? }` → `{ session: Session, pane: Pane }` (one tab, one pane).
+- `session.create { name?, cwd?, command?, env? }` → `{ session: Session, pane: Pane }` (one tab, one pane).
 - `session.rename { session, name }`, `session.kill { session }`.
-- `tab.create { session, title?, cwd?, command? }` → `{ tab: Tab, pane: Pane }`.
+- `tab.create { session, title?, cwd?, command?, env? }` → `{ tab: Tab, pane: Pane }`.
 - `tab.rename { tab, title }`, `tab.close { tab }`, `tab.focus { tab }`, `tab.move { tab, index }`.
 
 Panes
@@ -118,7 +118,8 @@ Panes
 - `pane.resize { target, cols, rows }` (client viewport; server resizes PTY; last writer wins).
 - `pane.input { target, data }` (UTF-8 string) or `{ target, data_b64 }`.
 - `pane.attach { target }` → `{ pane: Pane, snapshot_b64 }`. snapshot = bytes that, written into a fresh
-  terminal of the same size, reproduce scrollback + current screen + cursor (lb-term `snapshot()`).
+  terminal of the same size, reproduce scrollback + current screen + cursor (lb-term `snapshot()`;
+  exact with `feed_snapshot()`, see "Snapshots").
   After attach the client receives `pane.output` events for that pane. Attach is per-connection.
   The result also carries `cell_px: [w, h]`, the cell size the pane's images are measured in
   (docs/graphics.md "Sizing"; the web client uses it).
@@ -152,8 +153,9 @@ Config / UI
 - `action.run { name, args?, context: { session?, tab?, pane? } }` → `{ result? }`.
   Built-in action names (GUI implements these locally; server returns `{ "builtin": true }` for them):
   `split.right split.below split.left split.above pane.close pane.zoom pane.focus.left/right/up/down
-  pane.resize.left/right/up/down tab.new tab.close tab.next tab.prev tab.goto(index)
-  session.new session.picker palette.open activity.toggle sidebar.toggle settings.open
+  pane.resize.left/right/up/down tab.new tab.close tab.next tab.prev tab.goto(index, -1 = last)
+  tab.rename session.new session.rename session.close session.picker close.undo layouts.open(name?)
+  layouts.save config.edit server.log app.quit palette.open activity.toggle sidebar.toggle settings.open
   mode.enter(name) mode.exit copy paste font.bigger font.smaller font.reset pane.fork pane.restart
   clear search.open history.open config.reload context.copy context.send copy_mode.open hints.open
   hints.select block.prev block.next block.goto(id) block.select block.menu block.copy_output
@@ -212,6 +214,21 @@ Added in v0.6
 - Tests: golden images of the GUI rendered offscreen (`tests/goldens/macos/`, docs/goldens.md) and a real-browser
   suite for the web client (`scripts/web-e2e.sh`, headless Chrome over the DevTools protocol).
 
+Added in v0.7
+- Fleets (docs/fleet.md; `lb-server/src/fleet/`): `fleet.run`, `fleet.list`, `fleet.get`, `fleet.compare`, `fleet.pick`,
+  `fleet.stop`, `fleet.clean`, and the event `fleet.changed { fleet }`. State in `fleets/<id>.json`. Owner only. `lb fleet`,
+  the `fleet_*` MCP tools and the panel (`chrome/fleet.rs`, `app/fleet.rs`) are clients of these.
+- Git worktrees: `lb_common::worktree` is the one place that runs git for `lb agent spawn|finish`, plans, `lb review` and
+  fleets.
+- Undo of a close (`closed.rs`): `pane.close`, `tab.close` and `session.kill` take `undo_s` and answer `{ undo, undo_s }`;
+  `close.undo { undo? }` brings the panes back. `layout.rename { name, to }`.
+- Errors that last: `server.info` has `save_error` while the disk refuses writes. `server.json` has `listen`, the address
+  the server listens on.
+- A pane's status and attention reach the model through `Server::publish` only, in the order they were worked out
+  (`PaneInner::stamp`), so a late parse turn cannot undo an exit.
+- `run` takes `focus: false` (open without moving the session's active tab and pane), and refuses a `cwd` in a worktree
+  that is gone.
+
 ### Theme JSON
 `{ "name", "appearance": "dark"|"light", "background", "foreground", "cursor", "selection",
    "ansi": [16 hex colors], "ui": { "accent", "sidebar", "border", "muted", "working", "waiting", "done", "failed" } }`
@@ -245,6 +262,59 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
   only where the CLI supports it — or a Lua `ladybird.resume_rule`). Otherwise a shell is started and the old
   command is shown, dimmed, as a hint line.
 - `ladybirdd --no-restore` starts empty. `lb kill-server` stops the server gracefully (state kept).
+
+## Snapshots
+
+`Terminal::snapshot()` is what `pane.attach` sends and what `scrollback/<pane-id>.bin` holds. It is
+terminal output: any terminal can show it. A terminal of the same size that takes it with
+`Terminal::feed_snapshot` (or `SnapshotReader`, in pieces) is then equal to the original in every
+cell, cursor, mode, stack, image and line of history, and stays equal with the output that follows.
+
+A few states cannot be reached by output that starts on an empty screen: half a wide character in
+the last column, a soft wrap on the last row, a pending wrap on a row that already wraps, a cursor
+saved on the other screen. A snapshot of one of these starts with one more part (`lb-term/src/exact.rs`):
+
+    ESC ] 7711 ; snap=1 ; <length of the output> ; <base64 of an LZ4 block> ESC \
+
+It lists the cells, cursors and images that a replay gets wrong, and is applied after that much
+output if the sizes match. It is left out when a replay is exact without it. Everything that does
+not know it ignores it: plain `feed`, older clients, the web client, other terminals; they show what
+they showed before. A program cannot send one, since only the first byte of a snapshot is looked at.
+
+## Memory
+
+- alacritty keeps 24 bytes per cell, about 20 MB for 10,000 lines of 80 columns. Once a pane has been
+  quiet, its oldest rows are packed and LZ4-compressed, 256 at a time (`lb-term/src/cold.rs`,
+  `compact.rs`); the newest 128 to 383 stay as they are. The parser has no part in it. The server
+  does it in the round that also saves scrollback (every 2 s, panes with more than 256 KiB of new
+  output wait), the GUI on the pane's parse thread after 2 s without output.
+- Text, search, snapshots and copy mode read compressed rows where they are. Scrolling up to them,
+  folds, selections and a change of width turn them back into plain rows first. No reader sees a
+  difference: `cold_tests.rs` and the fuzz target `cold` compare with a terminal that never compresses.
+- Setting `scrollback_compress`, on by default, applies at once in both directions.
+- macOS malloc keeps the pages of freed rows. `ladybirdd` therefore starts itself over once, with the
+  same pid, as `MallocSpaceEfficient=1` is only read at that point (`lb-server/src/limits.rs`). Panes do
+  not inherit it. With glibc the server calls `malloc_trim` after compressing or closing panes. In a
+  Debian 13 container (aarch64), 20 full panes take 37.9 (35.6-40.1) MiB of PSS with the call and
+  368.0 (353.7-380.9) without it; after closing them 9.4 (8.3-10.2) and
+  311.6 (263.9-318.9). RSS falls with it there. docs/agents/light-v7.md has all runs.
+
+`bench/footprint.py`, physical footprint of `ladybirdd` in MiB, median (lowest-highest), Apple M4, full =
+11,000 lines printed into 10,000 of scrollback:
+
+| Panes | 0.6.0, 80x24 | now, 80x24 | 0.6.0, 160x48 | now, 160x48 |
+|---|---|---|---|---|
+| none | 5.3 (4.8-5.5) | 3.5 (3.5-3.6) | | |
+| 1 empty | 5.7 (5.6-5.9) | 3.7 (3.7-3.8) | 8.1 (8.0-8.1) | 4.0 (4.0-4.0) |
+| 20 empty | 8.2 (8.0-8.5) | 5.9 (5.8-5.9) | 16.0 (16.0-16.2) | 11.6 (11.5-11.6) |
+| 100 empty | 17.7 (17.6-17.9) | 14.2 (14.1-14.3) | | |
+| 1 full | 26.5 (26.4-26.9) | 5.2 (5.0-5.2) | 60.4 (48.7-61.5) | 6.5 (6.4-6.6) |
+| 20 full | 410.1 (409.1-411.0) | 36.2 (34.8-37.8) | 826.6 (821.1-832.1) | 68.5 (65.0-70.8) |
+| 100 full | 2018.3 (2015.3-2019.6) | 167.8 (163.2-170.9) | | |
+
+Resident memory (RSS) hardly changes, because macOS leaves freed pages in it until another program
+needs them. `scrollmem` (an example of lb-term) measures the time: feeding costs the same with
+compression on and off, and the first 8 MB after a quiet spell cost 7 ms more (14 ms at 160x48).
 
 ## Lua config (`init.lua`)
 

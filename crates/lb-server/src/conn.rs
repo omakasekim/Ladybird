@@ -22,6 +22,10 @@ use tokio::sync::Notify;
 
 /// Max terminal bytes queued per connection before we switch to resync.
 pub const DATA_LIMIT: usize = 4 << 20;
+/// Most event bytes queued for one connection. A client that stops reading (`lb events | less`, a
+/// suspended window) would otherwise grow the server without limit; past this it is dropped, and
+/// a client that is still alive reconnects and starts from a fresh state.
+pub const EVENT_LIMIT: usize = 16 << 20;
 /// Flow control: most output held per pane (beyond its window) before it resyncs instead.
 pub const HELD_LIMIT: usize = DATA_LIMIT;
 /// Flow control window when `conn.flow` names none.
@@ -38,6 +42,10 @@ pub enum Out {
 struct Q {
     items: VecDeque<Out>,
     data_bytes: usize,
+    /// Bytes of queued events ([`EVENT_LIMIT`]).
+    event_bytes: usize,
+    /// The queued `state.changed`, if any: each one is the whole state, so a newer one replaces it.
+    state: Option<Arc<str>>,
     resync: Vec<u32>,
     /// Per-pane flow control; None = off (legacy clients).
     flow: Option<Flow>,
@@ -166,6 +174,39 @@ impl ConnQueue {
         self.notify.notify_one();
     }
 
+    /// Queue an event. `whole_state`: a `state.changed`, which replaces one still queued.
+    pub fn push_event(&self, msg: Arc<str>, whole_state: bool) {
+        if self.is_closed() {
+            return;
+        }
+        let mut q = self.q.lock();
+        if whole_state && let Some(old) = q.state.take() {
+            q.items
+                .retain(|o| !matches!(o, Out::Json(m) if Arc::ptr_eq(m, &old)));
+            q.event_bytes = q.event_bytes.saturating_sub(old.len());
+        }
+        if q.event_bytes + msg.len() > EVENT_LIMIT {
+            q.items.clear();
+            q.event_bytes = 0;
+            q.data_bytes = 0;
+            drop(q);
+            crate::log(&format!(
+                "client {}: dropped, it stopped reading events ({} MiB waiting)",
+                self.id,
+                EVENT_LIMIT >> 20
+            ));
+            self.close();
+            return;
+        }
+        q.event_bytes += msg.len();
+        if whole_state {
+            q.state = Some(msg.clone());
+        }
+        q.items.push_back(Out::Json(msg));
+        drop(q);
+        self.notify.notify_one();
+    }
+
     /// Never blocks. Called by PTY reader threads with the pane lock held.
     pub fn push_data(&self, pane: u32, data: &Bytes) {
         if self.is_closed() {
@@ -283,6 +324,8 @@ impl ConnQueue {
         let mut q = self.q.lock();
         std::mem::swap(&mut q.items, into);
         q.data_bytes = 0;
+        q.event_bytes = 0;
+        q.state = None;
         q.resync.clone()
     }
 
@@ -387,6 +430,47 @@ mod tests {
         let mut items = VecDeque::new();
         assert!(c.take(&mut items).is_empty());
         assert!(matches!(items.front(), Some(Out::Snapshot(3, _))));
+    }
+
+    #[test]
+    fn a_client_that_stops_reading_events_stays_small_and_is_dropped() {
+        let c = ConnQueue::new(1);
+        let msg = |n: usize, len: usize| -> Arc<str> { format!("{n}:{}", "x".repeat(len)).into() };
+        // Whole states replace each other: a thousand of them take the room of one.
+        for i in 0..1000 {
+            c.push_event(msg(i, 1 << 20), true);
+        }
+        c.push_event(msg(0, 10), false);
+        assert!(!c.is_closed());
+        let mut items = VecDeque::new();
+        c.take(&mut items);
+        let got: Vec<&str> = items
+            .iter()
+            .map(|o| match o {
+                Out::Json(m) => m.split(':').next().unwrap(),
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(
+            got,
+            ["999", "0"],
+            "the newest state, then what came after it"
+        );
+        // Taken means sent: the next state is queued again, not swapped with a sent one.
+        c.push_event(msg(7, 10), true);
+        items.clear();
+        c.take(&mut items);
+        assert_eq!(items.len(), 1);
+        // Other events add up to the limit, then the client goes.
+        for i in 0..EVENT_LIMIT >> 20 {
+            c.push_event(msg(i, (1 << 20) - 8), false);
+        }
+        assert!(!c.is_closed());
+        c.push_event(msg(0, 1 << 20), false);
+        assert!(c.is_closed());
+        items.clear();
+        c.take(&mut items);
+        assert!(items.is_empty(), "nothing is kept for a dropped client");
     }
 
     fn drain(c: &ConnQueue) -> (Vec<(u32, usize, bool)>, Vec<u32>) {

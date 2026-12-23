@@ -42,11 +42,13 @@ pub(crate) struct State {
     pub single_shift: Option<CharsetIndex>,
     /// DECRQSS (`DCS $ q`) being collected: the request bytes (at most 4).
     pub rqss: Option<([u8; 4], u8)>,
-    /// Kitty keyboard stack depth per screen (alacritty's stack is private).
-    pub kbd_depth: [usize; 2],
+    /// Kitty keyboard stack per screen, newest last (alacritty's is private).
+    pub kbd: [Vec<u8>; 2],
     /// GL shift state (SI/SO/LS2/LS3) saved by DECSC, per screen. alacritty's cursor keeps
     /// the G0-G3 designations but not which one is active.
     pub saved_gl: [CharsetIndex; 2],
+    /// DECSC was used on the alternate screen: its saved cursor survives leaving it.
+    pub alt_decsc: bool,
     /// Inside `insert_input` (IRM printing), to call the plain `input` once.
     pub irm_busy: bool,
     /// BDSM (ANSI mode 8), SCP, DECSET 2500/2501 (bidi.rs; bidi agent).
@@ -152,6 +154,7 @@ pub(crate) fn save_cursor(h: &mut Counting<'_>) {
     let s = screen(h);
     h.mode.xt.saved_origin[s] = origin(h);
     h.mode.xt.saved_gl[s] = h.mode.active_charset;
+    h.mode.xt.alt_decsc |= s == 1;
     h.term.save_cursor_position();
 }
 
@@ -624,18 +627,19 @@ fn kbd_flags(h: &Counting<'_>) -> u8 {
 /// trigger).
 pub(crate) fn kbd_push(h: &mut Counting<'_>, mode: KeyboardModes) {
     let s = screen(h);
-    if h.mode.xt.kbd_depth[s] >= KBD_MAX {
+    if h.mode.xt.kbd[s].len() >= KBD_MAX {
+        h.mode.xt.kbd[s].pop();
         h.term.pop_keyboard_modes(1);
-    } else {
-        h.mode.xt.kbd_depth[s] += 1;
     }
+    h.mode.xt.kbd[s].push(mode.bits());
     h.term.push_keyboard_mode(mode);
 }
 
 /// `CSI < n u`.
 pub(crate) fn kbd_pop(h: &mut Counting<'_>, n: u16) {
     let s = screen(h);
-    h.mode.xt.kbd_depth[s] = h.mode.xt.kbd_depth[s].saturating_sub(usize::from(n));
+    let left = h.mode.xt.kbd[s].len().saturating_sub(usize::from(n));
+    h.mode.xt.kbd[s].truncate(left);
     h.term.pop_keyboard_modes(n);
 }
 
@@ -651,12 +655,10 @@ pub(crate) fn kbd_set(h: &mut Counting<'_>, mode: KeyboardModes, how: KeyboardMo
         KeyboardModesApplyBehavior::Difference => cur & !bits,
     };
     let new = KeyboardModes::from_bits_truncate(new);
-    if h.mode.xt.kbd_depth[screen(h)] > 0 {
-        h.term.pop_keyboard_modes(1);
-        h.term.push_keyboard_mode(new);
-    } else {
-        kbd_push(h, new);
+    if !h.mode.xt.kbd[screen(h)].is_empty() {
+        kbd_pop(h, 1);
     }
+    kbd_push(h, new);
 }
 
 // ---- DECRQSS --------------------------------------------------------------------------

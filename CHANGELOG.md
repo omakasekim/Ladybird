@@ -2,6 +2,190 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.7.0 (2026-12-23)
+
+Undo for closed panes, fleets of agents on one task, a rewritten review, predictive echo on slow
+connections, SSH tested against the real OpenSSH, and long histories in a tenth of the memory.
+
+### Interface
+- **Undo a close.** ⇧⌘T, or *Undo* in the notice, brings back a closed tab, pane or session with its
+  programs still running, its output and its splits. Setting `undo_close_s` (8 seconds, 0 turns it off).
+  docs/sessions.md "Undoing a close".
+- **Layouts have a window.** *Layouts…* lists them with a drawing of the tabs and splits and says before
+  you open one whether commands will run. Save, rename and delete are there too. Also
+  `lb layout rename NAME TO`.
+- **The palette finds everything.** Typing searches actions, sessions, tabs, panes, layouts, SSH hosts,
+  servers and settings, in English and Korean. A theme chosen there is kept.
+- **Settings covers every option,** in eight sections with a search field. Each has one line of
+  explanation, is checked before it is saved, applies at once and can be reset. The options that were
+  documented but did nothing now work: `padding`, `line_height`, `copy_on_select`, `option_as_alt`,
+  `confirm_close_running`, `scrollback_lines`.
+- **A broken init.lua** no longer loses your settings: the last version that worked stays in effect, and
+  Settings says what is wrong and opens the file.
+- An empty window offers what to do next, a missing server says why and opens its log, a lost
+  connection is said until it is back, and the very first window shows four keys worth knowing.
+- Quitting asks when a paste or an upload is not finished.
+- **Accessibility.** Every overlay, the sidebar and the notices give screen readers their roles, names,
+  focus and buttons. Settings `reduce_motion` and `increase_contrast` follow macOS by default. Faint text
+  and focus rings stand out more in both built-in themes.
+- Korean: complete, with one word for panes throughout and a test that fails on untranslated text.
+- New actions: `close.undo`, `session.close`, `session.rename`, `tab.rename`, `layouts.open`,
+  `layouts.save`, `config.edit`, `server.log`, `app.quit`.
+- Fixed: ⌘9 went to the first tab, not the last.
+- Fixed: `ladybird.unbind` of a default key had no effect in the macOS app.
+- Fixed: a server added with `lb connect` and removed in Settings was back after a restart.
+- Fixed: *Reload config* reloaded the config of the server in view, not the one the window uses.
+- Fixed: the input method's window opened at the terminal's cursor while you typed in a search field.
+- Fixed: gui-servers.json, which holds tokens, was readable by others for a moment while it was written.
+- Fixed: a slow image read in one pane could hold up another pane's.
+- Fixed: `lb open --browser` could fail when it had to start the server first.
+- The cursor does not blink unless `cursor_blink` is on, as documented.
+
+### Text and code
+- **Review diff rewritten.** Code is drawn in the terminal's font with syntax colours for 33 languages,
+  taken from the theme and checked for contrast. Changed words are highlighted inside
+  changed lines. The diff is side by side when the window is wide enough and unified otherwise, long
+  lines scroll sideways, and `x` or a click on a hunk header shows more of the file around it.
+  Only the lines on screen are coloured, so it takes diffs of up to 200 000 lines (was 50 000).
+  docs/plans.md "Review".
+- `lb review --context N` and `--file PATH` (repeatable).
+- Commands, code, paths, hashes and SSH fingerprints are monospace everywhere in the GUI: AI answers,
+  runbook steps (which now show their command), command history, previews and the paste dialog.
+- **Smooth scrolling.** A trackpad moves the scrollback by pixels and a wheel notch glides, always
+  coming to rest on a whole line. Programs still get whole lines. Setting `smooth_scroll` (on by
+  default); off with `reduce_motion`.
+- Sextants, octants, wedges, diagonals and the rest of the legacy computing symbols are drawn to the
+  cell, like box drawing already was, so pictures made of them have no seams at any size or scale.
+- Curly, dotted and dashed underlines run through from cell to cell without a break, and a double
+  underline keeps its gap at small sizes.
+- Korean, Chinese and Japanese characters fill their two cells better, and symbols from other fonts
+  no longer run into the next cell.
+- Fixed: the block cursor hid the accent, skin tone or flag of the character under it.
+- Fixed: a second accent on a letter (ạ̈) was drawn in the next cell when the font had no place for it.
+- Fixed: reloading a review (`R`), or opening it again, showed the old diff.
+
+### Remote (SSH, slow connections)
+- Tested against real OpenSSH for the first time: the test suite starts the machine's own `sshd`
+  on loopback with a throwaway config and covers key types, encrypted keys, changed host keys,
+  exec, PTYs, signals, large transfers, rekeying, forwards, ProxyJump, ssh-agent and reconnects.
+  What it found is fixed below.
+- **Predictive echo.** On a slow remote pane, typed characters show at once, fainter and
+  underlined, until the server confirms or replaces them. Never at password prompts, and nothing
+  of it reaches the terminal's text. Setting `predictive_echo`: `auto` (default), `always`,
+  `never`. docs/ssh.md "Slow connections".
+- The sidebar, the status bar and Settings show a remote server's round-trip time, and say when it
+  is reconnecting or not answering.
+- Agent forwarding reaches every pane on the host: new tabs, splits, restarted and restored panes,
+  not only tabs opened from the host picker (needs v0.7 on the host).
+- Fixed: `lb ssh HOST` without a command, and "New tab on host…" in the GUI, failed with
+  "missing `command`", and on a host without a session there was nowhere to put the tab.
+- Fixed: a port forward that sent and received a lot at once could freeze the whole connection,
+  and a paused download through `-L` froze the panes next to it (russh; vendored with a fix, see
+  `vendor/russh/LADYBIRD.md`).
+- Fixed: a host known only by its ECDSA or RSA key was treated as unknown, which also hid that the
+  key had changed.
+- Fixed: with many keys in the agent the login failed before the right one was tried, without
+  saying why. Keys named by `IdentityFile` go first now.
+- Fixed: `-R` after a reconnect, while the server still holds the port for the dead connection, is
+  retried until it works.
+- Fixed: a remote command killed by a signal, a refused terminal (`PermitTTY no`) and a refused
+  command were not reported; private key files in formats Ladybird cannot read were reported as a
+  wrong passphrase.
+- Fixed: the GUI repeated a refused login every 5 seconds, which gets the address locked out by
+  OpenSSH 9.8 and later, and asked again for a passphrase you had skipped.
+- Erasing Korean and other multi-byte text in a remote shell works in `--plain` mode (IUTF8), and
+  `LANG`/`LC_*` are passed on. Servers that allow only NIST curves and AES-GCM can be reached.
+- Fixed: `ConnectTimeout` and `ServerAliveInterval` in `~/.ssh/config` were read and ignored. A
+  host that accepts the connection and then says nothing is given up after the timeout (15 s
+  without a setting); with the host key question enabled that took ten minutes.
+
+### Fleets, plans and worktrees
+- **Fleets: one task, several agents, keep the best.** `lb fleet run 'TASK' -a 'claude*2' -a codex --check 'cargo test'`
+  starts each agent in its own worktree from the same commit, with a check command, a time limit and a
+  limit on how many run at once. `compare` puts commits, changed files and lines, check results and files that several
+  attempts touched side by side; `pick` reviews one and merges it, or only some of its files; `clean` removes the
+  rest and refuses unmerged work. Conflicts change nothing unless you ask for them. The server owns the
+  fleet, so it survives closing the window, restarts and crashes. docs/fleet.md.
+- A **fleet panel** in the window (*Fleets* in the palette, and in the agents overview, once there is one), and MCP
+  tools `fleet_run`, `fleet_list`, `fleet_show`, `fleet_compare`, `fleet_pick`, `fleet_stop`, `fleet_clean`.
+- Plan tasks open in the background and no longer take the focus. A plan has one runner at a time.
+- Fixed: `lb agent finish --discard` deleted commits made on a detached HEAD without `--force`.
+- Fixed: inside a git hook or `git rebase --exec`, `lb agent spawn` and `finish` worked on the wrong repository.
+- Fixed: with a worktree whose `.git` file was gone, `finish --merge --commit` would have committed the main checkout.
+- Fixed: `lb agent finish --merge` aborted a merge of your own that was under way in the main checkout.
+- Fixed: a relative `--worktree-root src/wt` hid all new files in `src/` from `git status`, and an exclude file that was
+  not UTF-8 was overwritten.
+- Fixed: agents started at the same moment could be given the same worktree name, and a failed start left the
+  branch behind.
+- Fixed: worktrees with submodules could not be removed after merging; a worktree made inside a submodule went to
+  the wrong place; `finish` was refused altogether while the main checkout was on a detached HEAD.
+- Fixed: after a server restart, an agent whose worktree was deleted was resumed in your home directory, and a plan
+  counted an agent that was cut off at work as succeeded.
+- Fixed: a plan runner that was killed while it started a task made a second worktree and agent when resumed.
+- Fixed: a server could refuse to start right after the last one was killed ("another ladybirdd is already running").
+
+### Reliability and security
+- **A full disk no longer loses anything silently.** The server starts and keeps running, retries
+  every 5 seconds, and says so in the activity list, `lb server status` and `lb doctor`.
+  `lb kill-server` refuses while something is unsaved (`--force` overrides). Before, the server did
+  not start, or accepted changes it then lost.
+- **Damaged files are kept and recovered.** `state.json` has a copy that the journal continues, so a
+  damaged one costs nothing. A damaged journal, history database, share list or TLS certificate is set
+  aside as `*.bad` instead of being overwritten, and you are told.
+- Fixed: on a busy Mac the end of a command was now and then never noticed (2 of 1,200 in a test). The pane looked
+  as if it still ran, and `lb wait`, plans and agents waiting for it hung (since 0.3.0).
+- Fixed: on a busy machine `lb wait` and the MCP tools could answer with the exit code but a status of "working", or
+  without the attention state.
+- Fixed: a pane brought back with *Undo* shows what happened to it while it was closed, such as a command that failed.
+- A pane whose program is gone after a restart opens your shell instead of disappearing.
+- A client that stops reading no longer grows the server without limit.
+- The server raises its limit of open files (macOS starts apps with 256), and says when it runs out.
+- Upgrades: the window, `lb doctor` and any `lb` command the running server is too old for say that it is another
+  version, and what to do. Homes written by 0.5.0 and 0.6.0 are part of the test suite.
+- Security: the trust prompt of a runbook could be forged by escape sequences in the file. Control
+  characters are now shown, also in reviews, together with bidi overrides.
+- Security: a guest with a share for one pane could type into it for up to a minute after it was closed.
+- `lb open --browser` works again, and the token no longer appears in the part of the link that is sent
+  to a server.
+- `lb send` followed by `lb wait --fresh` no longer misses a command that ends at once.
+- `lb config check` reports settings and event names that do nothing, `lb config get` reads every
+  documented key, and `lb config set` leaves a broken `settings.lua` alone.
+- `lb runbook --from` keeps the variables of the earlier run.
+- The review of a runbook before it runs also shows each step's timeout, expected exit code and confirmation.
+- The project recipe shows the commands it would run before you trust a `.ladybird.lua` file.
+- `lb share --web` says so when the server only listens on this computer, and uses the right address with TLS.
+- A share ends on time even when the computer's clock is set back while the server runs.
+- Fixed: restored panes with old output were marked as having news.
+- `lb agent watch` and `lb plan run` show local time (was UTC).
+- Fixed: one start with the computer's clock years ahead deleted the whole command history.
+- `server.log` and the lock file are readable by you only.
+
+### Memory and snapshots
+- **Long histories cost little memory.** Once a pane is quiet its older scrollback is compressed, in the
+  server and in the app. 20 panes with 10,000 lines each take 36 MiB instead of 410 at 80x24, 100 take
+  168 MiB instead of 2018 (`ladybirdd` on macOS, physical footprint; Activity Monitor's "real memory" hardly
+  changes, because macOS leaves freed pages in it). On Linux 20 such panes take 38 MiB instead of 390. Printing is as fast as before; the
+  first output after a pause costs 7 to 14 ms once. Setting `scrollback_compress`, on by default.
+  It replaces the `LB_COLD` variable. docs/ARCHITECTURE.md "Memory".
+- **Closed panes give their memory back:** `ladybirdd` on macOS is at 6 MiB after opening and closing 100
+  full panes, where 0.6.0 stayed at 75.
+- Fixed: panes closed while every pane was idle stayed in memory with their whole history until another
+  pane printed something.
+- **A reattached pane is exactly the pane you left:** every cell, colour, cursor, mode, image and line of
+  history, also in the middle of an escape sequence or a synchronized update. The states that could not
+  be sent as terminal output now travel in a part that older clients ignore. Image numbers, title and
+  keyboard mode stacks and charset shifts come back too. docs/ARCHITECTURE.md "Snapshots".
+- Fixed: scrolled back while a program with a fixed header kept printing, the view drifted away and could
+  crash the pane.
+- Fixed: a block selection dragged up and to the right within one column crashed.
+- Fixed: after a pane changed its width, new blank cells could show the colours of old lines.
+- Fixed: a selection that ends where a wide character wrapped copied a character of the line above it.
+- Fixed: after a pane got wider, one line could be missed in the count that places command blocks, folds
+  and images.
+- Fixed: a synchronized update that began right behind another one could swallow an unfinished sequence.
+- Fixed: images printed before the app attached did not show in it.
+- Fixed: a pane whose program ended right after printing could show "working" until it was closed.
+
 ## 0.6.0 (2026-12-23)
 
 ### Agent awareness

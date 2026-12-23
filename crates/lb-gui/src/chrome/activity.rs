@@ -19,11 +19,17 @@ const BTN_H: f32 = 28.0;
 #[derive(Default)]
 pub struct ActivityView {
     list: ListState,
+    panel: Rect,
     /// Reused for relative times ("2m") so rows allocate nothing per frame.
     scratch: String,
 }
 
 impl ActivityView {
+    /// Selected row and panel, for the accessibility tree.
+    pub fn a11y_view(&self) -> (usize, Rect) {
+        (self.list.selected, self.panel)
+    }
+
     pub fn draw(&mut self, cx: &mut Ctx, l: &ChromeLayout, opened: bool) {
         if opened {
             self.list.reset();
@@ -63,6 +69,7 @@ impl ActivityView {
         }
         self.list.top = self.list.top.min(len.saturating_sub(visible));
 
+        self.panel = panel;
         widgets::panel(cx.p, panel, cx.t);
 
         // Header.

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "shares": [
+    {
+      "id": "19f1a502",
+      "label": null,
+      "hash": "1c11b6a050733ce3bd616fa28dbf435394f9d1f5674be8a827474bd63213bea1",
+      "role": "viewer",
+      "session": null,
+      "pane": null,
+      "created_at": 1798023179,
+      "expires_at": null
+    }
+  ]
+}

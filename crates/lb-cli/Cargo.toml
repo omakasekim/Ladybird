@@ -52,6 +52,7 @@ wgpu = { version = "31", optional = true, default-features = false, features = [
 fontdb = { version = "0.23", optional = true, default-features = false, features = ["fontconfig"] }
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["termios", "process", "stdio", "fs"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 

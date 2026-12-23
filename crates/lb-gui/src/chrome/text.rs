@@ -34,6 +34,9 @@ const ELLIPSIS: &str = "…";
 pub struct Measurer {
     cache: HashMap<u64, (f32, f32), FnvBuild>,
     scratch: String,
+    /// The caret of the text field that has the keyboard, on this frame (logical px): the
+    /// input method puts its candidates there.
+    pub caret: Option<crate::ui::Rect>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -118,6 +121,50 @@ impl Measurer {
         Some(byte_at(lo))
     }
 
+    /// Word-wraps `text` into at most `max_lines` byte ranges no wider than `max_w`; the last
+    /// one holds the rest (draw it with [`draw_fit`](Self::draw_fit)). A word wider than a line
+    /// breaks inside.
+    pub fn wrap(
+        &mut self,
+        p: &mut dyn Painter,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        max_w: f32,
+        max_lines: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            if out.len() + 1 >= max_lines || self.width(p, &text[start..], size, weight) <= max_w {
+                out.push((start, text.len()));
+                break;
+            }
+            let mut end = start;
+            for (i, c) in text[start..].char_indices() {
+                if c == ' ' && i > 0 {
+                    if self.width(p, &text[start..start + i], size, weight) > max_w {
+                        break;
+                    }
+                    end = start + i;
+                }
+            }
+            if end == start {
+                // One long word: as many characters as fit, at least one.
+                for (i, c) in text[start..].char_indices() {
+                    let e = start + i + c.len_utf8();
+                    if i > 0 && self.width(p, &text[start..e], size, weight) > max_w {
+                        break;
+                    }
+                    end = e;
+                }
+            }
+            out.push((start, end));
+            start = end + (text[end..].len() - text[end..].trim_start().len());
+        }
+        out
+    }
+
     /// Draws `text` at (x, y) clipped to `max_w` with a trailing ellipsis. Returns drawn width.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_fit(
@@ -196,6 +243,24 @@ mod tests {
         );
         assert!(w <= 50.0);
         assert_eq!(*p.texts().last().unwrap(), "a much…");
+    }
+
+    #[test]
+    fn wraps_at_words_and_inside_long_ones() {
+        let mut p = Recorder::default(); // 7 px per char
+        let mut m = Measurer::default();
+        let mut wrap = |s: &'static str, w: f32, n: usize| -> Vec<&'static str> {
+            m.wrap(&mut p, s, 13.0, Weight::Regular, w, n)
+                .into_iter()
+                .map(|(a, b)| &s[a..b])
+                .collect()
+        };
+        assert_eq!(wrap("one line", 100.0, 3), ["one line"]);
+        assert_eq!(wrap("three short words", 80.0, 3), ["three short", "words"]);
+        assert_eq!(wrap("a b c d", 22.0, 2), ["a b", "c d"]);
+        assert_eq!(wrap("abcdefghij", 35.0, 3), ["abcde", "fghij"]);
+        assert_eq!(wrap("많은 글자를 나눕니다", 60.0, 2).len(), 2);
+        assert!(wrap("", 60.0, 2).is_empty());
     }
 
     #[test]

@@ -396,3 +396,49 @@ fn inside_ladybird_it_opens_a_pager_pane() {
         .len();
     assert_eq!(before, after);
 }
+
+/// `--context N` widens every hunk and `--file PATH` limits the diff to a path: what the GUI's
+/// review overlay asks for when a reader expands the context around a change.
+#[test]
+fn context_and_file_narrow_and_widen_the_diff() {
+    let (srv, repo, wt, _) = setup("rv-context");
+    let lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+    std::fs::write(repo.join("long.txt"), lines.join("\n") + "\n").unwrap();
+    git(&srv, &repo, &["add", "long.txt"]);
+    git(&srv, &repo, &["commit", "-q", "-m", "long file"]);
+    git(&srv, &wt, &["merge", "-q", "--no-edit", "main"]);
+    let mut changed = lines;
+    changed[29] = "line thirty".into();
+    std::fs::write(wt.join("long.txt"), changed.join("\n") + "\n").unwrap();
+
+    let diff = |args: &[&str]| -> String {
+        let mut a = vec!["w1"];
+        a.extend_from_slice(args);
+        let d = review_json(&srv, &repo, &a);
+        d["diff"].as_str().unwrap().to_string()
+    };
+    let small = diff(&["--file", "long.txt"]);
+    assert!(small.contains("@@ -27,7 +27,7 @@"), "{small}");
+    assert_eq!(small.matches("diff --git").count(), 1, "{small}");
+    let full = diff(&["--file", "long.txt", "--context", "1000000"]);
+    assert!(full.contains("@@ -1,60 +1,60 @@"), "{full}");
+    assert!(full.contains("\n line 1\n") && full.contains("\n line 60\n"));
+    // An untracked file is one of the files; others stay out.
+    let new = diff(&["--file", "한글.txt"]);
+    assert!(new.contains("+안녕"), "{new}");
+    assert_eq!(new.matches("diff --git").count(), 1, "{new}");
+    // Both names of a rename keep it a rename.
+    let mv = diff(&["--file", "README", "--file", "README.md"]);
+    assert!(mv.contains("rename from README\n"), "{mv}");
+    // A name is never a pattern, an option or a way out.
+    assert_eq!(diff(&["--file", "*"]), "");
+    assert_eq!(diff(&["--file=--output=x"]), "");
+    for bad in ["../repo/README", "/etc/passwd", ""] {
+        refused(
+            &srv,
+            &repo,
+            &["w1", "--file", bad],
+            "not a path inside the worktree",
+        );
+    }
+}

@@ -6,6 +6,7 @@
 //! Window "Ladybird"
 //! ├── TabList "Tabs"            tabs of the focused session
 //! │   └── Tab "agents"          selected, description = status ("waiting for you")
+//! ├── Tree "Sidebar"            servers, sessions, tabs, panes (when open)
 //! ├── Group "Panes"
 //! │   └── Terminal "claude, waiting for you"   text selection = cursor
 //! │       └── TextRun × visible rows
@@ -17,14 +18,13 @@
 //! Everything here is pure data in, nodes out, so it is unit-tested without a window.
 
 use super::live::Announcer;
-use super::{FONT_MAX, FONT_MIN};
+use super::overlays;
 use crate::chrome::data;
-use crate::chrome::settings::{LOCALES, locale_label};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Focus};
 use crate::ui::Rect;
 use accesskit::{
-    Action, Live, Node, NodeId, Rect as AxRect, Role, TextPosition, TextSelection, Toggled, TreeId,
+    Action, Live, Node, NodeId, Rect as AxRect, Role, TextPosition, TextSelection, TreeId,
     TreeInfo, TreeUpdate,
 };
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub const OVERLAY: NodeId = NodeId(5);
 pub const QUERY: NodeId = NodeId(6);
 pub const LIST: NodeId = NodeId(7);
 const SIDEBAR: NodeId = NodeId(8);
+const UNDO: NodeId = NodeId(9);
+const EMPTY: NodeId = NodeId(10);
 
 /// Pane text is re-read at most this often while a screen reader is active (an output flood
 /// must not turn into a tree update per frame).
@@ -113,6 +115,10 @@ pub struct Snapshot<'a> {
     pub runbook: Option<crate::chrome::runbook::RunbookSnap>,
     /// The SSH prompt overlay, when open (chrome/ssh_prompt.rs, v0.6). The topmost modal.
     pub ssh: Option<crate::chrome::ssh_prompt::Prompt>,
+    /// The settings panel, when open (chrome/settings.rs, v0.7).
+    pub settings: Option<crate::chrome::settings::Snap>,
+    /// The small surfaces (a11y/overlays.rs, v0.7).
+    pub ui: super::overlays::UiSnap,
 }
 
 /// What an accessibility action on a node does.
@@ -122,14 +128,19 @@ pub enum Target {
     Focus(Focus),
     /// Select row `n` of the open finder list.
     FinderRow(usize),
-    /// A settings switch: (`config.set` key, current value).
-    Toggle(&'static str, bool),
-    /// Font size stepper.
-    FontSize,
-    /// Pick a locale code ("auto", "en", "ko").
-    Locale(&'static str),
+    /// A node of the settings panel (a11y/settings.rs).
+    Settings(super::settings::Does),
     /// Answer the big-paste confirmation.
     Paste(bool),
+    /// Answer the open question (`AppState::confirm`).
+    Confirm(bool),
+    /// The layout picker: a button or a row, and its text field.
+    Layouts(crate::chrome::layouts::Ask),
+    LayoutsField,
+    /// The fleet panel: a row or a button.
+    Fleet(crate::chrome::fleet::Ask),
+    /// Run a GUI action.
+    Action(&'static str),
     /// "Explain last failure": close (None) or paste the suggested command (chrome/ai.rs).
     Ai(Option<String>),
     /// An activity row: focus its pane and close the popover.
@@ -157,28 +168,13 @@ pub fn id_of(parts: &[&str]) -> NodeId {
     NodeId(h.finish() | (1 << 63))
 }
 
-fn ax_rect(r: Rect, s: f32) -> AxRect {
+pub(super) fn ax_rect(r: Rect, s: f32) -> AxRect {
     AxRect {
         x0: f64::from(r.x * s),
         y0: f64::from(r.y * s),
         x1: f64::from((r.x + r.w) * s),
         y1: f64::from((r.y + r.h) * s),
     }
-}
-
-/// Settings switches, in the order the settings panel shows them.
-pub const SWITCHES: [(K, &str, &str); 3] = [
-    (
-        K::OptFollowSystem,
-        "follow_system_appearance",
-        "follow_system_appearance",
-    ),
-    (K::OptLigatures, "font.ligatures", "font_ligatures"),
-    (K::OptStatusBar, "status_bar", "status_bar"),
-];
-
-fn setting<'a>(st: &'a AppState, key: &str) -> Option<&'a serde_json::Value> {
-    st.config.as_ref()?.settings.get(key)
 }
 
 #[derive(Default)]
@@ -254,8 +250,7 @@ impl Builder {
         self.tabs(snap, &mut nodes);
         root.push_child(TABS);
         if snap.state.sidebar_open {
-            let mut sb = Node::new(Role::Group);
-            sb.set_label(i18n::t(K::AxSidebar));
+            let sb = overlays::sidebar(&mut self.out(&mut nodes), snap.state);
             nodes.push((SIDEBAR, sb));
             root.push_child(SIDEBAR);
         }
@@ -263,6 +258,16 @@ impl Builder {
             focus = f;
         }
         root.push_child(PANES);
+        if let Some((text, actions)) = &snap.ui.empty {
+            let g = overlays::group(&mut self.out(&mut nodes), text, actions);
+            nodes.push((EMPTY, g));
+            root.push_child(EMPTY);
+        }
+        if snap.ui.undo {
+            let label = i18n::t(K::ActUndoClose);
+            let target = Target::Action("close.undo");
+            self.out(&mut nodes).button(&mut root, UNDO, label, target);
+        }
         if let Some(rb) = &snap.runbook {
             let (id, f) = crate::chrome::runbook::a11y_nodes(rb, snap.scale, &mut nodes);
             root.push_child(id);
@@ -303,6 +308,13 @@ impl Builder {
             tree: full.then_some(info),
             tree_id: TreeId::ROOT,
             focus,
+        }
+    }
+
+    fn out<'a>(&'a mut self, nodes: &'a mut Vec<(NodeId, Node)>) -> overlays::Out<'a> {
+        overlays::Out {
+            nodes,
+            targets: &mut self.targets,
         }
     }
 
@@ -561,29 +573,31 @@ impl Builder {
         if let Some(pr) = &snap.ssh {
             return Some(self.ssh_overlay(pr, nodes));
         }
+        if let Some(c) = &st.confirm {
+            let (dialog, focus) = overlays::question(
+                &mut self.out(nodes),
+                (&c.title, &c.body),
+                &c.yes,
+                snap.ui.dialog_yes,
+                Target::Confirm,
+            );
+            nodes.push((OVERLAY, dialog));
+            return Some(focus);
+        }
         if let Some(pc) = &st.paste_confirm {
             // Topmost modal: "Paste 6.0 MB?" with Cancel and Paste.
             let mut size = String::new();
             crate::chrome::dialogs::human_size(pc.bytes, &mut size);
-            let mut dialog = Node::new(Role::AlertDialog);
-            dialog.set_modal();
-            dialog.set_label(i18n::f(K::PasteTitle, &[&size]));
-            dialog.set_description(i18n::t(K::PasteBody));
-            let mut focus = None;
-            for (key, yes) in [(K::Cancel, false), (K::Paste, true)] {
-                let id = id_of(&["paste", if yes { "yes" } else { "no" }]);
-                let mut b = Node::new(Role::Button);
-                b.set_label(i18n::t(key));
-                b.add_action(Action::Click);
-                self.targets.insert(id, Target::Paste(yes));
-                dialog.push_child(id);
-                nodes.push((id, b));
-                if yes {
-                    focus = Some(id);
-                }
-            }
+            let title = i18n::f(K::PasteTitle, &[&size]);
+            let (dialog, focus) = overlays::question(
+                &mut self.out(nodes),
+                (&title, i18n::t(K::PasteBody)),
+                i18n::t(K::Paste),
+                snap.ui.dialog_yes,
+                Target::Paste,
+            );
             nodes.push((OVERLAY, dialog));
-            return focus;
+            return Some(focus);
         }
         if let Some(ai) = &st.ai
             && st.ui_request.is_none()
@@ -645,83 +659,35 @@ impl Builder {
             nodes.push((OVERLAY, dialog));
             return Some(focus);
         }
-        if st.overlays.settings {
-            let mut dialog = Node::new(Role::Dialog);
-            dialog.set_modal();
-            dialog.set_label(i18n::t(K::Settings));
-            let mut first = None;
-            // Theme.
-            let theme = id_of(&["settings", "theme"]);
-            let mut n = Node::new(Role::ComboBox);
-            n.set_label(i18n::t(K::Theme));
-            n.set_value(st.theme.name.as_str());
-            dialog.push_child(theme);
-            nodes.push((theme, n));
-            // Font size.
-            let fs = id_of(&["settings", "font_size"]);
-            let mut n = Node::new(Role::SpinButton);
-            n.set_label(i18n::t(K::FontSize));
-            n.set_numeric_value(f64::from(st.font_size));
-            n.set_min_numeric_value(f64::from(FONT_MIN));
-            n.set_max_numeric_value(f64::from(FONT_MAX));
-            n.set_numeric_value_step(1.0);
-            n.add_action(Action::Increment);
-            n.add_action(Action::Decrement);
-            self.targets.insert(fs, Target::FontSize);
-            dialog.push_child(fs);
-            nodes.push((fs, n));
-            first.get_or_insert(fs);
-            // Switches.
-            for (label, key, skey) in SWITCHES {
-                let id = id_of(&["settings", key]);
-                let on = setting(st, skey).and_then(|v| v.as_bool()).unwrap_or(false);
-                let mut n = Node::new(Role::Switch);
-                n.set_label(i18n::t(label));
-                n.set_toggled(if on { Toggled::True } else { Toggled::False });
-                n.add_action(Action::Click);
-                self.targets.insert(id, Target::Toggle(key, on));
-                dialog.push_child(id);
-                nodes.push((id, n));
-            }
-            // Language.
-            let lang = id_of(&["settings", "locale"]);
-            let mut group = Node::new(Role::RadioGroup);
-            group.set_label(i18n::t(K::Language));
-            let cur = setting(st, "locale")
-                .and_then(|v| v.as_str())
-                .unwrap_or("auto");
-            for code in LOCALES {
-                let id = id_of(&["settings", "locale", code]);
-                let mut n = Node::new(Role::RadioButton);
-                n.set_label(locale_label(code));
-                n.set_toggled(if cur == code {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                });
-                n.add_action(Action::Click);
-                self.targets.insert(id, Target::Locale(code));
-                group.push_child(id);
-                nodes.push((id, n));
-            }
-            dialog.push_child(lang);
-            nodes.push((lang, group));
+        if let Some(p) = &snap.settings {
+            let (dialog, focus) = super::settings::nodes(p, snap.scale, nodes, &mut self.targets);
             nodes.push((OVERLAY, dialog));
-            return first;
+            return focus;
         }
+        if let Some(l) = &snap.ui.layouts {
+            let (dialog, focus) = overlays::layouts(&mut self.out(nodes), l, snap.scale);
+            nodes.push((OVERLAY, dialog));
+            return Some(focus);
+        }
+        if let Some(f) = &snap.ui.fleet {
+            let (dialog, focus) = overlays::fleet(&mut self.out(nodes), f, snap.scale);
+            nodes.push((OVERLAY, dialog));
+            return Some(focus);
+        }
+        let (selected, panel) = snap.ui.list;
         if st.overlays.agents {
             let mut list = Node::new(Role::ListBox);
             list.set_label(i18n::t(K::AxAgents));
             let rows = crate::chrome::agents::rows(st);
             let n = rows.len().min(ACTIVITY_MAX);
-            let mut first = None;
+            let mut focus = None;
             for (i, k) in rows.iter().take(n).enumerate() {
                 let id = id_of(&["agents", &k.0, &k.1]);
                 let mut o = Node::new(Role::ListBoxOption);
                 o.set_label(crate::chrome::agents::row_label(st, k));
                 o.set_position_in_set(i + 1);
                 o.set_size_of_set(n);
-                o.set_selected(i == 0);
+                o.set_selected(i == selected);
                 if let Some(f) = st
                     .servers
                     .get(&k.0)
@@ -730,18 +696,21 @@ impl Builder {
                     o.add_action(Action::Click);
                     self.targets.insert(id, Target::Agents(f));
                 }
-                first.get_or_insert(id);
+                if i == selected {
+                    focus = Some(id);
+                }
                 list.push_child(id);
                 nodes.push((id, o));
             }
+            list.set_bounds(ax_rect(panel, snap.scale));
             nodes.push((OVERLAY, list));
-            return first.or(Some(OVERLAY));
+            return focus.or(Some(OVERLAY));
         }
         if st.overlays.activity {
             let mut list = Node::new(Role::ListBox);
             list.set_label(i18n::t(K::Activity));
             let n = st.activity.len().min(ACTIVITY_MAX);
-            let mut first = None;
+            let mut focus = None;
             for (i, a) in st.activity.iter().take(n).enumerate() {
                 let id = id_of(&["activity", &i.to_string()]);
                 let mut o = Node::new(Role::ListBoxOption);
@@ -751,7 +720,7 @@ impl Builder {
                 }
                 o.set_position_in_set(i + 1);
                 o.set_size_of_set(n);
-                o.set_selected(i == 0);
+                o.set_selected(i == selected);
                 if let Some(f) = a.pane.as_deref().and_then(|p| {
                     st.servers
                         .get(&a.server)
@@ -760,12 +729,15 @@ impl Builder {
                     o.add_action(Action::Click);
                     self.targets.insert(id, Target::Activity(f));
                 }
-                first.get_or_insert(id);
+                if i == selected {
+                    focus = Some(id);
+                }
                 list.push_child(id);
                 nodes.push((id, o));
             }
+            list.set_bounds(ax_rect(panel, snap.scale));
             nodes.push((OVERLAY, list));
-            return first.or(Some(OVERLAY));
+            return focus.or(Some(OVERLAY));
         }
         None
     }

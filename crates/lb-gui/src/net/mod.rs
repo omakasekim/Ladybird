@@ -18,6 +18,7 @@ pub mod clip;
 mod conn;
 #[cfg(test)]
 mod mock;
+mod ping;
 pub mod servers;
 mod ssh;
 #[cfg(test)]
@@ -128,6 +129,13 @@ pub enum NetEvent {
         server: ServerId,
         text: String,
     },
+    /// (v0.7) A remote connection's measured round trip, and whether an answer is overdue
+    /// (net/ping.rs). Sent when that changes.
+    Link {
+        server: ServerId,
+        rtt_ms: Option<f32>,
+        stalled: bool,
+    },
     /// (v0.5) A native SSH server has no `ladybirdd`. Sent once per server; after
     /// `Net::ssh_allow_install` the next retry uploads a verified local tarball.
     ServerMissing {
@@ -226,6 +234,8 @@ struct Live {
     tx: mpsc::UnboundedSender<Outgoing>,
     /// Flow-control window granted by the server (0 = off).
     flow: Arc<AtomicU32>,
+    /// Told about every input sent (net/ping.rs).
+    typed: Arc<Notify>,
     pending: HashSet<u64>,
     /// Calls made by the net thread itself (uploads): answered here, never shown to the GUI.
     internal: HashMap<u64, tokio::sync::oneshot::Sender<Result<serde_json::Value, RpcError>>>,
@@ -351,6 +361,7 @@ impl Shared {
         gen_id: u64,
         tx: mpsc::UnboundedSender<Outgoing>,
         flow: Arc<AtomicU32>,
+        typed: Arc<Notify>,
     ) -> bool {
         let mut r = lock(&self.registry);
         if r.gens.get(server) != Some(&gen_id) {
@@ -362,6 +373,7 @@ impl Shared {
                 gen_id,
                 tx,
                 flow,
+                typed,
                 pending: HashSet::new(),
                 internal: HashMap::new(),
             },
@@ -530,7 +542,7 @@ impl Net {
         let thread = match thread {
             Ok(t) => Some(t),
             Err(e) => {
-                eprintln!("ladybird: cannot start network thread: {e}");
+                lb_common::errln!("ladybird: cannot start network thread: {e}");
                 None
             }
         };
@@ -641,6 +653,7 @@ impl Net {
             let mut payload = Vec::new();
             lb_proto::frame::encode_data(lb_proto::frame::KIND_INPUT, pane, bytes, &mut payload);
             let _ = l.tx.send(Outgoing::Binary(payload));
+            l.typed.notify_one();
         }
     }
 
@@ -733,7 +746,7 @@ fn run_thread(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("ladybird: cannot start network runtime: {e}");
+            lb_common::errln!("ladybird: cannot start network runtime: {e}");
             return;
         }
     };

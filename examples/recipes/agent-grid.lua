@@ -59,10 +59,10 @@ function G.spawn(tasks, o)
 end
 
 local function pick_tasks(ctx, args)
-  if args and args.tasks then return args.tasks end
   local st = lb.state()
   local pane = U.ctx_pane(ctx, st)
   local cwd = pane and (st.panes or {})[pane] and st.panes[pane].cwd
+  if args and args.tasks then return args.tasks, args.cwd or cwd end
   if cwd then
     local file = U.join(U.repo_root(cwd) or cwd, opts.tasks_file)
     local tasks = G.read_tasks(file)

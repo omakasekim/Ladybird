@@ -164,31 +164,55 @@ async fn handle_binary(
 
 // ---------- Unix socket ----------
 
+/// Out of file descriptors, `accept` fails until one is free: try ten times a second, but do not
+/// fill the log with it.
+#[derive(Default)]
+struct AcceptErrors {
+    logged: Option<std::time::Instant>,
+}
+
+impl AcceptErrors {
+    async fn pause(&mut self, what: &str, e: &std::io::Error) {
+        if self
+            .logged
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+        {
+            self.logged = Some(std::time::Instant::now());
+            crate::log(&format!("{what} accept: {e}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Defence in depth on top of the 0600 socket: the peer must run as our effective uid
 /// (`getpeereid` on macOS/BSD, `SO_PEERCRED` on Linux, via tokio's `peer_cred`).
 #[cfg(unix)]
-fn peer_is_owner(stream: &UnixStream) -> bool {
+fn peer_is_owner(stream: &UnixStream) -> std::io::Result<bool> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };
-    stream.peer_cred().is_ok_and(|c| c.uid() == me)
+    stream.peer_cred().map(|c| c.uid() == me)
 }
 
 #[cfg(unix)]
 pub async fn unix_accept(srv: Arc<Server>, listener: UnixListener) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                if !peer_is_owner(&stream) {
-                    crate::log("unix: refused a connection from another user");
-                    continue;
+                match peer_is_owner(&stream) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::log("unix: refused a connection from another user");
+                        continue;
+                    }
+                    // The peer is unknown because it already hung up (a probe, on macOS): still
+                    // refused, but it is not somebody else.
+                    Err(_) => continue,
                 }
                 let srv = srv.clone();
                 tokio::spawn(async move { unix_conn(srv, stream).await });
             }
-            Err(e) => {
-                crate::log(&format!("unix accept: {e}"));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            Err(e) => errors.pause("unix", &e).await,
         }
     }
 }
@@ -351,6 +375,7 @@ pub async fn tcp_accept(
     listener: TcpListener,
     tls: Option<Arc<crate::tls::Tls>>,
 ) {
+    let mut errors = AcceptErrors::default();
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
@@ -359,10 +384,7 @@ pub async fn tcp_accept(
                 let tls = tls.clone();
                 tokio::spawn(async move { tcp_dispatch(srv, stream, peer, tls).await });
             }
-            Err(e) => {
-                crate::log(&format!("tcp accept: {e}"));
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            Err(e) => errors.pause("tcp", &e).await,
         }
     }
 }

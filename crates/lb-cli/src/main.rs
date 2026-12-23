@@ -5,11 +5,13 @@ mod agent;
 mod ask;
 mod attach;
 mod attention;
+mod clock;
 mod completions;
 mod config;
 mod conn;
 mod connect;
 mod doctor;
+mod fleet;
 mod forward;
 #[cfg(test)]
 mod fuzz_targets;
@@ -132,7 +134,7 @@ enum Cmd {
     ///
     /// --until exit: only the process exit; idle: not working any more; prompt: ready for input
     /// (a shell prompt, or an agent or command asking you). --fresh only counts a command that
-    /// ends from now on (use it right after `lb send`).
+    /// ends after the last `lb send` to that pane, or from now on.
     Wait {
         target: Option<String>,
         /// Pane id or label (same as TARGET; default $LADYBIRD_PANE).
@@ -141,7 +143,7 @@ enum Cmd {
         /// What to wait for.
         #[arg(long, value_parser = ["done", "exit", "idle", "prompt"])]
         until: Option<String>,
-        /// Ignore the current state: wait for a command to end after this call.
+        /// Ignore the current state: wait for the command just sent, or the next one, to end.
         #[arg(long)]
         fresh: bool,
         /// Give up after this many seconds (exit 124).
@@ -247,7 +249,11 @@ enum Cmd {
         action: Option<ServerCmd>,
     },
     /// Stop the server (state is kept and restored on next start).
-    KillServer,
+    KillServer {
+        /// Stop even when the latest changes cannot be saved (full disk); they are lost.
+        #[arg(long)]
+        force: bool,
+    },
     /// Check the install and $LADYBIRD_HOME (server, versions, permissions, TLS, shells, fonts,
     /// GPU, disk, locks, logs, crash reports). Headless; never starts the server.
     Doctor {
@@ -378,6 +384,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: plan::PlanCmd,
     },
+    /// Give one task to several agents, each in its own worktree; compare the results, pick one.
+    Fleet {
+        #[command(subcommand)]
+        cmd: fleet::FleetCmd,
+    },
     /// Run a Markdown runbook's sh/bash/zsh/console blocks as a checklist (status, trust, ls).
     Runbook(runbook::RunbookArgs),
     /// Connect to a remote ladybirdd over SSH or ws:// / wss:// and save it in servers.json.
@@ -452,7 +463,11 @@ enum ServerCmd {
         no_restore: bool,
     },
     /// Stop the server gracefully.
-    Stop,
+    Stop {
+        /// Stop even when the latest changes cannot be saved (full disk); they are lost.
+        #[arg(long)]
+        force: bool,
+    },
     /// Show server info (exit 3 when not running).
     Status,
 }
@@ -697,6 +712,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Layout { cmd } => layout::run(ctx, cmd),
         Cmd::Agent { cmd } => agent::run(ctx, cmd),
         Cmd::Plan { cmd } => plan::run(ctx, cmd),
+        Cmd::Fleet { cmd } => fleet::run(ctx, cmd),
         Cmd::Runbook(a) => runbook::run(ctx, a),
         Cmd::Connect(a) => connect::connect(ctx, a),
         Cmd::Ssh(a) => ssh::run(ctx, a),
@@ -779,10 +795,10 @@ fn real_main(cli: Cli) -> Result<i32> {
                 tls,
                 no_restore,
             } => start_server(ctx, port, listen, tls, no_restore),
-            ServerCmd::Stop => stop_server(ctx),
+            ServerCmd::Stop { force } => stop_server(ctx, force),
             ServerCmd::Status => server_status(ctx),
         },
-        Cmd::KillServer => stop_server(ctx),
+        Cmd::KillServer { force } => stop_server(ctx, force),
         Cmd::Doctor { fix, no_probe } => doctor::run(ctx, fix, no_probe),
         Cmd::Attach { target, raw } => {
             let target = target_or_env(target)?;
@@ -1125,8 +1141,8 @@ fn start_server(
     if tls {
         args.push("--tls".into());
     }
-    home::spawn_server(&home, &args)?;
-    let mut c = home::wait_for_server(&home, Duration::from_secs(5))?;
+    let started = home::spawn_server(&home, &args)?;
+    let mut c = home::wait_for_server(&home, started, home::START_TIMEOUT)?;
     let info = c.call("server.info", json!({}))?;
     ctx.out(&info, || {
         format!(
@@ -1168,6 +1184,9 @@ fn server_status(ctx: &Ctx) -> Result<i32> {
             g("home"),
             g("hostname")
         );
+        if info["save_error"].is_string() {
+            s.push_str(&format!("\nsaving   FAILS: {}", g("save_error")));
+        }
         if let Some(sf) = &sf {
             match &sf.fingerprint {
                 Some(fp) if sf.tls => s.push_str(&format!(
@@ -1338,7 +1357,7 @@ fn upload(ctx: &Ctx, file: &std::path::Path) -> Result<i32> {
     Ok(0)
 }
 
-fn stop_server(ctx: &Ctx) -> Result<i32> {
+fn stop_server(ctx: &Ctx, force: bool) -> Result<i32> {
     let Some(mut c) = ctx.connect_existing()? else {
         ctx.out(&json!({ "stopped": false, "running": false }), || {
             "not running".into()
@@ -1346,6 +1365,14 @@ fn stop_server(ctx: &Ctx) -> Result<i32> {
         return Ok(0);
     };
     let info = c.call("server.info", json!({})).ok();
+    if let Some(e) = info.as_ref().and_then(|i| i["save_error"].as_str())
+        && !force
+    {
+        bail!(
+            "the server cannot save right now ({e}), so stopping it would lose the latest \
+             changes. Free some space and try again, or use --force"
+        );
+    }
     if let Err(e) = c.call("server.stop", json!({})) {
         // The server may close the socket before answering; that is success too.
         if e.is::<ServerError>() {

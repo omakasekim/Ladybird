@@ -89,7 +89,8 @@ pub fn expand(
     )
 }
 
-fn split_shell_words(input: &str) -> Vec<String> {
+/// Split a command line into words like a shell does (quotes and backslashes, nothing expanded).
+pub fn split_shell_words(input: &str) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,

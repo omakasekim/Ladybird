@@ -1,37 +1,67 @@
-//! Scrollback memory and feed speed, cold scrollback on vs off (footprint agent).
+//! Compressed scrollback against plain scrollback: CPU time of feeding, compressing and reading.
 //!
-//! `cargo run --release -p lb_term --example scrollmem -- FILE [panes] [cols] [rows] [scrollback]`
-//! Feeds FILE into `panes` terminals and prints the process RSS before and after, then the feed
-//! rate of one terminal (best of 5), for cold scrollback on and off (`Terminal::with_cold`).
-use std::time::Instant;
+//! `cargo run --release -p lb_term --example scrollmem -- FILE [runs] [cols] [rows] [scrollback]`
+//!
+//! Every figure is the median of `runs` runs (default 9) with the lowest and highest, in process
+//! CPU time; the runs with compression on and off take turns, so load on the machine hits both.
+//! For the memory of a whole server see `bench/footprint.py`.
+use std::hint::black_box;
 
-fn rss_kb() -> u64 {
-    let pid = std::process::id().to_string();
-    std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
+use lb_term::Terminal;
+
+const CHUNK: usize = 64 * 1024;
+
+/// CPU time of this process in milliseconds.
+#[cfg(unix)]
+fn cpu_ms() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: only writes the struct it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+    t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6
 }
 
-fn cpu_s() -> f64 {
-    let pid = std::process::id().to_string();
-    let out = std::process::Command::new("ps")
-        .args(["-o", "time=", "-p", &pid])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
-    // [[hh:]mm:]ss.ss
-    out.split(':')
-        .fold(0.0, |acc, p| acc * 60.0 + p.parse::<f64>().unwrap_or(0.0))
+/// Elapsed time where there is no simple clock for CPU time.
+#[cfg(not(unix))]
+fn cpu_ms() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+fn timed<R>(f: impl FnOnce() -> R) -> (f64, R) {
+    let from = cpu_ms();
+    let r = f();
+    (cpu_ms() - from, r)
+}
+
+fn feed(t: &mut Terminal, data: &[u8]) {
+    for c in data.chunks(CHUNK) {
+        black_box(t.feed(c).len());
+    }
+}
+
+/// `[plain, compressed]` samples of one figure.
+struct Row {
+    name: &'static str,
+    unit: &'static str,
+    of: [Vec<f64>; 2],
+}
+
+fn show(v: &mut [f64]) -> String {
+    v.sort_by(f64::total_cmp);
+    match (v.first(), v.last()) {
+        (Some(lo), Some(hi)) => format!("{:.2} ({lo:.2}-{hi:.2})", v[v.len() / 2]),
+        _ => "-".into(),
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(path) = args.get(1) else {
-        eprintln!("usage: scrollmem FILE [panes] [cols] [rows] [scrollback]");
+        eprintln!("usage: scrollmem FILE [runs] [cols] [rows] [scrollback]");
         return;
     };
     let data = match std::fs::read(path) {
@@ -42,90 +72,107 @@ fn main() {
         }
     };
     let arg = |i: usize, d: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let (panes, cols, rows, sb) = (
-        arg(2, 10),
-        arg(3, 160) as u16,
-        arg(4, 48) as u16,
-        arg(5, 10_000),
+    let runs = arg(2, 9).max(1);
+    let (cols, rows, limit) = (arg(3, 160) as u16, arg(4, 48) as u16, arg(5, 10_000));
+    let mb = data.len() as f64 / 1e6;
+    let mut table: Vec<Row> = Vec::new();
+    let mut add = |name, unit, on: bool, v: f64| {
+        let i = table.iter().position(|r| r.name == name);
+        let i = i.unwrap_or_else(|| {
+            table.push(Row {
+                name,
+                unit,
+                of: [Vec::new(), Vec::new()],
+            });
+            table.len() - 1
+        });
+        table[i].of[usize::from(on)].push(v);
+    };
+    // Feeding alone comes first: the other figures leave the allocator in different states, which
+    // showed as a difference where the two do the same.
+    for run in 0..runs {
+        for on in [run % 2 == 0, run % 2 != 0] {
+            let mut t = Terminal::new(cols, rows, limit);
+            t.set_compression(on);
+            let (ms, ()) = timed(|| feed(&mut t, &data));
+            add("feed, new terminal", "ms/MB", on, ms / mb);
+            let (ms, ()) = timed(|| feed(&mut t, &data));
+            add("feed, full history", "ms/MB", on, ms / mb);
+        }
+    }
+    let mut sizes = String::new();
+    for run in 0..runs {
+        for on in [run % 2 == 0, run % 2 != 0] {
+            let mut t = Terminal::new(cols, rows, limit);
+            t.set_compression(on);
+            feed(&mut t, &data);
+
+            // What an idle server does, in the pieces it does it in.
+            let mut longest = 0f64;
+            let mut total = 0.0;
+            loop {
+                let (ms, more) = timed(|| t.compact_step(256));
+                longest = longest.max(ms);
+                total += ms;
+                if !more {
+                    break;
+                }
+            }
+            add("compress the history", "ms", on, total);
+            add("longest step of that", "ms", on, longest);
+            if on {
+                sizes = format!(
+                    "{} of {} rows compressed to {:.2} MB",
+                    t.frozen_rows(),
+                    t.history_size(),
+                    t.frozen_bytes() as f64 / 1e6
+                );
+            }
+
+            let (ms, s) = timed(|| t.snapshot());
+            black_box(s.len());
+            add("snapshot", "ms", on, ms);
+            let (ms, n) = timed(|| {
+                let mut q = lb_term::search::Search::new(r"line \d+5 ", None).ok()?;
+                while !q.step(&t, 2000) {}
+                Some(q.count())
+            });
+            black_box(n);
+            add("search everything", "ms", on, ms);
+
+            let (ms, ()) = timed(|| feed(&mut t, &data));
+            add("feed, after idling", "ms/MB", on, ms / mb);
+            t.compact();
+            let (ms, ()) = timed(|| {
+                t.scroll_to_top();
+                black_box(t.row_text(0));
+            });
+            add("jump to the top", "ms", on, ms);
+            t.scroll_to_bottom();
+
+            // The worst case: output that pauses all the time.
+            let mut t = Terminal::new(cols, rows, limit);
+            t.set_compression(on);
+            let (ms, ()) = timed(|| {
+                for c in data.chunks(CHUNK) {
+                    black_box(t.feed(c).len());
+                    t.compact();
+                }
+            });
+            add("feed, idling every 64 KiB", "ms/MB", on, ms / mb);
+        }
+    }
+    println!(
+        "{path}: {mb:.1} MB, {cols}x{rows}, {limit} lines of scrollback, {runs} runs; {sizes}"
     );
-    let which = std::env::var("LB_COLD_MODE").unwrap_or_else(|_| "both".into());
-    for on in [false, true] {
-        if (which == "on" && !on) || (which == "off" && on) {
-            continue;
-        }
-        let tag = if on { "cold" } else { "hot" };
-        let r0 = rss_kb();
-        let mut ts: Vec<lb_term::Terminal> = (0..panes)
-            .map(|_| lb_term::Terminal::with_cold(cols, rows, sb, on))
-            .collect();
-        for t in &mut ts {
-            for c in data.chunks(64 * 1024) {
-                std::hint::black_box(t.feed(c).len());
-            }
-        }
-        let rf = rss_kb();
+    println!("{:34} {:>24} {:>24}", "CPU time", "plain", "compressed");
+    for r in &mut table {
+        let [plain, compressed] = &mut r.of;
         println!(
-            "{tag}: rss right after the feed +{:.1} MB",
-            rf.saturating_sub(r0) as f64 / 1024.0
-        );
-        // Background compression starts once output pauses.
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let r1 = rss_kb();
-        let hist = ts[0].history_size();
-        let cold: usize = ts.iter().map(|t| t.cold_bytes()).sum();
-        println!(
-            "{tag}: {panes} panes {cols}x{rows} sb {sb}: history {hist} lines/pane, rss +{:.1} MB ({:.2} MB/pane), cold blocks {:.2} MB total",
-            (r1.saturating_sub(r0)) as f64 / 1024.0,
-            (r1.saturating_sub(r0)) as f64 / 1024.0 / panes as f64,
-            cold as f64 / 1e6
-        );
-        // Search the whole scrollback of one pane.
-        let s = Instant::now();
-        let mut q = lb_term::search::Search::new(r"error: line 0\d+5 ", None)
-            .unwrap_or_else(|e| panic!("{e}"));
-        while !q.step(&ts[0], 2000) {}
-        println!(
-            "{tag}: search all {} matches in {:.1} ms",
-            q.count(),
-            s.elapsed().as_secs_f64() * 1e3
-        );
-        let s = Instant::now();
-        let snap = ts[0].snapshot();
-        println!(
-            "{tag}: snapshot {} KB in {:.1} ms",
-            snap.len() / 1024,
-            s.elapsed().as_secs_f64() * 1e3
-        );
-        let s = Instant::now();
-        ts[0].scroll_to_top();
-        for _ in 0..200 {
-            ts[0].scroll_page(false);
-            std::hint::black_box(ts[0].row_text(0));
-        }
-        println!(
-            "{tag}: 200 page-downs from the top in {:.2} ms",
-            s.elapsed().as_secs_f64() * 1e3
-        );
-        drop(ts);
-        let mut best = f64::MAX;
-        let c0 = cpu_s();
-        let reps: usize = std::env::var("SCROLLMEM_REPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(5);
-        for _ in 0..reps {
-            let mut t = lb_term::Terminal::with_cold(cols, rows, sb, on);
-            let s = Instant::now();
-            for c in data.chunks(64 * 1024) {
-                std::hint::black_box(t.feed(c).len());
-            }
-            best = best.min(s.elapsed().as_secs_f64());
-        }
-        let cpu = cpu_s() - c0;
-        println!(
-            "{tag}: feed {:.1} MB/s (best of 5), process CPU {:.1} ms/MB",
-            data.len() as f64 / 1e6 / best,
-            cpu * 1e3 / (reps as f64 * data.len() as f64 / 1e6)
+            "{:34} {:>24} {:>24}",
+            format!("{} [{}]", r.name, r.unit),
+            show(plain),
+            show(compressed)
         );
     }
 }

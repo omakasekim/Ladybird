@@ -286,8 +286,8 @@ fn atlas_reset_marks_earlier_panes_stale_and_rebuilds_them() {
         .collect();
     for v in &mut panes {
         let h = v.term.clone_handle();
-        let t = h.lock();
-        v.build_images_with(&t, &mut atlas, &cell, &st);
+        let mut t = h.lock();
+        v.build_images_with(&mut t, &mut atlas, &cell, &st);
     }
     let g = atlas.generation;
     assert!(panes[0].images_stale(g), "p2 cleared the atlas under p1");
@@ -296,8 +296,8 @@ fn atlas_reset_marks_earlier_panes_stale_and_rebuilds_them() {
     let n1 = panes[1].batch.insts.len();
     {
         let h = panes[0].term.clone_handle();
-        let t = h.lock();
-        panes[0].rebuild_images_with(&t, &mut atlas, &cell, &st);
+        let mut t = h.lock();
+        panes[0].rebuild_images_with(&mut t, &mut atlas, &cell, &st);
     }
     assert!(!panes[0].images_stale(atlas.generation));
     assert!(panes[1].images_stale(atlas.generation));

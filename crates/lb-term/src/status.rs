@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lb_proto::model::{Agent, StatusState};
+use lb_proto::model::{Agent, RESTORED, StatusState};
 
 use crate::Terminal;
 
@@ -130,6 +130,8 @@ pub struct StatusTracker {
     timings: Timings,
     last_output: Option<Instant>,
     last_input: Option<Instant>,
+    /// Work ended (done or failed) after the last input.
+    ended_since_input: bool,
     /// Waiting because of a prompt/bell: needs input before output means work again.
     waiting_for_input: bool,
     /// The program speaks OSC 7711.
@@ -140,6 +142,8 @@ pub struct StatusTracker {
     /// The screen has not been checked since the last output.
     screen_dirty: bool,
     exited: bool,
+    /// Started again by a server restart, and nobody typed into it yet.
+    restored: bool,
     /// User patterns (setting `attention.patterns`, lowercase) that also mean "waiting".
     extra_waiting: Option<Arc<[String]>>,
 }
@@ -157,12 +161,14 @@ impl StatusTracker {
             timings,
             last_output: None,
             last_input: None,
+            ended_since_input: false,
             waiting_for_input: false,
             protocol: false,
             command_running: false,
             shell_integration: false,
             screen_dirty: false,
             exited: false,
+            restored: false,
             extra_waiting: None,
         }
     }
@@ -208,6 +214,8 @@ impl StatusTracker {
         if self.state == s && self.reason == reason {
             return false;
         }
+        self.ended_since_input |= matches!(self.state, StatusState::Working | StatusState::Waiting)
+            && matches!(s, StatusState::Done | StatusState::Failed);
         self.state = s;
         self.reason = reason;
         true
@@ -217,9 +225,28 @@ impl StatusTracker {
         !self.exited && !self.protocol
     }
 
+    /// When the user typed into the pane last.
+    pub fn last_input(&self) -> Option<Instant> {
+        self.last_input
+    }
+
+    /// The program was started again by a server restart. An agent then shows its conversation and
+    /// waits, whether it was finished or not: until somebody types, a guessed "done" says
+    /// [`RESTORED`].
+    pub fn set_restored(&mut self) {
+        self.restored = true;
+    }
+
+    /// Whether work ended since then. Work can be over so fast that nobody sees the state change.
+    pub fn ended_since_input(&self) -> bool {
+        self.ended_since_input
+    }
+
     /// The user typed into the pane.
     pub fn on_input(&mut self, now: Instant) {
         self.last_input = Some(now);
+        self.ended_since_input = false;
+        self.restored = false;
         self.waiting_for_input = false;
     }
 
@@ -373,7 +400,8 @@ impl StatusTracker {
             } else {
                 StatusState::Idle
             };
-            self.set(next, None);
+            let why = (self.restored && self.is_agent).then(|| RESTORED.to_string());
+            self.set(next, why);
         }
         let after = (self.state, self.reason.clone());
         (before != after).then_some(self.state)
@@ -616,5 +644,40 @@ mod tests {
         sh.on_command_start(ms(72_000));
         assert!(sh.on_command_end(ms(73_000), Some(0)));
         assert_eq!(sh.state(), StatusState::Done);
+    }
+
+    #[test]
+    fn a_resumed_agent_is_not_taken_for_finished() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut s = StatusTracker::new(true);
+        s.set_restored();
+        s.on_output(ms(0), b"the conversation so far");
+        assert_eq!(s.tick(ms(9000)), Some(StatusState::Done));
+        assert_eq!(s.reason(), Some(RESTORED));
+        s.on_input(ms(9100));
+        s.on_output(ms(9900), b"on it");
+        assert_eq!(s.tick(ms(20000)), Some(StatusState::Done));
+        assert_eq!(s.reason(), None);
+        // What the agent says itself is not a guess.
+        let mut s = StatusTracker::new(true);
+        s.set_restored();
+        s.on_protocol(StatusState::Done, None);
+        assert_eq!(s.reason(), None);
+    }
+
+    #[test]
+    fn work_that_ends_at_once_is_remembered_until_the_next_input() {
+        let t0 = Instant::now();
+        let mut s = StatusTracker::new(true);
+        s.on_protocol(StatusState::Done, None);
+        assert!(!s.ended_since_input(), "nothing was working");
+        s.on_input(t0);
+        s.on_protocol(StatusState::Working, None);
+        assert!(!s.ended_since_input());
+        s.on_protocol(StatusState::Done, None);
+        assert!(s.ended_since_input() && s.last_input() == Some(t0));
+        s.on_input(t0);
+        assert!(!s.ended_since_input());
     }
 }

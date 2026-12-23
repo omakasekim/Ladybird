@@ -34,6 +34,9 @@ use std::time::{Duration, Instant};
 const READS_PER_WAKE: usize = 16;
 /// How long an exited process's PTY may keep producing output (held open by grandchildren).
 const EOF_GRACE: Duration = Duration::from_millis(300);
+/// First and longest pause between attempts to reap a process whose exit was announced.
+const REAP_FIRST: Duration = Duration::from_millis(1);
+const REAP_MAX: Duration = Duration::from_millis(100);
 /// A loop turn that read this much means output is flooding ...
 const FLOOD_BYTES: usize = 32 * 1024;
 /// ... and the loop naps this long before the next wait (≈ 20 KiB more per read burst at
@@ -62,6 +65,9 @@ pub(super) struct Entry {
     eof: bool,
     exit: Option<i32>,
     deadline: Option<Instant>,
+    /// The exit was announced but the process could not be reaped yet: when to ask again, and
+    /// how long to wait after that.
+    reap: Option<(Instant, Duration)>,
     paused: bool,
     writing: bool,
     /// Registered for kqueue exit notification.
@@ -102,6 +108,7 @@ impl Entry {
             eof: false,
             exit: None,
             deadline: None,
+            reap: None,
             paused: false,
             writing: false,
             proc_watch: None,
@@ -243,7 +250,8 @@ fn run(io: &'static Loop) {
         let now = Instant::now();
         let timeout = entries
             .values()
-            .filter_map(|e| e.deadline)
+            .flat_map(|e| [e.deadline, e.reap.map(|(at, _)| at)])
+            .flatten()
             .min()
             .map(|d| d.saturating_duration_since(now));
         events.clear();
@@ -292,6 +300,7 @@ fn run(io: &'static Loop) {
             };
             if ev.key & 1 == 1 {
                 e.proc_event(io);
+                e.reap_later();
                 continue;
             }
             if ev.readable {
@@ -303,6 +312,10 @@ fn run(io: &'static Loop) {
         }
         let now = Instant::now();
         for e in entries.values_mut() {
+            if e.reap.is_some_and(|(at, _)| at <= now) {
+                e.proc_event(io);
+                e.reap_later();
+            }
             if e.deadline.is_some_and(|d| d <= now) {
                 if e.paused {
                     // The parser is still draining output: keep reading before reporting.
@@ -592,6 +605,18 @@ impl Entry {
             Err(_) => -1,
         };
         self.exited(io, code);
+    }
+
+    /// After an exit event. kqueue announces an exit while the process is still on its way out, so
+    /// `try_wait` can say "not yet" (about 1 in 100 on a busy Mac), and that event comes only once:
+    /// keep asking. A pidfd is readable only when the process can be reaped, and is armed again.
+    fn reap_later(&mut self) {
+        if self.exit.is_some() || self.child.is_none() || cfg!(target_os = "linux") {
+            self.reap = None;
+            return;
+        }
+        let wait = self.reap.map_or(REAP_FIRST, |(_, w)| w);
+        self.reap = Some((Instant::now() + wait, (wait * 2).min(REAP_MAX)));
     }
 
     fn exited(&mut self, io: &'static Loop, code: i32) {

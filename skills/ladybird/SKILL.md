@@ -58,7 +58,7 @@ List command blocks and extract unified diffs:
 
 ```bash
 lb blocks NAME               # all recorded blocks (-n N / --last N for last N)
-lb diff NAME                 # last command output if it looks like a unified diff
+lb diff NAME                 # shell pane: last command output if it looks like a unified diff
 ```
 
 Send input (`TEXT` of `-` reads raw bytes from stdin):
@@ -91,11 +91,11 @@ printf '\033]7711;resume=claude --continue\007'
 printf '\033]7711;label=my-worker\007'
 ```
 
-Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored.
+Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored. `resume=` is accepted only when it names the program running in the pane, so an agent can set its own but a `printf` from a shell prompt is ignored; `lb agent spawn` sets it for you.
 
 ## MCP (if your client has the `ladybird` MCP server)
 
-`lb mcp` exposes the same control as tools: `list_panes`, `run` (with `wait: true` for output), `wait` (optionally `states: ["waiting","done","failed"]`), `capture`, `send`, `set_status`, `notify`, `fork_pane`, `session_tree`, `pending_prompts`, plus `spawn_agent` (with `worktree: true`), `finish_agent`, `plan_run`, `plan_status`, `plan_cancel`. Prefer the tools when they are available; `set_status`/`notify`/`fork_pane` default to your own pane. Setup for Claude Code, Codex, Gemini CLI and agy: docs/mcp.md (`claude mcp add --scope user ladybird -- lb mcp`).
+`lb mcp` exposes the same control as tools: `list_panes`, `run` (with `wait: true` for output), `wait` (optionally `states: ["waiting","done","failed"]`), `capture`, `send`, `set_status`, `notify`, `fork_pane`, `session_tree`, `pending_prompts`, `attention`, `ack_attention`, `search_history`, `search_scrollback`, plus `spawn_agent` (with `worktree: true`), `finish_agent`, `plan_run`, `plan_status`, `plan_cancel`. Prefer the tools when they are available; `set_status`/`notify`/`fork_pane` default to your own pane. Setup for Claude Code, Codex, Gemini CLI and agy: docs/mcp.md (`claude mcp add --scope user ladybird -- lb mcp`).
 
 ## Orchestrating Another Agent
 
@@ -129,18 +129,18 @@ lb agent answer worker-1 1  # SENDS KEYSTROKES: "1" picks the first option; "y" 
 
 `lb events` prints JSON lines; pass `-k, --kind <KIND>` (repeatable) and optionally `--session <SESSION>`.
 
-4. Read results when finished. Command blocks (`--last-block`, `lb diff`) come from shell integration, so they exist for shell panes, not inside a full-screen agent TUI. For agents, read the screen or ask the agent to leave its result somewhere:
+4. Read results when finished. Command blocks (`--last-block`, `lb diff`) come from shell integration, so they exist for interactive shell panes, not for `lb run -- COMMAND` panes or inside a full-screen agent TUI. For agents, read the screen or ask the agent to leave its result somewhere:
 
 ```bash
 lb capture worker-1 -n 60                       # what the agent shows now
-lb run --wait --label diff-1 -- 'git diff'      # a shell pane: block output is clean
-lb diff diff-1                                  # just the unified diff from that block
+lb run --wait --label diff-1 -- git --no-pager diff   # a command pane: its whole output is the diff
+lb capture diff-1 -b                            # -b: with scrollback, not only the screen
 ```
 
 5. Hand-off workflow:
    - Tell the worker how to report back: "when finished run `lb status done --reason '<summary>'`; if you need a human, run `lb status waiting --reason '...'` and `lb notify '<title>' '<body>'`". Panes inherit `LADYBIRD_PANE`, so the worker's `lb` calls target its own pane.
    - Agents that do not speak the protocol still get heuristic status (working while output flows, waiting on permission prompts, done when quiet).
-   - Coordinator: `lb wait NAME --timeout N` (returns when the pane is done or failed, or its process exits), then `lb capture NAME -n N`, `git diff` in a shell pane plus `lb diff`, review, and `lb close NAME` for panes it spawned.
+   - Coordinator: `lb wait NAME --timeout N` (returns when the pane is done or failed, or its process exits), then `lb capture NAME -n N`, `lb run --wait --label L -- git --no-pager diff` plus `lb capture L -b`, review, and `lb close NAME` for panes it spawned.
    - `lb wait` returns immediately if the pane is already done. Send the prompt first, then wait; if in doubt, check `lb ls --json` for `.status.state == "working"` before waiting.
 
 ## Parallel Agents: Worktrees and Plans

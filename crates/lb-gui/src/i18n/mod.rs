@@ -89,28 +89,28 @@ keys! {
     NoMatches, Recent,
     // Activity.
     Activity, MarkAllRead, NoActivity, AgoNow, AgoMinutes, AgoHours, AgoDays,
-    NeedsYouSuffix, FailedSuffix, Disconnected, RequestFailed, UploadFailed,
+    NeedsYouSuffix, FailedSuffix, Disconnected, RequestFailed, ServerOlder, ServerOlderBody, ServerNewer, ServerNewerBody, UploadFailed,
     // Paste dialog.
     PasteTitle, PasteBody, Bytes, Cancel, Paste,
     // Search field.
-    Find, InvalidRegex, NoResults, MatchCase,
+    Find, InvalidRegex, NoResults,
     // Settings.
-    Settings, Theme, Dark, Light, ThemeClickHint, FontSize, TerminalFont, Options,
+    Settings, Theme, FontSize,
     OptFollowSystem, OptLigatures, OptStatusBar, Language, LanguageAuto, Servers, Remove, Add,
     ServerName, ServerToken, ErrRequired, ErrScheme, ErrFingerprint, FingerprintPlaceholder,
     PinMismatch, PinForgetHint,
     // Sidebar.
-    NeedsYou, Working, Done, Sessions, Connecting, Offline,
+    NeedsYou, Working, Done, Sessions, Connecting, Offline, Reconnecting, NotAnswering,
     // Tab bar.
-    TabName, NewTab, CloseTab,
+    TabName,
     // Toast.
     ConfigError, ConfigReloaded,
     // Status words (accessibility descriptions).
     StIdle, StWorking, StWaiting, StDone, StFailed,
     // Accessibility.
-    AxTabs, AxPanes, AxTerminal, AxPaneLabel, AxCommandPalette, AxSessionPicker, AxPrompt,
-    AxResults, AxStatus, AxAnnWaiting, AxAnnFailed, AxAnnDone, AxAnnMany, AxSearch,
-    AxOn, AxOff, AxSidebar,
+    AxTabs, AxPanes, AxPaneLabel, AxCommandPalette, AxSessionPicker, AxPrompt,
+    AxResults, AxAnnWaiting, AxAnnFailed, AxAnnDone, AxAnnMany,
+    AxSidebar,
     // Agent overview and command history (sidebar, palette).
     Agents, ActHistory, AxHistory, HistoryLoading, HistoryEmpty, HistoryPlaceholder, HistoryOldServer,
     // Copy mode and quick select (term/copymode.rs, term/hints.rs).
@@ -130,6 +130,7 @@ keys! {
     RvComposeHint, RvNoPane, RvBinary, RvNoText, RvMoreLines, RvCutLines, RvTruncated, RvMerged,
     RvDiscarded, RvSent, RvFailed, RvKeys, RvUnsafePath, RvStats, RvAhead, RvDirty, RvWorking,
     RvAdded, RvDeleted, RvModified, RvRenamed, RvCopied, RvAxTitle, RvAxFile, RvAxHunk,
+    RvHidden, RvContext, RvContextBig, RvContextGone, RvExpand, RvAxLines, RvAxAdd, RvAxDel, RvAxCtx,
     // Runbooks (chrome/runbook.rs, app/runbook.rs).
     ActRunbook, RbPick, RbNone, RbRemote, RbPending, RbOk, RbFailed, RbSkipped, RbHint,
     RbFinished, AxRunbook,
@@ -146,6 +147,57 @@ keys! {
     // Agent awareness (chrome/agents.rs, v0.6).
     ActAgents, AgNone, AgAsking, AtApproval, AtInput, AtBell, AtStalled, AtFailed, AtFinished,
     AtUnread, AgOverview, AxAgents,
+    // Settings panel (chrome/settings.rs): sections, controls, messages.
+    SecAppearance, SecText, SecTerminal, SecCopy, SecAgents, SecHistory, SecAi, SetSearch,
+    SetNoMatch, SetReset, SetEditFile, SetOpenFile, SetBroken, SetWarnings, SetOffline,
+    SetNotSaved, SetRemoveServer, SetAddServer, ValOn, ValOff, ValFailed, ValAll, ValAlways,
+    ValFocused, HkPath, HkHash, HkNumber, PhShell, PhOpenWith, PhWeight, PhAddFont, PhAddFeature,
+    PhAddText, PhAddRegex, PhPatName, PhPatRegex, PhPatOpen, ErrRange, ErrWhole, ErrEmpty,
+    ErrRegex, ErrQuote, ErrFont, ErrOpenUrl, ErrPatFields,
+    // One label and one line of explanation per option (chrome/settings/rows.rs).
+    HintTheme, HintFollowSystem, SetThemeLight, HintThemeLight, SetThemeDark, HintThemeDark,
+    HintLocale, HintStatusBar, SetReduceMotion, HintReduceMotion, SetContrast, HintContrast,
+    SetFont, HintFont, HintFontSize, SetFallback, HintFallback, HintLigatures, SetFeatures,
+    HintFeatures, SetWeight, HintWeight, SetLineHeight, HintLineHeight, SetPadding, HintPadding,
+    SetBoldBright, HintBoldBright, SetBidi, HintBidi, SetShell, HintShell, SetShellInt,
+    HintShellInt, SetScrollback, HintScrollback, SetBlink, HintBlink, SetSmooth, HintSmooth,
+    SetSmoothScroll, HintSmoothScroll,
+    SetOptionAlt, HintOptionAlt, SetConfirmClose, HintConfirmClose, SetUndoClose, HintUndoClose,
+    SetMarks, HintMarks, SetHeader, HintHeader, SetPredict, HintPredict, ValNever, SetImgMem, HintImgMem, SetImgAnim, HintImgAnim,
+    SetCompress, HintCompress,
+    SetCopySelect, HintCopySelect, SetCopyKeys, HintCopyKeys, SetPasteLimit, HintPasteLimit,
+    SetOpenWith, HintOpenWith, SetHintKinds, HintHintKinds, SetHintPatterns, HintHintPatterns,
+    SetNotify, HintNotify, SetInputAfter, HintInputAfter, SetStallAfter, HintStallAfter,
+    SetAttnPatterns, HintAttnPatterns, SetHistOn, HintHistOn, SetHistPrivate, HintHistPrivate,
+    SetHistOutput, HintHistOutput, SetHistSecrets, HintHistSecrets, SetHistExclude,
+    HintHistExclude, SetHistDays, HintHistDays, SetHistMax, HintHistMax, SetAiOn, HintAiOn,
+    SetAiEndpoint, HintAiEndpoint, SetAiModel, HintAiModel, SetAiApi, HintAiApi, SetAiContext,
+    HintAiContext, SetAiTimeout, HintAiTimeout, SetAiRemote, HintAiRemote,
+    // Undo, confirmations, notices (chrome/toast.rs, chrome/dialogs.rs).
+    ActUndoClose, Undo, Closed, UndoGone, CloseAsk, CloseAskBody, Close, QuitAsk, QuitAskBody,
+    Quit, PasteRefused, PasteRefusedBody,
+    // Empty window and connection state (chrome/empty.rs, chrome/toast.rs).
+    EmNoSessions, EmStarting, EmNoServer, EmRetrying, EmOpenLog, EmWelcome, EmTipPalette,
+    EmTipSplit, EmTipSessions, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnRetry, RetryIn,
+    UpTitle, UpProgress, UpDone, UpFailed, ServerOffline, HistoryUnavailable, AgoSuffix,
+    ExitCode,
+    // Palette: more actions and where a row comes from.
+    ActQuit, ActEditConfig, ActCloseSession, ActRenameTab, ActRenameSession,
+    PalSession, PalTab, PalPane, PalLayout, PalSetting, PalHost, PalHostOpen, PalLayoutOpen,
+    // Layout picker (chrome/layouts.rs).
+    ActLayouts, ActSaveLayout, LyPlaceholder, LyLoading, LyEmpty, LyOldServer, LyOldRename,
+    PanesOne, PanesMany, LySaved, LyRunsOne, LyRuns, LyQuiet, LyPlain, LyThere, LyOpen, LyGo,
+    LyOpenRun, LyNoRun, LyRename, LyDelete, LyDeleteAsk, LySave, LyReplace, LySaveTitle,
+    LySaveHint, LyRenameTitle, LyName, LyBadName, LyTaken, LyTakenRename, LyInConfig,
+    LySavedNote, LySavedRedacted, LyFailedPanes, LyMoreTabs, LyNoSession, LyShell,
+    // First-run card, one more tip.
+    EmTipSettings,
+    // server.log action.
+    EmNoLog,
+    // Palette: a remote server row.
+    PalServer,
+    // Fleets (chrome/fleet.rs).
+    ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that
@@ -199,6 +251,38 @@ pub fn t(k: K) -> &'static str {
     text(current(), k)
 }
 
+/// A Korean particle written as a pair after a placeholder ("{0}을(를)") depends on how the
+/// word before it ends. Returns the length of the pair and the form to use; a word in another
+/// script keeps the pair, as Korean interfaces do.
+fn particle(word: &str, rest: &str) -> Option<(usize, &'static str)> {
+    /// (as written, after a final consonant, after a vowel)
+    const PAIRS: [(&str, &str, &str); 5] = [
+        ("을(를)", "을", "를"),
+        ("이(가)", "이", "가"),
+        ("은(는)", "은", "는"),
+        ("과(와)", "과", "와"),
+        ("(으)로", "으로", "로"),
+    ];
+    const RIEUL: u32 = 8;
+    let (pair, closed, open) = PAIRS.into_iter().find(|(p, ..)| rest.starts_with(p))?;
+    let c = word.chars().next_back()?;
+    // The final consonant of the last syllable (0: none), digits as they are read.
+    let last = match c {
+        '\u{AC00}'..='\u{D7A3}' => (c as u32 - 0xAC00) % 28,
+        '1' | '7' | '8' => RIEUL,
+        '0' | '3' | '6' => 1,
+        '2' | '4' | '5' | '9' => 0,
+        _ => return None,
+    };
+    let to = pair == "(으)로";
+    let form = if last == 0 || (to && last == RIEUL) {
+        open
+    } else {
+        closed
+    };
+    Some((pair.len(), form))
+}
+
 /// `k` with `{0}`, `{1}`... replaced by `args`, appended to `out`.
 pub fn fmt_into(out: &mut String, k: K, args: &[&str]) {
     let s = t(k);
@@ -208,10 +292,14 @@ pub fn fmt_into(out: &mut String, k: K, args: &[&str]) {
     while i < b.len() {
         if b[i] == b'{' && i + 2 < b.len() && b[i + 1].is_ascii_digit() && b[i + 2] == b'}' {
             out.push_str(&s[start..i]);
-            if let Some(a) = args.get(usize::from(b[i + 1] - b'0')) {
-                out.push_str(a);
-            }
             i += 3;
+            if let Some(a) = args.get(usize::from(b[i - 2] - b'0')) {
+                out.push_str(a);
+                if let Some((pair, p)) = particle(a, &s[i..]) {
+                    out.push_str(p);
+                    i += pair;
+                }
+            }
             start = i;
         } else {
             i += 1;
@@ -251,6 +339,15 @@ pub fn action(name: &str) -> Option<&'static str> {
         "tab.close" => ActCloseTab,
         "tab.next" => ActNextTab,
         "tab.prev" => ActPrevTab,
+        "tab.rename" => ActRenameTab,
+        "session.rename" => ActRenameSession,
+        "session.close" => ActCloseSession,
+        "close.undo" => ActUndoClose,
+        "layouts.open" => ActLayouts,
+        "layouts.save" => ActSaveLayout,
+        "config.edit" => ActEditConfig,
+        "server.log" => EmOpenLog,
+        "app.quit" => ActQuit,
         "session.new" => ActNewSession,
         "session.picker" => ActGoToSession,
         "search.open" => ActFind,
@@ -265,6 +362,7 @@ pub fn action(name: &str) -> Option<&'static str> {
         "clear" => ActClear,
         "activity.toggle" => ActActivity,
         "agents.overview" => ActAgents,
+        "fleet.open" => ActFleet,
         "sidebar.toggle" => ActToggleSidebar,
         "settings.open" => ActSettings,
         "font.bigger" => ActFontBigger,

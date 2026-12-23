@@ -1,68 +1,136 @@
+use super::servers::Field;
 use super::*;
-use crate::chrome::testing::{Recorder, fixture};
+use crate::chrome::testing::{Op, Recorder, fixture};
 use crate::chrome::text::Measurer;
 use crate::model::AppState;
 use crate::theme::Resolved;
 use crate::ui::Mods;
+use lb_common::settings::OPTIONS;
 
 const WIN: Rect = Rect::new(0.0, 0.0, 1000.0, 700.0);
 
-fn frame(
-    v: &mut SettingsView,
-    st: &AppState,
-    input: &Input,
-    opened: bool,
-) -> (Recorder, Vec<Intent>) {
-    let mut rec = Recorder::default();
-    let t = Resolved::default();
-    let mut m = Measurer::default();
-    let mut out = Vec::new();
-    let mut cx = Ctx {
-        p: &mut rec,
-        m: &mut m,
-        input,
-        state: st,
-        t: &t,
-        out: &mut out,
-        keys: true,
-        window: WIN,
-        redraw_in: None,
-    };
-    v.draw(&mut cx, opened);
-    assert_eq!(rec.clip_depth, 0, "unbalanced clips");
-    (rec, out)
+/// The panel with everything that lives between frames.
+struct Bench {
+    v: SettingsView,
+    m: Measurer,
+    st: AppState,
+    win: Rect,
+    time: f64,
 }
 
-fn click_at(p: (f32, f32)) -> Input {
-    Input {
-        mouse: (p.0 + 2.0, p.1 + 4.0),
-        clicked: true,
-        down: true,
-        ..Default::default()
+impl Bench {
+    /// The fixture with the real default settings, `set` on top.
+    fn new(set: Value) -> Bench {
+        let mut st = fixture();
+        let mut d = lb_config::default_settings();
+        for (k, v) in set.as_object().into_iter().flatten() {
+            d.insert(k.clone(), v.clone());
+        }
+        if let Some(c) = &mut st.config {
+            c.settings = Value::Object(d);
+        }
+        let mut b = Bench {
+            v: SettingsView::default(),
+            m: Measurer::default(),
+            st,
+            win: WIN,
+            time: 1.0,
+        };
+        b.frame(&Input::default(), true);
+        b
+    }
+
+    fn frame(&mut self, input: &Input, opened: bool) -> (Recorder, Vec<Intent>) {
+        let mut rec = Recorder::default();
+        let t = Resolved::default();
+        let mut out = Vec::new();
+        self.time += 0.05;
+        let mut input = input.clone();
+        input.time = self.time;
+        let mut cx = Ctx {
+            p: &mut rec,
+            m: &mut self.m,
+            input: &input,
+            state: &self.st,
+            t: &t,
+            out: &mut out,
+            keys: true,
+            window: self.win,
+            redraw_in: None,
+        };
+        self.v.draw(&mut cx, opened);
+        assert_eq!(rec.clip_depth, 0, "unbalanced clips");
+        (rec, out)
+    }
+
+    fn still(&mut self) -> Recorder {
+        self.frame(&Input::default(), false).0
+    }
+
+    fn key(&mut self, k: Key) -> Vec<Intent> {
+        self.keys(&[k], Mods::default())
+    }
+
+    fn keys(&mut self, k: &[Key], mods: Mods) -> Vec<Intent> {
+        let input = Input {
+            keys: k.to_vec(),
+            mods,
+            ..Default::default()
+        };
+        self.frame(&input, false).1
+    }
+
+    fn text(&mut self, s: &str) -> Vec<Intent> {
+        let input = Input {
+            text: s.into(),
+            ..Default::default()
+        };
+        self.frame(&input, false).1
+    }
+
+    fn click(&mut self, p: (f32, f32)) -> Vec<Intent> {
+        let input = Input {
+            mouse: p,
+            clicked: true,
+            down: true,
+            ..Default::default()
+        };
+        self.frame(&input, false).1
+    }
+
+    fn click_text(&mut self, label: &str) -> Vec<Intent> {
+        let rec = self.still();
+        let (x, y) = rec
+            .text_pos(label)
+            .unwrap_or_else(|| panic!("{label:?} not drawn:\n{}", rec.dump()));
+        self.click((x + 2.0, y + 4.0))
+    }
+
+    fn stop(&self, s: Stop) -> Rect {
+        self.v
+            .stops
+            .iter()
+            .find(|(x, _)| *x == s)
+            .unwrap_or_else(|| panic!("no {s:?} in {:?}", self.v.stops))
+            .1
+    }
+
+    /// Opens the panel at an option, as the palette does.
+    fn show(&mut self, key: &str) {
+        self.v.show(key);
+        self.still();
+        self.still();
+    }
+
+    fn go(&mut self, s: Section) {
+        self.v.section = s;
+        self.v.focus = Some(Stop::Nav);
+        self.still();
     }
 }
 
-fn click_text(v: &mut SettingsView, st: &AppState, label: &str) -> Vec<Intent> {
-    let (rec, _) = frame(v, st, &Input::default(), false);
-    let pos = rec
-        .text_pos(label)
-        .unwrap_or_else(|| panic!("{label:?} not drawn:\n{}", rec.dump()));
-    frame(v, st, &click_at(pos), false).1
-}
-
-fn typed(s: &str) -> Input {
-    Input {
-        text: s.into(),
-        ..Default::default()
-    }
-}
-
-fn keys(k: &[Key], mods: Mods) -> Input {
-    Input {
-        keys: k.to_vec(),
-        mods,
-        ..Default::default()
-    }
+fn mid(r: Rect) -> (f32, f32) {
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
 }
 
 fn closes(out: &[Intent]) -> bool {
@@ -77,530 +145,658 @@ fn closes(out: &[Intent]) -> bool {
     })
 }
 
-#[test]
-fn settings_draws_sections_and_themes() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    let (rec, out) = frame(&mut v, &st, &Input::default(), true);
-    assert!(out.is_empty(), "{out:?}");
-    for s in [
-        "Settings",
-        "Theme",
-        "Font size",
-        "Servers",
-        "Terminal font",
-        "13",
-        "Reload config",
-    ] {
-        assert!(rec.has_text(s), "missing {s}:\n{}", rec.dump());
-    }
-    for th in &st.themes {
-        assert!(rec.has_text(&th.name), "{}", th.name);
-    }
-    assert_eq!(rec.count_shadows(), 1);
-    // Exactly one check: the current theme.
-    let checks = rec.icons().iter().filter(|i| **i == Icon::Check).count();
-    assert_eq!(checks, 1);
-}
-
-#[test]
-fn settings_click_theme_emits_set_theme() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let out = click_text(&mut v, &st, "Ladybird Day");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::SetTheme(n) if n == "Ladybird Day")),
-        "{out:?}"
-    );
-}
-
-#[test]
-fn settings_empty_themes_fall_back_to_builtin() {
-    let mut st = fixture();
-    st.themes.clear();
-    let mut v = SettingsView::default();
-    let (rec, _) = frame(&mut v, &st, &Input::default(), true);
-    assert!(rec.has_text("Ladybird Night") && rec.has_text("Ladybird Day"));
-}
-
-#[test]
-fn settings_font_stepper() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let out = click_text(&mut v, &st, "+");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::SetFontSize(s) if *s == 14.0)),
-        "{out:?}"
-    );
-    let out = click_text(&mut v, &st, "−");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::SetFontSize(s) if *s == 12.0)),
-        "{out:?}"
-    );
-    let mut big = fixture();
-    big.font_size = 32.0;
-    let out = click_text(&mut v, &big, "+");
-    assert!(
-        !out.iter().any(|i| matches!(i, Intent::SetFontSize(_))),
-        "{out:?}"
-    );
-    let mut frac = fixture();
-    frac.font_size = 13.5;
-    let (rec, _) = frame(&mut v, &frac, &Input::default(), false);
-    assert!(rec.has_text("13.5"));
-}
-
-#[test]
-fn settings_remove_only_for_remote() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    let (rec, _) = frame(&mut v, &st, &Input::default(), true);
-    let removes = rec.texts().iter().filter(|s| **s == "Remove").count();
-    assert_eq!(removes, 1, "{}", rec.dump());
-    assert!(rec.has_text("this Mac") && rec.has_text("build-box"));
-    let out = click_text(&mut v, &st, "Remove");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::RemoveServer(id) if id == "build")),
-        "{out:?}"
-    );
-}
-
-#[test]
-fn settings_add_server_flow_and_token_masked() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let secret = "s3cr3t-tok";
-    let mut seen = Vec::new();
-    // Click Name, type; Tab to URL, type; Tab to token, type; Enter.
-    click_text(&mut v, &st, "Name");
-    let steps = [
-        typed("box"),
-        keys(&[Key::Tab], Mods::default()),
-        typed("ws://box:7711/ws"),
-        keys(&[Key::Tab], Mods::default()),
-        typed(secret),
-        Input::default(),
-    ];
-    for s in &steps {
-        let (rec, out) = frame(&mut v, &st, s, false);
-        assert!(out.is_empty(), "{out:?}");
-        seen.extend(rec.texts().iter().map(|s| s.to_string()));
-        if s.text == secret {
-            assert!(rec.has_text("••••••••••"), "{}", rec.dump());
-        }
-    }
-    assert!(
-        !seen.iter().any(|s| s.contains(secret)),
-        "token leaked to painter"
-    );
-    let (rec, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
-    assert!(!rec.has_text(secret));
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::AddServer { name, url, token, .. }
-                if name == "box" && url == "ws://box:7711/ws" && token == secret)),
-        "{out:?}"
-    );
-    // Fields cleared.
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(rec.has_text("Name") && rec.has_text("ws://host:7711/ws") && rec.has_text("Token"));
-}
-
-#[test]
-fn settings_shift_tab_cycles_back_and_add_button() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let shift = Mods {
-        shift: true,
-        ..Default::default()
-    };
-    frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false); // Theme list
-    frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // wraps to Token
-    frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // URL
-    frame(&mut v, &st, &typed("wss://x/ws"), false);
-    frame(&mut v, &st, &keys(&[Key::Tab], shift), false); // Name
-    frame(&mut v, &st, &typed("x"), false);
-    let out = click_text(&mut v, &st, "Add");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::AddServer { name, url, token, .. }
-                if name == "x" && url == "wss://x/ws" && token.is_empty())),
-        "{out:?}"
-    );
-}
-
-#[test]
-fn wss_url_shows_fingerprint_field_and_validates_it() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(
-        !rec.has_text(i18n::t(FP_PLACEHOLDER)),
-        "hidden for an empty URL"
-    );
-    click_text(&mut v, &st, "Name");
-    frame(&mut v, &st, &typed("box"), false);
-    frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false);
-    frame(&mut v, &st, &typed("wss://box:7711/ws"), false);
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(rec.has_text(i18n::t(FP_PLACEHOLDER)), "{}", rec.dump());
-    // URL -> Token -> Fingerprint by keyboard.
-    frame(
-        &mut v,
-        &st,
-        &keys(&[Key::Tab, Key::Tab], Mods::default()),
-        false,
-    );
-    assert_eq!(v.focus, Some(FP));
-    frame(&mut v, &st, &typed("sha256:nope"), false);
-    let (_, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
-    assert!(out.is_empty(), "{out:?}");
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(rec.has_text(i18n::t(ERR_FP)), "{}", rec.dump());
-    v.fp.clear();
-    let hex = "AB".repeat(32);
-    frame(&mut v, &st, &typed(&hex), false);
-    let (_, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
-    let want = format!("sha256:{}", "ab".repeat(32));
-    assert!(
-        out.iter().any(
-            |i| matches!(i, Intent::AddServer { url, fingerprint: Some(f), .. }
-                if url == "wss://box:7711/ws" && *f == want)
-        ),
-        "{out:?}"
-    );
-    // A ws:// URL never carries a fingerprint and skips the field.
-    frame(&mut v, &st, &typed("b"), false);
-    frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false);
-    frame(&mut v, &st, &typed("ws://b/ws"), false);
-    frame(
-        &mut v,
-        &st,
-        &keys(&[Key::Tab, Key::Tab], Mods::default()),
-        false,
-    );
-    assert_eq!(v.focus, Some(THEMES), "wraps past the hidden field");
-}
-
-#[test]
-fn pin_mismatch_shows_inline_with_forget_hint() {
-    let mut st = fixture();
-    let msg = "TLS certificate of build:7711 does NOT match the pinned in /h/known_servers.json \
-                   fingerprint.\n  expected: sha256:aa\n  presented: sha256:bb\nSomeone may be \
-                   intercepting this connection.\nCheck the fingerprint on the server, then if the \
-                   change is expected run: lb known forget build:7711";
-    assert_eq!(pin_mismatch(msg), Some("build:7711"));
-    assert_eq!(pin_mismatch("connect timed out"), None);
-    let id = st.servers.keys().find(|k| *k != "local").cloned();
-    let id = id.unwrap_or_else(|| {
-        let mut s = st.servers["local"].clone();
-        s.id = "r1".into();
-        s.name = "build".into();
-        st.servers.insert("r1".into(), s);
-        "r1".into()
-    });
-    st.servers.get_mut(&id).unwrap().conn = Conn::Offline(msg.into());
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(
-        rec.has_text("Certificate does not match the pinned fingerprint"),
-        "{}",
-        rec.dump()
-    );
-    assert!(rec.has_text("If the change is expected, run: lb known forget build:7711"));
-}
-
-#[test]
-fn settings_invalid_url_shows_error() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    click_text(&mut v, &st, "Name");
-    frame(&mut v, &st, &typed("box"), false);
-    frame(&mut v, &st, &keys(&[Key::Tab], Mods::default()), false);
-    frame(&mut v, &st, &typed("http://box"), false);
-    let (_, out) = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false);
-    assert!(out.is_empty(), "{out:?}");
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(rec.has_text(i18n::t(ERR_SCHEME)), "{}", rec.dump());
-    // Empty form: required error.
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let out = click_text(&mut v, &st, "Add");
-    assert!(out.is_empty(), "{out:?}");
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    assert!(rec.has_text(i18n::t(ERR_REQUIRED)));
-    // Reopening resets the form and error.
-    let (rec, _) = frame(&mut v, &st, &Input::default(), true);
-    assert!(!rec.has_text(i18n::t(ERR_REQUIRED)));
-}
-
-#[test]
-fn settings_reload_calls_focused_server() {
-    let mut st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    // The footer sits below the fold of a 700 px window: scroll the body to the end.
-    let wheel = Input {
-        mouse: (500.0, 300.0),
-        scroll: -400.0,
-        ..Default::default()
-    };
-    frame(&mut v, &st, &wheel, false);
-    let out = click_text(&mut v, &st, "Reload config");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::Call { server, method, .. }
-                if server == "local" && method == "config.reload")),
-        "{out:?}"
-    );
-    st.focus = None;
-    let out = click_text(&mut v, &st, "Reload config");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::Call { server, .. } if server == "build")),
-        "first server by id: {out:?}"
-    );
-}
-
-#[test]
-fn settings_escape_and_outside_click_close() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let (_, out) = frame(&mut v, &st, &keys(&[Key::Escape], Mods::default()), false);
-    assert!(closes(&out), "{out:?}");
-    let (_, out) = frame(&mut v, &st, &click_at((2.0, 2.0)), false);
-    assert!(closes(&out), "{out:?}");
-    // A click inside the panel on nothing does not close.
-    let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-    let p = rec.text_pos("Settings").unwrap_or_default();
-    let (_, out) = frame(&mut v, &st, &click_at((p.0 + 200.0, p.1)), false);
-    assert!(!closes(&out), "{out:?}");
-    let out = {
-        let (rec, _) = frame(&mut v, &st, &Input::default(), false);
-        let _ = rec;
-        let pr = panel_rect(
-            WIN,
-            body_h(st.themes.len(), server_rows_h(&st), false, false, false),
-        );
-        let close = Rect::new(pr.right() - PAD - HEADER_H, pr.y + PAD, HEADER_H, HEADER_H);
-        frame(
-            &mut v,
-            &st,
-            &click_at((close.x + 10.0, close.y + 8.0)),
-            false,
-        )
-        .1
-    };
-    assert!(closes(&out), "close button: {out:?}");
-}
-
-#[test]
-fn settings_panel_geometry_and_short_window() {
-    let st = fixture();
-    let pr = panel_rect(
-        WIN,
-        body_h(st.themes.len(), server_rows_h(&st), false, false, false),
-    );
-    assert_eq!(pr.w, SETTINGS_W);
-    assert!(pr.y >= 64.0);
-    let small = panel_rect(Rect::new(0.0, 0.0, 400.0, 300.0), 1000.0);
-    assert_eq!(small.w, 352.0);
-    assert!(small.h <= 300.0 - 96.0);
-    // Scrolled body in a short window keeps clips balanced and hides off-view clicks.
-    let mut rec = Recorder::default();
-    let t = Resolved::default();
-    let mut m = Measurer::default();
-    let mut out = Vec::new();
-    let input = Input {
-        mouse: (200.0, 150.0),
-        scroll: -72.0,
-        ..Default::default()
-    };
-    let mut v = SettingsView::default();
-    let mut cx = Ctx {
-        p: &mut rec,
-        m: &mut m,
-        input: &input,
-        state: &st,
-        t: &t,
-        out: &mut out,
-        keys: true,
-        window: Rect::new(0.0, 0.0, 400.0, 300.0),
-        redraw_in: None,
-    };
-    v.draw(&mut cx, true);
-    assert!(v.scroll > 0.0);
-    assert_eq!(rec.clip_depth, 0);
-}
-
-fn config_sets(out: &[Intent]) -> Vec<(String, serde_json::Value)> {
+/// (server, key, value) of every `config.set`.
+fn sets(out: &[Intent]) -> Vec<(String, Value)> {
     out.iter()
         .filter_map(|i| match i {
-            Intent::Call { method, params, .. } if method == "config.set" => Some((
-                params["key"].as_str().unwrap_or_default().to_string(),
-                params["value"].clone(),
-            )),
+            Intent::Call {
+                server,
+                method,
+                params,
+            } if method == "config.set" => {
+                assert_eq!(server, "local", "settings.lua of this machine");
+                Some((
+                    params["key"].as_str().unwrap_or_default().to_owned(),
+                    params["value"].clone(),
+                ))
+            }
             _ => None,
         })
         .collect()
 }
 
-fn with_settings(v: serde_json::Value) -> AppState {
-    let mut st = fixture();
-    if let Some(c) = &mut st.config {
-        c.settings = v;
+fn set1(key: &str, v: Value) -> Vec<(String, Value)> {
+    vec![(key.to_owned(), v)]
+}
+
+#[test]
+fn sections_and_their_options_are_drawn_with_an_explanation() {
+    let mut b = Bench::new(Value::Null);
+    let rec = b.still();
+    assert_eq!(rec.count_shadows(), 1);
+    for s in Section::ALL {
+        assert!(rec.has_text(i18n::t(s.title())), "{s:?}");
     }
-    st
-}
-
-#[test]
-fn theme_click_applies_and_persists() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let out = click_text(&mut v, &st, "Ladybird Day");
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::SetTheme(n) if n == "Ladybird Day"))
-    );
-    assert_eq!(
-        config_sets(&out),
-        [("theme".to_string(), serde_json::json!("Ladybird Day"))]
-    );
-    // Persisted to the local server's settings.lua.
-    assert!(
-        out.iter()
-            .any(|i| matches!(i, Intent::Call { server, .. } if server == "local"))
-    );
-}
-
-#[test]
-fn font_stepper_persists() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let out = click_text(&mut v, &st, "+");
-    assert_eq!(
-        config_sets(&out),
-        [("font.size".to_string(), serde_json::json!(14.0))]
-    );
-}
-
-#[test]
-fn option_switches_flip_and_persist() {
-    let st = with_settings(serde_json::json!({ "status_bar": true }));
-    let mut v = SettingsView::default();
-    let (rec, _) = frame(&mut v, &st, &Input::default(), true);
-    for (label, ..) in OPTIONS {
-        let label = i18n::t(label);
-        assert!(rec.has_text(label), "{label}");
+    b.win = Rect::new(0.0, 0.0, 1000.0, 5000.0);
+    for s in Section::ALL {
+        b.go(s);
+        // Tall enough to draw all of a section at once.
+        let rows: Vec<_> = b.v.rows(&b.st);
+        for r in rows {
+            b.show(r.key);
+            let rec = b.still();
+            assert!(rec.has_text(i18n::t(r.label)), "{}", r.key);
+            let first = i18n::t(r.hint).split(' ').next().unwrap_or_default();
+            assert!(rec.has_text(first), "{}: {first:?}", r.key);
+        }
     }
-    // Click the switch at the right end of the "Status bar" row.
-    let (_, y) = rec.text_pos("Status bar").unwrap();
-    let inner_right = panel_rect(WIN, 0.0).right() - PAD;
-    let out = frame(&mut v, &st, &click_at((inner_right - 20.0, y)), false).1;
-    assert_eq!(
-        config_sets(&out),
-        [("status_bar".to_string(), serde_json::json!(false))]
-    );
 }
 
 #[test]
-fn keyboard_reaches_every_control() {
-    let st = fixture();
-    let mut v = SettingsView::default();
-    frame(&mut v, &st, &Input::default(), true);
-    let tab = keys(&[Key::Tab], Mods::default());
-    // Theme list: Down then Enter applies the next theme.
-    frame(&mut v, &st, &tab, false);
-    assert_eq!(v.focus, Some(THEMES));
-    frame(&mut v, &st, &keys(&[Key::Down], Mods::default()), false);
-    let out = frame(&mut v, &st, &keys(&[Key::Enter], Mods::default()), false).1;
-    let applied = config_sets(&out);
-    assert_eq!(applied.len(), 1, "{out:?}");
-    assert_eq!(applied[0].0, "theme");
-    assert_ne!(
-        applied[0].1,
-        serde_json::json!(st.theme.name),
-        "moved off the current theme"
-    );
-    // Font stepper: Right = bigger.
-    frame(&mut v, &st, &tab, false);
-    let out = frame(&mut v, &st, &keys(&[Key::Right], Mods::default()), false).1;
-    assert_eq!(
-        config_sets(&out),
-        [("font.size".to_string(), serde_json::json!(14.0))]
-    );
-    // Three switches: Space flips each.
-    for (_, key, _) in OPTIONS {
-        frame(&mut v, &st, &tab, false);
-        let out = frame(&mut v, &st, &typed(" "), false).1;
-        assert_eq!(
-            config_sets(&out),
-            [(key.to_string(), serde_json::json!(true))]
+fn every_option_can_be_reached_and_shows_its_value() {
+    // With everything on, each option of the schema is a stop of its section.
+    let mut b = Bench::new(json!({ "follow_system_appearance": true }));
+    for o in OPTIONS {
+        if !rows::supported(o.key) {
+            continue;
+        }
+        b.show(o.key);
+        let on = matches!(b.v.focus,
+            Some(Stop::Opt(k) | Stop::Entry(k, _)) if k == o.key);
+        assert!(on, "{}: {:?}", o.key, b.v.focus);
+        // The palette's jump scrolled it into view.
+        let r = b.v.placed.iter().find(|(k, _)| *k == o.key).unwrap().1;
+        assert!(
+            r.y < b.v.view.bottom() && r.bottom() > b.v.view.y,
+            "{} at {r:?} in {:?}",
+            o.key,
+            b.v.view
         );
     }
-    // Language chips: Right picks the next language.
-    frame(&mut v, &st, &tab, false);
-    assert_eq!(v.focus, Some(LANG));
-    let out = frame(&mut v, &st, &keys(&[Key::Right], Mods::default()), false).1;
-    assert_eq!(
-        config_sets(&out),
-        [("locale".to_string(), serde_json::json!("en"))]
-    );
-    // Then the add-server fields, in order.
-    frame(&mut v, &st, &tab, false);
-    assert_eq!(v.focus, Some(NAME));
-    // A focus ring is drawn for the focused switch.
-    let mut v2 = SettingsView::default();
-    frame(&mut v2, &st, &Input::default(), true);
-    for _ in 0..3 {
-        frame(&mut v2, &st, &tab, false);
-    }
-    let (rec, _) = frame(&mut v2, &st, &Input::default(), false);
-    let t = Resolved::default();
-    assert!(rec.ops.iter().any(
-        |o| matches!(o, crate::chrome::testing::Op::Border(_, _, _, c) if *c == t.focus_ring)
-    ));
 }
 
 #[test]
-fn follow_appearance_marks_and_modifier_clicks() {
-    let st = with_settings(serde_json::json!({
+fn a_switch_flips_shows_at_once_and_is_saved() {
+    let mut b = Bench::new(json!({ "status_bar": true }));
+    b.show("status_bar");
+    let r = b.stop(Stop::Opt("status_bar"));
+    let out = b.click(mid(r));
+    assert_eq!(sets(&out), set1("status_bar", json!(false)));
+    let o = settings::find("status_bar").unwrap();
+    assert_eq!(b.v.value(&b.st, o), Some(json!(false)), "before the answer");
+    // The keyboard does the same, from the shown value.
+    let out = b.text(" ");
+    assert_eq!(sets(&out), set1("status_bar", json!(true)));
+    // No answer: the real value comes back.
+    b.time += PENDING_S;
+    b.still();
+    assert!(b.v.pending.is_empty());
+}
+
+#[test]
+fn a_refused_change_says_why_and_shows_the_real_value() {
+    let mut b = Bench::new(json!({ "status_bar": true }));
+    b.show("status_bar");
+    b.text(" ");
+    b.v.failed("status_bar", "disk full");
+    let rec = b.still();
+    assert!(rec.has_text("disk full"), "{}", rec.dump());
+    let o = settings::find("status_bar").unwrap();
+    assert_eq!(b.v.value(&b.st, o), Some(json!(true)));
+}
+
+#[test]
+fn numbers_step_type_and_stay_in_range() {
+    let mut b = Bench::new(Value::Null);
+    b.show("font.size");
+    let out = b.key(Key::Right);
+    assert!(out.contains(&Intent::SetFontSize(14.0)), "{out:?}");
+    assert_eq!(sets(&out), set1("font.size", json!(14.0)));
+    // Fast steps add up without waiting for the server.
+    let out = b.key(Key::Right);
+    assert_eq!(sets(&out), set1("font.size", json!(15.0)));
+    // Typing replaces the value.
+    b.show("scrollback_lines");
+    b.text("25000");
+    let out = b.key(Key::Enter);
+    assert_eq!(sets(&out), set1("scrollback_lines", json!(25000)));
+    // Out of range: kept in the field, explained, not sent.
+    b.text("99999999999");
+    let out = b.key(Key::Enter);
+    assert!(sets(&out).is_empty(), "{out:?}");
+    let rec = b.still();
+    let e = b.v.error.clone().unwrap().1;
+    assert!(rec.has_text(e.split(' ').next().unwrap()), "{e}");
+    // Esc drops it and the panel stays.
+    let out = b.key(Key::Escape);
+    assert!(!closes(&out));
+    assert!(b.v.error.is_none() && b.v.typing.is_none());
+}
+
+#[test]
+fn sizes_in_bytes_are_shown_in_megabytes() {
+    let mut b = Bench::new(json!({ "paste_confirm_bytes": 5 << 20 }));
+    b.show("paste_confirm_bytes");
+    assert!(b.still().texts().contains(&"5"));
+    b.text("2");
+    let out = b.key(Key::Enter);
+    assert_eq!(sets(&out), set1("paste_confirm_bytes", json!(2 << 20)));
+}
+
+#[test]
+fn choices_move_with_arrows_and_clicks() {
+    let mut b = Bench::new(json!({ "locale": "auto" }));
+    b.show("locale");
+    let out = b.key(Key::Right);
+    assert_eq!(sets(&out), set1("locale", json!("en")));
+    let out = b.click_text("한국어");
+    assert_eq!(sets(&out), set1("locale", json!("ko")));
+    // Picking what is already set does nothing.
+    let out = b.click_text("한국어");
+    assert!(sets(&out).is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_theme_is_previewed_then_kept_or_put_back() {
+    let mut b = Bench::new(Value::Null);
+    b.show("theme");
+    b.key(Key::Enter);
+    let rec = b.still();
+    for t in &b.st.themes {
+        assert!(rec.has_text(&t.name), "{}", t.name);
+    }
+    let out = b.key(Key::Down);
+    let shown = match out.as_slice() {
+        [Intent::PreviewTheme(Some(n)), ..] => n.clone(),
+        o => panic!("{o:?}"),
+    };
+    assert_ne!(shown, b.st.theme.name);
+    // Esc: the theme from before, nothing saved, the panel stays.
+    let out = b.key(Key::Escape);
+    assert!(out.contains(&Intent::PreviewTheme(None)) && !closes(&out));
+    assert!(sets(&out).is_empty());
+    // Enter keeps it.
+    b.key(Key::Enter);
+    b.key(Key::Down);
+    let out = b.key(Key::Enter);
+    assert!(out.contains(&Intent::SetTheme(shown.clone())), "{out:?}");
+    assert_eq!(sets(&out), set1("theme", json!(shown)));
+}
+
+#[test]
+fn themes_come_from_the_built_in_ones_until_the_server_answers() {
+    let mut b = Bench::new(Value::Null);
+    b.st.themes.clear();
+    b.show("theme");
+    b.key(Key::Enter);
+    let rec = b.still();
+    assert!(rec.has_text("Ladybird Night") && rec.has_text("Ladybird Day"));
+}
+
+#[test]
+fn following_the_system_shows_the_light_and_dark_theme() {
+    let mut b = Bench::new(json!({
         "follow_system_appearance": true,
         "theme_light": "Ladybird Day",
         "theme_dark": "Ladybird Night",
     }));
-    let mut v = SettingsView::default();
-    let (rec, _) = frame(&mut v, &st, &Input::default(), true);
-    assert!(
-        rec.has_text("Light") && rec.has_text("Dark"),
-        "{}",
-        rec.dump()
-    );
-    assert!(rec.has_text("Shift-click"));
-    let (x, y) = rec.text_pos("Ladybird Night").unwrap();
-    let mut shift_click = click_at((x, y));
-    shift_click.mods.shift = true;
-    let out = frame(&mut v, &st, &shift_click, false).1;
-    assert_eq!(
-        config_sets(&out),
-        [(
-            "theme_light".to_string(),
-            serde_json::json!("Ladybird Night")
-        )]
-    );
+    let keys: Vec<_> = b.v.rows(&b.st).iter().map(|r| r.key).collect();
+    assert!(keys.contains(&"theme_light") && !keys.contains(&"theme"));
+    b.show("theme_light");
+    b.key(Key::Enter);
+    b.key(Key::Down);
+    let out = b.key(Key::Enter);
+    // Saved only: which of the two is on screen is the system's choice.
+    assert_eq!(sets(&out)[0].0, "theme_light");
     assert!(!out.iter().any(|i| matches!(i, Intent::SetTheme(_))));
+}
+
+#[test]
+fn fonts_are_suggested_and_checked() {
+    let mut b = Bench::new(Value::Null);
+    b.show("font.family");
+    // Typing filters the installed fonts.
+    b.keys(
+        &[Key::Char('a')],
+        Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    );
+    b.text("mon");
+    let rec = b.still();
+    assert!(rec.has_text("JetBrains Mono") && rec.has_text("Monaco"));
+    assert!(!rec.has_text("Menlo"));
+    b.key(Key::Down);
+    let out = b.key(Key::Enter);
+    assert_eq!(sets(&out), set1("font.family", json!("JetBrains Mono")));
+    // A font that is not there is refused, in any case a known one is accepted.
+    b.keys(
+        &[Key::Char('a')],
+        Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    );
+    b.text("Comic Mono");
+    let out = b.key(Key::Enter);
+    assert!(sets(&out).is_empty(), "{out:?}");
+    assert!(b.v.error.as_ref().unwrap().1.contains("Comic Mono"));
+    b.key(Key::Escape);
+    b.keys(
+        &[Key::Char('a')],
+        Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    );
+    b.text("menlo");
+    let out = b.key(Key::Enter);
+    assert_eq!(sets(&out), set1("font.family", json!("Menlo")));
+}
+
+#[test]
+fn commands_are_split_like_a_shell_does() {
+    let mut b = Bench::new(Value::Null);
+    b.show("shell");
+    b.text("fish -C 'echo hi'");
+    // Leaving the field saves it.
+    let out = b.key(Key::Tab);
+    assert_eq!(sets(&out), set1("shell", json!(["fish", "-C", "echo hi"])));
+    b.show("shell");
+    b.text(" 'open");
+    b.key(Key::Enter);
+    assert_eq!(b.v.error.as_ref().unwrap().1, i18n::t(K::ErrQuote));
+}
+
+#[test]
+fn list_entries_are_added_checked_and_removed() {
+    let mut b = Bench::new(json!({ "history": { "enabled": true, "exclude": ["^aws "] } }));
+    b.show("history.exclude");
+    assert!(b.still().has_text("^aws "));
+    b.text("(");
+    let out = b.key(Key::Enter);
+    assert!(sets(&out).is_empty() && b.v.error.is_some(), "{out:?}");
+    b.key(Key::Backspace);
+    assert!(b.v.error.is_none(), "typing clears the error");
+    b.text("^op ");
+    let out = b.key(Key::Enter);
+    assert_eq!(
+        sets(&out),
+        set1("history.exclude", json!(["^aws ", "^op"])),
+        "trimmed"
+    );
+    let r = b.stop(Stop::Entry("history.exclude", 0));
+    let out = b.click(mid(r));
+    assert_eq!(sets(&out), set1("history.exclude", json!(["^op"])));
+}
+
+#[test]
+fn patterns_have_a_name_a_regex_and_an_address() {
+    let mut b = Bench::new(Value::Null);
+    b.show("hint_patterns");
+    b.text("ticket");
+    b.key(Key::Tab);
+    b.text(r"[A-Z]+-\d+");
+    b.key(Key::Tab);
+    b.text("https://tracker/{0}");
+    let out = b.key(Key::Enter);
+    let want = json!([{ "name": "ticket", "regex": r"[A-Z]+-\d+", "open": "https://tracker/{0}" }]);
+    assert_eq!(sets(&out), set1("hint_patterns", want));
+    // Without a name it is not added.
+    b.key(Key::Tab);
+    b.text("x+");
+    let out = b.key(Key::Enter);
+    assert!(sets(&out).is_empty() && b.v.error.is_some());
+}
+
+#[test]
+fn flags_toggle_one_by_one_in_a_fixed_order() {
+    let mut b = Bench::new(json!({ "hint_kinds": ["path"] }));
+    b.show("hint_kinds");
+    assert_eq!(b.v.focus, Some(Stop::Entry("hint_kinds", 0)));
+    let out = b.text(" ");
+    assert_eq!(sets(&out), set1("hint_kinds", json!(["url", "path"])));
+    b.key(Key::Right);
+    let out = b.text(" ");
+    assert_eq!(sets(&out), set1("hint_kinds", json!(["url"])));
+}
+
+#[test]
+fn reset_removes_an_option_from_settings_lua() {
+    let mut b = Bench::new(json!({ "cursor_blink": true, "overrides": ["cursor_blink"] }));
+    b.show("cursor_blink");
+    let out = b.click_text(i18n::t(K::SetReset));
+    assert_eq!(sets(&out), set1("cursor_blink", Value::Null));
+    // Nothing to reset on an untouched option.
+    b.show("cursor_smooth");
+    assert!(!b.still().texts().contains(&i18n::t(K::SetReset)));
+}
+
+#[test]
+fn search_finds_options_in_every_section() {
+    let mut b = Bench::new(Value::Null);
+    b.text("scrollback");
+    let rec = b.still();
+    assert!(rec.has_text(i18n::t(K::SetScrollback)), "{}", rec.dump());
+    assert!(rec.has_text(i18n::t(K::SecTerminal)));
+    // Enter goes to the first hit.
+    b.key(Key::Enter);
+    assert_eq!(b.v.focus, Some(Stop::Opt("scrollback_lines")));
+    // Esc: clear the search, then close.
+    let out = b.key(Key::Escape);
+    assert!(!closes(&out) && b.v.query.text.is_empty());
+    let out = b.key(Key::Escape);
+    assert!(closes(&out));
+    // Nothing found says so. A key name finds its option.
+    let mut b = Bench::new(Value::Null);
+    b.text("zzzz");
+    assert!(b.still().has_text(i18n::t(K::SetNoMatch)));
+    b.v.query.set("copy_on_select");
+    assert!(b.still().has_text(i18n::t(K::SetCopySelect)));
+}
+
+#[test]
+fn hidden_options_open_through_the_search() {
+    // History is off: its details are not in the section, but the palette can still ask.
+    let mut b = Bench::new(json!({ "history": { "enabled": false } }));
+    b.go(Section::History);
+    let keys: Vec<_> = b.v.rows(&b.st).iter().map(|r| r.key).collect();
+    assert_eq!(keys, ["history.enabled"]);
+    b.show("history.max_mb");
+    assert!(!b.v.query.text.is_empty());
+    assert_eq!(b.v.focus, Some(Stop::Opt("history.max_mb")));
+}
+
+#[test]
+fn tab_reaches_every_control_both_ways_with_a_ring() {
+    let mut b = Bench::new(Value::Null);
+    b.go(Section::Terminal);
+    let mut seen = Vec::new();
+    loop {
+        b.key(Key::Tab);
+        let f = b.v.focus.unwrap();
+        if seen.contains(&f) {
+            break;
+        }
+        seen.push(f);
+        // On screen after the frame that follows.
+        b.still();
+        b.still();
+        if let Stop::Opt(_) = f {
+            let r = b.stop(f);
+            let v = b.v.view;
+            assert!(r.y >= v.y && r.bottom() <= v.bottom(), "{f:?} {r:?} {v:?}");
+        }
+    }
+    let rows = b.v.rows(&b.st);
+    for r in &rows {
+        assert!(seen.contains(&Stop::Opt(r.key)), "{}", r.key);
+    }
+    for s in [Stop::Search, Stop::Nav, Stop::EditFile, Stop::Reload] {
+        assert!(seen.contains(&s), "{s:?}");
+    }
+    let shift = Mods {
+        shift: true,
+        ..Default::default()
+    };
+    let at = b.v.focus;
+    b.key(Key::Tab);
+    b.keys(&[Key::Tab], shift);
+    assert_eq!(b.v.focus, at);
+    let t = Resolved::default();
+    let rec = b.still();
+    let ring = |r: &Recorder| {
+        r.ops
+            .iter()
+            .any(|o| matches!(o, Op::Border(_, _, w, c) if *w == FOCUS_W && *c == t.focus_ring))
+    };
+    assert!(ring(&rec), "{}", rec.dump());
+    // The ring belongs to the keyboard: a click on a switch draws none.
+    b.show("cursor_blink");
+    let r = b.stop(Stop::Opt("cursor_blink"));
+    b.click(mid(r));
+    assert!(!ring(&b.still()));
+}
+
+#[test]
+fn arrows_change_the_section_from_the_list() {
+    let mut b = Bench::new(Value::Null);
+    b.key(Key::Tab);
+    assert_eq!(b.v.focus, Some(Stop::Nav));
+    b.key(Key::Down);
+    assert_eq!(b.v.section, Section::Text);
+    b.key(Key::Right);
+    assert_eq!(b.v.focus, Some(Stop::Opt("font.family")));
+}
+
+#[test]
+fn a_broken_config_is_said_on_top_with_the_file() {
+    for (err, file) in [
+        ("init.lua:3: unexpected symbol", "init.lua"),
+        ("settings.lua:1: unexpected symbol", "settings.lua"),
+    ] {
+        let mut b = Bench::new(json!({ "config_error": err }));
+        let rec = b.still();
+        assert!(rec.has_text(i18n::t(K::ConfigError)));
+        assert!(rec.has_text("unexpected symbol"), "{}", rec.dump());
+        let out = b.click_text(i18n::t(K::SetOpenFile));
+        assert!(
+            out.contains(&Intent::Action {
+                name: "config.edit".into(),
+                args: json!({ "file": file }),
+            }),
+            "{out:?}"
+        );
+    }
+    let mut b = Bench::new(json!({ "warnings": ["unknown setting colour"] }));
+    assert!(b.still().has_text("unknown setting colour"));
+}
+
+#[test]
+fn without_a_server_nothing_can_be_saved_and_the_panel_says_so() {
+    let mut b = Bench::new(Value::Null);
+    let sv = b.st.servers.get_mut("local").unwrap();
+    sv.conn = Conn::Offline("gone".into());
+    let first = i18n::t(K::SetOffline).split(' ').next().unwrap();
+    assert!(b.still().has_text(first));
+    b.st.servers.clear();
+    b.st.focus = None;
+    b.show("status_bar");
+    let out = b.text(" ");
+    assert!(sets(&out).is_empty());
+    assert!(b.v.error.is_some());
+}
+
+#[test]
+fn closes_from_outside_the_button_and_escape_only() {
+    let mut b = Bench::new(Value::Null);
+    let pr = panel_rect(WIN);
+    assert!(!closes(&b.click((pr.x + 40.0, pr.bottom() - 90.0))));
+    assert!(closes(&b.click((2.0, 2.0))));
+    assert!(closes(&b.click((pr.right() - 28.0, pr.y + 28.0))));
+    assert!(closes(&b.key(Key::Escape)));
+}
+
+#[test]
+fn the_panel_fits_small_windows() {
+    let pr = panel_rect(WIN);
+    assert_eq!((pr.w, pr.h), (PANEL_W, PANEL_H));
+    assert!(pr.y >= 64.0);
+    for (w, h) in [(440.0, 300.0), (600.0, 420.0), (360.0, 240.0)] {
+        let win = Rect::new(0.0, 0.0, w, h);
+        let pr = panel_rect(win);
+        assert!(pr.x >= 0.0 && pr.right() <= w && pr.bottom() <= h, "{pr:?}");
+        let mut b = Bench::new(Value::Null);
+        b.win = win;
+        // Every section can be opened, scrolled and used there.
+        for s in Section::ALL {
+            b.go(s);
+            let rec = b.still();
+            for o in &rec.ops {
+                if let Op::Text(x, _, t, size, ..) = o {
+                    let end = x + crate::chrome::testing::text_w(t, *size);
+                    assert!(
+                        end <= pr.right() + 0.5,
+                        "{s:?} {t:?} ends at {end} in {pr:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scrolling_shows_there_is_more_and_stops_at_the_ends() {
+    let mut b = Bench::new(Value::Null);
+    b.go(Section::Terminal);
+    let wheel = |d: f32| Input {
+        mouse: mid(panel_rect(WIN)),
+        scroll: d,
+        ..Default::default()
+    };
+    b.frame(&wheel(-100_000.0), false);
+    b.still();
+    let max = b.v.body_h - b.v.view.h;
+    assert!(max > 0.0 && (b.v.scroll - max).abs() < 1.0);
+    b.frame(&wheel(100_000.0), false);
+    assert_eq!(b.v.scroll, 0.0);
+}
+
+#[test]
+fn an_idle_panel_measures_nothing() {
+    let mut b = Bench::new(Value::Null);
+    for s in Section::ALL {
+        b.go(s);
+        b.still();
+        assert_eq!(b.still().measures, 0, "{s:?}");
+    }
+}
+
+#[test]
+fn editing_the_files_and_reloading() {
+    let mut b = Bench::new(Value::Null);
+    let out = b.click_text(i18n::t(K::ActReloadConfig));
+    assert!(
+        matches!(out.as_slice(), [Intent::Action { name, .. }, ..] if name == "config.reload"),
+        "{out:?}"
+    );
+    let out = b.click_text(i18n::t(K::SetEditFile));
+    assert!(matches!(out.as_slice(), [Intent::Action { name, .. }, ..] if name == "config.edit"));
+}
+
+// --- servers -----------------------------------------------------------------------------------
+
+fn servers() -> Bench {
+    let mut b = Bench::new(Value::Null);
+    b.go(Section::Servers);
+    b
+}
+
+#[test]
+fn servers_show_their_state_and_ask_before_removal() {
+    let mut b = servers();
+    let rec = b.still();
+    assert!(rec.has_text("this Mac") && rec.has_text("build-box"));
+    assert!(rec.has_text("connection refused"), "{}", rec.dump());
+    // Only the remote one can go.
+    let removes =
+        b.v.stops
+            .iter()
+            .filter(|(s, _)| matches!(s, Stop::Server(_)))
+            .count();
+    assert_eq!(removes, 1);
+    let out = b.click_text(i18n::t(K::Remove));
+    assert!(out.is_empty(), "asks first: {out:?}");
+    // The safe answer has the keyboard.
+    assert_eq!(b.v.focus, Some(Stop::RemoveNo));
+    assert!(b.still().has_text("build-box"));
+    b.key(Key::Enter);
+    assert!(b.v.servers.removing.is_none());
+    b.click_text(i18n::t(K::Remove));
+    let out = b.click_text(i18n::t(K::Remove));
+    assert_eq!(out, [Intent::RemoveServer("build".into())]);
+}
+
+#[test]
+fn a_server_is_added_and_its_token_never_drawn() {
+    let mut b = servers();
+    let at = b.stop(Stop::Field(Field::Name));
+    b.click(mid(at));
+    b.text("box");
+    b.key(Key::Tab);
+    b.text("ws://box:7711/ws");
+    b.key(Key::Tab);
+    b.text("s3cret");
+    let rec = b.still();
+    assert!(!rec.has_text("s3cret") && rec.has_text("••••••"));
+    let out = b.key(Key::Enter);
+    assert_eq!(
+        out,
+        [Intent::AddServer {
+            name: "box".into(),
+            url: "ws://box:7711/ws".into(),
+            token: "s3cret".into(),
+            fingerprint: None,
+        }]
+    );
+    assert!(!b.still().has_text("••••"), "the form is empty again");
+}
+
+#[test]
+fn a_wrong_server_address_is_explained() {
+    let mut b = servers();
+    let at = b.stop(Stop::AddServer);
+    assert!(b.click(mid(at)).is_empty());
+    assert!(b.still().has_text(i18n::t(K::ErrRequired)));
+    b.v.servers.set_text(Field::Name, "box");
+    b.v.servers.set_text(Field::Url, "http://box");
+    assert!(b.click(mid(at)).is_empty());
+    assert!(b.still().has_text(i18n::t(K::ErrScheme)));
+    // wss:// asks for the fingerprint, optional but checked.
+    b.v.servers.set_text(Field::Url, "wss://box/ws");
+    b.v.servers.set_text(Field::Fingerprint, "abc");
+    b.still();
+    let at = b.stop(Stop::AddServer);
+    assert!(b.click(mid(at)).is_empty());
+    assert!(b.still().has_text(i18n::t(K::ErrFingerprint)));
+    let fp = "ab".repeat(32);
+    b.v.servers.set_text(Field::Fingerprint, &fp);
+    b.still();
+    let at = b.stop(Stop::AddServer);
+    let out = b.click(mid(at));
+    assert!(
+        matches!(
+            out.as_slice(),
+            [Intent::AddServer {
+                fingerprint: Some(_),
+                ..
+            }]
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_changed_certificate_names_the_command_that_forgets_it() {
+    let msg = "certificate of box:7711 does NOT match the pinned one; if you changed it, \
+               run: lb known forget box:7711 and connect again";
+    assert_eq!(pin_mismatch(msg), Some("box:7711"));
+    assert_eq!(pin_mismatch("connection refused"), None);
+    let mut b = servers();
+    b.st.servers.get_mut("build").unwrap().conn = Conn::Offline(msg.into());
+    let rec = b.still();
+    assert!(rec.has_text(i18n::t(K::PinMismatch)));
+    assert!(rec.has_text("box:7711"), "{}", rec.dump());
+}
+
+#[test]
+fn assistive_tech_asks_are_done_on_the_next_frame() {
+    let mut b = Bench::new(Value::Null);
+    b.v.ask(Ask::Text("scrollback_lines", "5000".into()));
+    let (_, out) = b.frame(&Input::default(), false);
+    assert_eq!(sets(&out), set1("scrollback_lines", json!(5000)));
+    b.v.ask(Ask::Act(Act::Set("cursor_blink", json!(true))));
+    let (_, out) = b.frame(&Input::default(), false);
+    assert_eq!(sets(&out), set1("cursor_blink", json!(true)));
 }

@@ -75,7 +75,17 @@ fn unique_label<'a>(base: &str, taken: impl Iterator<Item = &'a str>) -> String 
 
 impl App {
     /// `domain.*` actions. Returns false for names it does not know.
-    pub(crate) fn domain_action(&mut self, name: &str, _args: &Value) -> bool {
+    pub(crate) fn domain_action(&mut self, name: &str, args: &Value) -> bool {
+        // From the palette: a tab on this server, or on this host of ~/.ssh/config.
+        if name == "domain.open" {
+            let arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+            if let Some(server) = arg("server") {
+                self.domain_open_tab(&server);
+            } else if let Some(host) = arg("host") {
+                self.domain_new_host(&host);
+            }
+            return true;
+        }
         if name != "domain.pick" {
             return false;
         }
@@ -197,10 +207,13 @@ impl App {
             .get(server)
             .is_some_and(|s| s.conn == crate::model::Conn::Online);
         if online {
-            let id = self.net.call(server, "run", self.domain_run_params(server));
+            let id = self
+                .net
+                .call(server, "tab.create", self.domain_tab_params(server));
             self.calls.insert(id, Pending::Domain);
         } else {
             self.domains.open_on_connect.insert(server.to_string());
+            self.net.ssh_retry(server);
         }
     }
 
@@ -288,12 +301,13 @@ impl App {
         self.calls.insert(id, Pending::Domain);
     }
 
-    /// `run` params for a new tab on a native SSH server: with agent forwarding on, the pane
-    /// gets `SSH_AUTH_SOCK` pointing at the forwarded agent's stable link.
-    fn domain_run_params(&self, server: &str) -> Value {
+    /// `tab.create` params for a new tab on a native SSH server. With agent forwarding on, the
+    /// pane gets `SSH_AUTH_SOCK` pointing at the forwarded agent's stable link; servers from
+    /// v0.7 on set it for every pane by themselves (splits, restored panes, other clients).
+    fn domain_tab_params(&self, server: &str) -> Value {
         match self.net.ssh_agent_socket(server) {
-            Some(sock) => json!({ "split": "tab", "env": { "SSH_AUTH_SOCK": sock } }),
-            None => json!({ "split": "tab" }),
+            Some(sock) => json!({ "env": { "SSH_AUTH_SOCK": sock } }),
+            None => json!({}),
         }
     }
 
@@ -480,12 +494,29 @@ impl App {
     /// A server connected: open the tab the picker asked for.
     pub(crate) fn domain_connected(&mut self, server: &str) {
         if self.domains.open_on_connect.remove(server) {
-            let id = self.net.call(server, "run", self.domain_run_params(server));
+            let id = self
+                .net
+                .call(server, "tab.create", self.domain_tab_params(server));
             self.calls.insert(id, Pending::Domain);
         }
     }
 
-    /// `run` answered for a picker tab: focus that pane once the model has it.
+    /// `tab.create` failed. A host with no session yet has no place for a tab: open its first
+    /// session, with one pane, instead. False when that is not why.
+    pub(crate) fn domain_needs_session(&mut self, server: &str, e: &lb_proto::RpcError) -> bool {
+        if e.code != lb_proto::ErrorCode::NotFound || !e.message.contains("session") {
+            return false;
+        }
+        let mut params = self.domain_tab_params(server);
+        if let Some(m) = params.as_object_mut() {
+            m.insert("name".into(), json!("main"));
+        }
+        let id = self.net.call(server, "session.create", params);
+        self.calls.insert(id, Pending::Domain);
+        true
+    }
+
+    /// The server answered for a picker tab: focus that pane once the model has it.
     pub(crate) fn domain_ran(&mut self, server: &str, v: &Value) {
         if let Some(p) = v.pointer("/pane/id").and_then(Value::as_str) {
             self.domains.focus_new = Some((server.to_string(), p.to_string()));

@@ -36,7 +36,7 @@ require("recipes.agent-grid").setup { agent = "claude {task}", key = M .. "g", l
 
 -- M+t: run the tests in a split; on failure the failing block is pasted into the agent pane,
 -- and when the agent goes quiet the tests run again (3 rounds at most).
-require("recipes.review-loop").setup { test = "cargo test", key = M .. "t", rounds = 3 }
+require("recipes.review-loop").setup { test = "cargo test", key = M .. "v", rounds = 3 }
 
 -- A nudge (notification + Activity entry) when an agent has waited on you for 30 s.
 require("recipes.notify-on-wait").setup { after = 30 }

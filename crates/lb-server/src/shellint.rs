@@ -269,6 +269,19 @@ pub fn install(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Is the script that [`inject`] would point `argv`'s shell at really there? Without it zsh would
+/// start with an empty `ZDOTDIR` and skip the user's own startup files, and bash would refuse
+/// its `--rcfile`. It goes missing on a full disk or when someone empties `shell/`.
+pub fn installed(home: &Path, argv: &[String]) -> bool {
+    let file = match argv.first().and_then(|a| detect_shell(a)) {
+        Some(Shell::Zsh) => "zsh/.zshenv",
+        Some(Shell::Bash) => "bash/ladybird.bash",
+        Some(Shell::Fish) => "fish/fish/vendor_conf.d/ladybird.fish",
+        None => return true,
+    };
+    std::fs::metadata(home.join("shell").join(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum Shell {
     Zsh,

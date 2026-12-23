@@ -38,7 +38,15 @@ pub const INPUT_CHUNK: usize = 64 * 1024;
 const INPUT_LIMIT: usize = 16 * INPUT_CHUNK;
 /// Max output parsed per pane per turn before other panes get a worker.
 const PARSE_BATCH: usize = 1 << 20;
+/// A pane that got more output than this since the last look (about 2 s ago) is busy: its old
+/// scrollback is compressed later.
+const COMPACT_QUIET: u64 = 256 * 1024;
+/// Rows compressed per hold of the pane's lock (well under a millisecond).
+const COMPACT_ROWS: usize = 256;
+/// Scrollback without the `scrollback_lines` setting.
 pub const SCROLLBACK_LINES: usize = 10_000;
+/// The most `scrollback_lines` may ask for.
+pub const MAX_SCROLLBACK_LINES: usize = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaitState {
@@ -57,6 +65,30 @@ pub struct PaneInner {
     pub attn: crate::attention::Attn,
     /// Scrollback changed since the last flush.
     pub dirty: bool,
+    /// The last [`stamp`](PaneInner::stamp) given out.
+    stamps: u64,
+}
+
+impl PaneInner {
+    /// A number for a state read under this lock and published after it: higher is later.
+    pub fn stamp(&mut self) -> u64 {
+        self.stamps += 1;
+        self.stamps
+    }
+}
+
+/// The stamps of the status and the attention state published last.
+#[derive(Default)]
+pub struct Published {
+    pub status: u64,
+    pub attention: u64,
+}
+
+/// Whether `stamp` is later than the last one published, which it then is.
+pub fn newer(last: &mut u64, stamp: u64) -> bool {
+    let new = stamp > *last;
+    *last = stamp.max(*last);
+    new
 }
 
 /// Raw output read from the PTY but not parsed yet, plus the attached connections.
@@ -64,6 +96,8 @@ pub struct PaneInner {
 #[derive(Default)]
 struct FeedQ {
     pending: VecDeque<Bytes>,
+    /// `pending[0]` is the snapshot a restored pane starts from ([`PaneRt::restore`]).
+    restoring: bool,
     pending_bytes: usize,
     /// The parser has taken chunks and is feeding them.
     parsing: bool,
@@ -106,8 +140,10 @@ struct PtyIo {
 pub struct PaneRt {
     pub num: u32,
     pub id: String,
-    /// Lock order: `inner` before `feed`.
+    /// Lock order: `published` before the model and `inner`, `inner` before `feed`.
     pub inner: Mutex<PaneInner>,
+    /// Held while a state change goes to the model, `wait` and the events (`Server::publish`).
+    pub published: Mutex<Published>,
     feed: Mutex<FeedQ>,
     feed_cv: Condvar,
     io: Mutex<Option<PtyIo>>,
@@ -117,9 +153,15 @@ pub struct PaneRt {
     /// The server this pane reports to (set by `spawn_parser`).
     srv: OnceLock<Weak<Server>>,
     pub wait_tx: watch::Sender<WaitState>,
+    /// The last `pane.input` no `wait { fresh }` has used yet: when, and `WaitState::ends` just
+    /// before it. A command can be over before the `wait` that follows it arrives.
+    sent: Mutex<Option<(Instant, u64)>>,
     epoch: AtomicU64,
     /// The PTY has unflushed output (cheap check for the flusher).
     pub dirty: AtomicBool,
+    /// Bytes parsed so far, and how many there were at the last [`compact`](PaneRt::compact).
+    fed: AtomicU64,
+    fed_seen: AtomicU64,
     /// (last scrollback flush, its cost): expensive snapshots back off.
     flush: Mutex<(Option<Instant>, Duration)>,
     /// Turns kitty graphics file transmissions into direct ones before anything sees the
@@ -133,8 +175,35 @@ pub struct PaneRt {
     cell_px: Mutex<Option<(u16, u16)>>,
 }
 
+/// How long after a `pane.input` a `wait { fresh }` still counts what that input started.
+const SENT_VALID: Duration = Duration::from_secs(60);
+
 impl PaneRt {
+    /// `pane.input` is about to write: a `wait { fresh }` that follows counts from here.
+    pub fn note_sent(&self) {
+        let ends = self.wait_tx.borrow().ends;
+        *self.sent.lock() = Some((Instant::now(), ends));
+    }
+
+    /// `WaitState::ends` before the last input, if a `wait { fresh }` may still count from it.
+    /// Taken: the next `fresh` starts from its own call again.
+    pub fn take_sent(&self) -> Option<u64> {
+        let (at, ends) = self.sent.lock().take()?;
+        (at.elapsed() < SENT_VALID).then_some(ends)
+    }
+
     pub fn new(num: u32, cols: u16, rows: u16, is_agent: bool) -> Arc<PaneRt> {
+        Self::with_scrollback(num, cols, rows, is_agent, SCROLLBACK_LINES)
+    }
+
+    /// [`PaneRt::new`] keeping `lines` of scrollback (setting `scrollback_lines`).
+    pub fn with_scrollback(
+        num: u32,
+        cols: u16,
+        rows: u16,
+        is_agent: bool,
+        lines: usize,
+    ) -> Arc<PaneRt> {
         let (wait_tx, _) = watch::channel(WaitState {
             exit_code: None,
             state: StatusState::Idle,
@@ -146,11 +215,13 @@ impl PaneRt {
             id: format!("p{num}"),
             inner: Mutex::new(PaneInner {
                 // Same bounds as `resize`: a crafted state.json or journal could ask for 65535x65535.
-                term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), SCROLLBACK_LINES),
+                term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), lines),
                 tracker: StatusTracker::new(is_agent),
                 attn: Default::default(),
                 dirty: false,
+                stamps: 0,
             }),
+            published: Mutex::default(),
             feed: Mutex::new(FeedQ::default()),
             feed_cv: Condvar::new(),
             io: Mutex::new(None),
@@ -158,8 +229,11 @@ impl PaneRt {
             in_space: Notify::new(),
             srv: OnceLock::new(),
             wait_tx,
+            sent: Mutex::new(None),
             epoch: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
+            fed: AtomicU64::new(0),
+            fed_seen: AtomicU64::new(0),
             flush: Mutex::new((None, Duration::ZERO)),
             gfx_files: Mutex::new(lb_term::graphics::FileRewriter::default()),
             gfx_q: Mutex::new(gfxread::GfxQ::default()),
@@ -218,6 +292,45 @@ impl PaneRt {
         }
     }
 
+    /// Start a new pane from a saved snapshot, before any other output: parsed by the pool like
+    /// output, but as what it is (`Terminal::feed_snapshot`).
+    pub fn restore(self: &Arc<Self>, snapshot: Vec<u8>) {
+        if snapshot.is_empty() {
+            return;
+        }
+        self.feed.lock().restoring = true;
+        self.push_output(Bytes::from(snapshot), None);
+    }
+
+    /// Compress old scrollback and free spare rows if the pane is quiet, a few rows per lock
+    /// hold (`Terminal::compact_step`); `compress` is the setting. `None`: too much output just now, look again later.
+    /// Otherwise whether it did anything.
+    pub(crate) fn compact(&self, compress: bool) -> Option<bool> {
+        let fed = self.fed.load(Ordering::Relaxed);
+        if fed - self.fed_seen.swap(fed, Ordering::Relaxed) > COMPACT_QUIET {
+            return None;
+        }
+        let mut did = false;
+        loop {
+            let mut g = self.inner.lock();
+            if g.term.compression() != compress {
+                g.term.set_compression(compress);
+            }
+            if !g.term.wants_compaction() {
+                return Some(did);
+            }
+            if self.feed.lock().pending_bytes > 0 {
+                return None;
+            }
+            did = true;
+            let more = g.term.compact_step(COMPACT_ROWS);
+            parking_lot::MutexGuard::unlock_fair(g);
+            if !more {
+                return Some(did);
+            }
+        }
+    }
+
     /// Drop queued input (the process is gone) and wake writers.
     fn drop_input(&self) {
         self.inq.lock().clear();
@@ -226,7 +339,12 @@ impl PaneRt {
 
     /// Terminal state as bytes, including output not parsed yet. Call with `inner` locked.
     fn snapshot_locked(inner: &mut PaneInner, f: &FeedQ) -> Vec<u8> {
-        let mut snap = inner.term.snapshot();
+        // Nothing is parsed before a restored pane's snapshot: that is where it starts.
+        let mut snap = if f.restoring {
+            Vec::new()
+        } else {
+            inner.term.snapshot()
+        };
         for b in &f.pending {
             snap.extend_from_slice(b);
         }
@@ -281,6 +399,11 @@ impl PaneRt {
         } else {
             conn.finish_resync(self.num, None);
         }
+    }
+
+    /// Drop every subscriber and keep the pane running (an undoable close, closed.rs).
+    pub fn detach_all(&self) -> Vec<Arc<ConnQueue>> {
+        std::mem::take(&mut self.feed.lock().subs)
     }
 
     /// Pane closed: drop subscribers and stop the parser.
@@ -463,6 +586,19 @@ impl PaneRt {
         self.drop_input();
     }
 
+    /// End the process (`pid` and its group: SIGTERM, or SIGKILL with `force`) but keep the PTY:
+    /// the exit is noticed like any other, so the pane stays with its output.
+    pub fn terminate(&self, pid: u32, force: bool) {
+        // Held while signalling: as long as `io` is there the process was not reaped, so the pid
+        // is still its own.
+        let mut io = self.io.lock();
+        if let Some(io) = io.as_mut()
+            && !signal_group(pid, force)
+        {
+            let _ = io.killer.kill();
+        }
+    }
+
     /// The process of generation `epoch` exited: drop its PTY. False if the pane was restarted or killed since.
     pub fn finish(&self, epoch: u64) -> bool {
         if self.generation() != epoch {
@@ -478,12 +614,63 @@ impl PaneRt {
     }
 }
 
+/// Signal every process of group `pgid` (SIGTERM, or SIGKILL with `force`). False when there is
+/// none.
+#[cfg(unix)]
+pub fn signal_group(pgid: u32, force: bool) -> bool {
+    // 0 and 1 would mean "my own group" and "everything".
+    let Ok(pid) = i32::try_from(pgid) else {
+        return false;
+    };
+    if pid <= 1 {
+        return false;
+    }
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: kill(2) takes no pointers; a negative pid addresses one process group.
+    unsafe { libc::kill(-pid, sig) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn signal_group(_pgid: u32, _force: bool) -> bool {
+    false
+}
+
 pub struct Spawn<'a> {
     pub argv: Vec<String>,
     pub cwd: &'a str,
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// The ssh-agent a client forwards to this machine (docs/ssh.md, "Agent forwarding"): the link
+/// `<home>/ssh-agent.sock`, which the client points at its current connection's socket. Every
+/// pane gets it, however it was opened, so that each keeps a working agent across reconnects.
+///
+/// `own` is the agent this server was started with. It stays when the link leads nowhere (the
+/// client that made it is gone) and `own` still exists.
+#[cfg(unix)]
+fn forwarded_agent(
+    home: &std::path::Path,
+    own: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let link = home.join("ssh-agent.sock");
+    if !std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let is_socket =
+        |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket());
+    let use_own = !is_socket(&link) && own.is_some_and(|o| is_socket(std::path::Path::new(o)));
+    (!use_own).then_some(link)
+}
+
+#[cfg(not(unix))]
+fn forwarded_agent(
+    _home: &std::path::Path,
+    _own: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    None
 }
 
 /// Start the pane's process. Returns its pid.
@@ -517,6 +704,9 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
     cmd.env("LADYBIRD_PANE", &rt.id);
     cmd.env("LADYBIRD_SOCKET", srv.socket.as_os_str());
     cmd.env("LADYBIRD_HOME", srv.home.as_os_str());
+    if let Some(sock) = forwarded_agent(&srv.home, std::env::var_os("SSH_AUTH_SOCK").as_deref()) {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
@@ -696,10 +886,12 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     let now = Instant::now();
     let status = {
         let mut g = rt.inner.lock();
+        let mut snapshot = false;
         let resume = {
             let mut f = rt.feed.lock();
             if f.closed || srv.is_none() {
                 f.pending.clear();
+                f.restoring = false;
                 f.pending_bytes = 0;
                 f.scheduled = false;
                 drop(f);
@@ -714,6 +906,8 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                 took += c.len();
                 s.chunks.push(c);
             }
+            snapshot |= std::mem::take(&mut f.restoring);
+            rt.fed.fetch_add(took as u64, Ordering::Relaxed);
             f.pending_bytes -= took;
             f.parsing = true;
             if f.pending_bytes <= PENDING_LIMIT {
@@ -731,7 +925,11 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
         let mut changed = false;
         for c in s.chunks.drain(..) {
             let before = s.events.len();
-            inner.term.feed_into(&c, &mut s.events);
+            if std::mem::take(&mut snapshot) {
+                s.events.append(&mut inner.term.feed_snapshot(&c));
+            } else {
+                inner.term.feed_into(&c, &mut s.events);
+            }
             // Tracker effects of events first (in order), then this chunk's output.
             for ev in &s.events[before..] {
                 inner.attn.on_event(ev);
@@ -756,14 +954,10 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
         let attn = match &srv {
             Some(srv) if changed || inner.attn.dirty() => {
                 crate::attention::refresh(inner, now, &srv.attn.get())
-                    .map(|a| (a, inner.attn.ends()))
             }
             _ => None,
         };
-        (
-            changed.then(|| crate::server::tracked(&inner.tracker)),
-            attn,
-        )
+        (changed.then(|| crate::server::tracked(inner)), attn)
     };
     let (status, attn) = status;
     rt.feed.lock().parsing = false;
@@ -780,11 +974,8 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     if srv.ticker_idle.swap(false, Ordering::SeqCst) || status.is_some() {
         srv.tick.notify_one();
     }
-    if let Some(t) = status {
-        srv.on_tracked(rt, t);
-    }
-    if let Some((a, ends)) = attn {
-        crate::attention::publish(&srv, rt, a, ends);
+    if status.is_some() || attn.is_some() {
+        srv.publish(rt, status, attn);
     }
     // Stay scheduled while output is queued.
     let mut f = rt.feed.lock();

@@ -308,15 +308,15 @@ fn gfx_hooks_primary_history_and_screen() {
         at_line: &at_line,
         trailer: b"\x1b_Gq=2;t\x1b\\",
     };
-    let sync = a.in_sync_update();
-    let snap = snapshot_with_mode(
+    let snap = snapshot(
         &mut a.term,
         &a.title,
         a.extra.modify_other_keys,
-        sync,
         &a.mode_state,
         &hooks,
-    );
+        &a.cold,
+    )
+    .bytes;
     assert_eq!(
         *seen.borrow(),
         requested.iter().map(|&l| (l, false)).collect::<Vec<_>>()
@@ -354,15 +354,15 @@ fn gfx_hooks_verify_exact_cursor_line_in_rebuilder() {
         at_line: &at_line,
         trailer: b"",
     };
-    let sync = a.in_sync_update();
-    let snap = snapshot_with_mode(
+    let snap = snapshot(
         &mut a.term,
         &a.title,
         a.extra.modify_other_keys,
-        sync,
         &a.mode_state,
         &hooks,
-    );
+        &a.cold,
+    )
+    .bytes;
     assert_eq!(seen.borrow().len(), requested.len());
 
     // Step through snapshot byte chunks split right at each `\x1b_GL=` marker.
@@ -436,15 +436,15 @@ fn gfx_hooks_alt_screen_and_1_row_terminal() {
         at_line: &at_line,
         trailer: b"",
     };
-    let sync = a.in_sync_update();
-    let snap = snapshot_with_mode(
+    let snap = snapshot(
         &mut a.term,
         &a.title,
         a.extra.modify_other_keys,
-        sync,
         &a.mode_state,
         &hooks,
-    );
+        &a.cold,
+    )
+    .bytes;
     assert_eq!(*seen.borrow(), vec![(-2, false), (-1, false), (0, false)]);
     let mut b = Terminal::new(10, 1, 10);
     b.feed(&snap);
@@ -467,15 +467,15 @@ fn gfx_hooks_alt_screen_and_1_row_terminal() {
         at_line: &at_line,
         trailer: b"",
     };
-    let sync = a.in_sync_update();
-    let snap = snapshot_with_mode(
+    let snap = snapshot(
         &mut a.term,
         &a.title,
         a.extra.modify_other_keys,
-        sync,
         &a.mode_state,
         &hooks,
-    );
+        &a.cold,
+    )
+    .bytes;
     assert_eq!(
         *seen.borrow(),
         vec![
@@ -497,14 +497,15 @@ fn gfx_hooks_alt_screen_and_1_row_terminal() {
 fn snapshot_direct_signature_works_with_none_hooks() {
     let mut a = Terminal::new(20, 4, 10);
     a.feed(b"direct snapshot");
-    let sync = a.in_sync_update();
     let snap = snapshot(
         &mut a.term,
         &a.title,
         a.extra.modify_other_keys,
-        sync,
+        &a.mode_state,
         &GfxHooks::none(),
-    );
+        &a.cold,
+    )
+    .bytes;
     let mut b = Terminal::new(20, 4, 10);
     b.feed(&snap);
     assert_same_screen(&a, &b, "direct snapshot signature");

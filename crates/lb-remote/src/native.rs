@@ -33,14 +33,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use russh::client::{self, Handle, Msg};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelStream};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +56,20 @@ pub struct Endpoint {
     pub identity_files: Vec<PathBuf>,
     pub identities_only: bool,
     pub known_hosts: Vec<PathBuf>,
+    /// `ConnectTimeout`; [`ConnectOptions::connect_timeout`] without one.
+    pub connect_timeout: Option<Duration>,
+    /// `ServerAliveInterval` (zero: off); [`ConnectOptions::keepalive`] without one.
+    pub keepalive: Option<Duration>,
+}
+
+impl Endpoint {
+    fn connect_timeout(&self, opts: &ConnectOptions) -> Duration {
+        self.connect_timeout.unwrap_or(opts.connect_timeout)
+    }
+
+    fn keepalive(&self, opts: &ConnectOptions) -> Option<Duration> {
+        self.keepalive.or(opts.keepalive).filter(|d| !d.is_zero())
+    }
 }
 
 /// The target and, with `ProxyJump`, the hops in front of it (dialled in order: the first
@@ -81,6 +95,8 @@ impl Default for Endpoint {
             identity_files: Vec::new(),
             identities_only: false,
             known_hosts: Vec::new(),
+            connect_timeout: None,
+            keepalive: None,
         }
     }
 }
@@ -142,6 +158,12 @@ fn endpoint(dest: &Dest, cfg: &SshConfig, home: &Path, proxied: bool) -> Result<
             identity_files,
             identities_only: hc.identities_only,
             known_hosts,
+            // Zero is OpenSSH's "however long the system takes": our default then.
+            connect_timeout: hc
+                .connect_timeout
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs),
+            keepalive: hc.server_alive_interval.map(Duration::from_secs),
         },
         jumps: if proxied {
             Vec::new()
@@ -328,6 +350,14 @@ impl HostKeyQuestion {
             .with_context(|| format!("writing {}", self.learn_to.display()))
     }
 
+    /// Whether this key is on record for the host by now.
+    pub fn is_recorded(&self) -> bool {
+        matches!(
+            known_hosts::check(&self.known_hosts, &self.host, self.port, &self.blob),
+            known_hosts::HostKeyStatus::Known
+        )
+    }
+
     /// A CHANGED key the user explicitly chose to trust: remove the old recorded key(s) of this
     /// type for the host (backups in `<file>.old`) and record this one. Never a default.
     pub fn replace(&self) -> Result<usize> {
@@ -503,6 +533,8 @@ pub enum DomainEvent {
     Connected { connects: u32 },
     /// A port forward could not be set up (bind failed, the server refused, ...).
     ForwardFailed { forward: String, error: String },
+    /// A `-R` forward that failed after a reconnect works again.
+    ForwardRestored { forward: String },
 }
 
 pub type DomainEvents = Arc<dyn Fn(DomainEvent) + Send + Sync>;
@@ -579,6 +611,8 @@ pub struct ClientHandler {
     prompt: Option<HostKeyPrompt>,
     via: Option<String>,
     issue: Arc<Mutex<Option<SshError>>>,
+    /// Set once the user was asked something: the time that takes is not the server's.
+    asking: Arc<AtomicBool>,
     /// The local agent socket, only on the target and only with forwarding on.
     agent_fwd: Option<PathBuf>,
     /// Remote forwards requested on this connection.
@@ -663,6 +697,7 @@ impl client::Handler for ClientHandler {
                     });
                     return Ok(false);
                 };
+                self.asking.store(true, Ordering::Relaxed);
                 if prompt(q.clone()).await {
                     // A write failure only means the next connection asks again.
                     let _ = q.accept();
@@ -687,13 +722,13 @@ impl client::Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         #[cfg(unix)]
-        if let Some(sock) = &self.agent_fwd
-            && let Ok(mut agent) = tokio::net::UnixStream::connect(sock).await
-        {
-            reply.accept().await;
+        if let Some(sock) = self.agent_fwd.clone() {
             tokio::spawn(async move {
-                let mut ch = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut ch, &mut agent).await;
+                if let Ok(mut agent) = tokio::net::UnixStream::connect(sock).await {
+                    reply.accept().await;
+                    let mut ch = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut ch, &mut agent).await;
+                }
             });
         }
         #[cfg(not(unix))]
@@ -721,17 +756,18 @@ impl client::Handler for ClientHandler {
         let Some((host, port)) = target else {
             return Ok(());
         };
-        match tokio::net::TcpStream::connect((host.as_str(), port)).await {
-            Ok(mut local) => {
-                let _ = local.set_nodelay(true);
-                reply.accept().await;
-                tokio::spawn(async move {
+        // In its own task: a destination that is slow to answer must not hold up the session.
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+                Ok(mut local) => {
+                    let _ = local.set_nodelay(true);
+                    reply.accept().await;
                     let mut ch = channel.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut ch, &mut local).await;
-                });
+                }
+                Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
             }
-            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
-        }
+        });
         Ok(())
     }
 
@@ -796,6 +832,8 @@ impl client::Handler for ClientHandler {
 #[derive(Debug, Default)]
 pub struct ExecOutput {
     pub status: Option<u32>,
+    /// The command was killed by this signal (`TERM`, `KILL`, ...), so it has no status.
+    pub signal: Option<String>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -820,14 +858,78 @@ struct TargetExtras {
     remote: RemoteMap,
 }
 
-fn client_config(opts: &ConnectOptions) -> Arc<client::Config> {
+/// Messages a channel may queue for its reader. The bytes are bounded by the receive window
+/// (vendor/russh/LADYBIRD.md); this bounds the count, for a peer that sends tiny packets. Until
+/// it is reached, a slow reader never holds up the session's other channels.
+const CHANNEL_QUEUE: usize = 64 * 1024;
+
+/// How long a host key question may stay open.
+const PROMPT_TIME: Duration = Duration::from_secs(600);
+
+/// Host key algorithms to ask `ep` for, best first: the types known_hosts has for it, then the
+/// rest. RSA only with SHA-2 signatures, as OpenSSH since 8.8.
+fn host_key_algorithms(ep: &Endpoint) -> Vec<Algorithm> {
+    let recorded = known_hosts::recorded_algorithms(&ep.known_hosts, &ep.host, ep.port);
+    let is_recorded = |a: &Algorithm| {
+        // known_hosts says ssh-rsa for every RSA key, whichever hash the signature uses.
+        let name = match a {
+            Algorithm::Rsa { .. } => "ssh-rsa",
+            a => a.as_str(),
+        };
+        recorded.iter().any(|r| r == name)
+    };
+    let mut all: Vec<Algorithm> = russh::Preferred::DEFAULT
+        .key
+        .iter()
+        .filter(|a| !matches!(a, Algorithm::Rsa { hash: None }))
+        .cloned()
+        .collect();
+    // Stable: russh's order of preference holds within both halves.
+    all.sort_by_key(|a| !is_recorded(a));
+    all
+}
+
+/// russh's defaults, plus what servers limited to FIPS algorithms need: the NIST curves for the
+/// key exchange, and AES-128-GCM.
+fn algorithms(ep: &Endpoint) -> russh::Preferred {
+    use russh::{cipher, kex};
+    let base = russh::Preferred::DEFAULT;
+    let mut kexes = base.kex.to_vec();
+    let nist = [
+        kex::ECDH_SHA2_NISTP256,
+        kex::ECDH_SHA2_NISTP384,
+        kex::ECDH_SHA2_NISTP521,
+    ];
+    // After the last real exchange, before the extension markers at the end of the list.
+    let at = kexes
+        .iter()
+        .rposition(|k| k.as_ref().starts_with("curve25519"))
+        .map_or(0, |i| i + 1);
+    kexes.splice(at..at, nist);
+    let mut ciphers = base.cipher.to_vec();
+    let at = ciphers
+        .iter()
+        .position(|c| *c == cipher::AES_256_GCM)
+        .map_or(ciphers.len(), |i| i + 1);
+    ciphers.insert(at, cipher::AES_128_GCM);
+    russh::Preferred {
+        kex: kexes.into(),
+        key: host_key_algorithms(ep).into(),
+        cipher: ciphers.into(),
+        ..base
+    }
+}
+
+fn client_config(ep: &Endpoint, opts: &ConnectOptions) -> Arc<client::Config> {
     Arc::new(client::Config {
         client_id: russh::SshId::Standard(
             concat!("SSH-2.0-Ladybird_", env!("CARGO_PKG_VERSION")).into(),
         ),
-        keepalive_interval: opts.keepalive,
+        keepalive_interval: ep.keepalive(opts),
         keepalive_max: 3,
         nodelay: true,
+        channel_buffer_size: CHANNEL_QUEUE,
+        preferred: algorithms(ep),
         ..Default::default()
     })
 }
@@ -843,6 +945,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let issue = Arc::new(Mutex::new(None));
+    let asking = Arc::new(AtomicBool::new(false));
     let handler = ClientHandler {
         host: ep.host.clone(),
         port: ep.port,
@@ -850,21 +953,19 @@ where
         prompt: opts.prompt.clone(),
         via,
         issue: issue.clone(),
+        asking: asking.clone(),
         agent_fwd: extras.agent_fwd,
         remote: extras.remote,
     };
-    // A prompt may wait for the user: allow it ten minutes on top of the normal timeout.
-    let limit = opts.connect_timeout
-        + if opts.prompt.is_some() {
-            Duration::from_secs(600)
-        } else {
-            Duration::ZERO
-        };
-    let res = tokio::time::timeout(
-        limit,
-        client::connect_stream(client_config(opts), stream, handler),
-    )
-    .await;
+    let connecting = client::connect_stream(client_config(ep, opts), stream, handler);
+    tokio::pin!(connecting);
+    let res = match tokio::time::timeout(ep.connect_timeout(opts), &mut connecting).await {
+        // Not the server's fault: a question is waiting for the user.
+        Err(_) if asking.load(Ordering::Relaxed) => {
+            tokio::time::timeout(PROMPT_TIME, &mut connecting).await
+        }
+        r => r,
+    };
     let taken = issue.lock().ok().and_then(|mut g| g.take());
     if let Some(e) = taken {
         return Err(e.into());
@@ -915,43 +1016,110 @@ async fn rsa_hash(handle: &Handle<ClientHandler>, key: &PublicKey) -> Option<rus
     }
 }
 
+/// What one offered key led to.
+enum Offer {
+    Accepted,
+    Refused,
+    /// The server closed the connection: it takes only so many keys (`MaxAuthTries`).
+    HungUp,
+}
+
+/// Sort out the answer to one key and note it in `tried`.
+fn offered(
+    res: Result<client::AuthResult, String>,
+    name: String,
+    handle: &Handle<ClientHandler>,
+    tried: &mut Vec<String>,
+) -> Offer {
+    match res {
+        Ok(r) if r.success() => return Offer::Accepted,
+        Ok(_) => tried.push(name),
+        Err(_) if handle.is_closed() => {
+            tried.push(name);
+            return Offer::HungUp;
+        }
+        Err(e) => tried.push(format!("{name} ({e})")),
+    }
+    Offer::Refused
+}
+
 async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     ep: &Endpoint,
     opts: &ConnectOptions,
 ) -> Result<()> {
     let mut tried: Vec<String> = Vec::new();
-    // Public halves of the configured identity files (IdentitiesOnly filters agent keys by them).
-    let wanted: Vec<PublicKey> = ep
+    if try_keys(handle, ep, opts, &mut tried).await? {
+        return Ok(());
+    }
+    if handle.is_closed() {
+        tried.push(
+            "then the server hung up: too many keys were offered (name the right one with \
+             IdentityFile, and set IdentitiesOnly yes, for this host in ~/.ssh/config)"
+                .into(),
+        );
+    }
+    Err(SshError::AuthFailed {
+        user: ep.user.clone(),
+        host: ep.host.clone(),
+        tried,
+    }
+    .into())
+}
+
+/// Offer the agent's keys, then the identity files, until one is accepted (`true`), there are no
+/// more, or the server hangs up.
+async fn try_keys(
+    handle: &mut Handle<ClientHandler>,
+    ep: &Endpoint,
+    opts: &ConnectOptions,
+    tried: &mut Vec<String>,
+) -> Result<bool> {
+    // Public halves of the configured identity files.
+    let wanted: Vec<(PathBuf, PublicKey)> = ep
         .identity_files
         .iter()
         .filter_map(|f| {
             let mut p = f.clone().into_os_string();
             p.push(".pub");
-            russh::keys::load_public_key(PathBuf::from(p)).ok()
+            let key = russh::keys::load_public_key(PathBuf::from(p)).ok()?;
+            Some((f.clone(), key))
         })
         .collect();
+    let rank = |k: &PublicKey| {
+        wanted
+            .iter()
+            .position(|(_, w)| w.key_data() == k.key_data())
+    };
+    let mut from_agent: Vec<PublicKey> = Vec::new();
     if let Some(sock) = agent_socket(&opts.agent) {
         match AgentClient::connect_uds(&sock).await {
             Ok(mut agent) => {
-                let ids = agent.request_identities().await.unwrap_or_default();
-                for id in ids {
-                    let AgentIdentity::PublicKey { key, .. } = id else {
-                        continue;
-                    };
-                    if ep.identities_only && !wanted.iter().any(|w| w.key_data() == key.key_data())
-                    {
-                        continue;
-                    }
+                let mut keys: Vec<PublicKey> = agent
+                    .request_identities()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|id| match id {
+                        AgentIdentity::PublicKey { key, .. } => Some(key),
+                        _ => None,
+                    })
+                    .filter(|k| !ep.identities_only || rank(k).is_some())
+                    .collect();
+                // The configured ones first (as ssh does): servers allow six tries by default.
+                keys.sort_by_key(|k| rank(k).unwrap_or(usize::MAX));
+                for key in keys {
                     let hash = rsa_hash(handle, &key).await;
-                    let fp = short_fp(&key);
-                    match handle
+                    let name = format!("agent key {}", short_fp(&key));
+                    from_agent.push(key.clone());
+                    let res = handle
                         .authenticate_publickey_with(&ep.user, key, hash, &mut agent)
                         .await
-                    {
-                        Ok(r) if r.success() => return Ok(()),
-                        Ok(_) => tried.push(format!("agent key {fp}")),
-                        Err(e) => tried.push(format!("agent key {fp} ({e})")),
+                        .map_err(|e| e.to_string());
+                    match offered(res, name, handle, tried) {
+                        Offer::Accepted => return Ok(true),
+                        Offer::HungUp => return Ok(false),
+                        Offer::Refused => {}
                     }
                 }
             }
@@ -962,19 +1130,24 @@ async fn authenticate(
         if !f.is_file() {
             continue;
         }
+        // Refused from the agent already: asking again only uses up a try (and a passphrase).
+        if wanted
+            .iter()
+            .any(|(p, k)| p == f && from_agent.iter().any(|a| a.key_data() == k.key_data()))
+        {
+            continue;
+        }
         let name = f.display().to_string();
         let key = match opts.keys.get(f) {
             Some(k) => k,
-            None => match russh::keys::load_secret_key(f, None) {
-                Ok(k) => Arc::new(k),
-                Err(russh::keys::Error::KeyIsEncrypted) => {
-                    match unlock(f, &name, opts, &mut tried).await {
-                        Some(k) => k,
-                        None => continue,
-                    }
-                }
-                Err(_) => {
-                    tried.push(format!("{name} (unreadable or unsupported)"));
+            None => match load_key(f) {
+                KeyFile::Ready(k) => k,
+                KeyFile::Encrypted => match unlock(f, &name, opts, tried).await {
+                    Some(k) => k,
+                    None => continue,
+                },
+                KeyFile::Unusable(why) => {
+                    tried.push(format!("{name} ({why})"));
                     continue;
                 }
             },
@@ -983,19 +1156,55 @@ async fn authenticate(
         let hash = rsa_hash(handle, &public).await;
         let res = handle
             .authenticate_publickey(&ep.user, PrivateKeyWithHashAlg::new(key, hash))
-            .await;
-        match res {
-            Ok(r) if r.success() => return Ok(()),
-            Ok(_) => tried.push(name),
-            Err(e) => tried.push(format!("{name} ({e})")),
+            .await
+            .map_err(|e| e.to_string());
+        match offered(res, name, handle, tried) {
+            Offer::Accepted => return Ok(true),
+            Offer::HungUp => return Ok(false),
+            Offer::Refused => {}
         }
     }
-    Err(SshError::AuthFailed {
-        user: ep.user.clone(),
-        host: ep.host.clone(),
-        tried,
+    Ok(false)
+}
+
+enum KeyFile {
+    Ready(Arc<russh::keys::PrivateKey>),
+    Encrypted,
+    /// Not a key we can use, and why.
+    Unusable(String),
+}
+
+/// Older private key files this client cannot read (OpenSSH can). `ssh-keygen -p` rewrites a
+/// key in the current format in place.
+const OLD_FORMAT: &str = "key file format not supported; `ssh-keygen -p -f` on it converts it";
+
+fn load_key(f: &Path) -> KeyFile {
+    let text = match std::fs::read_to_string(f) {
+        Ok(t) => zeroize::Zeroizing::new(t),
+        Err(e) => return KeyFile::Unusable(format!("unreadable: {e}")),
+    };
+    let has = |l: &str| text.lines().any(|x| x.trim_end() == l);
+    if has("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        // PKCS#8. Which cipher and key derivation it uses shows before the passphrase matters
+        // (LibreSSL's ssh-keygen, so macOS's, derives with SHA-1, which russh leaves out).
+        return match russh::keys::decode_secret_key(&text, Some("")) {
+            Err(e) if format!("{e:?}").contains("UnsupportedAlgorithm") => {
+                KeyFile::Unusable(OLD_FORMAT.into())
+            }
+            _ => KeyFile::Encrypted,
+        };
     }
-    .into())
+    // Encrypted "EC PRIVATE KEY" files: russh decrypts this PEM variant for RSA only, and would
+    // call every passphrase wrong.
+    if has("-----BEGIN EC PRIVATE KEY-----") && text.contains("Proc-Type: 4,ENCRYPTED") {
+        return KeyFile::Unusable(OLD_FORMAT.into());
+    }
+    match russh::keys::decode_secret_key(&text, None) {
+        Ok(k) => KeyFile::Ready(Arc::new(k)),
+        Err(russh::keys::Error::KeyIsEncrypted) => KeyFile::Encrypted,
+        Err(_) if text.contains("PRIVATE KEY-----") => KeyFile::Unusable(OLD_FORMAT.into()),
+        Err(_) => KeyFile::Unusable("not a private key file".into()),
+    }
 }
 
 /// Ask for the passphrase of an encrypted identity file (up to three tries, as ssh does) and
@@ -1079,25 +1288,27 @@ impl Session {
             };
             let h = match handles.last() {
                 None => {
-                    let s = tcp(ep, opts.connect_timeout).await?;
+                    let s = tcp(ep, ep.connect_timeout(opts)).await?;
                     handshake(ep, s, opts, None, extras).await
                 }
                 Some(prev) => {
                     let via = all[i - 1].alias.clone();
-                    let ch = prev
-                        .channel_open_direct_tcpip(
-                            ep.host.clone(),
-                            u32::from(ep.port),
-                            "127.0.0.1",
-                            0,
+                    let open = prev.channel_open_direct_tcpip(
+                        ep.host.clone(),
+                        u32::from(ep.port),
+                        "127.0.0.1",
+                        0,
+                    );
+                    let failed = || {
+                        format!(
+                            "ProxyJump {via} could not reach {}",
+                            known_hosts::host_entry(&ep.host, ep.port)
                         )
+                    };
+                    let ch = tokio::time::timeout(ep.connect_timeout(opts), open)
                         .await
-                        .with_context(|| {
-                            format!(
-                                "ProxyJump {via} could not reach {}",
-                                known_hosts::host_entry(&ep.host, ep.port)
-                            )
-                        })?;
+                        .map_err(|_| anyhow!("{}: timed out", failed()))?
+                        .with_context(failed)?;
                     handshake(ep, ch.into_stream(), opts, Some(via), extras).await
                 }
             };
@@ -1224,6 +1435,9 @@ impl Session {
             format!("sh -c {}", crate::ssh::sq(&script)).as_bytes(),
         )
         .await?;
+        if !confirmed(&mut ch).await? {
+            bail!("the remote host refused to run a command");
+        }
         let mut out = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -1247,7 +1461,8 @@ impl Session {
                         }
                     }
                 }
-                Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::Close) | None => {
+                // Not at the exit status: sshd may send it before the last of the output.
+                Some(ChannelMsg::Close) | None => {
                     bail!("agent forwarding setup failed on the remote host")
                 }
                 Some(_) => {}
@@ -1257,26 +1472,50 @@ impl Session {
 
     /// Run `cmd` with the remote shell, feeding `stdin` (then EOF). Waits for the exit status.
     pub async fn exec(&self, cmd: &str, stdin: Option<&Path>) -> Result<ExecOutput> {
+        let input = match stdin {
+            Some(p) => Some(
+                tokio::fs::File::open(p)
+                    .await
+                    .with_context(|| format!("opening {}", p.display()))?,
+            ),
+            None => None,
+        };
         let mut ch = self.handle.channel_open_session().await?;
+        send_locale(&ch).await?;
         ch.exec(true, cmd.as_bytes()).await?;
-        if let Some(p) = stdin {
-            let f = tokio::fs::File::open(p)
-                .await
-                .with_context(|| format!("opening {}", p.display()))?;
-            ch.data(f).await?;
+        if !confirmed(&mut ch).await? {
+            bail!("the remote host refused to run a command");
         }
-        ch.eof().await?;
-        let mut out = ExecOutput::default();
-        while let Some(msg) = ch.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => cap_extend(&mut out.stdout, &data),
-                ChannelMsg::ExtendedData { data, .. } => cap_extend(&mut out.stderr, &data),
-                ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),
-                ChannelMsg::Close => break,
-                _ => {}
+        let (mut rd, wr) = ch.split();
+        // Both at once: a command may print before it has read all of its input, or never read
+        // it. Then feeding ends with an error that its exit status explains better.
+        let feed = async {
+            if let Some(f) = input {
+                let _ = wr.data(f).await;
             }
+            let _ = wr.eof().await;
+        };
+        let collect = async {
+            let mut out = ExecOutput::default();
+            while let Some(msg) = rd.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => cap_extend(&mut out.stdout, &data),
+                    ChannelMsg::ExtendedData { data, .. } => cap_extend(&mut out.stderr, &data),
+                    ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),
+                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                        out.signal = Some(signal_name_text(&signal_name));
+                    }
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            out
+        };
+        tokio::pin!(feed, collect);
+        tokio::select! {
+            out = &mut collect => Ok(out),
+            () = &mut feed => Ok(collect.await),
         }
-        Ok(out)
     }
 
     /// Find the remote `ladybirdd` (starting it when it is not running).
@@ -1356,14 +1595,91 @@ impl Session {
     /// Plain mode: a remote login shell on a PTY. Agent forwarding only when it was asked for
     /// ([`ConnectOptions::forward_agent`]); never X11.
     pub async fn open_pty(&self, term: &str, cols: u32, rows: u32) -> Result<Channel<Msg>> {
-        let ch = self.handle.channel_open_session().await?;
+        let mut ch = self.handle.channel_open_session().await?;
         if self.forward_agent {
             ch.agent_forward(false).await?;
         }
-        ch.request_pty(true, term, cols, rows, 0, 0, &[]).await?;
+        // Our text is UTF-8: without IUTF8 the remote line editor erases one byte of a
+        // multi-byte character at a time. Everything else keeps the server's defaults.
+        let modes = [(russh::Pty::IUTF8, 1)];
+        ch.request_pty(true, term, cols, rows, 0, 0, &modes).await?;
+        if !confirmed(&mut ch).await? {
+            bail!("the remote host refused a terminal (PermitTTY no?)");
+        }
+        send_locale(&ch).await?;
         ch.request_shell(true).await?;
+        if !confirmed(&mut ch).await? {
+            bail!("the remote host refused to start a shell");
+        }
         Ok(ch)
     }
+}
+
+/// Pass our locale on, as the ssh_config of macOS and Debian does (SendEnv LANG LC_*): a
+/// `ladybirdd` started this way gives it to its panes. The server decides what it accepts, and
+/// does not say.
+async fn send_locale(ch: &Channel<Msg>) -> Result<()> {
+    for name in ["LANG", "LC_ALL", "LC_CTYPE"] {
+        if let Ok(v) = std::env::var(name)
+            && !v.is_empty()
+        {
+            ch.set_env(false, name, v).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Wait for the server's yes or no to the request just sent on `ch` (nothing else can arrive
+/// before it: no command runs yet).
+async fn confirmed(ch: &mut Channel<Msg>) -> Result<bool> {
+    loop {
+        match ch.wait().await {
+            Some(ChannelMsg::Success) => return Ok(true),
+            Some(ChannelMsg::Failure) => return Ok(false),
+            Some(ChannelMsg::Close) | None => bail!("the remote host closed the channel"),
+            Some(_) => {}
+        }
+    }
+}
+
+/// `TERM`, `KILL`, ... Unknown names come from the server: printable ASCII only.
+pub fn signal_name_text(s: &russh::Sig) -> String {
+    use russh::Sig;
+    match s {
+        Sig::ABRT => "ABRT".into(),
+        Sig::ALRM => "ALRM".into(),
+        Sig::FPE => "FPE".into(),
+        Sig::HUP => "HUP".into(),
+        Sig::ILL => "ILL".into(),
+        Sig::INT => "INT".into(),
+        Sig::KILL => "KILL".into(),
+        Sig::PIPE => "PIPE".into(),
+        Sig::QUIT => "QUIT".into(),
+        Sig::SEGV => "SEGV".into(),
+        Sig::TERM => "TERM".into(),
+        Sig::USR1 => "USR1".into(),
+        Sig::Custom(n) => n.chars().filter(char::is_ascii_graphic).take(32).collect(),
+    }
+}
+
+/// The shell's exit code for a command killed by `signal` (128 + its number), for the signals
+/// whose number is the same everywhere; 255 otherwise.
+pub fn signal_exit_code(signal: &str) -> u8 {
+    let n = match signal {
+        "HUP" => 1,
+        "INT" => 2,
+        "QUIT" => 3,
+        "ILL" => 4,
+        "ABRT" => 6,
+        "FPE" => 8,
+        "KILL" => 9,
+        "SEGV" => 11,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "TERM" => 15,
+        _ => return 255,
+    };
+    128 + n
 }
 
 fn cap_extend(buf: &mut Vec<u8>, data: &[u8]) {
@@ -1423,6 +1739,32 @@ impl Drop for LocalForward {
 /// Host key, auth and missing-server errors: retrying the same connection cannot help.
 pub fn is_final(e: &anyhow::Error) -> bool {
     e.downcast_ref::<SshError>().is_some()
+}
+
+/// Ask for a refused `-R` forward again until it works or the session is gone. After a network
+/// drop the server may not know yet that the old session is dead, and that one still holds the
+/// port: sshd frees it when its own timeouts (`ClientAliveInterval`, TCP keepalive) end it.
+async fn retry_forward(
+    session: std::sync::Weak<Session>,
+    f: ForwardSpec,
+    events: Option<DomainEvents>,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
+        let Some(s) = session.upgrade().filter(|s| !s.is_closed()) else {
+            return;
+        };
+        if s.remote_forward(&f).await.is_ok() {
+            if let Some(report) = &events {
+                report(DomainEvent::ForwardRestored {
+                    forward: format!("-R {f}"),
+                });
+            }
+            return;
+        }
+    }
 }
 
 impl Domain {
@@ -1506,8 +1848,9 @@ impl Domain {
     }
 
     /// Re-request the remote forwards and the agent link on a fresh session. Failures are
-    /// reported, never fatal: the pane matters more than a forward.
-    async fn after_connect(&self, s: &Session) {
+    /// reported, never fatal: the pane matters more than a forward. A refused forward is asked
+    /// for again while the session lives ([`retry_forward`]).
+    async fn after_connect(&self, s: &Arc<Session>) {
         let fwds = self
             .remote_forwards
             .lock()
@@ -1519,6 +1862,11 @@ impl Domain {
                     forward: format!("-R {f}"),
                     error: format!("{e:#}"),
                 });
+                tokio::spawn(retry_forward(
+                    Arc::downgrade(s),
+                    f,
+                    self.opts.events.clone(),
+                ));
             }
         }
         if self.agent_link && self.opts.forward_agent {
@@ -1672,7 +2020,7 @@ impl Domain {
                 }
             }
         }
-        unreachable!("the loop returns on its second round")
+        bail!("the remote ladybirdd's socket cannot be reached")
     }
 
     /// [`Domain::open`] as a Unix stream ([`pipe`]).
@@ -1700,3 +2048,7 @@ impl Domain {
 #[cfg(test)]
 #[path = "native_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "openssh_tests.rs"]
+mod openssh_tests;

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct McpArgs {
-    /// Only expose tools that read (list_panes, capture, wait, session_tree, pending_prompts).
+    /// Only expose tools that read (list_panes, capture, search_history, ...), none that run or type.
     #[arg(long)]
     pub read_only: bool,
 }
@@ -55,7 +55,8 @@ panes or splits (wait: true returns their output), wait to block until a pane fi
 a status, capture to read output (block: \"last\" = the last command's output), send to type into \
 a pane, attention to see panes that need the user (waiting, stalled, finished, unread), \
 pending_prompts to see agents waiting on a permission prompt, fork_pane to branch a pane \
-in the session tree, and set_status / notify to report your own progress. Tools act on the user's \
+in the session tree, and set_status / notify to report your own progress. fleet_run gives one task \
+to several agents in separate worktrees; fleet_compare and fleet_pick choose the best result. Tools act on the user's \
 real terminals: send and run execute input there.";
 
 fn server_info() -> Value {
@@ -370,13 +371,13 @@ const TOOLS: &[Tool] = &[
         description: "Block until a pane's command exits or its status becomes done/failed. \
             With until: exit (process exit only), idle (not working), prompt (ready for input: a \
             shell prompt, or an agent or command asking); with fresh, only a command that ends \
-            after this call counts (use it right after send). With states, wait until the \
+            after the last send to the pane (or after this call) counts. With states, wait until the \
             status is one of them instead (e.g. [\"waiting\",\"done\",\"failed\"] for an agent).",
         props: || {
             json!({
                 "target": s(TARGET),
                 "until": enum_s("What to wait for (default done)", &["done", "exit", "idle", "prompt"]),
-                "fresh": boolean("Ignore the current state: wait for a command to end after this call"),
+                "fresh": boolean("Ignore the current state: wait for the command just sent, or the next one, to end"),
                 "states": { "type": "array", "items": { "type": "string", "enum": STATES },
                             "description": "Return when the status is one of these" },
                 "timeout_s": int("Give up after this many seconds (default 600, max 3600)"),
@@ -626,6 +627,133 @@ const TOOLS: &[Tool] = &[
         props: || json!({ "id": s("Plan id") }),
         required: &["id"],
     },
+    Tool {
+        name: "fleet_run",
+        title: "Give one task to several agents",
+        read_only: false,
+        description: "Start the same prompt in several coding agents at once, each in its own git \
+            worktree and branch from one base commit, optionally with a check command that runs \
+            in each worktree when its agent is done. Returns the fleet; follow it with \
+            fleet_show (wait: true), look at the results with fleet_compare, and merge one with \
+            fleet_pick.",
+        props: || {
+            json!({
+                "prompt": s("The task every agent gets"),
+                "agents": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "The agents, at most 16 attempts in all",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": enum_s("Agent", &["claude", "codex", "gemini", "agy"]),
+                            "count": int("How many of it (default 1)"),
+                            "args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments, e.g. a model" },
+                            "bin": s("Executable to run instead of the agent's default name (wrappers)"),
+                        },
+                        "required": ["kind"],
+                        "additionalProperties": false,
+                    },
+                },
+                "check": s("Shell command run in each worktree when its agent is done, e.g. \"cargo test\""),
+                "check_timeout_s": int("Stop a check after this many seconds (default 1800)"),
+                "timeout_s": int("Stop an agent after this many seconds (default: no limit)"),
+                "max_parallel": int("Attempts that run at the same time (default: all)"),
+                "name": s("Name of the fleet, its worktrees and branches (default: fleet, fleet-2, ...)"),
+                "base": s("Commit or branch every attempt starts from (default: HEAD of the main checkout)"),
+                "cwd": s("A directory in the repository (default: this agent's directory)"),
+                "session": s("Session id or name for the panes"),
+            })
+        },
+        required: &["prompt", "agents"],
+    },
+    Tool {
+        name: "fleet_list",
+        title: "List fleets",
+        read_only: true,
+        description: "The fleets (one task given to several agents) with the state of every \
+            attempt.",
+        props: || json!({ "all": boolean("Include fleets that were cleaned up") }),
+        required: &[],
+    },
+    Tool {
+        name: "fleet_show",
+        title: "Show a fleet",
+        read_only: true,
+        description: "A fleet's attempts: state, elapsed time, pane, worktree, branch, and the \
+            check's result with its last output. With wait: true, block until every attempt is \
+            finished.",
+        props: || {
+            json!({
+                "fleet": s("Fleet id (default: the newest)"),
+                "wait": boolean("Wait until no attempt is queued, running or being checked"),
+                "timeout_s": int("With wait: give up after this many seconds (default 600, max 3600)"),
+            })
+        },
+        required: &[],
+    },
+    Tool {
+        name: "fleet_compare",
+        title: "Compare a fleet's attempts",
+        read_only: true,
+        description: "What every attempt of a fleet did, read from git now: commits, files and \
+            lines changed, uncommitted files, the check's result, and which files several \
+            attempts touched.",
+        props: || json!({ "fleet": s("Fleet id (default: the newest)") }),
+        required: &[],
+    },
+    Tool {
+        name: "fleet_pick",
+        title: "Take a fleet attempt's work",
+        read_only: false,
+        description: "Merge an attempt (merge: true), or only some files of it (files), into \
+            the main checkout's branch. Refuses a main checkout with uncommitted changes. On a \
+            conflict nothing is changed and the conflicting files are returned. With neither, \
+            only marks the attempt as picked and returns its worktree. The other attempts stay \
+            until fleet_clean.",
+        props: || {
+            json!({
+                "fleet": s("Fleet id (default: the newest)"),
+                "attempt": s("Attempt id (claude-1) or number"),
+                "merge": boolean("Merge the whole attempt"),
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Merge only these files or directories" },
+                "commit": s("Commit its uncommitted changes first with this message (\"\" for the default)"),
+                "into": s("Target branch; the main checkout must be on it (default: its branch when the fleet started)"),
+                "message": s("Message of the merge commit"),
+            })
+        },
+        required: &["attempt"],
+    },
+    Tool {
+        name: "fleet_stop",
+        title: "Stop a fleet",
+        read_only: false,
+        description: "Stop attempts that are queued, running or being checked. Their worktrees \
+            and what they did so far stay.",
+        props: || {
+            json!({
+                "fleet": s("Fleet id (default: the newest)"),
+                "attempts": { "type": "array", "items": { "type": "string" }, "description": "Only these attempts (default: all)" },
+            })
+        },
+        required: &[],
+    },
+    Tool {
+        name: "fleet_clean",
+        title: "Clean up a fleet",
+        read_only: false,
+        description: "Remove the worktrees, branches and panes of a fleet's attempts. Attempts \
+            that still run or have work that is not merged are kept and named with the reason, \
+            unless force.",
+        props: || {
+            json!({
+                "fleet": s("Fleet id (default: the newest)"),
+                "attempts": { "type": "array", "items": { "type": "string" }, "description": "Only these attempts (default: all)" },
+                "force": boolean("Also stop running attempts and remove work that is not merged"),
+            })
+        },
+        required: &[],
+    },
 ];
 
 fn tools(read_only: bool) -> Vec<Value> {
@@ -651,7 +779,16 @@ fn tools(read_only: bool) -> Vec<Value> {
                     "readOnlyHint": t.read_only,
                     "destructiveHint": matches!(
                         t.name,
-                        "run" | "send" | "spawn_agent" | "finish_agent" | "plan_run" | "plan_cancel"
+                        "run"
+                            | "send"
+                            | "spawn_agent"
+                            | "finish_agent"
+                            | "plan_run"
+                            | "plan_cancel"
+                            | "fleet_run"
+                            | "fleet_pick"
+                            | "fleet_stop"
+                            | "fleet_clean"
                     ),
                     "idempotentHint": t.read_only,
                     "openWorldHint": false,
@@ -1073,8 +1210,141 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
         }
         "plan_status" => ok(crate::plan::status_json(ctx, arg_str(a, "id"))?),
         "plan_cancel" => ok(crate::plan::cancel_json(ctx, need_str(a, "id")?)?),
+        "fleet_run" => fleet_run_tool(ctx, a),
+        "fleet_list" => ok(ctx.connect()?.call(
+            "fleet.list",
+            json!({ "all": a.get("all").and_then(Value::as_bool).unwrap_or(false) }),
+        )?),
+        "fleet_show" => {
+            let p = fleet_param(a);
+            let mut c = ctx.connect()?;
+            let v = if a.get("wait").and_then(Value::as_bool).unwrap_or(false) {
+                let t = Duration::from_secs_f64(clamp_timeout(a));
+                crate::fleet::wait_for(&mut c, p, Some(t))?
+            } else {
+                c.call("fleet.get", p)?
+            };
+            ok(v["fleet"].clone())
+        }
+        "fleet_compare" => {
+            let v = ctx.connect()?.call("fleet.compare", fleet_param(a))?;
+            ok(v["fleet"].clone())
+        }
+        "fleet_pick" => {
+            let mut p = fleet_param(a);
+            for k in ["attempt", "merge", "files", "commit", "into", "message"] {
+                insert_opt(&mut p, k, a.get(k).filter(|v| !v.is_null()).cloned());
+            }
+            let v = ctx.connect()?.call("fleet.pick", p)?;
+            let failed = crate::fleet::pick_code(&v) != 0;
+            answer(v, failed)
+        }
+        "fleet_stop" => {
+            let mut p = fleet_param(a);
+            insert_opt(&mut p, "attempts", a.get("attempts").cloned());
+            let v = ctx.connect()?.call("fleet.stop", p)?;
+            let mut out = v["fleet"].clone();
+            out["stopped"] = v["stopped"].clone();
+            ok(out)
+        }
+        "fleet_clean" => {
+            let mut p = fleet_param(a);
+            for k in ["attempts", "force"] {
+                insert_opt(&mut p, k, a.get(k).filter(|v| !v.is_null()).cloned());
+            }
+            let v = ctx.connect()?.call("fleet.clean", p)?;
+            let mut out = v["fleet"].clone();
+            out["removed"] = v["removed"].clone();
+            out["kept"] = v["kept"].clone();
+            answer(out, crate::fleet::clean_code(&v) != 0)
+        }
         _ => bail!("unknown tool {name}"),
     }
+}
+
+/// `fleet`, when it was given.
+fn fleet_param(a: &Value) -> Value {
+    let mut p = json!({});
+    insert_opt(&mut p, "fleet", arg_str(a, "fleet").map(|f| json!(f)));
+    p
+}
+
+/// A structured result that may say that not everything asked for was done.
+fn answer(v: Value, failed: bool) -> Result<Value> {
+    let mut r = ok(v)?;
+    r["isError"] = json!(failed);
+    Ok(r)
+}
+
+fn fleet_run_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
+    let prompt = a.get("prompt").and_then(Value::as_str).unwrap_or("");
+    crate::fleet::check_prompt(prompt)?;
+    let list = a
+        .get("agents")
+        .and_then(Value::as_array)
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| anyhow!("agents must be a list of {{kind, count?, args?, bin?}}"))?;
+    let mut wants = Vec::new();
+    for w in list {
+        let kind = crate::agent::parse_kind(need_str(w, "kind")?)
+            .ok_or_else(|| anyhow!("kind must be claude, codex, gemini or agy"))?;
+        let count = match w.get("count") {
+            None | Some(Value::Null) => 1,
+            Some(n) => n
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=crate::fleet::MAX_ATTEMPTS).contains(n))
+                .ok_or_else(|| anyhow!("count must be 1 to {}", crate::fleet::MAX_ATTEMPTS))?,
+        };
+        let args = match w.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(v)) => v
+                .iter()
+                .map(|x| x.as_str().map(String::from))
+                .collect::<Option<_>>()
+                .ok_or_else(|| anyhow!("args must be strings"))?,
+            Some(_) => bail!("args must be an array of strings"),
+        };
+        wants.push(crate::fleet::Want {
+            kind,
+            count,
+            args,
+            bin: arg_str(w, "bin").map(String::from),
+        });
+    }
+    let cwd = match arg_str(a, "cwd") {
+        Some(d) if ctx.remote().is_some() => d.to_string(),
+        None if ctx.remote().is_some() => bail!("the server is on another machine: pass cwd"),
+        d => crate::fleet::local_dir(d)?,
+    };
+    let mut p = json!({
+        "prompt": prompt,
+        "attempts": crate::fleet::attempts_json(&wants, prompt),
+        "cwd": cwd,
+    });
+    for k in [
+        "check",
+        "check_timeout_s",
+        "timeout_s",
+        "max_parallel",
+        "name",
+        "base",
+        "session",
+    ] {
+        insert_opt(&mut p, k, a.get(k).filter(|v| !v.is_null()).cloned());
+    }
+    insert_opt(
+        &mut p,
+        "worktree_root",
+        crate::fleet::env_root().map(Value::String),
+    );
+    insert_opt(
+        &mut p,
+        "parent",
+        crate::fleet::own_pane(ctx).map(Value::String),
+    );
+    let v = ctx.connect()?.call("fleet.run", p)?;
+    ok(v["fleet"].clone())
 }
 
 fn spawn_agent_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
@@ -1420,7 +1690,10 @@ mod tests {
                 "pending_prompts",
                 "plan_status",
                 "search_history",
-                "search_scrollback"
+                "search_scrollback",
+                "fleet_list",
+                "fleet_show",
+                "fleet_compare"
             ]
         );
     }

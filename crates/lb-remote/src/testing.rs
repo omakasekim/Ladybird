@@ -14,6 +14,11 @@
 //!   (never the test runner's own agent: `SSH_AUTH_SOCK` is removed otherwise);
 //! - [`TestServer::drop_sessions`] cuts every connection (reconnect tests);
 //! - [`TestServer::open_hostile_channels`] tries agent/X11/session channels towards the client.
+//!
+//! [`openssh`] runs the real OpenSSH `sshd` instead, for interop tests.
+
+#[cfg(unix)]
+pub mod openssh;
 
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};

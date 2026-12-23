@@ -48,6 +48,23 @@ fn placeholders_match_across_tables() {
 }
 
 #[test]
+fn particles_follow_the_word_before_them() {
+    let prev = current();
+    set(Locale::Ko);
+    assert_eq!(f(K::CloseAsk, &["서버"]), "서버를 닫을까요?");
+    assert_eq!(f(K::CloseAsk, &["탭"]), "탭을 닫을까요?");
+    assert_eq!(f(K::CloseAsk, &["빌드 3"]), "빌드 3을 닫을까요?");
+    assert_eq!(f(K::CloseAsk, &["빌드 2"]), "빌드 2를 닫을까요?");
+    assert_eq!(f(K::CloseAsk, &["api"]), "api을(를) 닫을까요?");
+    let to = |w: &str| particle(w, "(으)로 보냄").map(|x| x.1);
+    assert_eq!(to("서버"), Some("로"));
+    assert_eq!(to("서울"), Some("로"));
+    assert_eq!(to("집"), Some("으로"));
+    assert_eq!(particle("집", " 보냄"), None);
+    set(prev);
+}
+
+#[test]
 fn korean_table_is_korean() {
     // Guard against copy-pasted English: most Korean strings contain Hangul. The exceptions
     // are pure formats like "{0}, {1}".

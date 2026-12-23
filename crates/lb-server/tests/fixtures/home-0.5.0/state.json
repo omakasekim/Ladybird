@@ -1,0 +1,55 @@
+{
+  "active_session": "s1",
+  "journal_gen": 1,
+  "next_pane": 1,
+  "next_session": 1,
+  "next_tab": 1,
+  "panes": {
+    "1": {
+      "agent": null,
+      "cols": 80,
+      "command": [
+        "/bin/sh",
+        "-l"
+      ],
+      "created_at": 1798023174,
+      "cwd": "/private/tmp/lbfix/work",
+      "exit_code": null,
+      "id": "p1",
+      "label": null,
+      "pid": 32618,
+      "resume": null,
+      "rows": 24,
+      "status": {
+        "reason": null,
+        "since": 1798023174,
+        "source": "heuristic",
+        "state": "idle"
+      },
+      "title": "sh"
+    }
+  },
+  "sessions": [
+    {
+      "active_tab": "t1",
+      "created_at": 1798023174,
+      "id": "s1",
+      "name": "alpha",
+      "tabs": [
+        {
+          "active_pane": "p1",
+          "id": "t1",
+          "layout": {
+            "pane": "p1"
+          },
+          "title": "",
+          "zoomed": null
+        }
+      ]
+    }
+  ],
+  "shells": [
+    1
+  ],
+  "version": 1
+}

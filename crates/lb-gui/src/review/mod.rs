@@ -1,21 +1,32 @@
 //! Review overlay (v0.5, review): what parallel agents changed in their worktrees, without
-//! leaving Ladybird. A full-workspace overlay with the changed files on the left and a
-//! unified or split diff on the right, plus approve (merge), request changes (a message to the
-//! agent's pane) and discard.
+//! leaving Ladybird. A full-workspace overlay with the changed files on the left and the diff on
+//! the right, plus approve (merge), request changes (a message to the agent's pane) and discard.
 //!
+//! - The diff (`code.rs`, `rows.rs`) is monospace with syntax colours (`lex.rs`), marks the
+//!   words that changed (`intra.rs`), goes side by side when there is room, scrolls sideways for
+//!   long lines and can show more unchanged lines around the changes. Colours and changed words
+//!   are worked out only for lines that come into view, so a huge diff opens at once.
 //! - Data comes from `lb review --json` (worktree list) and `lb review NAME --json` (the diff),
-//!   run off the UI thread. All git work, path checks and the hardened git environment live in
+//!   run off the UI thread; more context for a file is `lb review NAME --context N --file PATH`.
+//!   All git work, path checks and the hardened git environment live in
 //!   lb-cli (`review.rs`); the GUI never runs git or reads worktree files itself.
 //! - Actions go through a confirmation step every time: a key or click only opens the dialog,
 //!   and only Enter/the confirm button in it runs `lb agent finish NAME --merge` (or
 //!   `--discard --force`), or sends the message. Tested in `tests.rs`.
-//! - Keys: j/k (↓/↑) files, n/p changes (hunks), enter expands a long file, s unified/split,
-//!   [ ] worktrees, a approve, r request changes, d discard, R reload, esc close.
+//! - Keys: j/k (↓/↑) files, n/p changes, enter expands a long file, x more context (X the whole
+//!   file), s unified/split, h/l (←/→) sideways, f file list, [ ] worktrees, a approve, r request
+//!   changes, d discard, R reload, esc close.
 
 pub mod a11y;
+mod code;
 pub mod diff;
+mod intra;
 pub mod lex;
+mod rows;
 mod view;
+
+#[cfg(test)]
+use rows::COLLAPSED_LINES;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +35,7 @@ use crate::chrome::widgets::TextInput;
 use crate::model::{AppState, Intent};
 use diff::{Diff, Limits};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -115,6 +126,13 @@ enum Done {
         name: String,
         result: Result<Diff, String>,
     },
+    /// One file again, with other context (an index into [`CONTEXT`]).
+    Context {
+        generation: u64,
+        file: usize,
+        level: usize,
+        result: Result<Diff, String>,
+    },
     Finish {
         what: Confirm,
         name: String,
@@ -122,8 +140,8 @@ enum Done {
     },
 }
 
-/// Lines a file shows before "N more lines: enter to expand".
-pub const COLLAPSED_LINES: usize = 400;
+/// Unchanged lines around each change, step by step: git's default, then more, then the file.
+pub const CONTEXT: [u32; 4] = [3, 20, 100, 10_000_000];
 
 pub struct ReviewView {
     pub worktrees: Vec<Worktree>,
@@ -137,22 +155,41 @@ pub struct ReviewView {
     pub diff_error: Option<String>,
     pub file: usize,
     pub expanded: HashSet<usize>,
+    /// Side by side this frame: the reader's choice, else whether there is room.
     pub split: bool,
-    /// First visible diff row.
+    /// The reader's choice of view (`s`), if any.
+    pub layout: Option<bool>,
+    /// The reader's choice to show or hide the file list (`f`), if any.
+    pub show_files: Option<bool>,
+    /// The file list was drawn last frame.
+    files_shown: bool,
+    /// First visible diff row, and how many pixels of it are scrolled away.
     pub scroll: usize,
+    scroll_px: f32,
+    /// First visible code column, and the part of a column a sideways swipe has left over.
+    pub hscroll: usize,
+    wheel_x: f32,
     pub file_scroll: usize,
+    /// How much context a file shows (an index into [`CONTEXT`]), when not the least.
+    context: HashMap<usize, usize>,
+    /// The file more context is being fetched for.
+    context_loading: Option<usize>,
     pub mode: Mode,
     /// Last outcome: (text, is_error).
     pub message: Option<(String, bool)>,
     pub(crate) compose: TextInput,
     /// Preselect this worktree (name, label or path) once the list arrives.
     want: Option<String>,
-    // Row cache for the selected file.
-    rows: Vec<Row>,
-    hunk_rows: Vec<usize>,
-    spans: Vec<Vec<Vec<(usize, usize, lex::Tok)>>>,
+    /// Rows of the selected file.
+    cache: rows::Rows,
     cache_key: Option<(usize, bool, bool, u64)>,
+    palette: Option<code::Palette>,
+    /// Counts replacements of the diff or a file in it.
+    revision: u64,
+    /// The newest diff request; answers to older ones are dropped.
     generation: u64,
+    /// Fetch the diff again even if the worktree stays the same.
+    stale: bool,
     runner: Option<Runner>,
     waker: Option<Waker>,
     tx: Sender<Done>,
@@ -161,6 +198,8 @@ pub struct ReviewView {
     pub inline: bool,
     /// Rows visible in the diff area last frame (page keys).
     pub(crate) page: usize,
+    /// Code columns visible last frame.
+    pub(crate) page_cols: usize,
     pub(crate) files_page: usize,
     /// Diff panel rect last frame (accessibility bounds).
     pub(crate) panel: crate::ui::Rect,
@@ -181,23 +220,33 @@ impl Default for ReviewView {
             file: 0,
             expanded: HashSet::new(),
             split: false,
+            layout: None,
+            show_files: None,
+            files_shown: false,
             scroll: 0,
+            scroll_px: 0.0,
+            hscroll: 0,
+            wheel_x: 0.0,
             file_scroll: 0,
+            context: HashMap::new(),
+            context_loading: None,
             mode: Mode::Browse,
             message: None,
             compose: TextInput::default(),
             want: None,
-            rows: Vec::new(),
-            hunk_rows: Vec::new(),
-            spans: Vec::new(),
+            cache: rows::Rows::default(),
             cache_key: None,
+            palette: None,
+            revision: 0,
             generation: 0,
+            stale: false,
             runner: None,
             waker: None,
             tx,
             rx,
             inline: false,
             page: 20,
+            page_cols: 80,
             files_page: 10,
             panel: crate::ui::Rect::default(),
         }
@@ -300,8 +349,10 @@ impl ReviewView {
         self.reload();
     }
 
+    /// Fetches the list and the shown diff again; the reader's place is kept.
     pub fn reload(&mut self) {
         self.listing = true;
+        self.stale = true;
         self.list_error = None;
         let args = vec!["--json".into(), "review".into(), "--all".into()];
         self.spawn(args, |r| Done::List(r.and_then(|s| parse_list(&s))));
@@ -356,6 +407,16 @@ impl ReviewView {
                         continue;
                     }
                     self.diff_loading = false;
+                    self.context_loading = None;
+                    // The same worktree again (reload): stay at the same file and line.
+                    let again = self.diff_for.as_deref() == Some(name.as_str());
+                    let keep = if again && self.diff.is_some() {
+                        let at = self.anchor();
+                        let path = self.files().get(self.file).map(|f| f.path().to_string());
+                        path.map(|p| (p, at))
+                    } else {
+                        None
+                    };
                     match result {
                         Ok(d) => {
                             self.diff = Some(d);
@@ -369,9 +430,29 @@ impl ReviewView {
                     }
                     self.file = 0;
                     self.file_scroll = 0;
-                    self.scroll = 0;
+                    self.jump_to_top();
                     self.expanded.clear();
-                    self.cache_key = None;
+                    self.context.clear();
+                    self.revision += 1;
+                    if let Some((path, at)) = keep
+                        && let Some(i) = self.files().iter().position(|f| f.path() == path)
+                    {
+                        self.select_file(i);
+                        if let Some(a) = at {
+                            self.restore(a);
+                        }
+                    }
+                }
+                Done::Context {
+                    generation,
+                    file,
+                    level,
+                    result,
+                } => {
+                    if generation == self.generation {
+                        self.context_loading = None;
+                        self.context_arrived(file, level, result);
+                    }
                 }
                 Done::Finish { what, name, result } => {
                     self.mode = Mode::Browse;
@@ -429,7 +510,8 @@ impl ReviewView {
         }
         self.wt = i.min(self.worktrees.len() - 1);
         let name = self.worktrees[self.wt].name.clone();
-        if self.diff_for.as_deref() == Some(name.as_str()) && self.diff.is_some() {
+        let stale = std::mem::take(&mut self.stale);
+        if !stale && self.diff_for.as_deref() == Some(name.as_str()) && self.diff.is_some() {
             return;
         }
         self.generation += 1;
@@ -457,7 +539,7 @@ impl ReviewView {
         let i = i.min(n - 1);
         if i != self.file {
             self.file = i;
-            self.scroll = 0;
+            self.jump_to_top();
         }
         if self.file < self.file_scroll {
             self.file_scroll = self.file;
@@ -466,181 +548,99 @@ impl ReviewView {
         }
     }
 
-    /// Rebuilds the rows of the selected file when the file, view or expansion changed.
-    pub fn rows(&mut self) -> &[Row] {
-        let expanded = self.expanded.contains(&self.file);
-        let key = (self.file, self.split, expanded, self.generation);
-        if self.cache_key != Some(key) {
-            self.cache_key = Some(key);
-            self.build_rows(expanded);
-        }
-        &self.rows
+    fn jump_to_top(&mut self) {
+        self.scroll = 0;
+        self.scroll_px = 0.0;
+        self.hscroll = 0;
+        self.wheel_x = 0.0;
     }
 
-    pub(crate) fn hunk_rows(&mut self) -> &[usize] {
-        let _ = self.rows();
-        &self.hunk_rows
-    }
-
-    pub(crate) fn spans(&self, h: usize, l: usize) -> &[(usize, usize, lex::Tok)] {
-        self.spans
-            .get(h)
-            .and_then(|v| v.get(l))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    fn build_rows(&mut self, expanded: bool) {
-        self.rows.clear();
-        self.hunk_rows.clear();
-        self.spans.clear();
-        let Some(f) = self.diff.as_ref().and_then(|d| d.files.get(self.file)) else {
+    /// `x`: the next step of [`CONTEXT`] for the selected file, back to the least after the
+    /// whole file. `X` (`all`): straight to the whole file, or back.
+    pub fn more_context(&mut self, all: bool) {
+        let Some(f) = self.files().get(self.file) else {
             return;
         };
-        if f.binary {
-            self.rows.push(Row::Binary);
+        if !f.has_context() || self.context_loading.is_some() || self.diff_loading {
             return;
         }
-        if f.hunks.is_empty() && f.cut_lines == 0 {
-            self.rows.push(Row::NoText);
+        // Both names, so a rename stays one.
+        let mut paths = vec![f.path().to_string()];
+        paths.extend(f.old_path.clone().filter(|p| *p != paths[0]));
+        let Some(name) = self.diff_for.clone() else {
             return;
-        }
-        // Syntax spans, with block-comment state carried per side.
-        let lang = lex::lang_for(f.path());
-        for h in &f.hunks {
-            let (mut old_st, mut new_st) = (lex::State::Normal, lex::State::Normal);
-            let mut v = Vec::with_capacity(h.lines.len());
-            for l in &h.lines {
-                let sp = match (lang, l.kind) {
-                    (Some(lang), diff::LineKind::Del) => lex::spans(lang, &l.text, &mut old_st),
-                    (Some(lang), diff::LineKind::Add) => lex::spans(lang, &l.text, &mut new_st),
-                    (Some(lang), diff::LineKind::Context) => {
-                        let s = lex::spans(lang, &l.text, &mut new_st);
-                        old_st = new_st;
-                        s
-                    }
-                    _ => vec![(0, l.text.len(), lex::Tok::Plain)],
-                };
-                v.push(sp);
-            }
-            self.spans.push(v);
-        }
-        let mut budget = if expanded {
-            usize::MAX
-        } else {
-            COLLAPSED_LINES
         };
-        let total = f.line_count();
-        let mut shown = 0usize;
-        'hunks: for (hi, h) in f.hunks.iter().enumerate() {
-            self.hunk_rows.push(self.rows.len());
-            self.rows.push(Row::Hunk(hi));
-            if self.split {
-                let mut i = 0;
-                while i < h.lines.len() {
-                    if budget == 0 {
-                        break 'hunks;
-                    }
-                    let l = &h.lines[i];
-                    match l.kind {
-                        diff::LineKind::Del | diff::LineKind::Add => {
-                            // A run of deletions, then additions: pair them up side by side.
-                            let mut dels = Vec::new();
-                            while i < h.lines.len() && h.lines[i].kind == diff::LineKind::Del {
-                                dels.push(i);
-                                i += 1;
-                            }
-                            let mut adds = Vec::new();
-                            while i < h.lines.len() && h.lines[i].kind == diff::LineKind::Add {
-                                adds.push(i);
-                                i += 1;
-                            }
-                            for k in 0..dels.len().max(adds.len()) {
-                                self.rows.push(Row::Pair(
-                                    dels.get(k).map(|&x| (hi, x)),
-                                    adds.get(k).map(|&x| (hi, x)),
-                                ));
-                            }
-                            let n = dels.len() + adds.len();
-                            shown += n;
-                            budget = budget.saturating_sub(n);
-                        }
-                        diff::LineKind::Context => {
-                            self.rows.push(Row::Pair(Some((hi, i)), Some((hi, i))));
-                            shown += 1;
-                            budget -= 1;
-                            i += 1;
-                        }
-                        diff::LineKind::NoNewline => {
-                            shown += 1;
-                            i += 1;
-                        }
-                    }
-                }
-            } else {
-                for li in 0..h.lines.len() {
-                    if budget == 0 {
-                        break 'hunks;
-                    }
-                    self.rows.push(Row::Line(hi, li));
-                    shown += 1;
-                    budget -= 1;
-                }
+        let now = self.context.get(&self.file).copied().unwrap_or(0);
+        let last = CONTEXT.len() - 1;
+        let level = match (now == last, all) {
+            (true, _) => 0,
+            (false, true) => last,
+            (false, false) => now + 1,
+        };
+        let mut args: Vec<String> = vec![
+            "--json".into(),
+            "review".into(),
+            name,
+            "--context".into(),
+            CONTEXT[level].to_string(),
+        ];
+        args.extend(paths.into_iter().map(|p| format!("--file={p}")));
+        let (generation, file) = (self.generation, self.file);
+        self.context_loading = Some(file);
+        self.message = None;
+        self.spawn(args, move |r| Done::Context {
+            generation,
+            file,
+            level,
+            result: r.and_then(|s| parse_diff(&s)),
+        });
+    }
+
+    /// Puts the file with its new context in place of the old one. An answer that is cut short
+    /// is refused: expanding must never hide a change.
+    fn context_arrived(&mut self, file: usize, level: usize, result: Result<Diff, String>) {
+        use crate::i18n::{K, f, t};
+        let d = match result {
+            Ok(d) => d,
+            Err(e) => {
+                self.message = Some((f(K::RvFailed, &[&e]), true));
+                return;
             }
+        };
+        let Some(old) = self.files().get(file) else {
+            return;
+        };
+        let cut = d.truncated.is_some() || d.cut_lines > u64::from(old.cut_lines);
+        let path = old.path().to_string();
+        let Some(new) = d.files.into_iter().find(|f| f.path() == path) else {
+            self.message = Some((t(K::RvContextGone).into(), true));
+            return;
+        };
+        if cut {
+            self.message = Some((t(K::RvContextBig).into(), true));
+            return;
         }
-        if shown < total {
-            self.rows.push(Row::More(total - shown));
+        let at = (file == self.file).then(|| self.anchor()).flatten();
+        if let Some(slot) = self.diff.as_mut().and_then(|d| d.files.get_mut(file)) {
+            *slot = new;
         }
-        if f.cut_lines > 0 {
-            self.rows.push(Row::Cut(f.cut_lines));
+        self.context.insert(file, level);
+        if level == CONTEXT.len() - 1 {
+            // The whole file was asked for: no second step to see it.
+            self.expanded.insert(file);
         }
-    }
-
-    /// n / p: the next or previous hunk, moving on to the neighbouring file at either end.
-    pub fn step_hunk(&mut self, forward: bool) {
-        let cur = self.scroll;
-        let hr = self.hunk_rows().to_vec();
-        if forward {
-            if let Some(&r) = hr.iter().find(|&&r| r > cur) {
-                self.scroll = r;
-            } else if self.file + 1 < self.files().len() {
-                self.select_file(self.file + 1);
-                self.scroll = 0;
-            }
-        } else if let Some(&r) = hr.iter().rev().find(|&&r| r < cur) {
-            self.scroll = r;
-        } else if self.file > 0 {
-            self.select_file(self.file - 1);
-            let last = self.hunk_rows().last().copied().unwrap_or(0);
-            self.scroll = last;
+        self.revision += 1;
+        if let Some(a) = at {
+            self.restore(a);
         }
-    }
-
-    /// The hunk the view is at (the last hunk header at or above the top row), rebuilding the
-    /// rows first. Tests only: drawing uses [`Self::cached_hunk`].
-    #[cfg(test)]
-    pub fn current_hunk(&mut self) -> Option<usize> {
-        let cur = self.scroll;
-        let hr = self.hunk_rows();
-        if hr.is_empty() {
-            return None;
-        }
-        Some(hr.iter().rposition(|&r| r <= cur).unwrap_or(0))
-    }
-
-    /// The hunk the view is at (the last hunk header at or above the top row), from the rows
-    /// built last frame (no rebuild; `&self`).
-    pub fn cached_hunk(&self) -> Option<usize> {
-        let hr = &self.hunk_rows;
-        if hr.is_empty() {
-            return None;
-        }
-        Some(hr.iter().rposition(|&r| r <= self.scroll).unwrap_or(0))
     }
 
     pub fn toggle_expand(&mut self) {
-        if !self.expanded.remove(&self.file) {
-            self.expanded.insert(self.file);
-        }
+        self.keeping_place(|v| {
+            if !v.expanded.remove(&v.file) {
+                v.expanded.insert(v.file);
+            }
+        });
     }
 
     /// The agent pane of the current worktree in `st`: a pane whose lineage names the

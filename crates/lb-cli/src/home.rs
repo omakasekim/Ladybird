@@ -3,8 +3,9 @@
 use crate::conn::Conn;
 use anyhow::{Context, Result, anyhow, bail};
 use lb_proto::ServerFile;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// `$LADYBIRD_HOME`, default `~/.ladybird`.
@@ -61,15 +62,52 @@ pub fn find_sibling(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A server that was just started.
+pub struct Started {
+    child: Child,
+    /// Length of `server.log` before the start: what follows is this server's.
+    log_from: u64,
+}
+
+impl Started {
+    /// Why the server is gone, when it is: its exit status and its last lines.
+    fn failure(&mut self, home: &Path) -> Option<String> {
+        let status = self.child.try_wait().ok().flatten()?;
+        let mut tail = Vec::new();
+        if let Ok(mut f) = std::fs::File::open(home.join("server.log"))
+            && f.seek(SeekFrom::Start(self.log_from)).is_ok()
+        {
+            let _ = f.take(64 * 1024).read_to_end(&mut tail);
+        }
+        let tail = String::from_utf8_lossy(&tail);
+        let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+        let last = lines[lines.len().saturating_sub(3)..].join("\n  ");
+        Some(if last.is_empty() {
+            format!("ladybirdd stopped right away ({status})")
+        } else {
+            format!("ladybirdd stopped right away ({status}):\n  {last}")
+        })
+    }
+}
+
 /// Start `ladybirdd` detached, in its own process group, with output to `<home>/server.log`.
-pub fn spawn_server(home: &Path, extra: &[String]) -> Result<u32> {
+pub fn spawn_server(home: &Path, extra: &[String]) -> Result<Started> {
     std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(home.join("server.log"))
-        .context("opening server.log")?;
-    let log2 = log.try_clone()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let log = opts.open(home.join("server.log"));
+    let (log, log2) = match log {
+        Ok(f) => (Stdio::from(f.try_clone()?), Stdio::from(f)),
+        // A full disk: the server still runs and says what is wrong itself.
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => (Stdio::null(), Stdio::null()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("opening {}", home.join("server.log").display()));
+        }
+    };
+    let log_from = std::fs::metadata(home.join("server.log")).map_or(0, |m| m.len());
     let bin = find_sibling("ladybirdd");
     let mut cmd = Command::new(&bin);
     cmd.args(extra)
@@ -77,6 +115,8 @@ pub fn spawn_server(home: &Path, extra: &[String]) -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log2);
+    // Started from a git hook, every pane would inherit the hook's $GIT_DIR.
+    lb_common::worktree::clean_env(&mut cmd);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
@@ -87,7 +127,7 @@ pub fn spawn_server(home: &Path, extra: &[String]) -> Result<u32> {
     let child = cmd
         .spawn()
         .with_context(|| format!("starting {} (is ladybirdd installed?)", bin.display()))?;
-    Ok(child.id())
+    Ok(Started { child, log_from })
 }
 
 /// Connect locally, starting the server when it is not running.
@@ -101,16 +141,26 @@ pub fn connect_or_start(home: &Path) -> Result<Conn> {
             home.display()
         );
     }
-    spawn_server(home, &[])?;
-    wait_for_server(home, Duration::from_secs(5))
+    let started = spawn_server(home, &[])?;
+    wait_for_server(home, started, START_TIMEOUT)
 }
 
-pub fn wait_for_server(home: &Path, timeout: Duration) -> Result<Conn> {
+/// How long a new server may take to answer. Restoring many panes on a busy machine is slow, and
+/// a server that failed is noticed at once ([`Started::failure`]).
+pub const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub fn wait_for_server(home: &Path, mut started: Started, timeout: Duration) -> Result<Conn> {
     let deadline = Instant::now() + timeout;
     let mut delay = Duration::from_millis(2);
     loop {
         if let Some(c) = try_connect_local(home) {
             return Ok(c);
+        }
+        if let Some(why) = started.failure(home) {
+            // Two clients started one each: the other server has the lock and is coming up.
+            if !why.contains("another ladybirdd is already running") {
+                bail!("{why}");
+            }
         }
         if Instant::now() >= deadline {
             bail!(

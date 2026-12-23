@@ -566,3 +566,27 @@ fn agent_forwarding_reaches_new_panes() {
     json_of(&o);
     assert_eq!(r.ssh.agent_requests.load(Ordering::Relaxed), 1);
 }
+
+/// Without a command it is a shell in a new tab.
+#[test]
+fn ssh_without_a_command_opens_a_shell() {
+    let r = rig("sshshell", true);
+    let port = r.port();
+    let o = r.lb(
+        &[
+            "--json",
+            "ssh",
+            "-p",
+            &port,
+            "-l",
+            "tester",
+            "127.0.0.1",
+            "--remote-home",
+            r.remote_home(),
+            "--no-agent",
+        ],
+        None,
+    );
+    let v = json_of(&o);
+    assert!(v["pane"].is_string(), "{v}");
+}

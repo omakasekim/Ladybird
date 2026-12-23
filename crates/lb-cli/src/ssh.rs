@@ -176,6 +176,9 @@ fn session_options(no_agent: bool, forward_agent: bool, label: &str) -> ConnectO
         DomainEvent::ForwardFailed { forward, error } => {
             eprint!("\r\n[{label}: {forward}: {error}]\r\n")
         }
+        DomainEvent::ForwardRestored { forward } => {
+            eprint!("\r\n[{label}: {forward}: works again]\r\n")
+        }
     }));
     o
 }
@@ -569,21 +572,34 @@ pub fn run(ctx: &Ctx, a: SshArgs) -> Result<i32> {
             p.clone()
         }
         None => {
-            let mut p = json!({ "split": "tab" });
-            if let Some(c) = crate::command_value(&a.command)
-                && let Some(m) = p.as_object_mut()
-            {
-                m.insert("command".into(), c);
-            }
+            // `run` needs a command; a plain shell is a new tab.
+            let (method, mut p) = match crate::command_value(&a.command) {
+                Some(c) => ("run", json!({ "split": "tab", "command": c })),
+                None => ("tab.create", json!({})),
+            };
+            // Servers from v0.7 on set it for every pane, however it is opened.
             if let Some(sock) = &agent_sock
                 && let Some(m) = p.as_object_mut()
             {
                 m.insert("env".into(), json!({ "SSH_AUTH_SOCK": sock }));
             }
-            let res = conn.call("run", p)?;
+            let res = match conn.call(method, p.clone()) {
+                // A fresh host has no session a tab could go to.
+                Err(e)
+                    if method == "tab.create"
+                        && e.downcast_ref::<crate::conn::ServerError>()
+                            .is_some_and(|se| se.code == "not_found") =>
+                {
+                    if let Some(m) = p.as_object_mut() {
+                        m.insert("name".into(), json!("main"));
+                    }
+                    conn.call("session.create", p)?
+                }
+                r => r?,
+            };
             res.pointer("/pane/id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("run returned no pane id"))?
+                .ok_or_else(|| anyhow!("{method} returned no pane id"))?
                 .to_string()
         }
     };
@@ -654,6 +670,14 @@ fn attach_with_reconnect(
     }
 }
 
+/// How a plain session ended.
+#[cfg(unix)]
+enum PlainEnd {
+    Exit(u32),
+    Signal(String),
+    Lost,
+}
+
 /// Plain mode: a remote PTY shell in this terminal. Not persistent: a dropped connection ends it.
 #[cfg(unix)]
 fn plain(domain: &Domain, label: &str) -> Result<i32> {
@@ -702,48 +726,70 @@ fn plain(domain: &Domain, label: &str) -> Result<i32> {
             }
         });
     }
-    let code = rt.block_on(async move {
+    let end = rt.block_on(async move {
         let (mut rd, wr) = ch.split();
-        let mut code: Option<u32> = None;
-        let mut stdin_open = true;
-        loop {
-            tokio::select! {
-                m = rd.wait() => match m {
-                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+        // Input on its own: a remote program that does not read its input (a big paste) must
+        // not keep us from showing its output.
+        let input = async {
+            let mut stdin_open = true;
+            loop {
+                tokio::select! {
+                    d = in_rx.recv(), if stdin_open => match d {
+                        Some(d) => {
+                            if wr.data_bytes(d).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            stdin_open = false;
+                            let _ = wr.eof().await;
+                        }
+                    },
+                    Some((c, r)) = win_rx.recv() => {
+                        let _ = wr.window_change(u32::from(c), u32::from(r), 0, 0).await;
+                    }
+                    else => break,
+                }
+            }
+            // The output decides when the session is over.
+            std::future::pending::<()>().await
+        };
+        let output = async {
+            let mut end = PlainEnd::Lost;
+            while let Some(m) = rd.wait().await {
+                match m {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                         let mut o = std::io::stdout().lock();
                         if o.write_all(&data).and_then(|_| o.flush()).is_err() {
                             break;
                         }
                     }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => code = Some(exit_status),
-                    Some(ChannelMsg::Close) | None => break,
-                    Some(_) => {}
-                },
-                d = in_rx.recv(), if stdin_open => match d {
-                    Some(d) => {
-                        if wr.data_bytes(d).await.is_err() {
-                            break;
-                        }
+                    ChannelMsg::ExitStatus { exit_status } => end = PlainEnd::Exit(exit_status),
+                    ChannelMsg::ExitSignal { signal_name, .. } => {
+                        end = PlainEnd::Signal(lb_remote::native::signal_name_text(&signal_name));
                     }
-                    None => {
-                        stdin_open = false;
-                        let _ = wr.eof().await;
-                    }
-                },
-                Some((c, r)) = win_rx.recv() => {
-                    let _ = wr.window_change(u32::from(c), u32::from(r), 0, 0).await;
+                    ChannelMsg::Close => break,
+                    _ => {}
                 }
             }
+            end
+        };
+        tokio::select! {
+            end = output => end,
+            () = input => PlainEnd::Lost,
         }
-        code
     });
     drop(raw);
-    match code {
-        Some(c) => {
+    match end {
+        PlainEnd::Exit(c) => {
             eprintln!("\r\n[plain ssh session on {label} ended]");
             Ok(c as i32)
         }
-        None => {
+        PlainEnd::Signal(s) => {
+            eprintln!("\r\n[plain ssh session on {label} was ended by signal {s}]");
+            Ok(i32::from(lb_remote::native::signal_exit_code(&s)))
+        }
+        PlainEnd::Lost => {
             eprintln!(
                 "\r\n[connection to {label} lost: plain sessions are not persistent; use `lb ssh` without --plain for a pane that survives]"
             );

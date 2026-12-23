@@ -1,25 +1,35 @@
-//! The config toast: after a hot reload, a load error of init.lua / settings.lua shows for a
-//! few seconds at the bottom of the window ("Config error" plus the message, from
-//! `settings.config_error`), and a short "Config reloaded" confirms the fix. A click hides it.
-//! It floats, so it gets the overlay shadow; nothing animates, it just appears and goes.
+//! Notices at the bottom of the window, one at a time: a load error of init.lua / settings.lua
+//! (`settings.config_error`) with "Config reloaded" once it is fixed, "Closed … Undo" after a
+//! close, short results ("Saved layout …"), and, for as long as it lasts, a lost connection to
+//! the server of the pane in view. A click hides a notice. It floats, so it gets the overlay
+//! shadow; nothing animates, it just appears and goes.
 
 use super::Ctx;
+use super::data;
 use super::style::*;
-use super::widgets::hit;
+use super::widgets::{self, hit};
 use crate::i18n::{self, K};
-use crate::model::{AppState, Intent};
+use crate::model::{AppState, Conn, Intent};
 use crate::ui::{Rect, Weight};
+use serde_json::Value;
 
 pub const ERROR_SECS: f64 = 8.0;
 pub const OK_SECS: f64 = 1.5;
+pub const NOTE_SECS: f64 = 4.0;
+/// A dropped connection is often back at once: say so only when it is not.
+const LOST_AFTER: f64 = 0.8;
 const MAX_W: f32 = 480.0;
 const PAD: f32 = 12.0;
 const LINE: f32 = 18.0;
+const PILL_H: f32 = 40.0;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Shown {
     Error(String),
     Reloaded,
+    Note(String),
+    /// Something was closed and can come back for this many seconds.
+    Undo(String, f64),
 }
 
 #[derive(Default)]
@@ -27,9 +37,18 @@ pub struct Toast {
     /// The error text seen on the last frame (None = config fine). `None` before the first
     /// config arrives, so a startup error also shows.
     last: Option<Option<String>>,
-    shown: Option<(Shown, f64)>,
+    /// What is up, and since when (None: the next frame starts the clock).
+    shown: Option<(Shown, Option<f64>)>,
     /// Wrapped message lines (rebuilt only when the error changes).
     lines: Vec<String>,
+    /// The server in view went away: its id and when.
+    lost: Option<(String, f64)>,
+    /// The last frame said that it is away.
+    lost_said: bool,
+    /// What a screen reader has to be told (the app takes it after the frame).
+    pub say: Option<String>,
+    /// Where the notice was drawn last (mouse capture).
+    rect: Option<Rect>,
 }
 
 pub fn config_error(state: &AppState) -> Option<&str> {
@@ -41,6 +60,30 @@ pub fn config_error(state: &AppState) -> Option<&str> {
 }
 
 impl Toast {
+    /// "Closed …" with an Undo button, for as long as the server can undo it.
+    pub fn undo(&mut self, msg: String, secs: f64) {
+        self.lines.clear();
+        self.shown = Some((Shown::Undo(msg, secs), None));
+    }
+
+    pub fn note(&mut self, msg: String) {
+        self.lines.clear();
+        self.shown = Some((Shown::Note(msg), None));
+    }
+
+    pub fn hide(&mut self) {
+        self.shown = None;
+    }
+
+    /// "Closed … Undo" is up.
+    pub fn undoable(&self) -> bool {
+        matches!(self.shown, Some((Shown::Undo(..), _)))
+    }
+
+    pub fn rect(&self) -> Option<Rect> {
+        self.rect
+    }
+
     /// Track the config's error state at time `now` (seconds, `Input::time`).
     fn observe(&mut self, err: Option<&str>, has_config: bool, now: f64) {
         if !has_config {
@@ -52,71 +95,195 @@ impl Toast {
         }
         let was_error = matches!(self.last, Some(Some(_)));
         self.last = Some(cur.clone());
-        self.lines.clear();
-        self.shown = match cur {
-            Some(e) => Some((Shown::Error(e), now)),
-            None if was_error => Some((Shown::Reloaded, now)),
-            None => None,
-        };
+        match cur {
+            Some(e) => {
+                self.say = Some(format!("{}: {e}", i18n::t(K::ConfigError)));
+                self.lines.clear();
+                self.shown = Some((Shown::Error(e), Some(now)));
+            }
+            // An undo in reach matters more than the confirmation.
+            None if was_error && !matches!(self.shown, Some((Shown::Undo(..), _))) => {
+                self.say = Some(i18n::t(K::ConfigReloaded).into());
+                self.lines.clear();
+                self.shown = Some((Shown::Reloaded, Some(now)));
+            }
+            None => {}
+        }
     }
 
-    /// Seconds the toast stays up from `since`, or `None` when hidden.
-    fn remaining(&self, now: f64) -> Option<f64> {
-        let (what, since) = self.shown.as_ref()?;
+    /// Seconds the toast stays up, or `None` when hidden. Starts the clock of a new one.
+    fn remaining(&mut self, now: f64) -> Option<f64> {
+        let (what, since) = self.shown.as_mut()?;
         let total = match what {
             Shown::Error(_) => ERROR_SECS,
             Shown::Reloaded => OK_SECS,
+            Shown::Note(_) => NOTE_SECS,
+            Shown::Undo(_, s) => *s,
         };
-        let left = since + total - now;
+        let left = *since.get_or_insert(now) + total - now;
         (left > 0.0).then_some(left)
     }
 
     pub fn draw(&mut self, cx: &mut Ctx, bottom: f32) {
         let now = cx.input.time;
+        // A press on a notice hides it (the one with a button decides itself, below).
+        let was = self.rect.take();
+        if self.shown.is_some() && !self.undoable() && was.is_some_and(|r| hit(cx.input, r).clicked)
+        {
+            self.shown = None;
+            cx.out.push(Intent::Redraw);
+        }
         self.observe(config_error(cx.state), cx.state.config.is_some(), now);
         let Some(left) = self.remaining(now) else {
             self.shown = None;
+            self.draw_lost(cx, bottom, now);
             return;
         };
         let Some((what, _)) = self.shown.clone() else {
             return;
         };
-        let t = cx.t;
-        let w = MAX_W.min(cx.window.w - 2.0 * PAD * 2.0).max(120.0);
-        let text_w = w - 2.0 * PAD;
-        let (title, color) = match &what {
-            Shown::Error(_) => (i18n::t(K::ConfigError), t.failed),
-            Shown::Reloaded => (i18n::t(K::ConfigReloaded), t.text),
-        };
-        if let Shown::Error(msg) = &what
-            && self.lines.is_empty()
-        {
-            self.lines = wrap(cx, msg, text_w, 2);
+        cx.want_redraw_in(left as f32);
+        match what {
+            Shown::Note(msg) => self.draw_pill(cx, bottom, &msg, false),
+            Shown::Undo(msg, _) => self.draw_pill(cx, bottom, &msg, true),
+            // The settings panel shows it already, with a way to fix it.
+            Shown::Error(_) if cx.state.overlays.settings => {}
+            Shown::Error(msg) => {
+                if self.lines.is_empty() {
+                    let w = card_w(cx) - 2.0 * PAD;
+                    self.lines = wrap(cx, &msg, w, 2);
+                }
+                let title = i18n::t(K::ConfigError);
+                self.draw_card(cx, bottom, title, cx.t.failed);
+            }
+            Shown::Reloaded => {
+                self.lines.clear();
+                let title = i18n::t(K::ConfigReloaded);
+                self.draw_card(cx, bottom, title, cx.t.text);
+            }
         }
-        let n = if matches!(what, Shown::Error(_)) {
-            self.lines.len()
-        } else {
-            0
+    }
+
+    /// The panes in view keep their last content while their server is away. Without a word
+    /// that looks like a hang, so say it, until it is back.
+    fn draw_lost(&mut self, cx: &mut Ctx, bottom: f32, now: f64) {
+        let st = cx.state;
+        let was = self.lost_said;
+        self.lost_said = false;
+        let away = st
+            .focus
+            .as_ref()
+            .and_then(|f| st.servers.get(&f.server))
+            .filter(|sv| sv.conn != Conn::Online);
+        let Some(sv) = away else {
+            self.lost = None;
+            return;
         };
-        let h = (2.0 * PAD - 4.0 + LINE * (1 + n) as f32).round();
-        let r = Rect::new(
-            (cx.window.x + (cx.window.w - w) / 2.0).round(),
-            (bottom - 12.0 - h).round(),
-            w.round(),
-            h,
-        );
-        if hit(cx.input, r).clicked {
-            self.shown = None;
-            cx.out.push(Intent::Redraw);
+        let since = match &self.lost {
+            Some((id, at)) if *id == sv.id => *at,
+            _ => {
+                self.lines.clear();
+                self.lost = Some((sv.id.clone(), now));
+                now
+            }
+        };
+        if now - since < LOST_AFTER {
+            cx.want_redraw_in((LOST_AFTER - (now - since)) as f32 + 0.01);
             return;
         }
-        cx.p.shadow(r, RADIUS, SHADOW_BLUR, t.shadow);
-        cx.p.rect(r, RADIUS, t.surface);
-        cx.p.border(r, RADIUS, HAIRLINE, t.hairline);
+        let title = if data::is_local(sv) {
+            i18n::t(K::ConnLostLocal).to_owned()
+        } else {
+            i18n::f(K::ConnLost, &[&sv.name])
+        };
+        self.lost_said = true;
+        if !was {
+            self.say = Some(title.clone());
+        }
+        let why = match &sv.conn {
+            Conn::Offline(m) => m.lines().next().unwrap_or_default(),
+            _ => "",
+        };
+        self.lines.truncate(1);
+        let line = if why.is_empty() {
+            i18n::t(K::ConnRetry).to_owned()
+        } else {
+            format!("{} · {why}", i18n::t(K::ConnRetry))
+        };
+        if self.lines.first() != Some(&line) {
+            self.lines = vec![line];
+        }
+        self.draw_card(cx, bottom, &title, cx.t.waiting);
+    }
+
+    /// One line, as wide as it needs, with "Undo" when it can be undone.
+    fn draw_pill(&mut self, cx: &mut Ctx, bottom: f32, msg: &str, undo: bool) {
+        let t = cx.t;
+        let max = card_w(cx);
+        let label = i18n::t(K::Undo);
+        let mut keys = String::new();
+        if undo && let Some(k) = data::binding_for(cx.state, "close.undo", &Value::Null) {
+            data::format_keys(k, &mut keys);
+        }
+        let bw = if undo {
+            (cx.m.width(cx.p, label, FONT, Weight::Medium) + 20.0).round()
+        } else {
+            0.0
+        };
+        // `key_hint` pads its label by 6 on both sides.
+        let kw = if keys.is_empty() {
+            0.0
+        } else {
+            (cx.m.width(cx.p, &keys, FONT_XS, Weight::Medium) + 12.0).round()
+        };
+        let extra = if undo { bw + kw + 12.0 } else { 0.0 };
+        let tw = cx.m.width(cx.p, msg, FONT, Weight::Regular);
+        let w = (tw + 2.0 * PAD + extra + 4.0).min(max);
+        let r = self.place(cx, bottom, w, PILL_H);
+        let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
+        cx.m.draw_fit(
+            cx.p,
+            r.x + PAD,
+            r.center_v(lh),
+            msg,
+            FONT,
+            Weight::Regular,
+            t.text,
+            r.w - 2.0 * PAD - extra,
+        );
+        if undo {
+            let mut right = r.right() - 8.0;
+            if kw > 0.0 {
+                let w = widgets::key_hint(cx.p, cx.m, right, r.y + r.h * 0.5, &keys, t);
+                right -= w + 4.0;
+            }
+            let b = Rect::new(right - bw, r.center_v(28.0), bw, 28.0);
+            let kind = widgets::ButtonKind::Secondary;
+            if widgets::button(cx.p, cx.m, cx.input, b, label, kind, t) {
+                cx.out.push(Intent::Action {
+                    name: "close.undo".into(),
+                    args: Value::Null,
+                });
+                return;
+            }
+        }
+        if undo && hit(cx.input, r).clicked {
+            self.shown = None;
+            cx.out.push(Intent::Redraw);
+        }
+    }
+
+    /// A title and up to two lines.
+    fn draw_card(&mut self, cx: &mut Ctx, bottom: f32, title: &str, color: crate::ui::Rgba) {
+        let t = cx.t;
+        let w = card_w(cx);
+        let text_w = w - 2.0 * PAD;
+        let h = (2.0 * PAD - 4.0 + LINE * (1 + self.lines.len()) as f32).round();
+        let r = self.place(cx, bottom, w, h);
         let x = r.x + PAD;
         let mut y = r.y + PAD - 2.0;
-        cx.p.text(x, y, title, FONT, Weight::Medium, color);
-        for line in &self.lines[..n] {
+        cx.m.draw_fit(cx.p, x, y, title, FONT, Weight::Medium, color, text_w);
+        for line in &self.lines {
             y += LINE;
             cx.m.draw_fit(
                 cx.p,
@@ -129,9 +296,27 @@ impl Toast {
                 text_w,
             );
         }
-        let next = left as f32;
-        cx.redraw_in = Some(cx.redraw_in.map_or(next, |s| s.min(next)));
     }
+
+    /// The panel, centred above `bottom`.
+    fn place(&mut self, cx: &mut Ctx, bottom: f32, w: f32, h: f32) -> Rect {
+        let t = cx.t;
+        let r = Rect::new(
+            (cx.window.x + (cx.window.w - w) / 2.0).round(),
+            (bottom - 12.0 - h).round(),
+            w.round(),
+            h,
+        );
+        cx.p.shadow(r, RADIUS, SHADOW_BLUR, t.shadow);
+        cx.p.rect(r, RADIUS, t.surface);
+        cx.p.border(r, RADIUS, HAIRLINE, t.hairline);
+        self.rect = Some(r);
+        r
+    }
+}
+
+fn card_w(cx: &Ctx) -> f32 {
+    MAX_W.min(cx.window.w - 4.0 * PAD).max(120.0)
 }
 
 /// Word-wrap `msg` into at most `max_lines` lines of `width`; the last line is ellipsized by
@@ -260,6 +445,55 @@ mod tests {
         assert!(p.has_text("Config reloaded"));
         let (p, _) = frame(&mut ch, &with_error(None), 4.6, None);
         assert!(!p.has_text("Config reloaded"));
+    }
+
+    #[test]
+    fn a_close_can_be_undone_from_the_notice_while_it_lasts() {
+        let st = with_error(None);
+        let mut ch = Chrome::default();
+        frame(&mut ch, &st, 0.0, None);
+        ch.toast.undo("Closed server".into(), 5.0);
+        let (p, _) = frame(&mut ch, &st, 10.0, None);
+        assert!(p.has_text("Closed server"));
+        let (x, y) = p.text_pos("Undo").unwrap();
+        // The notice takes the click, not the pane under it.
+        assert!(ch.wants_mouse((x + 2.0, y + 2.0), &st));
+        let (_, out) = frame(&mut ch, &st, 11.0, Some((x + 2.0, y + 2.0)));
+        assert!(
+            out.iter()
+                .any(|i| matches!(i, Intent::Action { name, .. } if name == "close.undo")),
+            "{out:?}"
+        );
+        let (p, _) = frame(&mut ch, &st, 15.1, None);
+        assert!(!p.has_text("Closed server"), "the time is over");
+        assert!(!ch.wants_mouse((x + 2.0, y + 2.0), &st));
+    }
+
+    #[test]
+    fn a_lost_connection_is_said_until_it_is_back() {
+        let mut st = with_error(None);
+        let mut ch = Chrome::default();
+        frame(&mut ch, &st, 0.0, None);
+        let conn = |st: &mut AppState, c: Conn| st.servers.get_mut("local").unwrap().conn = c;
+        conn(
+            &mut st,
+            Conn::Offline("server closed the connection".into()),
+        );
+        // A blip says nothing.
+        let (p, out) = frame(&mut ch, &st, 1.0, None);
+        assert!(!p.has_text("stopped"));
+        assert!(out.iter().any(|i| matches!(i, Intent::RedrawIn(_))));
+        let (p, _) = frame(&mut ch, &st, 2.0, None);
+        assert!(p.has_text("server stopped") && p.has_text("server closed the connection"));
+        let said = ch.toast.say.take();
+        assert_eq!(said.as_deref(), Some("The Ladybird server stopped"));
+        conn(&mut st, Conn::Connecting);
+        let (p, _) = frame(&mut ch, &st, 60.0, None);
+        assert!(p.has_text("server stopped"), "for as long as it lasts");
+        assert_eq!(ch.toast.say, None, "announced once");
+        conn(&mut st, Conn::Online);
+        let (p, _) = frame(&mut ch, &st, 61.0, None);
+        assert!(!p.has_text("server stopped"));
     }
 
     #[test]

@@ -105,6 +105,9 @@ const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(150);
 /// Maximum number of bytes read in one synchronized update (2MiB).
 const SYNC_BUFFER_SIZE: usize = 0x20_0000;
 
+/// Fork: a synchronized-update buffer that grew past this is freed after the update.
+const KEEP_SYNC: usize = 0x4_0000;
+
 /// Number of bytes in the BSU/ESU CSI sequences.
 const SYNC_ESCAPE_LEN: usize = 8;
 
@@ -187,26 +190,20 @@ struct ProcessorState<T: Timeout> {
     /// Last processed character for repetition.
     preceding_char: Option<char>,
 
+    /// Fork: nothing was dispatched since `preceding_char` was printed.
+    just_printed: bool,
+
     /// State for synchronized terminal updates.
     sync_state: SyncState<T>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct SyncState<T: Timeout> {
     /// Handler for synchronized updates.
     timeout: T,
 
     /// Bytes read during the synchronized update.
     buffer: Vec<u8>,
-}
-
-impl<T: Timeout> Default for SyncState<T> {
-    fn default() -> Self {
-        Self {
-            buffer: Vec::with_capacity(SYNC_BUFFER_SIZE),
-            timeout: Default::default(),
-        }
-    }
 }
 
 /// The processor wraps a `Parser` to ultimately call methods on a
@@ -226,6 +223,37 @@ impl<T: Timeout> Processor<T> {
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout
+    }
+
+    /// Fork: the character REP (`CSI b`) would repeat, if it was printed last (programs only
+    /// send REP right after it).
+    pub fn repeatable(&self) -> Option<char> {
+        self.state
+            .preceding_char
+            .filter(|_| self.state.just_printed)
+    }
+
+    /// Fork: drop the character REP would repeat unless it was printed last.
+    pub fn forget_stale_repeat(&mut self) {
+        self.state.preceding_char = self.repeatable();
+    }
+
+    /// Fork: make `c` the character REP repeats (restoring a snapshot).
+    pub fn set_repeatable(&mut self, c: char) {
+        self.state.preceding_char = Some(c);
+        self.state.just_printed = true;
+    }
+
+    /// Fork: append what a new processor must read to be where this one is: an open
+    /// synchronized update with the output it holds back, or the unfinished sequence
+    /// ([`Parser::unfinished`]).
+    pub fn unfinished(&self, dcs: Option<&[u8]>, out: &mut Vec<u8>) {
+        if self.state.sync_state.timeout.pending_timeout() {
+            out.extend_from_slice(&BSU_CSI);
+            out.extend_from_slice(&self.state.sync_state.buffer);
+        } else {
+            self.parser.unfinished(dcs, out);
+        }
     }
 
     /// Process a new byte from the PTY.
@@ -269,10 +297,15 @@ impl<T: Timeout> Processor<T> {
         // NOTE: We do not use `advance_until_terminated` here since BSU sequences are
         // processed automatically during the synchronized update.
         let buffer = mem::take(&mut self.state.sync_state.buffer);
+        // Fork: the new BSU goes through the parser too, as it does outside an update: it ends a
+        // sequence left open before it.
+        let bsu_offset = bsu_offset.map(|at| at + SYNC_ESCAPE_LEN);
         let offset = bsu_offset.unwrap_or(buffer.len());
         let mut performer = Performer::new(&mut self.state, handler);
         self.parser.advance(&mut performer, &buffer[..offset]);
         self.state.sync_state.buffer = buffer;
+        // The ESU that got us here is not dispatched.
+        self.state.just_printed = false;
 
         match bsu_offset {
             // Just clear processed bytes if there is a new BSU.
@@ -289,6 +322,10 @@ impl<T: Timeout> Processor<T> {
                 handler.unset_private_mode(NamedPrivateMode::SyncUpdate.into());
                 self.state.sync_state.timeout.clear_timeout();
                 self.state.sync_state.buffer.clear();
+                // Fork: vte reserved the full 2 MiB for every terminal.
+                if self.state.sync_state.buffer.capacity() > KEEP_SYNC {
+                    self.state.sync_state.buffer = Vec::new();
+                }
             }
         }
     }
@@ -379,6 +416,7 @@ impl<'a, H: RunHandler + 'a, T: Timeout> Performer<'a, H, T> {
     fn print_run(&mut self, run: &str) {
         self.handler.input_run(run);
         self.state.preceding_char = run.chars().next_back();
+        self.state.just_printed = true;
     }
 }
 
@@ -391,6 +429,7 @@ where
     fn print(&mut self, c: char) {
         self.handler.input(c);
         self.state.preceding_char = Some(c);
+        self.state.just_printed = true;
     }
 
     #[inline]
@@ -398,6 +437,10 @@ where
         let (n, last) = self.handler.input_text(bytes);
         if last.is_some() {
             self.state.preceding_char = last;
+        }
+        if let Some(&b) = bytes[..n].last() {
+            // CR, LF and tabs are consumed here too.
+            self.state.just_printed = b >= 0x20;
         }
         n
     }
@@ -433,6 +476,7 @@ where
 
     #[inline]
     fn execute(&mut self, byte: u8) {
+        self.state.just_printed = false;
         match byte {
             C0::HT => self.handler.put_tab(1),
             C0::BS => self.handler.backspace(),
@@ -699,6 +743,7 @@ where
         has_ignored_intermediates: bool,
         action: char,
     ) {
+        self.state.just_printed = false;
         macro_rules! unhandled {
             () => {{
                 debug!(
@@ -960,6 +1005,7 @@ where
 
     #[inline]
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.state.just_printed = false;
         macro_rules! unhandled {
             () => {{
                 debug!(

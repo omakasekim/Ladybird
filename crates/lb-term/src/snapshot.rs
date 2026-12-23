@@ -3,7 +3,7 @@
 use std::io::Write as _;
 
 use alacritty_terminal::grid::{Charsets, Cursor, Dimensions, Grid};
-use alacritty_terminal::index::Line;
+use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
@@ -11,9 +11,11 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use crate::Listener;
+use crate::cold::Cold;
+use crate::compact::Rows;
 use crate::modestate::ModeState;
 
-/// Graphics placement hooks invoked by [`snapshot`] / [`snapshot_with_mode`].
+/// Graphics placement hooks invoked by [`snapshot`].
 pub(crate) struct GfxHooks<'a> {
     /// Emitted right after the colour/title prelude, before any content.
     pub prelude: &'a [u8],
@@ -61,25 +63,52 @@ pub(crate) fn push_row_text(row: &[Cell], out: &mut String) {
     }
 }
 
-/// A narrow cell whose base is a regional indicator.
-fn ri_base(c: &Cell) -> bool {
-    crate::grapheme::is_regional_indicator(c.c) && !c.flags.intersects(Flags::WIDE_CHAR | SPACERS)
+/// Printed right after the cluster in `a`, would `b` be added to it (`grapheme::join`) instead of
+/// starting a cell of its own? Two halves of flags, a skin tone after an emoji, an emoji after a
+/// joiner: neighbours like that are left by overwriting, or by printing with autowrap off.
+fn joins(a: &Cell, b: &Cell) -> bool {
+    if b.c.is_ascii() || a.flags.intersects(SPACERS) || b.flags.intersects(SPACERS) {
+        return false;
+    }
+    let zw = a.zerowidth().unwrap_or(&[]);
+    let wide = a.flags.contains(Flags::WIDE_CHAR);
+    crate::emoji::join_rule(a.c, wide, zw.is_empty(), zw.last().copied(), b.c).is_some()
 }
 
-/// A narrow regional indicator with nothing joined to it (half of a flag that never paired).
-/// Writing a regional indicator right after it would pair the two (`grapheme::join`).
-fn standalone_ri(c: &Cell) -> bool {
-    ri_base(c) && (c.extra.is_none() || c.zerowidth().is_none_or(<[char]>::is_empty))
+/// Column after the cluster that starts in column `i`.
+fn cluster_end(row: &[Cell], i: usize) -> usize {
+    let wide = row[i].flags.contains(Flags::WIDE_CHAR)
+        && row
+            .get(i + 1)
+            .is_some_and(|s| s.flags.contains(Flags::WIDE_CHAR_SPACER));
+    i + 1 + usize::from(wide)
 }
 
-/// Cells `i` and `i + 1` would join if written left to right.
-fn ri_joins(row: &[Cell], i: usize) -> bool {
-    standalone_ri(&row[i]) && row.get(i + 1).is_some_and(ri_base)
+/// The start of the cluster after the one in column `i`, if the two would join when written left
+/// to right.
+fn joined_next(row: &[Cell], i: usize) -> Option<usize> {
+    let n = cluster_end(row, i);
+    let next = row.get(n)?;
+    let whole = !next.flags.contains(Flags::WIDE_CHAR) || cluster_end(row, n) == n + 2;
+    (whole && joins(&row[i], next)).then_some(n)
 }
 
-fn starts_wide(row: &[Cell]) -> bool {
-    row.first()
-        .is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR))
+/// The cluster that starts in column `i` would join the one before it.
+fn joins_left(row: &[Cell], i: usize) -> bool {
+    i > 0 && joined_next(row, last_cluster(&row[..i])) == Some(i)
+}
+
+/// The start of the last cluster of a row.
+fn last_cluster(row: &[Cell]) -> usize {
+    let last = row.len().saturating_sub(1);
+    if last > 0
+        && row[last].flags.contains(Flags::WIDE_CHAR_SPACER)
+        && row[last - 1].flags.contains(Flags::WIDE_CHAR)
+    {
+        last - 1
+    } else {
+        last
+    }
 }
 
 pub(crate) fn wraps(row: &[Cell]) -> bool {
@@ -87,18 +116,111 @@ pub(crate) fn wraps(row: &[Cell]) -> bool {
         .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
 }
 
+/// Written left to right on a blank row, do these cells come back exactly as they are? `after_wrap`:
+/// the row above wraps into this one. `next`: first cell of the row below. False is always safe:
+/// the snapshot is then checked by replaying it (`exact.rs`).
+fn replays(row: &[Cell], after_wrap: bool, next: Option<&Cell>) -> bool {
+    let cols = row.len();
+    let wrapped = wraps(row);
+    let mut i = 0;
+    while i < cols {
+        let c = &row[i];
+        let last = i + 1 == cols;
+        if c.flags.contains(Flags::WRAPLINE) && !last {
+            return false;
+        }
+        let kind = c.flags & !(ATTR_FLAGS | Flags::WRAPLINE);
+        let mut at = i;
+        if kind.is_empty() {
+            if c.extra.is_none() && (' '..='~').contains(&c.c) {
+                // Nothing joins an ASCII char on its own.
+                i += 1;
+                continue;
+            }
+            if c.c == '\t' {
+                if (wrapped && last) || (after_wrap && i == 0) {
+                    return false;
+                }
+            } else if !cluster_replays(c, last) {
+                return false;
+            }
+        } else if kind == Flags::WIDE_CHAR {
+            let Some(s) = row.get(i + 1) else {
+                return false;
+            };
+            if s.c != ' '
+                || (s.flags.contains(Flags::WRAPLINE) && i + 2 != cols)
+                || s.flags & !(ATTR_FLAGS | Flags::WRAPLINE) != Flags::WIDE_CHAR_SPACER
+                || s.zerowidth().is_some_and(|z| !z.is_empty())
+                || Pen::of(s) != Pen::of(c)
+                || Emitter::cell_link(s) != Emitter::cell_link(c)
+                || !cluster_replays(c, last)
+            {
+                return false;
+            }
+            at = i + 1;
+        } else if kind == Flags::LEADING_WIDE_CHAR_SPACER {
+            // Writing the wide char below makes this spacer, in its colours.
+            return last
+                && i > 0
+                && wrapped
+                && !next.is_some_and(|n| joins(&row[last_cluster(&row[..i])], n))
+                && c.c == ' '
+                && c.zerowidth().is_none_or(<[char]>::is_empty)
+                && next.is_some_and(|n| {
+                    n.flags.contains(Flags::WIDE_CHAR)
+                        && crate::fast::char_width(n.c) == Some(2)
+                        && Pen::of(n) == Pen::of(c)
+                        && Emitter::cell_link(n) == Emitter::cell_link(c)
+                });
+        } else {
+            return false;
+        }
+        // The char written next must not join this cell.
+        let follows = if at + 1 < cols {
+            row.get(at + 1)
+        } else if wrapped {
+            next
+        } else {
+            None
+        };
+        if follows.is_some_and(|n| joins(c, n)) {
+            return false;
+        }
+        i = at + 1;
+    }
+    true
+}
+
+/// Printing the chars of `c` one after another makes this one cell.
+fn cluster_replays(c: &Cell, last: bool) -> bool {
+    let mut wide = match crate::fast::char_width(c.c) {
+        Some(1) => false,
+        Some(2) => true,
+        _ => return false,
+    };
+    let zw = c.zerowidth().unwrap_or(&[]);
+    for (k, &z) in zw.iter().enumerate() {
+        let before = k.checked_sub(1).map(|k| zw[k]);
+        match crate::emoji::join_rule(c.c, wide, k == 0, before, z) {
+            Some(true) if last => return false,
+            Some(widen) => wide |= widen,
+            None if crate::fast::char_width(z) != Some(0) => return false,
+            None => {}
+        }
+    }
+    !c.c.is_control() && wide == c.flags.contains(Flags::WIDE_CHAR)
+}
+
 /// Text of grid lines `from..=to` (grid line numbers: negative = history), wraps joined,
 /// trailing blanks per logical line trimmed.
-pub(crate) fn text_lines(term: &Term<Listener>, from: i32, to: i32) -> String {
-    let grid = term.grid();
-    let top = -(grid.history_size() as i32);
-    let bottom = grid.screen_lines() as i32 - 1;
-    let (from, to) = (from.max(top), to.min(bottom));
+pub(crate) fn text_lines(rows: &mut Rows<'_>, from: i32, to: i32) -> String {
+    let (from, to) = (from.max(rows.top()), to.min(rows.bottom()));
     let mut out = String::new();
     let mut line_start = 0;
     let mut l = from;
     while l <= to {
-        let row = &grid[Line(l)][..];
+        let row = rows.row(l);
         push_row_text(row, &mut out);
         if !wraps(row) || l == to {
             let t = out[line_start..].trim_end().len() + line_start;
@@ -117,23 +239,21 @@ pub(crate) fn text_lines(term: &Term<Listener>, from: i32, to: i32) -> String {
 /// (`top_abs` + grid line). A line wrapping past `to` is finished, up to 64 more rows. Returns
 /// the grid line after the last row read.
 pub(crate) fn for_each_line(
-    term: &Term<Listener>,
+    rows: &mut Rows<'_>,
     from: i32,
     to: i32,
     top_abs: i64,
     mut f: impl FnMut(i64, &str),
 ) -> i32 {
-    let grid = term.grid();
-    let top = -(grid.history_size() as i32);
-    let bottom = grid.screen_lines() as i32 - 1;
-    let (from, to) = (from.max(top), to.min(bottom));
+    let bottom = rows.bottom();
+    let (from, to) = (from.max(rows.top()), to.min(bottom));
     let mut buf = String::new();
     let mut l = from;
     let mut start = from;
     // Inside a logical line that wraps onto the next row.
     let mut open = false;
     while l <= bottom && (l <= to || (open && l <= to + 64)) {
-        let row = &grid[Line(l)][..];
+        let row = rows.row(l);
         push_row_text(row, &mut buf);
         l += 1;
         open = wraps(row);
@@ -149,14 +269,10 @@ pub(crate) fn for_each_line(
     l
 }
 
-pub(crate) fn text(term: &Term<Listener>, scrollback: bool, lines: Option<usize>) -> String {
-    let grid = term.grid();
-    let top = if scrollback {
-        -(grid.history_size() as i32)
-    } else {
-        0
-    };
-    let mut s = text_lines(term, top, grid.screen_lines() as i32 - 1);
+pub(crate) fn text(rows: &mut Rows<'_>, scrollback: bool, lines: Option<usize>) -> String {
+    let top = if scrollback { rows.top() } else { 0 };
+    let bottom = rows.bottom();
+    let mut s = text_lines(rows, top, bottom);
     let t = s.trim_end().len();
     s.truncate(t);
     if let Some(n) = lines {
@@ -359,7 +475,7 @@ fn set_pen(out: &mut Vec<u8>, cur: &mut Pen, want: &Pen) {
 
 fn cell_is_blank(c: &Cell) -> bool {
     c.c == ' '
-        && c.extra.is_none()
+        && crate::exact::no_extra(c)
         && c.flags.is_empty()
         && c.fg == VColor::Named(NamedColor::Foreground)
         && c.bg == VColor::Named(NamedColor::Background)
@@ -374,14 +490,19 @@ struct Emitter {
     /// A soft-wrapped row ends in a tab-marked cell: the mark is put back (see
     /// [`Emitter::put_carried_tab`]) once the next row's first write has set the row's WRAPLINE.
     deferred_tab: bool,
-    /// The row just emitted soft-wraps and ends in a lone regional indicator: the next row's
-    /// first write, if it is one too, must not pair with it ([`Emitter::row`]).
-    ri_carry: bool,
+    /// The last cluster of the row just emitted, when it soft-wraps: the next row's first write
+    /// must not join it ([`Emitter::row`]).
+    carry: Option<Cell>,
+    /// The row just emitted ends in the spacer of a wide char that did not fit: the cursor waits
+    /// there, in the last column, for the next row's wide char.
+    parked: bool,
     /// ESC 7 was used while emitting content, so the saved cursor must be emitted even when it
     /// is the default one.
     saved_clobbered: bool,
     /// Screen rows of the terminal being rebuilt.
     rows: usize,
+    /// Something was written that may not come back exactly: check it (`exact.rs`).
+    unsure: bool,
 }
 
 impl Emitter {
@@ -454,24 +575,25 @@ impl Emitter {
         }
     }
 
-    /// Write `c` into the last column (the cursor is there, without a pending wrap). A cluster
-    /// left narrow there was written with DECAWM off, where lb_term does not widen it; replayed
-    /// with autowrap on it would widen and wrap, so autowrap is off for that one write.
+    /// Write the row's last cluster, which starts in column `i` (the cursor is there, without a
+    /// pending wrap). One left narrow in the last column was written with DECAWM off, where lb_term
+    /// does not widen it; replayed with autowrap on it would widen and wrap, so autowrap is off for
+    /// that one write.
     ///
-    /// A lone regional indicator whose left neighbour is another one would pair with it. It is
-    /// written over a blank placeholder in the same cell instead, with autowrap off: with the
-    /// wrap pending, the cell the cursor is on counts as the left neighbour, and the write
-    /// overwrites it.
+    /// One in the last column that would join its left neighbour is written over a blank
+    /// placeholder in the same cell, with autowrap off: with the wrap pending, the cell the cursor
+    /// is on counts as the left neighbour, and the write overwrites it.
     fn put_last_cell(&mut self, row: &[Cell], i: usize) {
         let c = &row[i];
-        let narrow_cluster = !c.flags.contains(Flags::WIDE_CHAR)
-            && c.extra.is_some()
+        let narrow = i + 1 == row.len();
+        let narrow_cluster = narrow
+            && !c.flags.contains(Flags::WIDE_CHAR)
             && c.zerowidth().is_some_and(|z| !z.is_empty());
-        let ri_pair = i > 0 && ri_joins(row, i - 1);
-        if narrow_cluster || ri_pair {
+        let pair = narrow && joins_left(row, i);
+        if narrow_cluster || pair {
             self.out.extend_from_slice(b"\x1b[?7l");
         }
-        if ri_pair {
+        if pair {
             // Only the attributes: a blank that kept the cluster's zero-width chars would print
             // them (a lone `🇷`), and the real cell would then pair with it.
             let mut blank = c.clone();
@@ -480,21 +602,31 @@ impl Emitter {
             self.put_cell(&blank);
         }
         self.put_cell(c);
-        if narrow_cluster || ri_pair {
+        if narrow_cluster || pair {
             self.out.extend_from_slice(b"\x1b[?7h");
         }
     }
 
     /// Emit one grid row. `pending`: the previous row soft-wrapped into this one, so the first
     /// character must be written at column 0 without moving the cursor (that write performs the
-    /// wrap). `next_starts_wide`: the next row begins with a wide char (for leading spacers).
-    fn row(&mut self, row: &[Cell], mut pending: bool, next_starts_wide: bool) {
+    /// wrap). `next`: first cell of the row below (a wide char there explains a leading spacer).
+    fn row(&mut self, row: &[Cell], mut pending: bool, next: Option<&Cell>) {
+        self.unsure |= self.deferred_tab || !replays(row, pending, next);
+        let next_starts_wide = next.is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
         let cols = row.len();
         // A tab mark deferred by the previous row, put back after this row's first write.
         let mut carry_tab = std::mem::take(&mut self.deferred_tab);
         let wrapped = wraps(row);
-        let ri_after_wrap = std::mem::take(&mut self.ri_carry);
-        self.ri_carry = wrapped && row.last().is_some_and(standalone_ri);
+        let carry = self.carry.take();
+        let parked = std::mem::take(&mut self.parked);
+        let text = match row.split_last() {
+            Some((c, rest)) if c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) => rest,
+            _ => row,
+        };
+        self.carry = text
+            .get(last_cluster(text))
+            .filter(|c| wrapped && !c.c.is_ascii())
+            .cloned();
         // Last significant column.
         let mut end = cols;
         if !wrapped {
@@ -506,11 +638,27 @@ impl Emitter {
         let mut i = 0;
         while i < end {
             let c = &row[i];
-            if pending && i == 0 && ri_after_wrap && ri_base(c) && cols > 1 {
-                // The wrap is pending on a lone regional indicator: written now, this one would
-                // pair with it across the rows. A default blank performs the wrap; the row is
-                // then written like any other, from column 0, where nothing precedes it.
-                self.put_cell(&Cell::default());
+            if pending
+                && i == 0
+                && cols > 1
+                && (carry.as_ref().is_some_and(|a| joins(a, c)) || joined_next(row, 0).is_some())
+            {
+                // The wrap is pending on a cluster this one would join across the rows, or it
+                // would join the one after it. A default blank performs the wrap; the row is then
+                // written like any other, from column 0, where nothing precedes it.
+                if parked {
+                    // Only a wide char wraps from here, and leaves its colours in the spacer.
+                    let mut wide = c.clone();
+                    wide.c = '\u{3000}';
+                    wide.extra = None;
+                    wide.set_underline_color(c.underline_color());
+                    wide.set_hyperlink(c.hyperlink());
+                    self.put_cell(&wide);
+                    set_pen(&mut self.out, &mut self.pen, &Pen::default_pen());
+                    self.out.extend_from_slice(b"\x1b[1G\x1b[K");
+                } else {
+                    self.put_cell(&Cell::default());
+                }
                 self.put_carried_tab(&mut carry_tab, cols);
                 self.out.extend_from_slice(b"\x1b[1G");
                 pending = false;
@@ -526,6 +674,7 @@ impl Emitter {
                 if col != i {
                     self.move_to(col, i);
                 }
+                self.parked = true;
                 return;
             }
             if c.flags.contains(Flags::WIDE_CHAR_SPACER)
@@ -546,31 +695,41 @@ impl Emitter {
                 i += 1;
                 continue;
             }
-            if !first_after_wrap && ri_joins(row, i) {
-                // Two separate regional indicators side by side (left so by DECAWM off or by
-                // overwriting): written left to right they would join into one flag. Write the
-                // run right to left, so each one's left neighbour is still blank.
-                let mut last = i + 1;
-                while last + 1 < cols && ri_joins(row, last) {
-                    last += 1;
+            if !first_after_wrap && joined_next(row, i).is_some() {
+                // Separate clusters side by side that would join into one if they were written
+                // left to right. Write the run right to left, so that each one's left neighbour
+                // is still blank.
+                let mut run = vec![i];
+                let mut last = i;
+                while let Some(n) = joined_next(row, last) {
+                    run.push(n);
+                    last = n;
                 }
-                for j in (i..=last).rev() {
+                let end = cluster_end(row, last);
+                let _ = write!(self.out, "\x1b[{}G", last + 1);
+                if last + 1 == cols {
+                    self.put_last_cell(row, last);
+                } else {
+                    self.put_cell(&row[last]);
+                }
+                // The next row's first write must find the wrap pending in the last column.
+                let keep = wrapped && end == cols;
+                let (pen, link) = (self.pen.clone(), self.link.clone());
+                if keep {
+                    self.out.extend_from_slice(b"\x1b7");
+                    self.saved_clobbered = true;
+                }
+                for &j in run[..run.len() - 1].iter().rev() {
                     let _ = write!(self.out, "\x1b[{}G", j + 1);
-                    if j + 1 == cols {
-                        self.put_last_cell(row, j);
-                    } else {
-                        self.put_cell(&row[j]);
-                    }
+                    self.put_cell(&row[j]);
                 }
-                // The cursor is at i + 1, but the cells after it are written: never move over
-                // them with spaces.
+                if keep {
+                    self.out.extend_from_slice(b"\x1b8");
+                    (self.pen, self.link) = (pen, link);
+                }
+                // The cells after the cursor are written: never move over them with spaces.
                 col = usize::MAX;
-                if wrapped && last + 1 == cols {
-                    // The next row's first write must find the wrap pending in the last column.
-                    let _ = write!(self.out, "\x1b[{cols}G");
-                    self.put_last_cell(row, cols - 1);
-                }
-                i = last + 1;
+                i = end;
                 continue;
             }
             if !first_after_wrap && col != i {
@@ -781,7 +940,7 @@ fn pending_wrap_cell(row: &[Cell]) -> Option<usize> {
     let ok = if wide_at == last {
         !c.flags.intersects(SPACERS | Flags::WIDE_CHAR) && c.c != '\t'
     } else {
-        cell.flags.contains(Flags::WIDE_CHAR)
+        cell.flags.contains(Flags::WIDE_CHAR) && !joins_left(row, wide_at)
     };
     ok.then_some(wide_at)
 }
@@ -802,10 +961,10 @@ fn emit_charset_designation(out: &mut Vec<u8>, idx: CharsetIndex, cs: StandardCh
 
 fn emit_active_charset(out: &mut Vec<u8>, idx: CharsetIndex) {
     match idx {
-        CharsetIndex::G0 => out.push(0x0f), // SI
-        CharsetIndex::G1 => out.push(0x0e), // SO
-        // vte 0.15 only parses SI (G0) and SO (G1); G2/G3 cannot be invoked via a byte stream.
-        CharsetIndex::G2 | CharsetIndex::G3 => {}
+        CharsetIndex::G0 => out.push(0x0f),                  // SI
+        CharsetIndex::G1 => out.push(0x0e),                  // SO
+        CharsetIndex::G2 => out.extend_from_slice(b"\x1bn"), // LS2
+        CharsetIndex::G3 => out.extend_from_slice(b"\x1bo"), // LS3
     }
 }
 
@@ -831,12 +990,8 @@ fn emit_scroll_region(out: &mut Vec<u8>, mode: &ModeState) {
         return;
     }
     let top = mode.scroll_region.start + 1;
-    let bot = if mode.scroll_region.end > mode.scroll_region.start {
-        mode.scroll_region.end
-    } else {
-        // Alacritty clamps both start and end to screen_lines when top > screen_lines.
-        top + 1
-    };
+    // A region of one row or none comes from margins below the screen, which alacritty clamps.
+    let bot = mode.scroll_region.end.max(top + 1);
     let _ = write!(out, "\x1b[{top};{bot}r");
 }
 
@@ -849,29 +1004,19 @@ fn cursor_is_default(c: &Cursor<Cell>) -> bool {
         && Emitter::cell_link(&c.template).is_none()
 }
 
-/// Emit history + screen of `grid` (primary screen layout: rows flow, scrolling into history).
-fn emit_flow(
-    e: &mut Emitter,
-    grid: &Grid<Cell>,
-    gfx: &GfxHooks<'_>,
-    cold: Option<(&crate::cold::Cold, i64)>,
-) {
-    let top = -(grid.history_size() as i32);
-    let rows = grid.screen_lines() as i32;
-    // Cold rows go first, like the oldest history rows (no images live in them).
-    let (pre, cold_pending) = match cold {
-        Some((c, hot_first)) if !c.is_empty() => emit_cold(e, grid, c, hot_first),
-        _ => (0, false),
-    };
+/// Emit history + screen (primary screen layout: rows flow, scrolling into history).
+fn emit_flow(e: &mut Emitter, src: &mut Rows<'_>, gfx: &GfxHooks<'_>) {
+    let top = src.top();
+    let rows = src.bottom() + 1;
     // Without history, trailing blank screen rows need not be written.
     let mut bottom = rows - 1;
-    if grid.history_size() == 0 && pre == 0 {
-        while bottom >= 0 && grid[Line(bottom)][..].iter().all(cell_is_blank) {
+    if top == 0 {
+        while bottom >= 0 && src.row(bottom).iter().all(cell_is_blank) {
             bottom -= 1;
         }
         bottom = bottom.max(0);
         // A soft-wrapped last row needs its (blank) continuation row to recreate the wrap.
-        while bottom < rows - 1 && wraps(&grid[Line(bottom)][..]) {
+        while bottom < rows - 1 && wraps(src.row(bottom)) {
             bottom += 1;
         }
     }
@@ -880,21 +1025,20 @@ fn emit_flow(
     while gfx_idx < primary.len() && primary[gfx_idx] < top {
         gfx_idx += 1;
     }
-    let mut pending = cold_pending;
+    let mut pending = false;
     let mut l = top;
     while l <= bottom {
-        let row = &grid[Line(l)][..];
-        e.row(
-            row,
-            pending,
-            l < bottom && starts_wide(&grid[Line(l + 1)][..]),
-        );
+        let next = (l < bottom).then(|| src.row(l + 1).first().cloned());
+        let row = src.row(l);
+        e.row(row, pending, next.flatten().as_ref());
         pending = wraps(row);
+        // Only a row below makes a row wrap.
+        e.unsure |= pending && l == bottom;
         // Flush any image line that would scroll off the top of the screen when advancing to l+1
         // (long soft-wrap chains or 1-row terminals).
         if l != bottom && gfx_idx < primary.len() && (l + 1) - primary[gfx_idx] >= rows {
-            let cur_screen_row = ((l - top) as usize + pre).min(rows as usize - 1);
-            let screen_top = l - cur_screen_row as i32;
+            let cur_screen_row = (l - top).min(rows - 1);
+            let screen_top = l - cur_screen_row;
             let old_pen = e.pen.clone();
             let old_link = e.link.clone();
             while gfx_idx < primary.len() && (l + 1) - primary[gfx_idx] >= rows {
@@ -906,6 +1050,7 @@ fn emit_flow(
                 let _ = write!(e.out, "\x1b[{};1H", p - screen_top + 1);
                 (gfx.at_line)(p, false, &mut e.out);
             }
+            e.unsure |= pending;
             if pending {
                 if let Some(wide_at) = pending_wrap_cell(row) {
                     let _ = write!(e.out, "\x1b[{};{}H", cur_screen_row + 1, wide_at + 1);
@@ -939,64 +1084,15 @@ fn emit_flow(
         }
         l += 1;
     }
-    e.flush_deferred_tab(grid.columns());
+    e.flush_deferred_tab(src.grid.columns());
     // Visit any remaining image lines still on the rebuilding terminal's screen.
-    if gfx_idx < primary.len() {
-        let total = bottom - top + 1 + pre as i32;
-        let screen_origin = if total >= rows {
-            bottom - (rows - 1)
-        } else {
-            top
-        };
-        while gfx_idx < primary.len() {
-            let p = primary[gfx_idx];
-            gfx_idx += 1;
-            if p >= screen_origin && p < rows {
-                let _ = write!(e.out, "\x1b[{};1H", p - screen_origin + 1);
-                (gfx.at_line)(p, false, &mut e.out);
-            }
+    let screen_origin = (bottom - (rows - 1)).max(top);
+    for &p in &primary[gfx_idx..] {
+        if p >= screen_origin && p < rows {
+            let _ = write!(e.out, "\x1b[{};1H", p - screen_origin + 1);
+            (gfx.at_line)(p, false, &mut e.out);
         }
     }
-}
-
-/// Emit the cold rows (oldest first) as flowing lines; returns how many were written. Ends
-/// like a finished history row: on a fresh line, or pending a soft wrap into the hot top.
-fn emit_cold(
-    e: &mut Emitter,
-    grid: &Grid<Cell>,
-    cold: &crate::cold::Cold,
-    hot_first: i64,
-) -> (usize, bool) {
-    let cols = grid.columns();
-    let hot_top_wide = grid.history_size() + grid.screen_lines() > 0
-        && starts_wide(&grid[Line(-(grid.history_size() as i32))][..]);
-    let mut prev: Option<Vec<Cell>> = None;
-    let mut pending = false;
-    let mut n = 0;
-    let put = |e: &mut Emitter, row: &[Cell], next_wide: bool, pending: &mut bool| {
-        e.row(row, *pending, next_wide);
-        *pending = wraps(row);
-        if !*pending {
-            if !e.pen.is_default() && !(e.pen.bg == VColor::Named(NamedColor::Background)) {
-                set_pen(&mut e.out, &mut e.pen, &Pen::default_pen());
-            }
-            e.out.extend_from_slice(b"\r\n");
-        }
-    };
-    cold.rows(cold.first_abs(), hot_first, cols, |_, cells| {
-        if let Some(p) = prev.as_mut() {
-            put(e, p, starts_wide(cells), &mut pending);
-            p.clear();
-            p.extend_from_slice(cells);
-        } else {
-            prev = Some(cells.to_vec());
-        }
-        n += 1;
-    });
-    if let Some(p) = prev {
-        put(e, &p, hot_top_wide, &mut pending);
-    }
-    (n, pending)
 }
 
 /// Emit a screen with absolute positioning (alternate screen).
@@ -1013,12 +1109,10 @@ fn emit_screen(e: &mut Emitter, grid: &Grid<Cell>) {
             }
             let _ = write!(e.out, "\x1b[{};1H", l + 1);
         }
-        e.row(
-            row,
-            pending,
-            l + 1 < rows && starts_wide(&grid[Line(l + 1)][..]),
-        );
-        pending = wraps(row) && l + 1 < rows;
+        let next = (l + 1 < rows).then(|| &grid[Line(l + 1)][Column(0)]);
+        e.row(row, pending, next);
+        pending = wraps(row);
+        e.unsure |= pending && l + 1 == rows;
     }
     e.flush_deferred_tab(grid.columns());
 }
@@ -1079,6 +1173,10 @@ fn emit_cursor_state(
     let cols = grid.columns();
     let rows = grid.screen_lines();
     let tpl = &cursor.template;
+    e.unsure |= cursor.input_needs_wrap
+        || !(0..rows as i32).contains(&p.line.0)
+        || p.column.0 >= cols
+        || origin_start.is_some_and(|_| !region.contains(&(p.line.0.max(0) as usize)));
     let cup_row = if let Some(region_start) = origin_start {
         (p.line.0.max(0) as usize).saturating_sub(region_start) + 1
     } else {
@@ -1133,7 +1231,13 @@ fn emit_cursor_state(
 /// Restore `cursor` when `ORIGIN` mode is active and `cursor.point.line` lies outside
 /// `scroll_region` (on the same side as `saved_cursor`). `CUP` would clamp to the region, so
 /// recall `saved_cursor` and step vertically with `LF`/`RI` and horizontally with `CR`/`CUF`.
-fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Cursor<Cell>) {
+fn emit_cursor_outside_region(
+    e: &mut Emitter,
+    grid: &Grid<Cell>,
+    cursor: &Cursor<Cell>,
+    saved_gl: CharsetIndex,
+) {
+    e.unsure = true;
     let saved = &grid.saved_cursor;
     let saved_line = saved.point.line.0.max(0) as usize;
     let cur_line = cursor.point.line.0.max(0) as usize;
@@ -1141,6 +1245,7 @@ fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Curso
     e.pen = Pen::of(&saved.template);
     e.link = Emitter::cell_link(&saved.template);
     e.charsets = saved.charsets;
+    e.active_charset = saved_gl;
     if cur_line > saved_line {
         for _ in 0..(cur_line - saved_line) {
             e.out.push(b'\n');
@@ -1176,25 +1281,37 @@ fn emit_cursor_outside_region(e: &mut Emitter, grid: &Grid<Cell>, cursor: &Curso
     e.set_charsets(cursor.charsets);
 }
 
-/// `saved_origin`: DECSC also saved DECOM (xterm; `xterm.rs`). The replay's region is still the
-/// full screen here, so with DECOM on CUP stays absolute.
-fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>, saved_origin: bool) {
-    if cursor_is_default(&grid.saved_cursor) && !e.saved_clobbered && !saved_origin {
+/// `saved_origin`, `saved_gl`: DECSC also saved DECOM and the charset in GL (xterm; `xterm.rs`).
+/// The replay's region is still the full screen here, so with DECOM on CUP stays absolute.
+fn emit_saved_cursor(
+    e: &mut Emitter,
+    grid: &Grid<Cell>,
+    saved: &Cursor<Cell>,
+    saved_origin: bool,
+    saved_gl: CharsetIndex,
+) {
+    if cursor_is_default(saved)
+        && !e.saved_clobbered
+        && !saved_origin
+        && saved_gl == CharsetIndex::G0
+    {
         return;
     }
+    e.saved_clobbered = false;
     let full = 0..grid.screen_lines();
     if saved_origin {
         e.out.extend_from_slice(b"\x1b[?6h");
     }
     let origin_start = saved_origin.then_some(0);
-    let rewrote_wrap = emit_cursor_state(e, grid, &grid.saved_cursor, origin_start, &full);
+    let rewrote_wrap = emit_cursor_state(e, grid, saved, origin_start, &full);
+    e.set_active_charset(saved_gl);
     e.out.extend_from_slice(b"\x1b7");
     if saved_origin {
         e.out.extend_from_slice(b"\x1b[?6l");
     }
     // Rewriting row[last] to set input_needs_wrap clears WRAPLINE; restore it if the row wrapped.
     if rewrote_wrap {
-        let p = grid.saved_cursor.point;
+        let p = saved.point;
         let rows = grid.screen_lines() as i32;
         if p.line.0 >= 0 && p.line.0 + 1 < rows && wraps(&grid[p.line][..]) {
             let next_row = &grid[Line(p.line.0 + 1)][..];
@@ -1219,6 +1336,13 @@ fn emit_saved_cursor(e: &mut Emitter, grid: &Grid<Cell>, saved_origin: bool) {
     }
 }
 
+/// The kitty keyboard stack of the active screen: every entry, for the pops to come.
+fn emit_keyboard(out: &mut Vec<u8>, stack: &[u8]) {
+    for flags in stack {
+        let _ = write!(out, "\x1b[>{flags}u");
+    }
+}
+
 fn emit_modes(out: &mut Vec<u8>, m: TermMode, mok: u8) {
     let mut set = |on: bool, code: &str| {
         if on {
@@ -1231,9 +1355,13 @@ fn emit_modes(out: &mut Vec<u8>, m: TermMode, mok: u8) {
     set(m.contains(TermMode::MOUSE_REPORT_CLICK), "1000");
     set(m.contains(TermMode::MOUSE_DRAG), "1002");
     set(m.contains(TermMode::MOUSE_MOTION), "1003");
+    set(m.contains(TermMode::UTF8_MOUSE), "1005");
     set(m.contains(TermMode::SGR_MOUSE), "1006");
     set(m.contains(TermMode::URGENCY_HINTS), "1042");
-    // Alternate scroll is on by default in alacritty: only emit when off.
+    // On by default in alacritty, like the bell's urgency hint above.
+    if !m.contains(TermMode::URGENCY_HINTS) {
+        out.extend_from_slice(b"\x1b[?1042l");
+    }
     if !m.contains(TermMode::ALTERNATE_SCROLL) {
         out.extend_from_slice(b"\x1b[?1007l");
     }
@@ -1252,62 +1380,31 @@ fn emit_modes(out: &mut Vec<u8>, m: TermMode, mok: u8) {
     if m.contains(TermMode::LINE_FEED_NEW_LINE) {
         out.extend_from_slice(b"\x1b[20h");
     }
-    let mut kitty = 0u8;
-    for (f, b) in [
-        (TermMode::DISAMBIGUATE_ESC_CODES, 1),
-        (TermMode::REPORT_EVENT_TYPES, 2),
-        (TermMode::REPORT_ALTERNATE_KEYS, 4),
-        (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
-        (TermMode::REPORT_ASSOCIATED_TEXT, 16),
-    ] {
-        if m.contains(f) {
-            kitty |= b;
-        }
-    }
-    if kitty != 0 {
-        let _ = write!(out, "\x1b[>{kitty}u");
-    }
     if mok != 0 {
         let _ = write!(out, "\x1b[>4;{mok}m");
     }
 }
 
-/// Snapshot with default [`ModeState`] (for callers that only have `Term`).
-/// Callers with a tracked [`ModeState`] should prefer [`snapshot_with_mode`].
-#[cfg_attr(not(test), allow(dead_code))]
+/// What [`snapshot`] wrote.
+pub(crate) struct Output {
+    pub bytes: Vec<u8>,
+    /// Where the image data at the start is.
+    pub images: std::ops::Range<usize>,
+    /// Where [`GfxHooks::trailer`] starts.
+    pub trailer: usize,
+    /// Some of it may not come back exactly.
+    pub unsure: bool,
+}
+
+/// Output that rebuilds `term` with the compressed scrollback rows (`cold.rs`) above the grid's.
 pub(crate) fn snapshot(
     term: &mut Term<Listener>,
     title: &str,
     mok: u8,
-    in_sync: bool,
-    gfx: &GfxHooks<'_>,
-) -> Vec<u8> {
-    let mode = ModeState::new(term.columns(), term.screen_lines());
-    snapshot_with_mode(term, title, mok, in_sync, &mode, gfx)
-}
-
-pub(crate) fn snapshot_with_mode(
-    term: &mut Term<Listener>,
-    title: &str,
-    mok: u8,
-    in_sync: bool,
     mode: &ModeState,
     gfx: &GfxHooks<'_>,
-) -> Vec<u8> {
-    snapshot_with_cold(term, title, mok, in_sync, mode, gfx, None)
-}
-
-/// [`snapshot_with_mode`] plus the cold scrollback rows (`cold.rs`), emitted before the hot
-/// history: `(store, absolute line of the oldest hot row)`.
-pub(crate) fn snapshot_with_cold(
-    term: &mut Term<Listener>,
-    title: &str,
-    mok: u8,
-    in_sync: bool,
-    mode: &ModeState,
-    gfx: &GfxHooks<'_>,
-    cold: Option<(&crate::cold::Cold, i64)>,
-) -> Vec<u8> {
+    cold: &Cold,
+) -> Output {
     let mut e = Emitter {
         out: Vec::with_capacity(4096),
         pen: Pen::default_pen(),
@@ -1315,10 +1412,24 @@ pub(crate) fn snapshot_with_cold(
         charsets: Charsets::default(),
         active_charset: CharsetIndex::G0,
         deferred_tab: false,
-        ri_carry: false,
+        carry: None,
+        parked: false,
         saved_clobbered: false,
         rows: term.screen_lines(),
+        unsure: false,
     };
+    let xt = &mode.xt;
+    let alt = term.mode().contains(TermMode::ALT_SCREEN);
+    if !alt && !xt.kbd[1].is_empty() {
+        // The alternate screen keeps its keyboard stack while it is not shown.
+        e.out.extend_from_slice(b"\x1b[?47h");
+        emit_keyboard(&mut e.out, &xt.kbd[1]);
+        e.out.extend_from_slice(b"\x1b[?47l");
+    }
+    // DECSC on the screen that is not shown, or by a program that has not restored it.
+    e.unsure |= xt.alt_decsc && !alt;
+    e.unsure |= alt && (xt.saved_origin[0] || xt.saved_gl[0] != CharsetIndex::G0);
+    e.unsure |= !alt && (xt.saved_origin[1] || xt.saved_gl[1] != CharsetIndex::G0);
     // Program colour overrides.
     {
         let colors = term.colors();
@@ -1343,26 +1454,47 @@ pub(crate) fn snapshot_with_cold(
             }
         }
     }
-    if !title.is_empty() {
-        let clean: String = title.chars().filter(|c| !c.is_control()).collect();
-        let _ = write!(e.out, "\x1b]2;{clean}\x1b\\");
+    let mut shown = "";
+    for (t, save) in mode
+        .titles
+        .iter()
+        .map(|t| (&t[..], true))
+        .chain([(title, false)])
+    {
+        if t != shown {
+            let clean: String = t.chars().filter(|c| !c.is_control()).collect();
+            let _ = write!(e.out, "\x1b]2;{clean}\x1b\\");
+            shown = t;
+        }
+        if save {
+            e.out.extend_from_slice(b"\x1b[22;0t");
+        }
     }
+    let images = e.out.len()..e.out.len() + gfx.prelude.len();
     e.out.extend_from_slice(gfx.prelude);
     emit_tabs(&mut e.out, mode);
-    let alt = term.mode().contains(TermMode::ALT_SCREEN);
     if alt {
         // Peek at the primary screen: swap, read, swap back and restore the alt grid.
         let alt_grid = term.grid().clone();
         let selection = term.selection.take();
         term.swap_alt();
-        emit_flow(&mut e, term.grid(), gfx, cold);
+        emit_flow(&mut e, &mut Rows::new(term, Some(cold)), gfx);
+        if let Some(saved) = &xt.alt_saved {
+            // Entered with mode 47: the primary screen keeps what DECSC saved there.
+            let (origin, gl) = (xt.saved_origin[0], xt.saved_gl[0]);
+            emit_saved_cursor(&mut e, term.grid(), saved, origin, gl);
+        }
         // 1049h saves the primary cursor (point, wrap, pen, charsets) into primary.saved_cursor.
         let full = 0..term.screen_lines();
         emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None, &full);
         term.swap_alt();
         *term.grid_mut() = alt_grid;
         term.selection = selection;
-        e.out.extend_from_slice(b"\x1b[?1049h");
+        emit_keyboard(&mut e.out, &xt.kbd[0]);
+        e.out.extend_from_slice(match &xt.alt_saved {
+            Some(_) => b"\x1b[?47h",
+            None => b"\x1b[?1049h",
+        });
         // Ensure alt screen cells are written with ASCII active regardless of primary charsets.
         e.ensure_ascii_active();
         emit_screen(&mut e, term.grid());
@@ -1374,10 +1506,12 @@ pub(crate) fn snapshot_with_cold(
             }
         }
     } else {
-        emit_flow(&mut e, term.grid(), gfx, cold);
+        emit_flow(&mut e, &mut Rows::new(term, Some(cold)), gfx);
     }
-    let saved_origin = mode.xt.saved_origin[usize::from(alt)];
-    emit_saved_cursor(&mut e, term.grid(), saved_origin);
+    let saved_origin = xt.saved_origin[usize::from(alt)];
+    let saved_gl = xt.saved_gl[usize::from(alt)];
+    let saved = &term.grid().saved_cursor;
+    emit_saved_cursor(&mut e, term.grid(), saved, saved_origin, saved_gl);
     emit_scroll_region(&mut e.out, mode);
     let origin = term.mode().contains(TermMode::ORIGIN);
     if origin {
@@ -1389,7 +1523,7 @@ pub(crate) fn snapshot_with_cold(
             || (cur_line >= mode.scroll_region.end && saved_line >= mode.scroll_region.end);
         // ESC 8 restores DECOM too, so it only helps when DECSC saved it on.
         if !mode.scroll_region.contains(&cur_line) && same_side && saved_origin {
-            emit_cursor_outside_region(&mut e, term.grid(), &term.grid().cursor);
+            emit_cursor_outside_region(&mut e, term.grid(), &term.grid().cursor, saved_gl);
         } else {
             emit_cursor_state(
                 &mut e,
@@ -1412,6 +1546,7 @@ pub(crate) fn snapshot_with_cold(
         e.pen = Pen::of(&saved.template);
         e.link = Emitter::cell_link(&saved.template);
         e.charsets = saved.charsets;
+        e.active_charset = saved_gl;
         set_pen(&mut e.out, &mut e.pen, &Pen::of(&cur.template));
         e.set_link(Emitter::cell_link(&cur.template));
         e.set_charsets(cur.charsets);
@@ -1438,6 +1573,7 @@ pub(crate) fn snapshot_with_cold(
         let _ = write!(e.out, "\x1b[{n} q");
     }
     emit_modes(&mut e.out, *term.mode(), mok);
+    emit_keyboard(&mut e.out, &xt.kbd[usize::from(alt)]);
     // SGR-pixel mouse (DEC 1016, xterm.rs): not a TermMode bit, so emit_modes can't see it.
     if mode.xt.sgr_pixels {
         e.out.extend_from_slice(b"\x1b[?1016h");
@@ -1456,11 +1592,14 @@ pub(crate) fn snapshot_with_cold(
     if bidi.autodetect {
         e.out.extend_from_slice(b"\x1b[?2501h");
     }
-    if in_sync {
-        e.out.extend_from_slice(b"\x1b[?2026h");
-    }
+    let trailer = e.out.len();
     e.out.extend_from_slice(gfx.trailer);
-    e.out
+    Output {
+        bytes: e.out,
+        images,
+        trailer,
+        unsure: e.unsure,
+    }
 }
 
 #[cfg(test)]

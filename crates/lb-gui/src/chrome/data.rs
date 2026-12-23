@@ -267,6 +267,18 @@ pub fn ago(now: u64, at: u64, out: &mut String) {
     i18n::fmt_into(out, k, &[&num]);
 }
 
+/// "now", "2m ago".
+pub fn ago_phrase(now: u64, at: u64) -> String {
+    use crate::i18n::{self, K};
+    let mut s = String::new();
+    ago(now, at, &mut s);
+    if now.saturating_sub(at) < 45 {
+        s
+    } else {
+        i18n::f(K::AgoSuffix, &[&s])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

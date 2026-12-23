@@ -10,7 +10,9 @@ use super::recents::{self, Recents};
 use super::style::*;
 use super::widgets::{self, Edit, ListState, TextInput, hit};
 use crate::i18n::{self, K};
-use crate::model::{ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId, sanitize_command};
+use crate::model::{
+    AppState, ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId, sanitize_command,
+};
 use crate::ui::{Icon, Key, Rect, Weight};
 use lb_proto::model::StatusState;
 use serde_json::{Value, json};
@@ -39,8 +41,14 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("tab.close", "Close tab"),
     ("tab.next", "Next tab"),
     ("tab.prev", "Previous tab"),
+    ("tab.rename", "Rename tab…"),
     ("session.new", "New session"),
     ("session.picker", "Go to session"),
+    ("session.rename", "Rename session…"),
+    ("session.close", "Close session"),
+    ("close.undo", "Undo close"),
+    ("layouts.open", "Layouts…"),
+    ("layouts.save", "Save session as layout…"),
     ("domain.pick", "New tab on host…"),
     ("search.open", "Find in scrollback"),
     ("history.open", "Command history"),
@@ -77,6 +85,9 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("font.reset", "Reset font size"),
     ("mode.exit", "Exit key mode"),
     ("config.reload", "Reload config"),
+    ("config.edit", "Edit init.lua"),
+    ("server.log", "Open the server log"),
+    ("app.quit", "Quit Ladybird"),
 ];
 
 /// Actions that never appear as plain palette rows (they need arguments or are the palette).
@@ -106,6 +117,12 @@ struct Item {
     preview_key: Option<String>,
     status: Option<StatusState>,
     agent: bool,
+    /// The English title of a translated row, which also finds it (palette).
+    english: &'static str,
+    /// What a session picker row is (palette detail).
+    kind: Option<K>,
+    /// Palette: found by typing, not in the list of an empty query.
+    typed_only: bool,
     act: Act,
 }
 
@@ -126,6 +143,9 @@ impl Item {
             preview_key: None,
             status: None,
             agent: false,
+            english: "",
+            kind: None,
+            typed_only: false,
             act,
         }
     }
@@ -145,6 +165,10 @@ fn entry_key(act: &Act) -> Option<String> {
             }
         }
         Act::Theme(name) => Some(format!("theme:{name}")),
+        Act::Focus(f) => Some(format!(
+            "go:{}/{}/{}/{}",
+            f.server, f.session, f.tab, f.pane
+        )),
         _ => None,
     }
 }
@@ -218,6 +242,19 @@ fn picker_sig(cx: &Ctx) -> u64 {
             data::rank(p.status.state).hash(&mut h);
         }
     }
+    h.finish()
+}
+
+/// The palette also lists layouts, hosts and themes, which load while it is open.
+fn palette_sig(cx: &Ctx) -> u64 {
+    let mut h = super::text::Fnv::default();
+    picker_sig(cx).hash(&mut h);
+    cx.state.layouts.items.len().hash(&mut h);
+    for l in &cx.state.layouts.items {
+        l.name.hash(&mut h);
+    }
+    cx.state.hosts.hash(&mut h);
+    cx.state.themes.len().hash(&mut h);
     h.finish()
 }
 
@@ -331,23 +368,46 @@ impl Finder {
                 self.ranked.push((i, 0));
             }
             for i in 0..self.items.len() as u32 {
-                if !self.recent_scratch.iter().any(|&(ri, _)| ri == i) {
+                if !self.items[i as usize].typed_only
+                    && !self.recent_scratch.iter().any(|&(ri, _)| ri == i)
+                {
                     self.ranked.push((i, 0));
                 }
             }
         } else if is_palette {
             let items = &self.items;
             let recents = &self.recents;
+            let query = self.field.text.trim().to_lowercase();
             self.matcher.rank_with_bonus(
                 items.iter().map(|i| i.hay.as_str()),
                 |i| {
-                    items[i]
+                    let used = items[i]
                         .key
                         .as_deref()
-                        .map_or(0, |k| recents::frecency_bonus(recents.score(k, now_secs)))
+                        .map_or(0, |k| recents::frecency_bonus(recents.score(k, now_secs)));
+                    // On a tie the action comes before a setting or a pane of that name.
+                    let behind = if items[i].typed_only { TYPED_BEHIND } else { 0 };
+                    // The whole name typed out is what was meant.
+                    let is = |t: &str| t.to_lowercase() == query;
+                    let exact = if is(&items[i].title) || is(items[i].english) {
+                        EXACT_TITLE
+                    } else {
+                        0
+                    };
+                    used + exact - behind
                 },
                 &mut self.ranked,
             );
+            // Hundreds of panes and options: scattered letters across their details are noise.
+            // They need the words themselves, or a fuzzy match in the title.
+            let matcher = &mut self.matcher;
+            self.ranked.retain(|&(i, _)| {
+                let it = &self.items[i as usize];
+                !it.typed_only || matcher.score(&it.title).is_some() || {
+                    let hay = it.hay.to_lowercase();
+                    query.split_whitespace().all(|w| hay.contains(w))
+                }
+            });
         } else {
             self.matcher
                 .rank(self.items.iter().map(|i| i.hay.as_str()), &mut self.ranked);
@@ -365,8 +425,10 @@ impl Finder {
                 Kind::Target(_) => self.build_targets(cx),
                 Kind::History => self.build_history(cx),
             }
-            if kind == Kind::Picker {
-                self.sig = picker_sig(cx);
+            match kind {
+                Kind::Picker => self.sig = picker_sig(cx),
+                Kind::Palette => self.sig = palette_sig(cx),
+                _ => {}
             }
             if kind == Kind::History {
                 self.sig = cx.state.history.generation;
@@ -381,13 +443,33 @@ impl Finder {
                 self.rerank(cx.state.now);
                 self.list.reset();
             }
-        } else if kind == Kind::Picker {
-            let s = picker_sig(cx);
+        } else if matches!(kind, Kind::Picker | Kind::Palette) {
+            let palette = kind == Kind::Palette;
+            let s = if palette {
+                palette_sig(cx)
+            } else {
+                picker_sig(cx)
+            };
             if s != self.sig {
                 self.sig = s;
+                // Layouts or a new pane arrived: the selected row stays selected.
+                let at = self.ranked.get(self.list.selected).map(|r| r.0 as usize);
+                let was = at.and_then(|i| self.items.get(i)).map(|i| i.title.clone());
                 self.items.clear();
-                self.build_picker(cx);
+                if palette {
+                    self.build_palette(cx);
+                } else {
+                    self.build_picker(cx);
+                }
                 self.rerank(cx.state.now);
+                let now = |t: &String| {
+                    self.ranked
+                        .iter()
+                        .position(|(i, _)| self.items[*i as usize].title == *t)
+                };
+                if let Some(i) = was.as_ref().and_then(now) {
+                    self.list.selected = i;
+                }
             }
         }
     }
@@ -396,72 +478,7 @@ impl Finder {
 
     fn build_palette(&mut self, cx: &Ctx) {
         let st = cx.state;
-        let null = Value::Null;
-        for (name, title) in BUILTINS {
-            let shown = i18n::action(name).unwrap_or(title);
-            let mut it = Item::new(shown, *name, Act::Action((*name).into(), json!({})));
-            if shown != *title {
-                // Translated: the English title still matches ("split" finds "오른쪽으로 분할").
-                it.hay.push(' ');
-                it.hay.push_str(title);
-            }
-            it.key = entry_key(&it.act);
-            if let Some(k) = data::binding_for(st, name, &null) {
-                data::format_keys(k, &mut it.hint);
-            }
-            self.items.push(it);
-        }
-        // [localai] "Explain last failure": only when the local config enables ai.
-        if super::ai::enabled(st) {
-            let name = super::ai::ACTION;
-            let shown = i18n::t(K::ActAiExplain);
-            let mut it = Item::new(shown, name, Act::Action(name.into(), json!({})));
-            it.hay.push_str(" Explain last failure");
-            it.key = entry_key(&it.act);
-            if let Some(k) = data::binding_for(st, name, &null) {
-                data::format_keys(k, &mut it.hint);
-            }
-            self.items.push(it);
-        }
-        if let Some(cfg) = &st.config {
-            for name in cfg.modes.keys() {
-                let args = json!({ "name": name });
-                let mut it = Item::new(
-                    i18n::f(K::EnterMode, &[name]),
-                    "mode.enter",
-                    Act::Action("mode.enter".into(), args.clone()),
-                );
-                it.key = entry_key(&it.act);
-                if let Some(k) = data::binding_for(st, "mode.enter", &args) {
-                    data::format_keys(k, &mut it.hint);
-                }
-                self.items.push(it);
-            }
-            for a in &cfg.actions {
-                // The server lists built-ins too; ours have curated titles.
-                if HIDDEN.contains(&a.name.as_str())
-                    || BUILTINS.iter().any(|(n, _)| *n == a.name)
-                    || a.name == super::ai::ACTION
-                {
-                    continue;
-                }
-                let title = if a.description.is_empty() {
-                    a.name.clone()
-                } else {
-                    a.description.clone()
-                };
-                let mut it = Item::new(
-                    title,
-                    a.name.as_str(),
-                    Act::Action(a.name.clone(), json!({})),
-                );
-                it.key = entry_key(&it.act);
-                if let Some(k) = data::binding_for(st, &a.name, &null) {
-                    data::format_keys(k, &mut it.hint);
-                }
-                self.items.push(it);
-            }
-        }
+        self.palette_actions(st);
         let themes = if st.themes.is_empty() {
             crate::theme::builtin()
         } else {
@@ -474,11 +491,171 @@ impl Finder {
                 self.items.push(it);
             }
         }
+        // Everything else is found by typing: listing it all would bury the actions.
+        let shown = self.items.len();
+        self.palette_places(st);
+        self.palette_layouts(st);
+        self.palette_hosts(st);
+        self.palette_settings();
+        for it in &mut self.items[shown..] {
+            it.typed_only = true;
+            it.key = entry_key(&it.act);
+        }
+    }
+
+    /// One action row: title, name, key hint.
+    fn push_action(
+        &mut self,
+        st: &AppState,
+        title: &str,
+        name: &str,
+        args: Value,
+        english: &'static str,
+    ) {
+        let bound = if args.as_object().is_some_and(|o| o.is_empty()) {
+            Value::Null
+        } else {
+            args.clone()
+        };
+        let mut it = Item::new(title, name, Act::Action(name.into(), args));
+        if !english.is_empty() && title != english {
+            // Translated: the English title still matches ("split" finds "오른쪽으로 분할").
+            it.hay.push(' ');
+            it.hay.push_str(english);
+            it.english = english;
+        }
+        it.key = entry_key(&it.act);
+        if let Some(k) = data::binding_for(st, name, &bound) {
+            data::format_keys(k, &mut it.hint);
+        }
+        self.items.push(it);
+    }
+
+    fn palette_actions(&mut self, st: &AppState) {
+        for (name, title) in BUILTINS {
+            let shown = i18n::action(name).unwrap_or(title);
+            self.push_action(st, shown, name, json!({}), title);
+        }
+        // [localai] "Explain last failure": only when the local config enables ai.
+        if super::ai::enabled(st) {
+            let title = i18n::t(K::ActAiExplain);
+            self.push_action(
+                st,
+                title,
+                super::ai::ACTION,
+                json!({}),
+                "Explain last failure",
+            );
+        }
+        // Fleets: only when there is one.
+        if !st.fleets.list.is_empty() {
+            let title = i18n::t(K::ActFleet);
+            self.push_action(
+                st,
+                title,
+                super::fleet::ACTION,
+                json!({}),
+                "Fleets of agents",
+            );
+        }
+        let Some(cfg) = &st.config else { return };
+        for name in cfg.modes.keys() {
+            let title = i18n::f(K::EnterMode, &[name]);
+            self.push_action(st, &title, "mode.enter", json!({ "name": name }), "");
+        }
+        for a in &cfg.actions {
+            // The server lists built-ins too; ours have curated titles.
+            if HIDDEN.contains(&a.name.as_str())
+                || BUILTINS.iter().any(|(n, _)| *n == a.name)
+                || a.name == super::ai::ACTION
+                || a.name == super::fleet::ACTION
+            {
+                continue;
+            }
+            let title = if a.description.is_empty() {
+                &a.name
+            } else {
+                &a.description
+            };
+            self.push_action(st, title, &a.name, json!({}), "");
+        }
+    }
+
+    /// Sessions, tabs and panes, as the session picker lists them.
+    fn palette_places(&mut self, st: &AppState) {
+        let from = self.items.len();
+        self.add_places(st);
+        for it in &mut self.items[from..] {
+            let kind = i18n::t(it.kind.unwrap_or(K::PalPane));
+            it.detail = format!("{kind} · {}", it.detail);
+            it.hay.push(' ');
+            it.hay.push_str(kind);
+            // A preview belongs to the picker; here every row is one line.
+            it.preview_key = None;
+        }
+    }
+
+    fn palette_layouts(&mut self, st: &AppState) {
+        for l in st.layouts.items.iter().filter(|l| l.error.is_none()) {
+            let mut it = Item::new(
+                i18n::f(K::PalLayoutOpen, &[&l.name]),
+                i18n::t(K::PalLayout),
+                Act::Action("layouts.open".into(), json!({ "name": l.name })),
+            );
+            it.hay.push_str(" layout");
+            self.items.push(it);
+        }
+    }
+
+    /// Hosts of ~/.ssh/config and the remote servers already added.
+    fn palette_hosts(&mut self, st: &AppState) {
+        let mut names: Vec<&str> = Vec::new();
+        for sv in data::servers(st).filter(|s| !data::is_local(s)) {
+            names.push(&sv.name);
+            self.items.push(Item::new(
+                i18n::f(K::PalHostOpen, &[&sv.name]),
+                format!("{} · {}", i18n::t(K::PalServer), sv.url),
+                Act::Action("domain.open".into(), json!({ "server": sv.id })),
+            ));
+        }
+        for h in st.hosts.iter().filter(|h| !names.contains(&h.as_str())) {
+            self.items.push(Item::new(
+                i18n::f(K::PalHostOpen, &[h]),
+                i18n::t(K::PalHost),
+                Act::Action("domain.open".into(), json!({ "host": h })),
+            ));
+        }
+    }
+
+    fn palette_settings(&mut self) {
+        use super::settings::rows;
+        for r in rows::ROWS.iter().filter(|r| rows::supported(r.key)) {
+            let mut it = Item::new(
+                i18n::t(r.label),
+                format!(
+                    "{} · {}",
+                    i18n::t(K::PalSetting),
+                    i18n::t(r.section.title())
+                ),
+                Act::Action("settings.open".into(), json!({ "key": r.key })),
+            );
+            // The key as written in init.lua, and the English label.
+            it.english = i18n::text(i18n::Locale::En, r.label);
+            for s in [r.key, it.english] {
+                it.hay.push(' ');
+                it.hay.push_str(s);
+            }
+            self.items.push(it);
+        }
     }
 
     fn build_picker(&mut self, cx: &Ctx) {
-        let multi = cx.state.servers.len() > 1;
-        for sv in data::servers(cx.state) {
+        self.add_places(cx.state);
+    }
+
+    fn add_places(&mut self, st: &AppState) {
+        let multi = st.servers.len() > 1;
+        for sv in data::servers(st) {
             for s in &sv.sessions {
                 let n = s.tabs.len();
                 let count = i18n::f(
@@ -500,6 +677,7 @@ impl Finder {
                         }
                     }
                     it.status = Some(best);
+                    it.kind = Some(K::PalSession);
                     self.items.push(it);
                 }
                 for t in &s.tabs {
@@ -512,6 +690,7 @@ impl Finder {
                     if let Some(f) = data::focus_tab(sv, s, t) {
                         let mut it = Item::new(title, detail.clone(), Act::Focus(f));
                         it.status = Some(data::tab_status(t, sv));
+                        it.kind = Some(K::PalTab);
                         self.items.push(it);
                     }
                     let single = data::pane_count(&t.layout) == 1;
@@ -623,7 +802,6 @@ impl Finder {
         } else {
             i18n::t(K::HistoryEmpty).into()
         };
-        let mut ago = String::new();
         for r in &h.rows {
             let title = history_title(&r.command);
             let mut detail = String::new();
@@ -631,13 +809,11 @@ impl Finder {
                 detail.push_str(cwd);
                 detail.push_str(" · ");
             }
-            data::ago(cx.state.now, (r.start.max(0) / 1000) as u64, &mut ago);
-            detail.push_str(&ago);
-            if ago != "now" {
-                detail.push_str(" ago");
-            }
+            let at = (r.start.max(0) / 1000) as u64;
+            detail.push_str(&data::ago_phrase(cx.state.now, at));
             if let Some(code) = r.exit.filter(|c| *c != 0) {
-                detail.push_str(&format!(" · ✕ exit {code}"));
+                detail.push_str(" · ");
+                detail.push_str(&i18n::f(K::ExitCode, &[&code.to_string()]));
             }
             if let Some(n) = r.count.filter(|n| *n > 1) {
                 detail.push_str(&format!(" · {n}×"));
@@ -719,6 +895,11 @@ impl Finder {
             .as_deref()
             .unwrap_or(if pick { i18n::t(K::Filter) } else { "" });
         let title = req.title.as_str();
+        if opened && req.request_id == RENAME_SESSION {
+            // Its present name, ready to be typed over.
+            self.field = TextInput::with_text(ph);
+            self.field.select_all();
+        }
         match self.draw_list(cx, ph, Some(title), pick) {
             Outcome::Chosen(i) => {
                 let v = match &self.items[i].act {
@@ -794,7 +975,8 @@ fn has_label(t: &lb_proto::model::Tab, sv: &crate::model::ServerView) -> bool {
 fn emit(cx: &mut Ctx, act: Act) {
     match act {
         Act::Action(name, args) => cx.out.push(Intent::Action { name, args }),
-        Act::Theme(n) => cx.out.push(Intent::SetTheme(n)),
+        // Kept, like a choice in Settings.
+        Act::Theme(n) => cx.out.extend(super::settings::choose_theme(cx.state, &n)),
         Act::Focus(f) => cx.out.push(Intent::Focus(f)),
         Act::Pick(v) => cx.out.push(Intent::UiRespond { value: Some(v) }),
         Act::What(what) => cx.out.push(Intent::Context { what, to: None }),
@@ -833,6 +1015,12 @@ const PREVIEW_PAD_BOTTOM: f32 = 4.0;
 const INPUT_ROW: f32 = 48.0;
 const TITLE_ROW: f32 = 32.0;
 const RECENT_GROUP_MAX: usize = 5;
+/// The GUI's own question for a session's new name (app/actions.rs answers it).
+pub const RENAME_SESSION: &str = "lb.session.rename";
+/// Score a row that is only found by typing gives up against an action.
+const TYPED_BEHIND: i32 = 12;
+/// Added for a title typed in full.
+const EXACT_TITLE: i32 = 200;
 
 impl Finder {
     /// Copies up to 3 sanitized non-empty preview lines for the selected picker pane row.
@@ -986,12 +1174,14 @@ impl Finder {
 
         // Input row.
         let ir = Rect::new(panel.x, y, panel.w, INPUT_ROW);
-        cx.p.icon(
-            Rect::new(ir.x + 16.0, ir.center_v(ICON), ICON, ICON),
-            Icon::Search,
-            t.text_faint,
-        );
-        let field_r = Rect::new(ir.x + 40.0, ir.y, ir.w - 56.0, ir.h);
+        let field_r = if list {
+            let r = Rect::new(ir.x + 16.0, ir.center_v(ICON), ICON, ICON);
+            cx.p.icon(r, Icon::Search, t.text_faint);
+            Rect::new(ir.x + 40.0, ir.y, ir.w - 56.0, ir.h)
+        } else {
+            // A question for text, not a search.
+            Rect::new(ir.x + 16.0, ir.y, ir.w - 32.0, ir.h)
+        };
         self.field
             .draw(cx.p, cx.m, input, field_r, t, placeholder, true, FONT_LG);
         y += INPUT_ROW;
@@ -1097,13 +1287,18 @@ impl Finder {
                 widgets::key_hint(cx.p, cx.m, top_r.right() - 8.0, cy, &item.hint, t) + 12.0
             };
             let avail = top_r.right() - 12.0 - hint_w - x;
+            // History rows are commands.
+            let title_weight = match item.act {
+                Act::Command(_) => Weight::Mono,
+                _ => Weight::Regular,
+            };
             let tw = cx.m.draw_fit(
                 cx.p,
                 x,
                 top_r.center_v(lh),
                 &item.title,
                 FONT,
-                Weight::Regular,
+                title_weight,
                 t.text,
                 avail,
             );
@@ -1136,7 +1331,7 @@ impl Finder {
                         band.center_v(lh_xs),
                         line,
                         FONT_XS,
-                        Weight::Regular,
+                        Weight::Mono,
                         t.text_faint,
                         p_avail,
                     );
@@ -1145,6 +1340,14 @@ impl Finder {
             cur_y += r.h;
         }
         cx.p.pop_clip();
+        // There is more past these edges (as wide as the rows: the panel's corners are round).
+        let edge = body.inset(8.0, 0.0);
+        if self.list.top > 0 {
+            widgets::edge_fade(cx.p, edge, false, t.surface);
+        }
+        if self.list.top + visible < n {
+            widgets::edge_fade(cx.p, edge, true, t.surface);
+        }
         self.outside(cx, out)
     }
 
@@ -1173,6 +1376,10 @@ fn status_or_muted(t: &crate::theme::Resolved, s: StatusState) -> crate::ui::Rgb
         t.status(s)
     }
 }
+
+#[cfg(test)]
+#[path = "palette_tests.rs"]
+mod palette_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1941,7 +2148,7 @@ mod tests {
         match first_op {
             Op::Text(_, _, _, size, weight, color) => {
                 assert_eq!(*size, FONT_XS);
-                assert_eq!(*weight, Weight::Regular);
+                assert_eq!(*weight, Weight::Mono);
                 assert_eq!(*color, h.t.text_faint);
             }
             _ => unreachable!(),

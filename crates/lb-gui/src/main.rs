@@ -28,7 +28,7 @@ const HELP: &str = "ladybird - GPU terminal multiplexer for agents and shells
 Usage: ladybird [--help] [--version]
 
 Opens the window and connects to the local server ($LADYBIRD_HOME, default ~/.ladybird),
-starting `ladybirdd` if none is running. Remote servers are added from the sidebar.
+starting `ladybirdd` if none is running. Remote servers are added in Settings > Servers.
 
 Environment:
   LADYBIRD_HOME      data directory (server.json, socket, config)

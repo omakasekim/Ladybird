@@ -11,6 +11,7 @@ use tiny_skia::{
 
 use crate::chrome::Chrome;
 use crate::model::AppState;
+use crate::render::mono;
 use crate::render::text::{Fonts, Raster, UiWeight};
 use crate::theme::Resolved;
 use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
@@ -27,9 +28,9 @@ fn shared_system_db() -> Arc<fontdb::Database> {
 
 fn to_ui_weight(w: Weight) -> UiWeight {
     match w {
-        Weight::Regular => UiWeight::Regular,
+        Weight::Regular | Weight::Mono => UiWeight::Regular,
         Weight::Medium => UiWeight::Medium,
-        Weight::Bold => UiWeight::Bold,
+        Weight::Bold | Weight::MonoBold => UiWeight::Bold,
     }
 }
 
@@ -335,6 +336,23 @@ impl Painter for PngPainter {
         let px_size = size * s;
         let (asc, _) = self.fonts.ui_metrics(px_size);
         let base = (y * s + asc).round() as i32;
+        if weight.is_mono() {
+            let grid = self.fonts.grid_at(px_size);
+            let x0 = (x * s).round();
+            let mut col = 0usize;
+            for c in mono::clusters(text) {
+                if c.text == "\n" {
+                    break;
+                }
+                let bold = weight == Weight::MonoBold;
+                if let Some(r) = self.fonts.raster_mono(c.text, c.cells as u32, bold, &grid) {
+                    let gx = (x0 + col as f32 * grid.cell.w) as i32;
+                    self.blit_raster(gx + r.left, base - r.top, &r, color);
+                }
+                col += c.cells;
+            }
+            return col as f32 * grid.cell.w / s;
+        }
         let mut pen = x * s;
         let wt = to_ui_weight(weight);
         for c in text.chars() {
@@ -364,14 +382,19 @@ impl Painter for PngPainter {
         let px_size = size * s;
         let wt = to_ui_weight(weight);
         let mut w = 0.0;
-        for c in text.chars() {
-            if c == '\n' {
-                break;
+        if weight.is_mono() {
+            let line = text.split('\n').next().unwrap_or_default();
+            w = mono::cells(line) as f32 * self.fonts.grid_at(px_size).cell.w;
+        } else {
+            for c in text.chars() {
+                if c == '\n' {
+                    break;
+                }
+                w += match self.fonts.ui_glyph(c, wt) {
+                    Some((face, g)) => self.fonts.advance(face, g, px_size),
+                    None => px_size * 0.5,
+                };
             }
-            w += match self.fonts.ui_glyph(c, wt) {
-                Some((face, g)) => self.fonts.advance(face, g, px_size),
-                None => px_size * 0.5,
-            };
         }
         let (a, d) = self.fonts.ui_metrics(px_size);
         (w / s, (a + d) / s)

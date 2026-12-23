@@ -1,7 +1,8 @@
 //! `ui::Painter` on top of the quad renderer. Takes logical px, emits physical-px instances.
 
 use super::glyphs::GlyphCache;
-use super::text::UiWeight;
+use super::mono;
+use super::text::{Style, UiWeight};
 use super::{Inst, K_BORDER, K_FILL, K_LINE, K_SHADOW, NO_CLIP};
 use crate::ui::{Icon, Painter, Rect, Rgba, Weight};
 
@@ -14,9 +15,9 @@ pub struct UiPainter<'a> {
 
 fn w2(w: Weight) -> UiWeight {
     match w {
-        Weight::Regular => UiWeight::Regular,
+        Weight::Regular | Weight::Mono => UiWeight::Regular,
         Weight::Medium => UiWeight::Medium,
-        Weight::Bold => UiWeight::Bold,
+        Weight::Bold | Weight::MonoBold => UiWeight::Bold,
     }
 }
 
@@ -55,6 +56,83 @@ impl<'a> UiPainter<'a> {
             p: [0.0, w, K_LINE, 0.0],
             clip: self.clip(),
         });
+    }
+
+    /// Monospace text: whole-pixel cells from the panes' font, on the baseline the UI font would
+    /// use. Returns the width in logical px.
+    fn mono_text(
+        &mut self,
+        x: f32,
+        base: f32,
+        text: &str,
+        px_size: f32,
+        bold: bool,
+        color: Rgba,
+    ) -> f32 {
+        let grid = self.glyphs.mono_grid(px_size);
+        let clip = self.clip();
+        let x0 = (x * self.scale).round();
+        let style = Style {
+            bold,
+            italic: false,
+        };
+        let ligs = if self.glyphs.ui_ligatures {
+            self.mono_ligatures(text, style)
+        } else {
+            Vec::new()
+        };
+        let mut lig = ligs.iter().peekable();
+        let mut col = 0usize;
+        let mut covered = 0usize;
+        for c in mono::clusters(text) {
+            if c.text == "\n" {
+                break;
+            }
+            let e = match lig.next_if(|(at, _)| *at == col) {
+                Some((_, l)) => {
+                    covered = col + l.cells;
+                    self.glyphs
+                        .ligature_at(l.face, l.glyph, style, l.cells as u32, &grid)
+                }
+                None if col < covered => None,
+                None => self.glyphs.mono(c.text, c.cells, bold, &grid),
+            };
+            if let Some(e) = e {
+                let gx = x0 + col as f32 * grid.cell.w;
+                let mut i = Inst::glyph(gx, base, &e, color.0);
+                i.clip = clip;
+                self.out.push(i);
+            }
+            col += c.cells;
+        }
+        col as f32 * grid.cell.w / self.scale
+    }
+
+    /// Ligatures of `text` as (column, ligature): runs of printable ASCII, as in the panes.
+    fn mono_ligatures(&mut self, text: &str, style: Style) -> Vec<(usize, super::text::Ligature)> {
+        let mut out = Vec::new();
+        let mut run: Vec<char> = Vec::new();
+        let mut start = 0;
+        let mut col = 0;
+        let mut flush = |run: &mut Vec<char>, start: usize| {
+            let ligs = self.glyphs.fonts.ligature_runs(run, style);
+            out.extend(ligs.into_iter().map(|l| (start + l.start, l)));
+            run.clear();
+        };
+        for c in mono::clusters(text) {
+            match c.text.as_bytes() {
+                [b] if b.is_ascii_graphic() => {
+                    if run.is_empty() {
+                        start = col;
+                    }
+                    run.push(*b as char);
+                }
+                _ => flush(&mut run, start),
+            }
+            col += c.cells;
+        }
+        flush(&mut run, start);
+        out
     }
 
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgba, ring: Option<f32>) {
@@ -116,6 +194,9 @@ impl Painter for UiPainter<'_> {
         let px_size = size * s;
         let (asc, _) = self.glyphs.fonts.ui_metrics(px_size);
         let base = (y * s + asc).round();
+        if weight.is_mono() {
+            return self.mono_text(x, base, text, px_size, weight == Weight::MonoBold, color);
+        }
         let mut pen = x * s;
         let clip = self.clip();
         let wt = w2(weight);
@@ -140,11 +221,16 @@ impl Painter for UiPainter<'_> {
         let px_size = size * s;
         let wt = w2(weight);
         let mut w = 0.0;
-        for c in text.chars() {
-            if c == '\n' {
-                break;
+        if weight.is_mono() {
+            let line = text.split('\n').next().unwrap_or_default();
+            w = mono::cells(line) as f32 * self.glyphs.mono_grid(px_size).cell.w;
+        } else {
+            for c in text.chars() {
+                if c == '\n' {
+                    break;
+                }
+                w += self.glyphs.ui_advance(c, wt, px_size);
             }
-            w += self.glyphs.ui_advance(c, wt, px_size);
         }
         let (a, d) = self.glyphs.fonts.ui_metrics(px_size);
         (w / s, (a + d) / s)

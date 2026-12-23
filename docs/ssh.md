@@ -43,8 +43,9 @@ banner in the CLI, and as a `plain-ssh:HOST` tab label in the GUI.
 
 `Host` (with wildcards and `!`), `Match host`/`originalhost`/`all`, `Include`, `HostName`,
 `User`, `Port`, `IdentityFile`, `IdentitiesOnly`, `ProxyJump`, `UserKnownHostsFile`,
-`LocalForward`, `RemoteForward` and `ForwardAgent` (see "Agent forwarding"). `ProxyCommand` is
-refused, not ignored. `ForwardX11` is never honoured.
+`ConnectTimeout` (15 seconds without it), `ServerAliveInterval` (15 without it, `0` turns it off;
+three missed answers end the connection), `LocalForward`, `RemoteForward` and `ForwardAgent` (see
+"Agent forwarding"). `ProxyCommand` is refused, not ignored. `ForwardX11` is never honoured.
 
 `ProxyJump` works as in OpenSSH: `ProxyJump a,b` dials `a`, then `b` through `a`, then the
 target through `b`. Each hop is resolved through the config too (its own `HostName`, `User`,
@@ -53,9 +54,22 @@ behind another bastion works); later hops' own `ProxyJump` is overridden, as wit
 `ProxyJump none` turns it off. `-J a,b` (or `-J none`) on the command line replaces the
 config's value. Chains of more than 8 hops and loops are refused.
 
-Auth uses ssh-agent keys first, then your identity files. An encrypted key that is not in the
-agent is asked for: on the terminal in the CLI, and in the GUI's SSH prompt (below). Up to three
-tries. The unlocked key stays in memory until the process ends, so reconnects don't ask again.
+Auth uses ssh-agent keys first (those named by an `IdentityFile` before the others), then your
+identity files. An encrypted key that is not in the agent is asked for: on the terminal in the
+CLI, and in the GUI's SSH prompt (below). Up to three tries. The unlocked key stays in memory
+until the process ends, so reconnects don't ask again.
+
+A server allows only so many keys per login (`MaxAuthTries`, 6 by default). With more than that
+in your agent the login fails with "too many keys were offered": name the right one with
+`IdentityFile` and set `IdentitiesOnly yes` for that host.
+
+Key files: OpenSSH's own format (Ed25519, ECDSA, RSA; encrypted or not) and older RSA PEM files.
+Encrypted ECDSA PEM files are not supported, nor are the encrypted and the ECDSA PKCS#8 files that
+macOS's `ssh-keygen -m PKCS8` writes. The error says so, and `ssh-keygen -p -f KEY` converts the
+file in place.
+
+`LANG`, `LC_ALL` and `LC_CTYPE` are sent, as ssh does with the usual `SendEnv LANG LC_*`; the
+server decides whether it takes them.
 
 ## Port forwarding
 
@@ -67,7 +81,11 @@ from here. Both repeat, and `LocalForward`/`RemoteForward` from `~/.ssh/config` 
 
 Forwards outlive a dropped connection: `-L` keeps listening and the next connection brings the
 session back; `-R` is requested again (on the same remote port) after each reconnect. A forward
-that cannot be set up is reported and skipped, like ssh without `ExitOnForwardFailure`.
+that cannot be set up is reported and skipped, like ssh without `ExitOnForwardFailure`. After a
+network drop sshd may hold a `-R` port for the old connection a while longer; it is asked for
+again until it is free (or set `ClientAliveInterval` on the server to shorten that).
+
+A forward whose reader stops (a paused download) holds back only itself, not the panes.
 `-N` runs only the forwards, with no pane and nothing started on the host, until Ctrl-C.
 
 For the GUI, save them with the server: `lb connect ssh devbox -L 8080:localhost:80 -R
@@ -83,13 +101,51 @@ hosts. Anyone with root on the host can use your keys while you're connected, as
 
 In plain mode the remote shell gets the agent the usual way. In bootstrap mode the pane runs
 under the remote `ladybirdd`, not under the SSH session, so Ladybird keeps one session channel
-open with the agent and points `<remote LADYBIRD_HOME>/ssh-agent.sock` at it. New panes (from
-`lb ssh -A`, or the GUI's "New tab on host…") get `SSH_AUTH_SOCK` set to that link, which is
-updated on every reconnect. Panes that already existed (`--attach`) keep their environment.
+open with the agent and points `<remote LADYBIRD_HOME>/ssh-agent.sock` at it. The remote
+`ladybirdd` (v0.7 and later) sets `SSH_AUTH_SOCK` to that link in every pane it starts: new tabs,
+splits, `run`, restarted panes, and panes restored after it restarts, whichever client asked. The
+link is updated on every reconnect. Panes that were already running (`--attach`) keep their
+environment; restart them to change it. When nobody forwards an agent any more, new panes get the
+one `ladybirdd` was started with, if that still exists. On an older remote server only tabs from
+`lb ssh -A` and the GUI's "New tab on host…" get it.
+
+## Slow connections
+
+**Predictive echo.** On a slow connection the GUI shows what you type at once, fainter and
+underlined, until the server's own output confirms or replaces it. It is only drawn over the pane:
+the text itself, copying, search and scrollback never contain a guess.
+
+It keeps out of the way:
+
+- `auto` (the default) does nothing on this machine's panes, and starts on remote ones when a
+  round trip takes 40 ms (it stops below 25 ms).
+- After Enter, or anything else it cannot predict, nothing shows until the server has echoed a
+  character. So a password prompt never shows what you type. A line that reads like one
+  ("Password:", "암호:") turns it off as well.
+- A full-screen program has to echo four characters in a row first, and three wrong guesses end
+  it until you leave the program.
+- Nothing is guessed at the end of a line, in front of other text (unless the program has been
+  seen to overwrite it, like an autosuggestion), for right-to-left or combining scripts, or for
+  arrow keys and completion. Korean, Chinese and Japanese text from an input method is.
+- A guess that gets no answer disappears after 0.4 to 3 seconds, depending on the connection.
+
+Setting: `predictive_echo = "auto" | "always" | "never"` (Settings, Terminal). `lb ssh` in another
+terminal does not have it.
+
+**Connection state.** The sidebar, the status bar and Settings show a remote server's round-trip
+time ("42 ms"), "not answering" when a reply is more than 5 seconds late, and "reconnecting" after
+a drop. The time is measured with one small request at a time: every 30 seconds, or every 5 while
+you type.
+
+The GUI tries again by itself after a drop, at most every 5 seconds. A refused login or an
+unanswered host key question is different: more attempts do not help, and OpenSSH 9.8 and later
+lock out addresses that keep failing. It then waits until the key is recorded or you choose
+**New tab on host…** for that server again, and otherwise tries once a minute.
 
 ## Host keys
 
-Host keys are checked strictly against known_hosts. An unknown key shows its `SHA256:`
+Host keys are checked strictly against known_hosts. The server is asked for the key types already
+on record there first, as OpenSSH does, so a host you know from `ssh` is not new here. An unknown key shows its `SHA256:`
 fingerprint and needs `yes` typed (CLI) or **Trust this key and connect** (GUI). A changed key
 is refused. The CLI has no override (use `ssh-keygen -R`).
 

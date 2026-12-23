@@ -20,6 +20,10 @@ pub(crate) struct ModeState {
     pub active_charset: CharsetIndex,
     /// xterm conformance state alacritty has no place for (`xterm.rs`).
     pub xt: crate::xterm::State,
+    /// Title as last set, and the titles saved with `CSI 22 t`, newest last (cleaned like the
+    /// title shown; alacritty's own stack is private).
+    pub title: String,
+    pub titles: Vec<String>,
     /// Current screen dimensions (cached so handlers need no extra borrow of `Term`).
     cols: usize,
     rows: usize,
@@ -32,6 +36,8 @@ impl ModeState {
             tabs: (0..cols).map(|i| i % INITIAL_TABSTOPS == 0).collect(),
             active_charset: CharsetIndex::G0,
             xt: Default::default(),
+            title: String::new(),
+            titles: Vec::new(),
             cols,
             rows,
         }
@@ -46,6 +52,18 @@ impl ModeState {
         }
         self.active_charset = CharsetIndex::G0;
         self.xt = Default::default();
+        self.titles = Vec::new();
+    }
+
+    /// Titles kept (xterm keeps 10).
+    const MAX_TITLES: usize = 64;
+
+    /// `CSI 22 t`: save the title.
+    pub fn push_title(&mut self) {
+        if self.titles.len() >= Self::MAX_TITLES {
+            self.titles.remove(0);
+        }
+        self.titles.push(self.title.clone());
     }
 
     /// Match `Term::resize`: only updates tabs when `cols` changes (new columns get default
