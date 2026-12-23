@@ -2,6 +2,16 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.7.1 (2026-12-23)
+
+- Fixed: a share with an end could last longer when the computer's clock was set back while no server
+  ran. The time it has left is now saved on a clock nobody can set, which also goes on in sleep, so it
+  holds across server restarts. After the computer restarts with its clock behind, such shares are
+  refused until the clock is right. docs/SECURITY.md says what cannot be noticed offline.
+- Ladybird has a license: MITNC-1.0 (MIT + No Claude), see `LICENSE`. It was all rights reserved.
+- The app and the Linux tarballs now contain the license and the notices of the third-party software in
+  them (`THIRD-PARTY-NOTICES.txt`, written by `scripts/gen-notices.py`).
+
 ## 0.7.0 (2026-12-23)
 
 Undo for closed panes, fleets of agents on one task, a rewritten review, predictive echo on slow

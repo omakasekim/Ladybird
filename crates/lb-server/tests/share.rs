@@ -622,3 +622,49 @@ fn a_damaged_share_list_is_kept() {
         b"{\"version\": 1, \"sha"
     );
 }
+
+/// The time a share has left goes on in the next server, whatever the computer's clock says. An
+/// end an hour later in the file is what setting the clock back an hour looks like to the server.
+#[test]
+fn a_share_ends_on_time_across_servers_with_the_clock_set_back() {
+    let mut s = setup("shclock");
+    let made = s
+        .owner
+        .call("share.create", json!({ "read_only": true, "expires_s": 6 }));
+    let since = Instant::now();
+    let token = made["token"].as_str().unwrap().to_string();
+    let path = s.srv.home.join("shares.json");
+    s.srv.stop();
+    let mut f: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let left = f["shares"][0]["mark"]["left_ms"].as_u64().unwrap();
+    assert!(left < 6000, "saved at the stop: {left}");
+    let end = f["shares"][0]["expires_at"].as_u64().unwrap();
+    f["shares"][0]["expires_at"] = json!(end + 3600);
+    std::fs::write(&path, serde_json::to_vec(&f).unwrap()).unwrap();
+
+    let srv = Server::start(&s._home);
+    let mut c = srv.client();
+    if since.elapsed() < Duration::from_secs(5) {
+        let port = srv.info()["port"].as_u64().unwrap() as u16;
+        assert_eq!(
+            Guest::connect(port, &token).call("server.info", json!({}))["role"],
+            "viewer"
+        );
+        assert_eq!(
+            c.call("share.list", json!({}))["shares"][0]["expired"],
+            false
+        );
+    }
+    std::thread::sleep(Duration::from_millis(6200).saturating_sub(since.elapsed()));
+    assert_eq!(
+        c.call("share.list", json!({}))["shares"][0]["expired"],
+        true
+    );
+
+    // A kill without warning does not bring it back.
+    let mut srv = srv;
+    srv.kill9();
+    let srv = Server::start(&s._home);
+    let l = srv.client().call("share.list", json!({}));
+    assert_eq!(l["shares"][0]["expired"], true);
+}

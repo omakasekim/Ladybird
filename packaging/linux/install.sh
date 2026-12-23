@@ -17,7 +17,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 app=dev.ladybird.Ladybird
-files="bin/ladybird bin/ladybirdd bin/lb bin/lb-probe share/applications/$app.desktop share/metainfo/$app.metainfo.xml share/icons/hicolor/scalable/apps/$app.svg"
+files="share/doc/ladybird/LICENSE share/doc/ladybird/THIRD-PARTY-NOTICES.txt bin/ladybird bin/ladybirdd bin/lb bin/lb-probe share/applications/$app.desktop share/metainfo/$app.metainfo.xml share/icons/hicolor/scalable/apps/$app.svg"
 for s in 16 32 64 128 256 512; do files="$files share/icons/hicolor/${s}x${s}/apps/$app.png"; done
 # Man pages (whatever this tarball ships) and shell completions.
 for m in "$here"/share/man/man1/*.1; do

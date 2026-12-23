@@ -600,4 +600,9 @@ another endpoint.
 
 ## License
 
-Not yet licensed for redistribution (all rights reserved) while in early development.
+[MITNC-1.0](LICENSE) (MIT + No Claude): the MIT license with one more condition. Nobody may give
+Ladybird's source code to Claude, or use it to train Claude. Running Claude Code inside Ladybird is
+fine. Because of that condition this is not an open source license as the OSI defines it.
+
+Ladybird includes third-party software under its own licenses:
+[`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt), also inside the app and the Linux tarballs.

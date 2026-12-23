@@ -114,6 +114,10 @@ VERSION_ESCAPED="$(printf '%s' "${VERSION}" | sed -e 's/[\/&\\]/\\&/g')"
 sed "s/@VERSION@/${VERSION_ESCAPED}/g" "${PLIST_TEMPLATE}" > "${CONTENTS_DIR}/Info.plist"
 printf 'APPL????' > "${CONTENTS_DIR}/PkgInfo"
 
+# Our licence, and those of everything linked into the programs.
+"${SCRIPT_DIR}/gen-notices.py" --check
+cp "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD-PARTY-NOTICES.txt" "${RESOURCES_DIR}/"
+
 # Man pages (Resources/man/man1) and shell completions (Resources/completions), from this lb.
 "${SCRIPT_DIR}/gen-man.sh" "${RESOURCES_DIR}" "${MACOS_DIR}/lb"
 

@@ -17,7 +17,8 @@
 
 use crate::api::respond;
 use crate::conn::ConnQueue;
-use crate::server::{ApiErr, ApiResult, Server, now_s};
+use crate::server::{ApiErr, ApiResult, Server};
+use crate::shareclock::{self, Mark, Reading};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use lb_proto::model::Node;
@@ -29,7 +30,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Prefix of share tokens, so they are never confused with the owner token.
@@ -93,26 +94,30 @@ pub struct ShareRec {
     pub created_at: u64,
     #[serde(default)]
     pub expires_at: Option<u64>,
-    /// The same end on a clock nobody can set, from when this server made or loaded the share.
-    #[serde(skip)]
-    ends: Option<Instant>,
+    /// What is left of it on a clock nobody can set (`shareclock.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mark: Option<Mark>,
 }
 
 impl ShareRec {
-    /// Expired by whichever clock says so first: the computer's clock counts time asleep and
-    /// between two servers, the other one goes on when that is set back.
-    fn live(&self, now: u64, up: Instant) -> bool {
-        self.expires_at.is_none_or(|e| now < e) && self.ends.is_none_or(|e| up < e)
+    /// Expired by whichever clock says so first. After a restart of the computer with its clock
+    /// set back, nothing says how long it was off: refused until the clock is right.
+    fn live(&self, now: &Reading) -> bool {
+        self.expires_at.is_none_or(|e| now.wall_ms / 1000 < e)
+            && self
+                .mark
+                .as_ref()
+                .is_none_or(|m| m.left(now) > 0 && !m.set_back(now))
     }
 
-    /// Start the second clock. What is left can never be more than the share was made for, also
-    /// when the computer's clock was set back while no server ran.
-    fn arm(&mut self, now: u64, up: Instant) {
-        self.ends = self.expires_at.map(|e| {
-            let left = e.saturating_sub(now);
-            let whole = e.saturating_sub(self.created_at).min(MAX_EXPIRY_S);
-            up + Duration::from_secs(left.min(whole))
-        });
+    /// Give a share made before 0.7.1 its second clock. What is left can never be more than it
+    /// was made for.
+    fn arm(&mut self, now: &Reading) {
+        if let (None, Some(e)) = (&self.mark, self.expires_at) {
+            let left = e.saturating_mul(1000).saturating_sub(now.wall_ms);
+            let whole = e.saturating_sub(self.created_at).min(MAX_EXPIRY_S) * 1000;
+            self.mark = Some(Mark::new(left.min(whole), now));
+        }
     }
 
     fn grant(&self) -> Grant {
@@ -153,6 +158,8 @@ pub struct Shares {
     /// A share-token connection authenticated: the reaper starts ticking (footprint: no
     /// idle wakeups while nobody is connected with a share token).
     pub reaper_kick: Notify,
+    /// A share that ends was made: [`keep_time`] starts.
+    timed_kick: Notify,
     taps: Mutex<HashMap<u32, Vec<Weak<ConnQueue>>>>,
     any_taps: AtomicBool,
     carry: Mutex<HashMap<u32, Vec<u8>>>,
@@ -207,9 +214,9 @@ impl Shares {
             },
             Err(_) => Vec::new(),
         };
-        let (now, up) = (now_s(), Instant::now());
+        let now = shareclock::now();
         for r in &mut recs {
-            r.arm(now, up);
+            r.arm(&now);
         }
         Shares {
             path,
@@ -217,19 +224,41 @@ impl Shares {
             presence: Mutex::new(HashMap::new()),
             presence_dirty: Notify::new(),
             reaper_kick: Notify::new(),
+            timed_kick: Notify::new(),
             taps: Mutex::new(HashMap::new()),
             any_taps: AtomicBool::new(false),
             carry: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Write `shares.json`, with what is left of each share as of now.
     fn save(&self, recs: &[ShareRec]) -> std::io::Result<()> {
-        let f = ShareFile {
-            version: 1,
-            shares: recs.to_vec(),
-        };
+        let now = shareclock::now();
+        let mut shares = recs.to_vec();
+        for r in &mut shares {
+            r.mark = r.mark.as_ref().map(|m| m.moved(&now));
+        }
+        let f = ShareFile { version: 1, shares };
         let data = serde_json::to_vec_pretty(&f).map_err(std::io::Error::other)?;
         crate::server::write_atomic(&self.path, &data, 0o600)
+    }
+
+    /// Some share is still counting down.
+    fn timed(&self) -> bool {
+        let now = shareclock::now();
+        let recs = self.recs.lock();
+        recs.iter()
+            .any(|r| r.mark.as_ref().is_some_and(|m| m.left(&now) > 0))
+    }
+
+    /// Save what is left of the shares that end, so the next server goes on from there.
+    pub fn checkpoint(&self) {
+        let recs = self.recs.lock();
+        if recs.iter().any(|r| r.mark.is_some())
+            && let Err(e) = self.save(&recs)
+        {
+            crate::log(&format!("shares.json: {e}"));
+        }
     }
 
     /// The grant for a share token, if it is known and not expired. Constant-time on the hash.
@@ -238,11 +267,11 @@ impl Shares {
             return None;
         }
         let h = sha256_hex(token.as_bytes());
-        let (now, up) = (now_s(), Instant::now());
+        let now = shareclock::now();
         let recs = self.recs.lock();
         let mut found = None;
         for r in recs.iter() {
-            if ct_eq(r.hash.as_bytes(), h.as_bytes()) && r.live(now, up) {
+            if ct_eq(r.hash.as_bytes(), h.as_bytes()) && r.live(&now) {
                 found = Some(r.grant());
             }
         }
@@ -251,11 +280,8 @@ impl Shares {
 
     /// The share still exists and has not expired.
     pub fn live(&self, id: &str) -> bool {
-        let (now, up) = (now_s(), Instant::now());
-        self.recs
-            .lock()
-            .iter()
-            .any(|r| r.id == id && r.live(now, up))
+        let now = shareclock::now();
+        self.recs.lock().iter().any(|r| r.id == id && r.live(&now))
     }
 
     /// Owner: mint a token. Returns (record, plaintext token).
@@ -268,8 +294,10 @@ impl Shares {
         expires_s: Option<u64>,
     ) -> std::io::Result<(ShareRec, String)> {
         let token = format!("{TOKEN_PREFIX}{}", random_hex(32)?);
-        let now = now_s();
-        let mut rec = ShareRec {
+        let at = shareclock::now();
+        let now = at.wall_ms / 1000;
+        let life = expires_s.map(|s| s.min(MAX_EXPIRY_S));
+        let rec = ShareRec {
             id: random_hex(4)?,
             label,
             hash: sha256_hex(token.as_bytes()),
@@ -277,15 +305,18 @@ impl Shares {
             session,
             pane,
             created_at: now,
-            expires_at: expires_s.map(|s| now.saturating_add(s.min(MAX_EXPIRY_S))),
-            ends: None,
+            expires_at: life.map(|s| now.saturating_add(s)),
+            mark: life.map(|s| Mark::new(s * 1000, &at)),
         };
-        rec.arm(now, Instant::now());
         let mut recs = self.recs.lock();
         recs.push(rec.clone());
         if let Err(e) = self.save(&recs) {
             recs.pop();
             return Err(e);
+        }
+        drop(recs);
+        if rec.mark.is_some() {
+            self.timed_kick.notify_one();
         }
         Ok((rec, token))
     }
@@ -739,7 +770,6 @@ pub async fn call(
 }
 
 fn share_json(srv: &Server, r: &ShareRec) -> Value {
-    let now = now_s();
     let connected = srv
         .conns
         .lock()
@@ -754,7 +784,7 @@ fn share_json(srv: &Server, r: &ShareRec) -> Value {
         "pane": r.pane,
         "created_at": r.created_at,
         "expires_at": r.expires_at,
-        "expired": !r.live(now, Instant::now()),
+        "expired": !r.live(&shareclock::now()),
         "connected": connected,
     })
 }
@@ -958,9 +988,26 @@ pub async fn reaper(srv: Arc<Server>) {
     }
 }
 
+/// While a share is counting down, save what is left every five minutes: a server that is killed, or
+/// a computer that loses power, then loses at most that much of the count. No timer otherwise.
+pub async fn keep_time(srv: Arc<Server>) {
+    loop {
+        if !srv.shares.timed() {
+            srv.shares.timed_kick.notified().await;
+            continue;
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let s = srv.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || s.shares.checkpoint()).await {
+            crate::log(&format!("shares.json: {e}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::now_s;
 
     #[test]
     fn prefix_holds_back_open_sequences() {
@@ -1027,22 +1074,43 @@ mod tests {
         s2.recs.lock()[0].expires_at = Some(now_s() - 1);
         assert!(s2.check(&tok).is_none());
         assert!(!s2.live(&rec.id));
-        // The clock set back an hour: still over when its time is up, no longer than it was made
-        // for after a restart, and the other share is not touched by any of it.
+        // The clock set back an hour: still over when its time is up, in this server and in the
+        // next one, and a share without an end is not touched by any of it.
         let (short, _) = s.create(Role::Viewer, None, None, None, Some(600)).unwrap();
-        let (now, up) = (now_s(), Instant::now());
-        let back = now - 3600;
-        assert!(short.live(back, up));
-        assert!(!short.live(back, up + Duration::from_secs(601)));
-        let mut loaded: ShareRec =
-            serde_json::from_value(serde_json::to_value(&short).unwrap()).unwrap();
-        assert!(loaded.ends.is_none(), "not stored");
-        loaded.arm(back, up);
-        assert!(loaded.live(back, up + Duration::from_secs(599)));
-        assert!(!loaded.live(back, up + Duration::from_secs(601)));
-        // The clock moved on, as in sleep: the computer's clock ends it.
-        assert!(!short.live(now + 601, up));
-        assert!(rec.live(back, up + Duration::from_secs(1 << 30)));
+        let now = shareclock::now();
+        let later = |wall_s: i64, up_s: u64| Reading {
+            wall_ms: now.wall_ms.saturating_add_signed(wall_s * 1000),
+            up_ms: now.up_ms + up_s * 1000,
+            boot: now.boot.clone(),
+        };
+        assert!(short.live(&later(-3600, 0)));
+        assert!(!short.live(&later(-3600, 601)));
+        let stored = Shares::load(&dir).list();
+        let next = stored.iter().find(|r| r.id == short.id).unwrap();
+        assert!(next.mark.is_some(), "stored");
+        assert!(next.live(&later(-3600, 590)));
+        assert!(!next.live(&later(-3600, 601)));
+        // The computer restarted with its clock set back: refused until it is right again.
+        let boot = |wall_s, up_s: u64| Reading {
+            boot: "another start".into(),
+            up_ms: up_s * 1000,
+            ..later(wall_s, 0)
+        };
+        assert!(!next.live(&boot(-3600, 5)));
+        assert!(next.live(&boot(60, 5)));
+        assert!(!next.live(&boot(60, 601)));
+        // The clock moved on: the computer's clock ends it.
+        assert!(!short.live(&later(601, 0)));
+        assert!(rec.live(&later(-3600, 1 << 30)));
+        // A file from before 0.7.1 has no second clock: at most what the share was made for.
+        let mut old: ShareRec = serde_json::from_value(json!({
+            "id": "o", "hash": "h", "role": "viewer",
+            "created_at": now_s(), "expires_at": now_s() + 600,
+        }))
+        .unwrap();
+        old.arm(&later(-3600, 0));
+        assert!(old.live(&later(-3600, 590)));
+        assert!(!old.live(&later(-3600, 601)));
         // Revoke by label.
         assert_eq!(s.revoke("alice").unwrap(), vec![rec.id.clone()]);
         assert!(s.check(&tok).is_none());

@@ -1,0 +1,46 @@
+MITNC-1.0
+MIT + No Claude License, version 1.0
+
+Copyright (c) 2026 omakasekim
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+1. Notice. The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+2. No Claude. "Claude" means every AI model, assistant, agent or service
+   offered by Anthropic, PBC, its affiliates or its successors under the name
+   Claude or as a successor to it, however it is reached. The permission above
+   does not extend to, and no person may use it to:
+
+   a. give the source code of the Software, or a substantial portion of it, to
+      Claude, or have Claude read, analyse, modify, translate, port or
+      reproduce it, or create a derivative work of it;
+
+   b. use the Software's source code or documentation to train, fine-tune,
+      distil, evaluate or build a data set for Claude.
+
+   Running Claude as a program inside the Software, for example Claude Code in
+   a terminal pane, on work other than the Software itself, is permitted. So
+   is its use of the commands, MCP tools and agent skill file that the Software
+   provides for that purpose.
+
+   This condition must be kept in every copy and derivative work of the
+   Software. It does not bind the copyright holder. A breach of it ends the
+   permission granted by this license to the person in breach.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Third-party software included in or shipped with the Software stays under its
+own license; see THIRD-PARTY-NOTICES.txt.

@@ -739,10 +739,14 @@ has a test now:
   Such labels are refused.
 - **Low: `server.log` and `ladybirdd.lock` were created 0644** (inside a 0700 directory).
 
-Share expiry follows the computer's clock and, while the server runs, a second clock that cannot be
-set; whichever is over first ends the share. Setting the clock back therefore no longer extends one.
-Known and accepted: with the clock set back while no server runs, the next server gives a share at most
-the time it was made for once more.
+Share expiry follows two clocks, and whichever is over first ends the share: the computer's clock, and
+the time since the computer started, which nobody can set and which goes on in sleep
+(`shareclock.rs`). What is left on the second one is saved in `shares.json` when shares change, every
+five minutes and at the stop, so since 0.7.1 it also holds from one server to the next. After a restart
+of the computer with its clock behind the last time seen, shares that end are refused until the clock
+is right. What remains cannot be noticed offline: a clock set back while the computer is off, by less
+than the time it was off, hides that much time. After a crash or power loss it can also hide the up to
+five minutes since the last save.
 
 ### Fleets (docs/fleet.md)
 
@@ -791,16 +795,14 @@ the time it was made for once more.
     (new in v0.3.0, for `notify`) CC0-1.0, a public-domain dedication with no conditions.
     `r-efi`'s LGPL is only an `OR` alternative to MIT/Apache.
   - There is no copyleft obligation, so everything is compatible with distributing the binary.
-  - Workspace crates are private (`UNLICENSED`, `publish = false`).
-- Licence notices to ship with binaries:
-  - `crates/lb-term/src/vt/` is a vendored fork of **vte** (MIT), with its notice in
-    `crates/lb-term/src/vt/LICENSE-MIT`.
-  - `vendor/russh/` is **russh** 0.66.2 (Apache-2.0) with a change of ours, described in
-    `vendor/russh/LADYBIRD.md`; the licence text is `vendor/russh/LICENSE-APACHE`.
-  - **alacritty_terminal** is Apache-2.0: its licence text and copyright notice go in the bundle's
-    third-party notices.
-  - Everything else is MIT/Apache/BSD-style, so its notices are covered by a generated
-    third-party list (`cargo deny list` / `cargo about`).
+  - Workspace crates are not published (`publish = false`) and are under MITNC-1.0 (`LICENSE`).
+- Licence notices shipped with the programs (since 0.7.1): `LICENSE` and `THIRD-PARTY-NOTICES.txt` are in
+  the app's `Resources` and in `share/doc/ladybird` of the Linux tarballs.
+  - `scripts/gen-notices.py` writes the list from the crates linked on macOS, Linux and in the web
+    client, with their licence texts. The packaging scripts run it with `--check` and stop when the file
+    is out of date, so run it after every dependency change.
+  - It covers the vendored **vte** fork (`crates/lb-term/src/vt/`) and **russh**
+    (`vendor/russh/LADYBIRD.md` describes our change).
 - Updates: **`tungstenite` is unified on 0.29 (v0.3.0).** Server, CLI and lb-remote moved from
   0.28. The GUI was already on 0.29 and now uses `default-features = false, features =
   ["handshake"]` like the others. `Cargo.lock` has one `tungstenite` and one

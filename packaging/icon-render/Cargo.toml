@@ -4,7 +4,7 @@
 name = "icon-render"
 version = "0.1.0"
 edition = "2024"
-license = "UNLICENSED"
+license = "LicenseRef-MITNC-1.0"
 publish = false
 
 [dependencies]

@@ -21,6 +21,7 @@ pub mod pty;
 pub mod search;
 pub mod server;
 pub mod share;
+mod shareclock;
 pub mod shellint;
 pub mod tcpfwd;
 pub mod term;
@@ -260,6 +261,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     tokio::spawn(server::ticker(srv.clone()));
     tokio::spawn(share::presence_broadcaster(srv.clone()));
     tokio::spawn(share::reaper(srv.clone()));
+    // Shares from before 0.7.1 get their second clock now, not when the first five minutes are over.
+    srv.shares.checkpoint();
+    tokio::spawn(share::keep_time(srv.clone()));
     {
         let s = srv.clone();
         tokio::spawn(async move {
@@ -314,6 +318,7 @@ fn shutdown(srv: &Server) {
     if let Err(e) = srv.save_state() {
         log(&format!("save state: {e}"));
     }
+    srv.shares.checkpoint();
     srv.flush_scrollback(true);
     if let Some(h) = srv.history.get() {
         // Barrier: queued records reach the database, then the writer stops.

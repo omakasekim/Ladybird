@@ -3,7 +3,7 @@
 class LadybirdCli < Formula
   desc "CLI and server of the Ladybird terminal multiplexer for coding agents"
   homepage "https://github.com/omakasekim/Ladybird"
-  version "0.7.0"
+  version "0.7.1"
   license :cannot_represent
 
   on_macos do

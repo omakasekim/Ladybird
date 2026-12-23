@@ -98,6 +98,10 @@ install -m 644 "$gen/completions/_lb" "$root/share/zsh/site-functions/_lb"
 install -m 644 "$gen/completions/lb.fish" "$root/share/fish/vendor_completions.d/lb.fish"
 rm -rf "$gen"
 here="$repo/packaging/linux"
+# Our licence, and those of everything linked into the programs.
+"$repo/scripts/gen-notices.py" --check
+mkdir -p "$root/share/doc/ladybird"
+install -m 644 "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES.txt" "$root/share/doc/ladybird/"
 install -m 644 "$here/$app.desktop" "$root/share/applications/"
 install -m 644 "$here/$app.metainfo.xml" "$root/share/metainfo/"
 install -m 644 "$here/ladybirdd.service" "$root/share/systemd/user/"
