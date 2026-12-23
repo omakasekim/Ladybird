@@ -44,11 +44,17 @@ pub const SCROLLBACK_LINES: usize = 10_000;
 pub struct WaitState {
     pub exit_code: Option<i32>,
     pub state: StatusState,
+    /// Attention need (v0.6, `wait { until: "prompt" }`).
+    pub need: Option<lb_proto::model::Need>,
+    /// Commands ended + process exits so far (`wait { fresh }`).
+    pub ends: u64,
 }
 
 pub struct PaneInner {
     pub term: Terminal,
     pub tracker: StatusTracker,
+    /// Waiting / unread / finished state (attention.rs, v0.6).
+    pub attn: crate::attention::Attn,
     /// Scrollback changed since the last flush.
     pub dirty: bool,
 }
@@ -132,6 +138,8 @@ impl PaneRt {
         let (wait_tx, _) = watch::channel(WaitState {
             exit_code: None,
             state: StatusState::Idle,
+            need: None,
+            ends: 0,
         });
         Arc::new(PaneRt {
             num,
@@ -140,6 +148,7 @@ impl PaneRt {
                 // Same bounds as `resize`: a crafted state.json or journal could ask for 65535x65535.
                 term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), SCROLLBACK_LINES),
                 tracker: StatusTracker::new(is_agent),
+                attn: Default::default(),
                 dirty: false,
             }),
             feed: Mutex::new(FeedQ::default()),
@@ -725,6 +734,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
             inner.term.feed_into(&c, &mut s.events);
             // Tracker effects of events first (in order), then this chunk's output.
             for ev in &s.events[before..] {
+                inner.attn.on_event(ev);
                 changed |= match ev {
                     TermEvent::Bell => inner.tracker.on_bell(now),
                     TermEvent::Notify { body, .. } => inner.tracker.on_notify(now, body),
@@ -739,10 +749,23 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                 };
             }
             changed |= inner.tracker.on_output(now, &c);
+            inner.attn.on_output(now);
         }
         inner.dirty = true;
-        changed.then(|| crate::server::tracked(&inner.tracker))
+        // Attention is re-derived only when an event or a status change may have moved it.
+        let attn = match &srv {
+            Some(srv) if changed || inner.attn.dirty() => {
+                crate::attention::refresh(inner, now, &srv.attn.get())
+                    .map(|a| (a, inner.attn.ends()))
+            }
+            _ => None,
+        };
+        (
+            changed.then(|| crate::server::tracked(&inner.tracker)),
+            attn,
+        )
     };
+    let (status, attn) = status;
     rt.feed.lock().parsing = false;
     rt.feed_cv.notify_all();
     let Some(srv) = srv else { return false };
@@ -759,6 +782,9 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     }
     if let Some(t) = status {
         srv.on_tracked(rt, t);
+    }
+    if let Some((a, ends)) = attn {
+        crate::attention::publish(&srv, rt, a, ends);
     }
     // Stay scheduled while output is queued.
     let mut f = rt.feed.lock();

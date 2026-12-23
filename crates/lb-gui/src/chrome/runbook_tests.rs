@@ -349,6 +349,7 @@ fn a11y_lists_the_steps() {
         finder: None,
         review: None,
         runbook: Some(snap),
+        ssh: None,
     };
     let mut b = crate::a11y::Builder::default();
     let up = b.update(&ax, std::time::Instant::now());

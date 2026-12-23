@@ -2,6 +2,128 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.6.0 (2026-12-23)
+
+### Agent awareness
+- Panes now carry `attention` (docs/attention.md). `need` says why a pane waits: approval (an
+  agent CLI asks), input (a quiet OSC 133 command shows a `Password:` or `[y/N]` style prompt),
+  stalled (a running command is quiet for `attention.stall_after`), bell, or prompt (a shell is
+  idle). It also carries `unread`, `bell` and `finished` (exit code) until someone looks. New
+  API `attention.list` and `attention.ack`, and a `pane.attention` event. Extra "asks you"
+  patterns go in `attention.patterns`.
+- `wait` gains `until: exit | idle | prompt` and `fresh` (only a command that ends after the
+  call counts), and returns `attention`. `lb wait --pane X --until prompt --fresh` exits with
+  that command's code. New `lb attention [ack]`. MCP gains `attention` and `ack_attention`,
+  and `wait` takes `until`/`fresh`.
+- GUI: attention badges on sidebar pane rows (*needs approval*, *asks for input*, *quiet*,
+  *exit N*, *new output*…) and an accent mark on background tabs with news. A new **agents
+  overview** (`agents.overview`, or the *Overview* chip in the sidebar) lists every agent pane
+  with its state, badge, last line and time in that state. It is keyboard navigable, has
+  AccessKit labels, and has English and Korean strings. The focused pane is acked
+  automatically.
+- Desktop notifications are now opt-in: `notifications` defaults to `false` and gates both the
+  GUI's native notifications and the server's no-GUI `osascript` fallback. In-app activity and
+  badges are unchanged.
+- Cost: detection runs on transitions, never per byte. The feed path pays one store per chunk,
+  0.03 % of a 64 KiB-chunk parse turn as measured.
+
+### Workspaces and resurrection
+- `ladybird.layout(name, spec)` in init.lua declares a workspace: tabs, row/column splits with
+  ratios, cwd (`~` and relative paths), commands, env (layout, tab, pane), labels, pinned pane
+  titles and the focused tab and pane. Mistakes are reported at load with their path.
+- `lb layout list|show|load|save|rm` (API `layout.list/get/load/save/delete`). `load` opens the
+  layout as a session, or makes the open one of that name active; `--run`/`--no-run` override
+  each pane's `run`. `save` writes a session to `layouts/NAME.json` (0600, atomic). Saved
+  files hold no env values or scrollback, and commands with secrets are redacted and never run.
+- Restore: a pane with `restore = "rerun"` runs its command again after ladybirdd restarts or
+  the Mac reboots, with its env looked up again in init.lua and never written to disk. Other
+  plain commands still come back as shells with a hint. Pinned titles survive restarts.
+- State format: `state.json` gains `"schema": 2` and a per-pane `restore` map, and the journal's
+  meta op gains `restore` pairs. Both are additive, so older servers ignore them.
+- Tests: a `kill -9` storm during layout saves and loads loses no acknowledged load and never
+  leaves a torn layout file. Rerun after `kill -9` and after a graceful stop is covered too.
+  docs/sessions.md.
+
+### SSH
+- The GUI asks SSH questions in its own overlay, never in an OS dialog: a masked passphrase
+  field for encrypted keys (unlocked keys stay in memory, so reconnects don't ask again), the
+  fingerprint of an unknown host key with Cancel focused, and a changed host key with Refuse as
+  the default. Replacing a changed key needs the host name typed, and keeps `known_hosts.old`.
+- Port forwarding: `lb ssh -L` and `-R` (repeatable), `LocalForward`/`RemoteForward` from
+  `~/.ssh/config`, and `-N` for forwards only. Forwards come back after a reconnect, `-R` on
+  the same port. `lb connect ssh -L/-R` saves them for the GUI.
+- Agent forwarding, opt-in with `-A` (never to jump hosts). New panes on a bootstrapped host get
+  `SSH_AUTH_SOCK` pointing at a link that survives reconnects.
+- `ProxyJump` with any number of hops, as OpenSSH resolves it (the first hop's own ProxyJump
+  included, `none`, loops refused), and `-J` on the command line.
+- `lb ssh` keeps reconnecting a dropped connection for up to `--reconnect-for` seconds (default
+  600) and says so while it waits; the GUI reconnects SSH domains and keeps their tabs and
+  forwards. docs/ssh.md.
+- The SSH prompt overlay is in the accessibility tree: a modal dialog (an alert dialog for a
+  changed key) with the title and fingerprint text, a password field for a passphrase (its
+  value is never exposed), and buttons for the answers that need no typing (Cancel, Trust,
+  Skip, Refuse). Focus starts on the field or the safe button.
+
+### Golden-image tests
+- `cargo test -p lb_gui goldens::` renders whole windows offscreen through the real wgpu
+  renderer (no window): chrome, splits, every overlay (palette, review, runbook, AI, domain
+  picker, settings, activity, search, copy mode, hints), bidi/emoji/CJK text and kitty images,
+  in the dark and light themes and at 1x/2x, plus a narrow window and the Korean UI. Frames are
+  compared with PNGs in `tests/goldens/macos/` (per-pixel tolerance); `LB_GOLDENS=update`
+  regenerates them. docs/goldens.md. 42 goldens, including the attention badges, the agents
+  overview and the three SSH prompts (unknown key, passphrase, changed key).
+- Fixed: terminal images were stretched over their whole cell box (a 64 px tall image in 15 px
+  cells drew 75 px tall, a circle became an ellipse). They now draw at their natural size, keep
+  their aspect when the program gave only a width or a height in cells, and stretch only when it
+  gave both, as in kitty.
+- Fixed: in-cell image offsets (`X=`/`Y=`) assumed 8x16 px cells; they now scale by the real
+  cell size (they were twice as far at 2x).
+- Fixed: in a narrow window the review overlay drew its buttons over its title. Buttons that do
+  not fit are left out, least important first (their keys still work), and nothing overlaps.
+- Fixed: runbook panel step names no longer shift by the width of their number ("1." is
+  narrower than "2."); the numbers are right-aligned in one column.
+
+### Hardening (follow-ups)
+- One open policy: the GUI and `lb open` share `lb_common::open` (`handler_template`,
+  `file_argv`, `url_action`). `lb open` now gets the GUI's guard against running code (apps,
+  `.command` scripts and +x files open as text or are revealed), the same editor list and
+  `$VISUAL`/`$EDITOR` order, and `lb open URL` opens only http, https, mailto and `file://`.
+- Agent prompts that start with `-` work: claude and codex get `--` before such a prompt, gemini
+  and agy get `--prompt-interactive=PROMPT`; `lb agent spawn --prompt "-v fails"` parses.
+- lb-server `api.rs` `call` is split into seven method groups, and lb-cli `real_main` into named
+  command functions (no behaviour change; a test checks every listed method is routed).
+- lb-web no longer carries its own copy of the emoji grapheme tables: it includes lb-term's
+  `emoji.rs`, and both grids use the same `join_rule`.
+- Fixes found by a panic sweep and the fuzzers, each with a regression test:
+  - `~/.ssh/config` and known_hosts host patterns: the recursive glob could overflow the stack
+    (a long `***…` line) or take exponential time; it is iterative now. `Include` reads at most
+    256 files in total (`Include self self` used to mean 2^16 reads).
+  - `ladybird.after(1e20, f)` / `every` panicked in the Lua timer code; huge delays now mean the
+    maximum.
+  - Re-attach snapshots: lone regional indicators side by side (autowrap off, or across a soft
+    wrap) replayed as a flag or with an extra half, and on a one-row screen a tab in the last cell
+    of a wrapped row cancelled the wrap. Two cosmetic replay gaps stay open (`fuzz/known/`).
+- New fuzz targets `bidi_rows`, `runbook` and `ssh_config`.
+- Test reliability: the lb-server graphics-read test that closes a pane with a read still
+  queued failed about one run in three (the test itself treated the dropped read as an error);
+  the lb-gui key-echo latency tests now warn instead of failing when the machine is loaded
+  (`LB_LAT_STRICT=1` restores the hard bounds).
+
+### Web client, tested in a real browser
+- `scripts/web-e2e.sh` runs the web client end to end in headless Chrome against a private
+  ladybirdd: 90 checks covering connect and auth, typing, Korean and Japanese IME composition,
+  paste, mouse reporting, scrollback, resize, kitty/sixel/iTerm2 images (pixel readback),
+  OSC 52, share tokens (read-only, revoked), reconnect after a server restart, the PWA and the
+  phone layout through device emulation. It needs no npm packages (a small DevTools-protocol
+  driver on Node's built-in WebSocket), never opens a window, sends nothing off the machine,
+  and prints SKIP when no Chrome or Node 22 is present. docs/web.md.
+- Fixed: a Korean IME's Enter could type the syllable twice (the browser's follow-up `input`
+  event arrived after the guard against it had already been cleared).
+- Fixed: on a phone the key row pushed its last key (`/`) off screen; the eleven keys now
+  shrink to fit a 360 px screen.
+- Fixed: on a phone the current tab could sit scrolled out of the tab bar. Switching tab or
+  pane brings it into view, and a re-render no longer resets where the bar was scrolled.
+
 ## 0.5.0 (2026-12-23)
 
 ### Native SSH

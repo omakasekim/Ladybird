@@ -249,11 +249,47 @@ fn image_inst(rect: [f32; 4], uv: [f32; 4], clip: [f32; 4]) -> Inst {
     }
 }
 
+/// The part of a placement's cell box the image covers, as fractions of the box (each in
+/// (0, 1]). kitty draws an image at its natural pixel size when the program gave neither `c=`
+/// nor `r=`, keeps its aspect when it gave one of them, and stretches it over the box only
+/// when it gave both. A placement keeps only its box (and a snapshot re-sends it as `c=`/`r=`),
+/// so infer which from the box: a box exactly as big as the natural size needs is natural, one
+/// whose other side follows from the aspect is aspect-kept, anything else fills. (An explicit
+/// box that happens to equal the derived one is drawn natural / aspect-kept: within one cell
+/// of kitty, and never distorted.) `src` is the source rect size, `off` the in-cell offset and
+/// `px` the terminal's cell size, all in terminal pixels.
+pub fn covered(src: (u32, u32), cells: (u16, u16), off: (u16, u16), px: (u16, u16)) -> (f32, f32) {
+    let (sw, sh) = (u64::from(src.0.max(1)), u64::from(src.1.max(1)));
+    let (pw, ph) = (u64::from(px.0.max(1)), u64::from(px.1.max(1)));
+    let (cols, rows) = (u64::from(cells.0.max(1)), u64::from(cells.1.max(1)));
+    let (ox, oy) = (u64::from(off.0), u64::from(off.1));
+    let (bw, bh) = (cols * pw, rows * ph);
+    let frac = |w: u64, h: u64| {
+        (
+            (w as f32 / bw as f32).clamp(0.0, 1.0),
+            (h as f32 / bh as f32).clamp(0.0, 1.0),
+        )
+    };
+    if (sw + ox).div_ceil(pw) == cols && (sh + oy).div_ceil(ph) == rows {
+        return frac(sw + ox, sh + oy);
+    }
+    // c= given: rows from the aspect (as lb-term derives them).
+    let h = bw * sh / sw;
+    if h.div_ceil(ph).max(1) == rows {
+        return frac(bw, h.max(1));
+    }
+    // r= given: columns from the aspect.
+    let w = bh * sw / sh;
+    if w.div_ceil(pw).max(1) == cols {
+        return frac(w.max(1), bh);
+    }
+    (1.0, 1.0)
+}
+
 /// Push image quads for `term`'s visible placements (and unicode placeholders, which count as
-/// z = 0) on `layer`. `pane_key` scopes image ids to the pane. Placements are sized to their
-/// cell box, which is what the program asked for in cells (`c=`/`r=` or derived from pixels):
-/// the image keeps its aspect within the box when only one side was given; kitty fits the
-/// source rect to the box exactly, and so do we.
+/// z = 0) on `layer`. `pane_key` scopes image ids to the pane. Placements are drawn inside
+/// their cell box at the size [`covered`] infers (natural, aspect-kept or stretched, as kitty
+/// does), scaled from the terminal's cell pixels to the real cell size.
 pub fn push_images(
     atlas: &mut ImageAtlas,
     term: &Terminal,
@@ -290,12 +326,14 @@ pub fn push_images(
         };
         let x = space.x + f32::from(vp.col) * space.cw;
         let y = space.y + vp.row as f32 * space.ch;
-        let w = f32::from(p.cols) * space.cw;
-        let h = f32::from(p.rows) * space.ch;
-        // In-cell pixel offsets are in the terminal's graphics cell units (8x16 by default),
-        // scaled to the real cell size.
-        let ox = f32::from(p.offset.0) * space.cw / 8.0;
-        let oy = f32::from(p.offset.1) * space.ch / 16.0;
+        let (fx, fy) = covered((sw, sh), (p.cols, p.rows), p.offset, term.cell_pixels());
+        let w = f32::from(p.cols) * space.cw * fx;
+        let h = f32::from(p.rows) * space.ch * fy;
+        // In-cell pixel offsets are in the terminal's cell pixels (8x16 until the GUI sets
+        // its own), scaled to the real cell size.
+        let (pw, ph) = term.cell_pixels();
+        let ox = f32::from(p.offset.0) * space.cw / f32::from(pw.max(1));
+        let oy = f32::from(p.offset.1) * space.ch / f32::from(ph.max(1));
         let tuv = [
             uv[0] + sx as f32 * scale,
             uv[1] + sy as f32 * scale,
@@ -385,6 +423,30 @@ mod tests {
             height: h,
             rgba: Arc::from(vec![200u8; (w * h * 4) as usize]),
         }
+    }
+
+    #[test]
+    fn covered_follows_kitty_sizing() {
+        let px = (8, 15);
+        // Natural size (no c=/r=): 64 px tall in 15 px cells is 5 rows, 64 of 75 px covered.
+        let (fx, fy) = covered((96, 64), (12, 5), (0, 0), px);
+        assert_eq!(fx, 1.0);
+        assert!((fy - 64.0 / 75.0).abs() < 1e-6);
+        // With an in-cell offset the box grows by it.
+        let (fx, _) = covered((10, 10), (2, 1), (4, 0), px);
+        assert!((fx - 14.0 / 16.0).abs() < 1e-6);
+        // c=10 alone: 80 px wide, 40 px tall at 2:1, rows derived = 3 (45 px).
+        let (fx, fy) = covered((200, 100), (10, 3), (0, 0), px);
+        assert_eq!(fx, 1.0);
+        assert!((fy - 40.0 / 45.0).abs() < 1e-6);
+        // r=4 alone: 60 px tall, 120 px wide, cols derived = 15.
+        let (fx, fy) = covered((200, 100), (15, 4), (0, 0), px);
+        assert_eq!((fx, fy), (1.0, 1.0));
+        let (fx, fy) = covered((100, 200), (4, 4), (0, 0), px);
+        assert!((fx - 30.0 / 32.0).abs() < 1e-6, "{fx}");
+        assert_eq!(fy, 1.0);
+        // c= and r= both given, not what the aspect gives: stretched over the box.
+        assert_eq!(covered((10, 10), (20, 2), (0, 0), px), (1.0, 1.0));
     }
 
     #[test]

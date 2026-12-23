@@ -11,7 +11,7 @@ default = []
 # Async TLS connect helper for tokio clients (the GUI).
 tokio = ["dep:tokio", "dep:tokio-rustls", "dep:lb_proto", "dep:tokio-tungstenite", "dep:futures-util"]
 # Native SSH client (russh): `lb ssh`, SSH domains in the GUI.
-ssh = ["tokio", "dep:russh"]
+ssh = ["tokio", "dep:russh", "dep:zeroize"]
 # The in-process russh test server (lb_remote::testing), for other crates' loopback tests.
 test-server = ["ssh"]
 
@@ -22,6 +22,7 @@ anyhow.workspace = true
 base64.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ring = "0.17"
+zeroize = { version = "1.9", optional = true }
 tokio = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
 lb_proto = { path = "../lb-proto", optional = true }

@@ -31,6 +31,8 @@ base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+# Wipes SSH key passphrases typed into the prompt overlay (already in Cargo.lock via russh).
+zeroize = "1.9"
 unicode-width = "0.2"
 # Quick-select patterns (term/hints.rs): same syntax lb config check validates.
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
@@ -68,5 +70,7 @@ lb_config = { path = "../lb-config" }
 accesskit_consumer = "0.39"
 tempfile = "3"
 tiny-skia = "0.11"
+# Golden-image tests (src/goldens/): RGB PNGs at best compression (already in Cargo.lock via tiny-skia).
+png = "0.17"
 # In-process russh server for the native SSH connection tests (net/ssh.rs).
 lb_remote = { path = "../lb-remote", features = ["tokio", "ssh", "test-server"] }

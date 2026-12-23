@@ -80,6 +80,12 @@ pub struct Model {
     pub next_pane: u32,
     #[serde(default)]
     pub active_session: Option<String>,
+    /// State format (workspace::STATE_SCHEMA; 0 = before v0.6).
+    #[serde(default)]
+    pub schema: u32,
+    /// Per-pane restore behaviour from layouts (v0.6, workspace.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore: BTreeMap<u32, crate::workspace::PaneRestore>,
 }
 
 impl Model {
@@ -276,6 +282,8 @@ pub struct Server {
     pub shutdown: Notify,
     pub rt: tokio::runtime::Handle,
     last_osa: Mutex<Option<Instant>>,
+    /// Attention settings (attention.rs, v0.6).
+    pub attn: crate::attention::Shared,
 }
 
 impl Server {
@@ -295,6 +303,7 @@ impl Server {
             port: std::sync::atomic::AtomicU32::new(0),
             model: Mutex::new(Model {
                 version: 1,
+                schema: crate::workspace::STATE_SCHEMA,
                 ..Default::default()
             }),
             panes: Mutex::new(HashMap::new()),
@@ -315,6 +324,7 @@ impl Server {
             shutdown: Notify::new(),
             rt,
             last_osa: Mutex::new(None),
+            attn: Default::default(),
         }
     }
 
@@ -442,9 +452,13 @@ impl Server {
         self.notify_fallback(title, body);
     }
 
-    /// No GUI listening: silent native notification (macOS), at most one per 5 s.
+    /// No GUI listening: silent native notification (macOS), at most one per 5 s. Only when
+    /// the user opted in with `notifications = true` (off by default, docs/attention.md).
     fn notify_fallback(&self, title: &str, body: &str) {
-        if !cfg!(target_os = "macos") || std::env::var_os("LADYBIRD_NO_OSASCRIPT").is_some() {
+        if !cfg!(target_os = "macos")
+            || std::env::var_os("LADYBIRD_NO_OSASCRIPT").is_some()
+            || !self.setting_bool("notifications", false)
+        {
             return;
         }
         if self
@@ -532,6 +546,7 @@ impl Server {
             created_at: now_s(),
             git: None,
             lineage: None,
+            attention: Default::default(),
         };
         m.panes.insert(num, pane.clone());
         if shell {
@@ -647,11 +662,14 @@ impl Server {
             let mut inner = rt.inner.lock();
             inner.tracker.on_restart();
             inner.tracker.set_agent(pane.agent.is_some());
+            inner.attn.on_restart();
         }
         rt.wait_tx.send_modify(|w| {
             w.exit_code = None;
             w.state = StatusState::Idle;
+            w.need = None;
         });
+        crate::attention::with(self, &rt, |_| {});
         let pid = self
             .spawn_into(
                 &rt,
@@ -802,6 +820,7 @@ impl Server {
         let num = rt.num;
         let id = rt.id.as_str();
         match ev {
+            TermEvent::Title(_) | TermEvent::ResetTitle if self.title_pinned(num) => {}
             TermEvent::Title(t) => {
                 if self.update(num, |p| std::mem::replace(&mut p.title, t.clone()) != t) {
                     self.emit("pane.title", json!({ "pane": id, "title": t }));
@@ -894,6 +913,15 @@ impl Server {
     }
 
     /// Mutate a pane; `f` returns whether something changed.
+    /// A layout pinned this pane's title (OSC titles are ignored).
+    fn title_pinned(&self, num: u32) -> bool {
+        self.model
+            .lock()
+            .restore
+            .get(&num)
+            .is_some_and(|r| r.title.is_some())
+    }
+
     fn update(&self, num: u32, f: impl FnOnce(&mut Pane) -> bool) -> bool {
         let changed = self
             .model
@@ -919,7 +947,11 @@ impl Server {
         if self.shutting.load(Ordering::SeqCst) || !rt.finish(epoch) {
             return;
         }
-        let state = rt.inner.lock().tracker.on_exit(code);
+        let state = {
+            let mut g = rt.inner.lock();
+            g.attn.on_exit(code);
+            g.tracker.on_exit(code)
+        };
         let (id, auto_close) = {
             let mut m = self.model.lock();
             let auto = m.shells.contains(&rt.num);
@@ -939,6 +971,7 @@ impl Server {
         let reason = (code != 0).then(|| format!("exit {code}"));
         self.set_status(rt.num, state, reason, StatusSource::Exit);
         self.emit("pane.exited", json!({ "pane": id, "exit_code": code }));
+        crate::attention::with(self, rt, |_| {});
         self.changed();
         if auto_close {
             self.close_pane(rt.num);
@@ -1022,6 +1055,14 @@ impl Server {
         };
         self.journal.set_loaded_gen(loaded.generation);
         let mut model = loaded.model;
+        if model.schema > crate::workspace::STATE_SCHEMA {
+            crate::log(&format!(
+                "state.json schema {} is newer than this server's {}; unknown fields are dropped",
+                model.schema,
+                crate::workspace::STATE_SCHEMA
+            ));
+        }
+        model.schema = crate::workspace::STATE_SCHEMA;
         // Repair layouts and drop dangling references.
         for s in &mut model.sessions {
             for t in &mut s.tabs {
@@ -1075,16 +1116,37 @@ impl Server {
             .collect();
         model.panes.retain(|n, _| live.contains(n));
         model.shells.retain(|n| live.contains(n));
+        model.restore.retain(|n, _| live.contains(n));
         for n in &live {
             model.next_pane = model.next_pane.max(*n);
         }
         let rules = self.config.read().resume_rules.clone();
-        let mut plans: Vec<(u32, Vec<u8>)> = Vec::new();
+        // (pane, prelude hint, env)
+        type Plan = (u32, Vec<u8>, Vec<(String, String)>);
+        let mut plans: Vec<Plan> = Vec::new();
         for (&num, p) in model.panes.iter_mut() {
             let shell = model.shells.contains(&num) || pty::is_interactive_shell(&p.command);
             let mut hint = Vec::new();
+            let mut env = Vec::new();
             if !shell {
+                // A layout's `restore = "rerun"` (workspace.rs) is the only way a plain
+                // command runs again; resume commands still win for agents.
+                let rerun = model
+                    .restore
+                    .get(&num)
+                    .and_then(|r| crate::workspace::rerun_plan(self, r));
                 let resume = p.resume.clone().or_else(|| resume_rule(&rules, p));
+                let resume = match (resume, rerun) {
+                    (Some(r), Some(e)) => {
+                        env = e;
+                        Some(r)
+                    }
+                    (None, Some(e)) => {
+                        env = e;
+                        Some(p.command.clone())
+                    }
+                    (r, None) => r,
+                };
                 match resume {
                     Some(cmd) => p.command = cmd,
                     None => {
@@ -1112,17 +1174,17 @@ impl Server {
                 since: now_s(),
                 source: StatusSource::Heuristic,
             };
-            plans.push((num, hint));
+            plans.push((num, hint, env));
         }
         *self.model.lock() = model;
         let dir = self.home.join("scrollback");
-        for (num, hint) in plans {
+        for (num, hint, env) in plans {
             let mut prelude = std::fs::read(dir.join(format!("p{num}.bin"))).unwrap_or_default();
             if !prelude.is_empty() {
                 prelude.extend_from_slice(b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restored \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
             }
             prelude.extend_from_slice(&hint);
-            if let Err(e) = self.start_pane(num, Vec::new(), Some(&prelude)) {
+            if let Err(e) = self.start_pane(num, env, Some(&prelude)) {
                 crate::log(&format!("restore p{num}: {}", e.message));
             }
         }
@@ -1351,18 +1413,30 @@ pub async fn ticker(srv: Arc<Server>) {
         let rts: Vec<Arc<PaneRt>> = srv.panes.lock().values().cloned().collect();
         let now = Instant::now();
         let mut next: Option<Instant> = None;
+        let acfg = srv.attn.get();
         for rt in &rts {
-            let t = {
+            let (t, a) = {
                 let mut g = rt.inner.lock();
                 let inner = &mut *g;
                 let changed = inner.tracker.tick_with_screen(now, &inner.term).is_some();
-                if let Some(d) = inner.tracker.next_deadline() {
+                let a =
+                    crate::attention::refresh(inner, now, &acfg).map(|a| (a, inner.attn.ends()));
+                for d in [
+                    inner.tracker.next_deadline(),
+                    inner.attn.next_deadline(&inner.tracker, &acfg),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     next = Some(next.map_or(d, |n| n.min(d)));
                 }
-                changed.then(|| tracked(&inner.tracker))
+                (changed.then(|| tracked(&inner.tracker)), a)
             };
             if let Some(t) = t {
                 srv.on_tracked(rt, t);
+            }
+            if let Some((a, ends)) = a {
+                crate::attention::publish(&srv, rt, a, ends);
             }
         }
         match next {
@@ -1430,6 +1504,7 @@ pub fn spawn_lua(srv: &Arc<Server>) {
     }
     // Image memory across panes (graphics2; docs/graphics.md).
     lb_term::graphics::Budget::global().set_cap_setting(cfg.result.settings.get("graphics_max_mb"));
+    srv.attn.reload(&cfg.result.settings);
     *srv.config.write() = cfg;
     let _ = srv.lua.set(handle);
 }

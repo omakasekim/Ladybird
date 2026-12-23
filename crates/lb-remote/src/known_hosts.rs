@@ -1,7 +1,9 @@
 //! OpenSSH `known_hosts` checking for the native SSH client, strict by design:
 //!
 //! - a key recorded for the host with the same algorithm but different bytes is a **mismatch**,
-//!   and the connection is refused (there is no override; edit the file or `ssh-keygen -R`);
+//!   and the connection is refused. The only way past it is an explicit [`replace`] (what
+//!   `ssh-keygen -R` + accepting the new key does), which the GUI offers behind a typed
+//!   confirmation and never as the default;
 //! - a key marked `@revoked` is refused;
 //! - an unknown host is never accepted silently: the caller shows [`fingerprint`] and asks.
 //!
@@ -140,6 +142,60 @@ pub fn check(files: &[PathBuf], host: &str, port: u16, blob: &[u8]) -> HostKeySt
     } else {
         HostKeyStatus::Unknown { others }
     }
+}
+
+/// Remove the recorded keys of `blob`'s algorithm for `host:port` that differ from `blob` (the
+/// lines that make [`check`] say `Changed`), from every file in `files`, then record `blob` in
+/// `learn_to`. Each edited file is kept as `<file>.old` first, as `ssh-keygen -R` does.
+/// `@revoked` and `@cert-authority` lines are never touched. Returns the lines removed.
+pub fn replace(
+    files: &[PathBuf],
+    host: &str,
+    port: u16,
+    blob: &[u8],
+    learn_to: &Path,
+) -> std::io::Result<usize> {
+    let name = host_entry(host, port);
+    let algo = blob_algorithm(blob)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad key blob"))?;
+    let mut removed = 0;
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let mut kept = String::with_capacity(text.len());
+        let mut n = 0;
+        for line in text.lines() {
+            let t = line.trim();
+            let mut fields = t.split_whitespace();
+            let first = fields.next().unwrap_or("");
+            let drop = !t.is_empty()
+                && !t.starts_with('#')
+                && !first.starts_with('@')
+                && hosts_match(first, &name)
+                && match (fields.next(), fields.next().map(|k| STANDARD.decode(k))) {
+                    (Some(kt), Some(Ok(rec))) => {
+                        rec != blob && blob_algorithm(&rec).unwrap_or(kt) == algo
+                    }
+                    _ => false,
+                };
+            if drop {
+                n += 1;
+            } else {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        if n > 0 {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".old");
+            crate::write_private(Path::new(&old), text.as_bytes())?;
+            crate::write_private(path, kept.as_bytes())?;
+            removed += n;
+        }
+    }
+    learn(learn_to, host, port, blob)?;
+    Ok(removed)
 }
 
 /// Append `host:port key` to `path` (created 0600, its directory 0700).
@@ -293,6 +349,41 @@ mod tests {
             let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn replace_drops_only_the_changed_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let kh = d.path().join("known_hosts");
+        let old = blob("ssh-ed25519", b"OLD");
+        let new = blob("ssh-ed25519", b"NEW");
+        let other = blob("ecdsa-sha2-nistp256", b"EC");
+        let mut text = String::from("# keep me\n");
+        text += &line("box", &old);
+        text += &line("box", &other);
+        text += &line("[box]:2222", &old);
+        text += &line(&hashed("box", b"salt-salt-salt-salt!"), &old);
+        text += &format!("@revoked box ssh-ed25519 {}\n", STANDARD.encode(b"x"));
+        text += &line("elsewhere", &old);
+        std::fs::write(&kh, &text).unwrap();
+        let files = vec![kh.clone()];
+        assert!(matches!(
+            check(&files, "box", 22, &new),
+            HostKeyStatus::Changed { .. }
+        ));
+        assert_eq!(replace(&files, "box", 22, &new, &kh).unwrap(), 2);
+        assert_eq!(check(&files, "box", 22, &new), HostKeyStatus::Known);
+        let after = std::fs::read_to_string(&kh).unwrap();
+        assert!(after.starts_with("# keep me\n"), "{after}");
+        assert!(after.contains("[box]:2222 "), "other port kept");
+        assert!(after.contains("elsewhere "), "other hosts kept");
+        assert!(after.contains("@revoked box"), "markers kept");
+        assert!(
+            after.contains("ecdsa-sha2-nistp256"),
+            "other key types kept"
+        );
+        let backup = d.path().join("known_hosts.old");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), text);
     }
 
     #[test]

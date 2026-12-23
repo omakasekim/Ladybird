@@ -6,13 +6,16 @@
 //! - `snapshot`: `snapshot()` replayed into a fresh terminal reproduces text and cursor;
 //! - `proto_frame`: decode/encode round trip;
 //! - `upload_name`: sanitised names never escape `uploads/`;
-//! - `links`: ranges are in bounds, on char boundaries, sorted and disjoint.
+//! - `links`: ranges are in bounds, on char boundaries, sorted and disjoint;
+//! - `bidi_rows`: display-order maps are inverse permutations within the row (0.6.0);
+//! - `runbook`: Markdown runbooks parse deterministically with unique, numbered steps (0.6.0).
 //!
 //! Driven by `lbfuzz` (stable toolchain, `src/bin/lbfuzz.rs`) and replayed from `fuzz/corpus/`
 //! by `tests/corpus.rs` on every `cargo test`.
 
 pub mod redteam;
 pub mod targets;
+pub mod v6;
 
 /// A fuzz target: must not panic on any input.
 pub type Target = fn(&[u8]);
@@ -34,6 +37,9 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("cast_feed", redteam::cast_feed),
     ("attach_filter", redteam::attach_filter),
     ("history_secrets", redteam::history_secrets),
+    ("bidi_rows", v6::bidi_rows),
+    ("runbook", v6::runbook),
+    ("ssh_config", v6::ssh_config),
 ];
 
 pub fn target(name: &str) -> Option<fn(&[u8])> {

@@ -1431,10 +1431,6 @@ impl Handler for Emu {
     }
 }
 
-const ZWJ: char = '\u{200D}';
-const VS15: char = '\u{FE0E}';
-const VS16: char = '\u{FE0F}';
-
 impl Emu {
     /// lb_term `xterm::repair_wide`, on the cursor row: blank a wide char without its spacer
     /// and a spacer without its wide char.
@@ -1615,9 +1611,9 @@ impl Emu {
     }
 
     /// lb_term's grapheme join (`lb-term/src/grapheme.rs`), on this grid: returns true when
-    /// `c` joined the previous cell's cluster.
+    /// `c` joined the previous cell's cluster. The rule itself is shared: `emoji::join_rule`.
     fn join(&mut self, c: char) -> bool {
-        use crate::grapheme::*;
+        use crate::emoji::join_rule;
         let cur = self.scr().cursor;
         let cols = self.cols;
         let col = if cur.needs_wrap {
@@ -1653,32 +1649,7 @@ impl Emu {
         };
         let zw_empty = zw.is_empty();
         let zw_last = zw.chars().last();
-        let widen = if zw_last == Some(ZWJ) && is_extended_pictographic(c) {
-            if !is_extended_pictographic(base) {
-                return false;
-            }
-            !is_wide && c.width() == Some(2)
-        } else if is_emoji_modifier(c) {
-            let ok = is_extended_pictographic(base)
-                && (zw_empty
-                    || zw_last == Some(VS16)
-                    || zw_last.is_some_and(is_extended_pictographic));
-            if !ok {
-                return false;
-            }
-            !is_wide && c.width() == Some(2)
-        } else if is_regional_indicator(c) {
-            if !(is_regional_indicator(base) && zw_empty) {
-                return false;
-            }
-            !is_wide
-        } else if c == VS16
-            && !is_wide
-            && ((is_emoji(base) && zw_empty)
-                || (zw_last != Some(VS15) && zw_last.is_some_and(is_extended_pictographic)))
-        {
-            true
-        } else {
+        let Some(widen) = join_rule(base, is_wide, zw_empty, zw_last, c) else {
             return false;
         };
         self.push_zerowidth(row, prev, c);

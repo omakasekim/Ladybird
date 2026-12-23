@@ -1,0 +1,154 @@
+//! Attention (v0.6, docs/attention.md) against a real ladybirdd: OSC 133 prompt, input prompt,
+//! stall, finished/unread, ack, `wait { until, fresh }`, agent approval and `attention.list`.
+
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+fn attention(c: &mut Client, id: &str) -> Value {
+    let st = c.call("state.get", json!({}));
+    st["panes"][id]
+        .get("attention")
+        .cloned()
+        .unwrap_or(json!({}))
+}
+
+fn wait_attn(c: &mut Client, id: &str, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+    let t = Instant::now();
+    loop {
+        let a = attention(c, id);
+        if f(&a) {
+            return a;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "{what}: attention of {id} is {a}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn shell_prompt_input_stall_finish_and_wait() {
+    let home = Home::new("attn");
+    std::fs::write(
+        home.dir.join("init.lua"),
+        "ladybird.set { attention = { input_after = 0.3, stall_after = 1.0 } }\n",
+    )
+    .unwrap();
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let r = c.call("session.create", json!({}));
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    wait_attn(&mut c, &id, "first prompt", |a| a["need"] == "prompt");
+
+    // A command asking for input.
+    c.call(
+        "pane.input",
+        json!({ "target": id, "data": "printf 'Your name: '; read x\n" }),
+    );
+    wait_attn(&mut c, &id, "input prompt", |a| a["need"] == "input");
+    c.call("pane.input", json!({ "target": id, "data": "lb\n" }));
+    let a = wait_attn(&mut c, &id, "finished", |a| a["need"] == "prompt");
+    assert_eq!(a["finished"], 0, "{a}");
+
+    // ack clears finished and unread.
+    c.call("attention.ack", json!({ "target": id }));
+    let a = attention(&mut c, &id);
+    assert!(
+        a.get("finished").is_none() && a.get("unread").is_none(),
+        "{a}"
+    );
+
+    // A quiet command: stalled after stall_after.
+    c.call("pane.input", json!({ "target": id, "data": "sleep 3\n" }));
+    wait_attn(&mut c, &id, "stalled", |a| a["need"] == "stalled");
+    // wait until=prompt fresh returns once it ends, with its exit code.
+    let w = c.call(
+        "wait",
+        json!({ "target": id, "until": "prompt", "fresh": true, "timeout_s": 10 }),
+    );
+    assert_eq!(w["attention"]["need"], "prompt", "{w}");
+    assert_eq!(w["attention"]["finished"], 0, "{w}");
+
+    // fresh ignores the prompt that is already there; a failing command ends it.
+    let w = c.call_raw(
+        "wait",
+        json!({ "target": id, "until": "prompt", "fresh": true, "timeout_s": 0.3 }),
+    );
+    assert_eq!(w["error"]["message"], "timeout", "{w}");
+    c.call("pane.input", json!({ "target": id, "data": "false\n" }));
+    let w = c.call(
+        "wait",
+        json!({ "target": id, "until": "prompt", "fresh": true, "timeout_s": 10 }),
+    );
+    assert_eq!(w["attention"]["finished"], 1, "{w}");
+    let w = c.call(
+        "wait",
+        json!({ "target": id, "until": "idle", "timeout_s": 10 }),
+    );
+    assert_ne!(w["status"]["state"], "working", "{w}");
+    let e = c.call_raw("wait", json!({ "target": id, "until": "soon" }));
+    assert_eq!(e["error"]["code"], "bad_request");
+
+    let l = c.call("attention.list", json!({}));
+    let row = l["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pane"] == id.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(row["session"], r["session"]["id"]);
+    assert!(row["elapsed_s"].as_u64().is_some(), "{row}");
+}
+
+#[test]
+fn agent_approval_bell_and_list() {
+    let home = Home::new("attnag");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let script = "printf 'Edit src/main.rs\\r\\n'; sleep 0.2; \
+                  printf 'Do you want to proceed?\\r\\n\\342\\235\\257 1. Yes\\r\\n  2. No\\r\\n'; sleep 30";
+    let r = c.call(
+        "run",
+        json!({ "command": ["sh", "-c", script], "label": "fake-claude", "agent": "claude" }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    let a = wait_attn(&mut c, &id, "approval", |a| a["need"] == "approval");
+    assert!(a["since"].as_u64().unwrap() > 0, "{a}");
+    let l = c.call("attention.list", json!({ "agents": true, "needs": true }));
+    let rows = l["panes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{l}");
+    assert_eq!(rows[0]["last_line"], "Do you want to proceed?", "{l}");
+    assert_eq!(rows[0]["agent"], "claude");
+    assert_eq!(rows[0]["state"], "waiting");
+    let w = c.call(
+        "wait",
+        json!({ "target": id, "until": "prompt", "timeout_s": 5 }),
+    );
+    assert_eq!(w["attention"]["need"], "approval");
+
+    // A shell pane is not an agent: agents=true leaves it out.
+    let r2 = c.call(
+        "run",
+        json!({ "command": ["sh", "-c", "printf 'ding\\a'; sleep 30"], "label": "bell" }),
+    );
+    let id2 = r2["pane"]["id"].as_str().unwrap().to_string();
+    let a = wait_attn(&mut c, &id2, "bell", |a| a["bell"] == true);
+    assert_eq!(a["need"], "bell", "{a}");
+    c.call("pane.input", json!({ "target": id2, "data": "x" }));
+    wait_attn(&mut c, &id2, "bell cleared by input", |a| {
+        a.get("bell").is_none()
+    });
+    let l = c.call("attention.list", json!({ "agents": true }));
+    assert!(
+        l["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["pane"] != id2.as_str()),
+        "{l}"
+    );
+}

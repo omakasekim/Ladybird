@@ -274,14 +274,14 @@ Open items from that review, all **fixed in v0.3.0** (fidelity):
 ## Links and opening files
 OSC 8 hyperlinks choose their target independently of the visible text, so a click must never
 run anything.
-- **URL scheme allowlist (new, `term::open::url_action`).** Only `http://`, `https://` (no spaces
+- **URL scheme allowlist (new, `lb_common::open::url_action`).** Only `http://`, `https://` (no spaces
   or controls) and `mailto:` go to the system opener. A bare `www.` link gets `https://`.
   `file://host/path` becomes a local path and follows the file rules below; for a remote server's
   pane it is copied, not opened. Every other scheme is copied to the clipboard instead: custom app
   schemes such as `vscode://` and `x-apple.systempreferences:`, `javascript:`, `data:`, `smb://`
   (which mounts shares), `ssh://` and `ftp://`. Before this change any OSC 8 URI went straight to
   `open`.
-- **Code-launching files (new, `term::open::system_open_argv`).** With the default
+- **Code-launching files (new, `lb_common::open::system_open_argv`).** With the default
   `open {file}` handler, macOS `open` launches `.app` bundles, runs `.command`/`.tool` scripts and
   executables in Terminal, hands `.py` to Python Launcher, and installs `.pkg` files. Such files
   (an extension list plus any regular file with an execute bit) now open as text (`open -t`), and
@@ -289,13 +289,17 @@ run anything.
 - **Option injection:** a path starting with `-` is passed as `./-…`.
 - **`open_handler` templates** are split into words *before* `{file}`, `{line}` and `{col}` are
   substituted, in one pass, so a file name with spaces, quotes, `$(…)` or `;` stays one argv
-  element. The command runs directly, never through a shell. `lb open` used three chained
-  `replace` calls, so a name containing `{line}` was rewritten. It now uses a single pass too
-  (`lb-cli` `open::security_tests`). A user template like `sh -c "vim {file}"` reintroduces shell
-  parsing; that is the user's choice.
+  element. The command runs directly, never through a shell. A user template like
+  `sh -c "vim {file}"` reintroduces shell parsing; that is the user's choice.
+- **One policy for the GUI and `lb open` (0.6.0).** Both call `lb_common::open`
+  (`handler_template`, `file_argv`, `url_action`). Before, `lb open` had its own copy: it ran
+  `.app` bundles, `.command` scripts and +x files through `open` without the `-t`/`-R` guard,
+  read `$VISUAL` differently and knew other editors. `lb open URL` now opens only what a click
+  would (http, https, mailto; `file://` as a path) and refuses other schemes; only an explicit
+  `scheme://` or `mailto:` makes the argument a URL, so `main.rs:42` stays a file.
 - **Quoting for paste** (`shell_quote`): a word with a leading `=` is now quoted (zsh `=cmd`
   expansion).
-- Tests: `lb-gui` `term::open::security_tests`.
+- Tests: `lb-common` `open::security_tests` and `open::tests`, `lb-cli` `open::tests`.
 
 ## `fs.upload`
 - `upload::sanitize_name` keeps only the last component (split on `/` and `\`). It drops control
@@ -484,10 +488,12 @@ output, repo contents, imported files, share guests and other local users are).
 - **Share guests can tie up resources.** A guest can queue many `wait` calls (one task each) or
   attach repeatedly; a guest's presence name can imitate the owner's name in badges (the role is
   server-assigned). Share only with people you trust that far.
-- **Agent prompts that start with `-`.** claude and codex take the prompt as a positional
-  argument, so a prompt (or `prompt_file` text) beginning with `--` would be read as a flag.
-  Prompts come from the owner, an MCP client or a plan, which can pass `args` anyway. Adding `--`
-  before the prompt was not done: the real CLIs could not be checked here.
+- **Agent prompts that start with `-`** (fixed in 0.6.0). claude and codex take the prompt as a
+  positional argument, so a prompt (or `prompt_file` text) beginning with `-` was read as a flag.
+  Such a prompt now follows a `--` end-of-options marker; gemini and agy get
+  `--prompt-interactive=PROMPT` instead of `-i PROMPT` (`agent.rs` `push_prompt`). Ordinary
+  prompts keep the old argv. Checked against the CLIs' parsers (commander, clap, yargs, Go
+  `flag`), not by running the real agents here.
 - **Plans are code**, like a Makefile: `command`, `env`, `bin`, `cwd` and `prompt_file` (any
   path) come from the plan author. Don't run plans from untrusted repos.
 - **MCP read-only mode** is enforced inside `lb mcp` only; an agent holding `LADYBIRD_TOKEN`
@@ -547,7 +553,10 @@ No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Ins
 - **Known open findings** go in `fuzz/known/<target>/` (not replayed). The 37 snapshot gaps parked
   there in v0.2.0 were fixed in v0.3.0 and moved into `fuzz/corpus/snapshot/`, where they replay,
   along with 119 more found and fixed in the same round. 7 cosmetic snapshot repros (3 classes,
-  no security impact) are parked there now; see `docs/agents/fidelity-v3.md`.
+  no security impact) are parked there now; see `docs/agents/fidelity-v3.md`. v0.6.0 parks 7
+  more in 2 classes (a second replay gains a blank before a wide char that wrapped into the
+  bottom row after `RI`/`SD`; a cursor with a pending wrap on a soft-wrapped row whose rows below
+  end in a tab mark loses that row's `WRAPLINE` or the mark); see `docs/agents/hardening-v6.md`.
 - Proptests: `fuzz/tests/prop_input.rs` (keyboard incl. kitty flags, modifyOtherKeys, mouse,
   focus, paste).
 
@@ -611,25 +620,46 @@ OpenSSH control-master path described above.
   host's `UserKnownHostsFile` (default `~/.ssh/known_hosts`, `known_hosts2`): plain, `[host]:port`,
   wildcard, negated and hashed (`|1|`) entries.
   - A recorded key of the same type with different bytes is refused with "REMOTE HOST KEY
-    CHANGED", file and line. There is no override flag and no prompt for it; the fix is
-    `ssh-keygen -R`. A `@revoked` key is refused. If any line has a different key of the same
-    type, that wins over a matching line elsewhere.
+    CHANGED", file and line. The CLI has no override; the fix is `ssh-keygen -R`. (v0.6) The
+    GUI shows the warning in its SSH prompt overlay with **Refuse** as the primary, focused
+    button (Enter and Escape refuse). "Replace the recorded key…" only opens a second step that
+    needs the host entry (`host` or `[host]:port`) typed exactly; then the old lines of that key
+    type for that host are removed (the file is kept as `known_hosts.old` first, `@revoked` and
+    `@cert-authority` lines are never touched) and the new key is recorded. A refused key is not
+    asked about again until the GUI restarts. A `@revoked` key is refused. If any line has a
+    different key of the same type, that wins over a matching line elsewhere.
   - An unknown key is never accepted silently. The CLI shows the algorithm and `SHA256:`
     fingerprint on `/dev/tty` and needs the word `yes` typed (stdin and pipes are never read for
     it). Without a terminal the connection fails with the fingerprint. The GUI shows the same
-    text in a finder confirm (`NetEvent::HostKey`, once per server and key) and retries after
-    "Trust this key". Only then is a line appended to the first known_hosts file (0600, its
+    text in its SSH prompt overlay (`NetEvent::HostKey`, once per server and key; Cancel is
+    focused, so Enter alone never trusts) and retries after "Trust this key". Only then is a line appended to the first known_hosts file (0600, its
     directory 0700). `StrictHostKeyChecking no`/`accept-new` in `~/.ssh/config` are ignored.
   - Host certificates (`@cert-authority`) are not supported: such a host is refused, not trusted.
-  - With ProxyJump, the hop and the target are each verified and authenticated on their own.
-    The target's key is looked up under its own name, and the prompt names the hop.
+  - With ProxyJump (v0.6: any number of hops, at most 8, loops refused), every hop and the
+    target are each verified and authenticated on their own. Each key is looked up under its
+    own name, and the prompt names the hop in front of it.
 - **Auth**: ssh-agent keys (`$SSH_AUTH_SOCK`; filtered by `IdentitiesOnly`), then
   `IdentityFile`s (default `id_ed25519`, `id_ecdsa`, `id_rsa`). An encrypted key without the
-  agent is asked for on `/dev/tty` with echo off, in the CLI only; the GUI skips it and says
-  "add it to ssh-agent". No password or keyboard-interactive auth.
-- **Never requested**: agent forwarding, X11, remote port forwards. `ForwardAgent`/`ForwardX11
-  yes` in the config only print a note. Every channel the *server* tries to open towards us is
-  rejected: agent, X11, session, forwarded and direct TCP/streamlocal. The loopback test
+  agent is asked for: on `/dev/tty` with echo off in the CLI, and (v0.6) in the GUI's SSH prompt
+  overlay, a masked field (dots only, IME preedit hidden, never copied; the typed text travels
+  as `model::Secret`, whose `Debug` hides it and which is wiped on drop). Three tries, as ssh.
+  The unlocked key is kept in memory for the process (`KeyCache`) so a reconnect does not ask
+  again; it is never written anywhere. The passphrase string is zeroized after the decrypt.
+  No password or keyboard-interactive auth.
+- **Agent forwarding (v0.6) is opt-in**: `lb ssh -A`, or `forward_agent` in a servers.json
+  entry (`lb connect ssh -A`). `ForwardAgent yes` in `~/.ssh/config` alone only prints a note.
+  It is requested on the target only, never on jump hosts. Without it, agent channels from the
+  server are refused. With it, anyone with root on the host can use your agent's keys while you
+  are connected (the usual ssh caveat). In bootstrap mode a session channel keeps the forwarded
+  socket alive and `<remote LADYBIRD_HOME>/ssh-agent.sock` (directory made with umask 077) links
+  to it; new panes get `SSH_AUTH_SOCK` set to that link.
+- **Port forwards (v0.6)**: `-L` listens on loopback unless a bind address is given; `-R` asks
+  the server to listen on its loopback (`127.0.0.1`) unless one is given. A `forwarded-tcpip`
+  channel from the server is accepted only when it matches a remote forward we requested;
+  `direct-tcpip` channels from the server are always refused.
+- **Never requested**: X11. `ForwardX11 yes` only prints a note. Every other channel the
+  *server* tries to open towards us is rejected (session, direct TCP/streamlocal, forwarded
+  streamlocal, and agent/forwarded TCP unless asked for, above). The loopback test
   `identity_file_auth_and_exec` checks that the server's attempts all fail (russh's defaults
   would accept them).
 - **Nothing secret is logged or printed.** Errors name key files and fingerprints. Private keys

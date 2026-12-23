@@ -443,6 +443,11 @@ impl TabBar {
             x += DOT + 8.0;
         }
 
+        // [attention] a small accent mark on background tabs with news (agents.rs badge rule).
+        if !is_active && super::agents::tab_has_badge(tab, row.sv) {
+            widgets::dot(cx.p, r.right() - 5.0, r.y + 5.0, 5.0, t.accent, None);
+        }
+
         let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
 
         if editing_this {

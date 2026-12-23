@@ -405,6 +405,7 @@ fn read_only_mode() {
             "wait",
             "capture",
             "session_tree",
+            "attention",
             "pending_prompts",
             "plan_status",
             "search_history",
@@ -448,5 +449,61 @@ fn own_pane_defaults_from_env() {
         .cloned()
         .unwrap();
     assert_eq!(mine["self"], true);
+    assert!(m.finish().success());
+}
+
+#[test]
+fn attention_tools_and_wait_until() {
+    let srv = Server::start("mcp-attn");
+    let claude = srv.script("claude", common::FAKE_AGENT);
+    let mut m = Mcp::start(&srv, &[], &[]);
+    let r = call_ok(
+        &mut m,
+        1,
+        "run",
+        json!({ "argv": [common::path_str(&claude)], "label": "asker" }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    let r = call_ok(
+        &mut m,
+        2,
+        "wait",
+        json!({ "target": "asker", "until": "prompt", "timeout_s": 15 }),
+    );
+    assert_eq!(r["attention"]["need"], "approval", "{r}");
+    let r = call_ok(&mut m, 3, "attention", json!({ "agents": true }));
+    let rows = r["panes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0]["pane"], id.as_str());
+    assert!(
+        rows[0]["last_line"]
+            .as_str()
+            .unwrap()
+            .contains("Do you want to make this edit"),
+        "{r}"
+    );
+    call_ok(&mut m, 4, "send", json!({ "target": "asker", "text": "1" }));
+    let r = call_ok(
+        &mut m,
+        5,
+        "wait",
+        json!({ "target": "asker", "until": "idle", "timeout_s": 15 }),
+    );
+    assert_ne!(r["state"], "working", "{r}");
+    call_ok(&mut m, 6, "ack_attention", json!({ "target": "asker" }));
+    let res = call(
+        &mut m,
+        7,
+        "wait",
+        json!({ "target": "asker", "until": "later" }),
+    );
+    assert_eq!(res["isError"], true);
+    let res = call(
+        &mut m,
+        8,
+        "wait",
+        json!({ "target": "asker", "until": "idle", "states": ["done"] }),
+    );
+    assert_eq!(res["isError"], true);
     assert!(m.finish().success());
 }

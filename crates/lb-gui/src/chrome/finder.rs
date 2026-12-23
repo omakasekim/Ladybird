@@ -69,6 +69,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("paste", "Paste"),
     ("clear", "Clear screen"),
     ("activity.toggle", "Activity"),
+    ("agents.overview", "Agents overview"),
     ("sidebar.toggle", "Toggle sidebar"),
     ("settings.open", "Settings"),
     ("font.bigger", "Bigger font"),

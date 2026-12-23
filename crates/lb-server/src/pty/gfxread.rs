@@ -436,7 +436,9 @@ mod tests {
         ));
         assert!(push_pty(&rt, Data::Bytes(Bytes::from_static(b"y")), 4));
         rt.close();
-        tx.send(()).unwrap();
+        // Err when close() dropped the read before a pool thread picked it up (the closure and
+        // its receiver are gone): that is the behaviour under test, not a failure.
+        let _ = tx.send(());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !idle(&rt) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));

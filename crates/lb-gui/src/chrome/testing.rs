@@ -172,6 +172,7 @@ pub fn pane(id: &str, title: &str, state: StatusState, agent: Option<Agent>) -> 
             behind: 0,
         }),
         lineage: None,
+        attention: Default::default(),
     }
 }
 
@@ -328,6 +329,7 @@ pub fn fixture() -> AppState {
         history: Default::default(),
         block_info: None,
         ai: None,
+        agent_lines: Default::default(),
     }
 }
 

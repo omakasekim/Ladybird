@@ -374,6 +374,9 @@ struct Emitter {
     /// A soft-wrapped row ends in a tab-marked cell: the mark is put back (see
     /// [`Emitter::put_carried_tab`]) once the next row's first write has set the row's WRAPLINE.
     deferred_tab: bool,
+    /// The row just emitted soft-wraps and ends in a lone regional indicator: the next row's
+    /// first write, if it is one too, must not pair with it ([`Emitter::row`]).
+    ri_carry: bool,
     /// ESC 7 was used while emitting content, so the saved cursor must be emitted even when it
     /// is the default one.
     saved_clobbered: bool,
@@ -469,8 +472,11 @@ impl Emitter {
             self.out.extend_from_slice(b"\x1b[?7l");
         }
         if ri_pair {
+            // Only the attributes: a blank that kept the cluster's zero-width chars would print
+            // them (a lone `🇷`), and the real cell would then pair with it.
             let mut blank = c.clone();
             blank.c = ' ';
+            blank.extra = None;
             self.put_cell(&blank);
         }
         self.put_cell(c);
@@ -487,6 +493,8 @@ impl Emitter {
         // A tab mark deferred by the previous row, put back after this row's first write.
         let mut carry_tab = std::mem::take(&mut self.deferred_tab);
         let wrapped = wraps(row);
+        let ri_after_wrap = std::mem::take(&mut self.ri_carry);
+        self.ri_carry = wrapped && row.last().is_some_and(standalone_ri);
         // Last significant column.
         let mut end = cols;
         if !wrapped {
@@ -498,6 +506,15 @@ impl Emitter {
         let mut i = 0;
         while i < end {
             let c = &row[i];
+            if pending && i == 0 && ri_after_wrap && ri_base(c) && cols > 1 {
+                // The wrap is pending on a lone regional indicator: written now, this one would
+                // pair with it across the rows. A default blank performs the wrap; the row is
+                // then written like any other, from column 0, where nothing precedes it.
+                self.put_cell(&Cell::default());
+                self.put_carried_tab(&mut carry_tab, cols);
+                self.out.extend_from_slice(b"\x1b[1G");
+                pending = false;
+            }
             let first_after_wrap = pending && i == 0;
             if c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 && i + 1 == cols
@@ -653,11 +670,14 @@ impl Emitter {
 
     /// Mark cell `i` (already written as a blank) with a tab. On the last cell of a soft-wrapped
     /// row the tab would leave the cursor there without the pending wrap the next row needs to
-    /// set WRAPLINE, so the mark is put back after that write instead (not possible on a
-    /// one-row screen, where the row has scrolled away by then).
+    /// set WRAPLINE, so the mark is put back after that write instead. On a one-row screen the
+    /// row has scrolled away by then: the mark is dropped and the wrap kept (writing the tab
+    /// cancelled the wrap, so the next row's text overwrote this cell and the wrap was lost).
     fn tab_mark(&mut self, i: usize, cols: usize, wrapped: bool) {
-        if wrapped && i + 1 == cols && self.rows > 1 {
-            self.deferred_tab = true;
+        if wrapped && i + 1 == cols {
+            if self.rows > 1 {
+                self.deferred_tab = true;
+            }
         } else {
             let _ = write!(self.out, "\x1b[{}G\t", i + 1);
         }
@@ -1295,6 +1315,7 @@ pub(crate) fn snapshot_with_cold(
         charsets: Charsets::default(),
         active_charset: CharsetIndex::G0,
         deferred_tab: false,
+        ri_carry: false,
         saved_clobbered: false,
         rows: term.screen_lines(),
     };

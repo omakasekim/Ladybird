@@ -48,7 +48,8 @@ form `/app` shows when the link has none.
   the cells the server's terminal gave them, under the text for `z < 0`. See "Images" below.
 - **Phones and tablets.**
   - A compact key row above the soft keyboard: esc, tab, sticky ctrl and alt, arrows, `|`,
-    `~` and `/`. Sticky alt sends ESC first (xterm's metaSendsEscape); ctrl and alt combine.
+    `~` and `/`. The eleven keys shrink to fit a 360 px wide phone. The tab bar scrolls
+    sideways and keeps the current tab in view. Sticky alt sends ESC first (xterm's metaSendsEscape); ctrl and alt combine.
   - IME: Hangul, kana and Han compose in an overlay at the cursor and are sent once committed
     (a Korean IME's Enter commits the syllable and is sent too). Latin words that a touch
     keyboard composes (Gboard, SwiftKey) are sent as they are typed: when the keyboard corrects
@@ -118,7 +119,9 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   `ladybirdd` is picked up at once. Terminal data never touches it: the WebSocket is not a
   fetch, and every other request passes through uncached. Request URLs never carry the token
   (it lives in the fragment), so nothing secret is stored. It needs a secure context (https, or
-  localhost/127.0.0.1).
+  localhost/127.0.0.1). A `/app#token=` link loads `/app`, just outside the worker's `/app/`
+  scope; the client moves the address to `/app/`, so the worker controls the page from the
+  next load on (an installed app starts at `/app/` and is controlled at once).
 - **Same origin only.** `/ws` still refuses every `Origin` except one: the listener's own,
   built as exactly `http(s)://<Host>`, with the scheme matching the connection (TLS or
   not). A page on another site sends its own origin and gets 403 before the token is
@@ -149,7 +152,7 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
 
 - `crates/lb-web` is Rust compiled to WebAssembly with wasm-bindgen. It is the terminal core:
   - The parser is `vte::ansi`, the same one lb_term uses.
-  - A grid with scrollback, the emoji grapheme rules from `lb-term/src/grapheme.rs`, row damage
+  - A grid with scrollback, the emoji grapheme rules of `lb-term/src/emoji.rs` (the same file, included with `#[path]`), row damage
     tracking, and key and paste encoding.
   - lb_term itself can't be compiled to WASM: alacritty_terminal 0.26 depends on `polling`
     unconditionally and has no `tty` module for `wasm32-unknown-unknown`. Building it would
@@ -193,7 +196,7 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
     shared across panes by content hash and capped at 96 MiB on touch devices and 256 MiB
     elsewhere, least recently drawn first; an evicted one is decoded again when it comes back
     into view.
-- `crates/lb-web/web/` holds the client by hand: `app.js` (about 1,570 lines, no framework),
+- `crates/lb-web/web/` holds the client by hand: `app.js` (about 1,600 lines, no framework),
   `app.css`, `index.html`, `sw.js` (the service worker) and the manifest and icons. It draws each pane on a Canvas2D through a monospace **glyph
   atlas**:
   - One 2048² atlas per font size and DPR, keyed by text, style and colour.
@@ -217,17 +220,18 @@ Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for 
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 235,264 B | 75,521 B |
+| lb_web_bg.wasm | 235,158 B | 75,452 B |
 | lb_web.js (wasm-bindgen glue) | 19,975 B | 4,805 B |
-| app.js | 63,522 B | 21,245 B |
-| app.css + index.html | 10,961 B | 3,488 B |
+| app.js | 64,798 B | 21,703 B |
+| app.css + index.html | 11,179 B | 3,597 B |
 | sw.js + manifest.json + icon.svg | 2,704 B | 1,372 B |
 | icon-192.png + icon-512.png | 7,389 B | 6,196 B |
-| **total** | 339,815 B | **112,627 B** |
+| **total** | 341,203 B | **113,125 B** |
 
 That is 44 % of the budget (v0.4.0: 75,071 B). The wasm grew by the kitty mirror and the mouse
 encoder. wasm-opt was not available, so it was not run; `build.sh` runs it when it is
-installed.
+installed. `build.sh` remaps the checkout and home directory out of the wasm's panic strings
+(no `/Users/…` path ships).
 
 ## Tests
 
@@ -242,10 +246,9 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
 cargo test -p lb_server --test web                    # /app assets, CSP, origin, subprotocol
 cargo test -p lb_server --lib web::                   # web.rs unit tests
 
-# Headless browser end-to-end (chrome-headless-shell: no window, muted):
-cd some/scratch/dir && npm i puppeteer-core @puppeteer/browsers
-npx @puppeteer/browsers install chrome-headless-shell@stable --path ./browsers
-cp <repo>/crates/lb-web/e2e/e2e.mjs . && node e2e.mjs ./browsers/.../chrome-headless-shell <repo> .
+# Real-browser end-to-end against a private ladybirdd (headless Chrome, no window, muted):
+scripts/web-e2e.sh                 # builds ladybirdd + lb first; --skip-build to reuse them
+LB_E2E_ONLY=v6 scripts/web-e2e.sh  # only the v0.6 checks
 
 # Browserless smoke test: the real client on jsdom in Node against a private ladybirdd.
 JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <repo>
@@ -274,8 +277,21 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   viewer), the touch key row (esc, alt+|, ctrl+up, ctrl+alt+tab, sticky ctrl from the soft
   keyboard), tap-to-click, Hangul and live Latin composition, pinch zoom, and reconnect across
   a server restart (pill, no token form while unreachable, panes back from snapshots).
-- `e2e.mjs` starts a private `ladybirdd` in a temp `LADYBIRD_HOME` and drives
-  `chrome-headless-shell`, the headless-only build, with `--mute-audio`. It checks:
+- `scripts/web-e2e.sh` runs `e2e/e2e.mjs`, which starts a private `ladybirdd` in a temp
+  `LADYBIRD_HOME` and drives a real Chrome over the DevTools protocol with `e2e/cdp.mjs`, a
+  ~250-line driver on Node's built-in WebSocket (Node 22+; no npm packages, nothing to
+  install).
+  - The browser is `$LB_E2E_CHROME`, else Google Chrome, Chromium or `chrome-headless-shell`.
+    With none (or no Node 22) the script prints `SKIP` and exits 0.
+  - Chrome always runs `--headless=new --mute-audio` with a throwaway profile in
+    `.scratch/webe2e/out/chrome`, and every non-loopback request goes to a dead proxy, so a run
+    opens no window and sends nothing off the machine.
+  - A watchdog (8 min), a 20 s limit on every DevTools call and signal handlers kill Chrome and
+    every `ladybirdd` the run started, whatever happens.
+  - Screenshots land in `.scratch/webe2e/out/*.png` (controller, viewer and owner pages, splits,
+    colours, images, iTerm2, scrollback, IME, a resized guest, and phones in portrait, small and
+    landscape).
+  - 90 checks; a full run takes about 4 minutes. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;
   - viewer read-only, tabs and splits, owner Fit plus re-attach;
@@ -285,6 +301,14 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
     tap-to-click, pinch through CDP touch events, Hangul and Latin IME), the service worker
     and its cache contents, an offline reload from the cached shell, and reconnect across a
     server restart.
+  - v0.6: scrollback (the wheel scrolls local history to its first line, typing returns to the
+    live screen); a guest's window resize and DPR change (the pane follows, the server size
+    does not); an iTerm2 inline PNG (pixel readback); bracketed paste with an embedded
+    `ESC[201~`; IME edge cases (a Korean IME's Enter commits and sends Enter once, Backspace
+    inside a composition sends nothing, a Japanese Enter only confirms, the preedit overlay);
+    drag-select plus Copy to the real clipboard; a revoked share ends at the token form; and
+    the phone layout in portrait (390x844), small (360x740) and landscape (844x390): all
+    eleven keys on screen, the current tab visible, bar, panes and key row without overlap.
 
 ## Limits
 

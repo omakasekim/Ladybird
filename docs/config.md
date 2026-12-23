@@ -27,6 +27,7 @@ All functions live on the global `ladybird` table:
 | `ladybird.ui.pick { title, items, timeout? }` | Show a picker in the invoking GUI and return the chosen item, or `nil` if cancelled. |
 | `ladybird.ui.input { title, placeholder?, timeout? }` | Show a text prompt in the invoking GUI and return the string, or `nil` if cancelled. |
 | `ladybird.resume_rule(program, argv)` | Set the command used to restart `program` after session restore. |
+| `ladybird.layout(name, spec)` | Declare a workspace layout (tabs, splits, cwd, commands, env, titles) for `lb layout load`; see docs/sessions.md. |
 | `ladybird.state()` | Return the full `state.get` result from the server. |
 
 `font.fallback` and `font.ligatures` can be configured inside `ladybird.set { font = { ... } }`, and are stored under `settings.font_fallback` and `settings.font_ligatures` in `Config`.
@@ -64,7 +65,8 @@ All functions live on the global `ladybird` table:
 | `cursor_smooth` | bool | `false` | Glide the cursor to its new cell over about 90 ms (big jumps snap). |
 | `block_marks` | string | `"failed"` | Gutter marks next to command blocks: "failed" (failed commands only), "all" (every command, coloured by exit status) or "off". |
 | `block_header` | string | `"auto"` | Sticky header with the command whose prompt scrolled away: "auto" (while scrolled back or while it runs), "always" or "off". |
-| `notifications` | bool | `true` | Allow desktop notifications. |
+| `notifications` | bool | `false` | Desktop (OS) notifications when a background pane needs you or fails. Off by default; in-app badges, the activity list and the agents overview work either way. See attention.md. |
+| `attention` | table | `{ input_after = 2, stall_after = 30, patterns = {} }` | Agent awareness: seconds of quiet before a running command's cursor line is checked for an input prompt, seconds before it counts as stalled, and extra case-insensitive substrings that mean an agent asks you something. See attention.md. |
 | `bold_is_bright` | bool | `false` | Render bold ANSI colours 0-7 using the bright 8-15 palette. |
 | `copy_mode_keys` | string | `"vi"` | Copy mode key set: "vi" or "emacs" (see Copy mode below). |
 | `hint_kinds` | list of strings | `{ "url", "path", "uuid", "ip", "hash", "number" }` | Built-in quick-select kinds labelled by hints.select / hints.open (see Quick select below). |
@@ -153,6 +155,7 @@ A command typed with a leading space is never recorded.
 | `runbook.open` | Run a Markdown runbook near the focused pane, step by step, with a side panel |
 | `ai.explain` | Explain the last failed command with a local model (only when ai.enabled; the suggested command is pasted, never run) |
 | `domain.pick` | New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell |
+| `agents.overview` | Agents overview: every agent pane with its state, what it waits for, last line and time |
 
 ## Default keymap
 

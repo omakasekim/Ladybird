@@ -796,3 +796,46 @@ fn session_import_sanitizes_scrollback() {
         "resume should stay null after restart: {meta_after}"
     );
 }
+
+#[test]
+fn lb_wait_until_prompt_fresh_and_attention() {
+    let srv = Server::start("attn-cli");
+    let r = srv.call("session.create", json!({}));
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    srv.until(15, "first prompt", || {
+        (srv.pane(&id)["attention"]["need"] == "prompt").then_some(())
+    });
+    let out = srv.lb(&["send", &id, "sleep 0.5; (exit 7)\n"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = srv.lb(&[
+        "wait", "--pane", &id, "--until", "prompt", "--fresh", "-t", "15",
+    ]);
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(text.contains("exit 7"), "{text}");
+    let v = srv.json(&["attention"]);
+    let rows = v["panes"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|p| p["pane"] == id.as_str() && p["attention"]["finished"] == 7),
+        "{v}"
+    );
+    let out = srv.lb(&["attention", "ack", &id]);
+    assert!(out.status.success(), "{out:?}");
+    let v = srv.json(&["attention"]);
+    assert!(
+        v["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["pane"] != id.as_str()),
+        "{v}"
+    );
+    let out = srv.lb(&["attention", "--all"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&id),
+        "{out:?}"
+    );
+    let out = srv.lb(&["wait", &id, "--until", "prompt", "--fresh", "-t", "0.3"]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+}

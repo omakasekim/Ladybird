@@ -7,6 +7,11 @@
 //! - `pty` + `shell`: a tiny fake shell (`fake-shell term=.. size=CxR`, echoes input, reports
 //!   window changes, `exit` ends with status 0);
 //! - `direct-streamlocal` and `direct-tcpip` forwarding (ProxyJump goes through the latter);
+//! - `tcpip-forward` (remote forwards: a loopback listener whose connections come back to the
+//!   client as `forwarded-tcpip` channels), cut by [`TestServer::drop_sessions`] like sshd does;
+//! - agent forwarding: after `auth-agent-req`, exec'd commands get `SSH_AUTH_SOCK` pointing at a
+//!   socket in the fake home whose connections are opened back to the client as agent channels
+//!   (never the test runner's own agent: `SSH_AUTH_SOCK` is removed otherwise);
 //! - [`TestServer::drop_sessions`] cuts every connection (reconnect tests);
 //! - [`TestServer::open_hostile_channels`] tries agent/X11/session channels towards the client.
 
@@ -46,6 +51,29 @@ pub fn write_key(key: &PrivateKey, path: &Path) -> std::io::Result<()> {
     std::fs::write(PathBuf::from(p), public + "\n")
 }
 
+/// An in-process ssh-agent (russh's agent server) on `sock`, holding `keys`. Abort the task to
+/// stop it. Tests use it instead of the user's real agent.
+#[cfg(unix)]
+pub async fn start_agent(sock: &Path, keys: &[PrivateKey]) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::UnixListener::bind(sock).unwrap_or_else(|e| panic!("bind: {e}"));
+    let incoming = Box::pin(futures_util::stream::unfold(listener, |l| async move {
+        let r = l.accept().await.map(|(s, _)| s);
+        Some((r, l))
+    }));
+    let t = tokio::spawn(async move {
+        let _ = russh::keys::agent::server::serve(incoming, ()).await;
+    });
+    let mut add = russh::keys::agent::client::AgentClient::connect_uds(sock)
+        .await
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    for k in keys {
+        add.add_identity(k, &[])
+            .await
+            .unwrap_or_else(|e| panic!("add_identity: {e}"));
+    }
+    t
+}
+
 /// The host key blob (for known_hosts lines).
 pub fn blob(key: &PublicKey) -> Vec<u8> {
     key.to_bytes().unwrap_or_default()
@@ -70,6 +98,10 @@ pub struct TestServer {
     pub ptys: Arc<Mutex<Vec<(String, u32, u32)>>>,
     /// Exec'd commands (first line only).
     pub execs: Arc<Mutex<Vec<String>>>,
+    /// Remote forwards currently listening: (bind address, port).
+    pub forwards: Arc<Mutex<Vec<(String, u32)>>>,
+    /// Agent forwarding requests seen.
+    pub agent_requests: Arc<AtomicU32>,
     handles: Arc<Mutex<Vec<server::Handle>>>,
     tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     accept_task: tokio::task::JoinHandle<()>,
@@ -92,7 +124,13 @@ struct Conn {
     logins: Arc<AtomicU32>,
     ptys: Arc<Mutex<Vec<(String, u32, u32)>>>,
     execs: Arc<Mutex<Vec<String>>>,
+    forwards: Arc<Mutex<Vec<(String, u32)>>>,
+    agent_requests: Arc<AtomicU32>,
+    /// Shared with the server: listener tasks die with [`TestServer::drop_sessions`].
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
+
+static AGENT_N: AtomicU32 = AtomicU32::new(0);
 
 impl TestServer {
     pub async fn start(cfg: ServerConfig) -> TestServer {
@@ -118,11 +156,16 @@ impl TestServer {
         let execs = Arc::new(Mutex::new(Vec::new()));
         let handles = Arc::new(Mutex::new(Vec::new()));
         let tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let forwards = Arc::new(Mutex::new(Vec::new()));
+        let agent_requests = Arc::new(AtomicU32::new(0));
         let conn = Conn {
             cfg: Arc::new(cfg),
             logins: logins.clone(),
             ptys: ptys.clone(),
             execs: execs.clone(),
+            forwards: forwards.clone(),
+            agent_requests: agent_requests.clone(),
+            tasks: tasks.clone(),
         };
         let (acc, hs, ts) = (accepted.clone(), handles.clone(), tasks.clone());
         let accept_task = tokio::spawn(async move {
@@ -150,6 +193,8 @@ impl TestServer {
             logins,
             ptys,
             execs,
+            forwards,
+            agent_requests,
             handles,
             tasks,
             accept_task,
@@ -158,6 +203,18 @@ impl TestServer {
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    /// A known_hosts line recording `key` for `host:port` (e.g. a different key: a "changed" host).
+    pub fn known_hosts_line_for(key: &PrivateKey, host: &str, port: u16) -> String {
+        use base64::Engine as _;
+        let b = blob(key.public_key());
+        format!(
+            "{} {} {}\n",
+            crate::known_hosts::host_entry(host, port),
+            crate::known_hosts::blob_algorithm(&b).unwrap_or("?"),
+            base64::engine::general_purpose::STANDARD.encode(&b)
+        )
     }
 
     /// A known_hosts line for this server under `host`.
@@ -182,9 +239,13 @@ impl TestServer {
         if let Ok(mut h) = self.handles.lock() {
             h.clear();
         }
+        if let Ok(mut f) = self.forwards.lock() {
+            f.clear();
+        }
     }
 
-    /// Try to open agent, X11, session and direct-tcpip channels towards every connected client.
+    /// Try to open agent, X11, session, direct-tcpip and unrequested forwarded-tcpip channels
+    /// towards every connected client.
     /// Returns how many the client accepted (must be 0).
     pub async fn open_hostile_channels(&self) -> usize {
         let handles: Vec<server::Handle> =
@@ -196,6 +257,12 @@ impl TestServer {
             accepted += usize::from(h.channel_open_session().await.is_ok());
             accepted += usize::from(
                 h.channel_open_direct_tcpip("127.0.0.1", 22, "127.0.0.1", 1)
+                    .await
+                    .is_ok(),
+            );
+            // A forwarded port the client never asked for (`-R` it did not request).
+            accepted += usize::from(
+                h.channel_open_forwarded_tcpip("127.0.0.1", 1, "127.0.0.1", 1)
                     .await
                     .is_ok(),
             );
@@ -244,12 +311,72 @@ impl server::Handler for Conn {
         &mut self,
         channel: Channel<Msg>,
         reply: server::ChannelOpenHandle,
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
         let me = self.clone();
-        tokio::spawn(async move { me.session_channel(channel).await });
+        let handle = session.handle();
+        tokio::spawn(async move { me.session_channel(channel, handle).await });
         Ok(())
+    }
+
+    async fn agent_request(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.agent_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        let addr = if address.is_empty() || address == "localhost" {
+            "127.0.0.1"
+        } else {
+            address
+        };
+        let Ok(p) = u16::try_from(*port) else {
+            return Ok(false);
+        };
+        let Ok(listener) = tokio::net::TcpListener::bind((addr, p)).await else {
+            return Ok(false);
+        };
+        let Ok(local) = listener.local_addr() else {
+            return Ok(false);
+        };
+        *port = u32::from(local.port());
+        let (bound, bport) = (address.to_string(), *port);
+        if let Ok(mut f) = self.forwards.lock() {
+            f.push((bound.clone(), bport));
+        }
+        let handle = session.handle();
+        let t = tokio::spawn(async move {
+            while let Ok((mut sock, peer)) = listener.accept().await {
+                let ch = handle
+                    .channel_open_forwarded_tcpip(
+                        bound.clone(),
+                        bport,
+                        peer.ip().to_string(),
+                        u32::from(peer.port()),
+                    )
+                    .await;
+                if let Ok(ch) = ch {
+                    tokio::spawn(async move {
+                        let mut c = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut c).await;
+                    });
+                }
+            }
+        });
+        if let Ok(mut ts) = self.tasks.lock() {
+            ts.push(t);
+        }
+        Ok(true)
     }
 
     async fn channel_open_direct_streamlocal(
@@ -330,10 +457,43 @@ impl server::Handler for Conn {
 }
 
 impl Conn {
-    async fn session_channel(self, mut channel: Channel<Msg>) {
+    /// A socket in the fake home whose connections become agent channels to the client.
+    fn agent_socket(&self, handle: server::Handle) -> Option<PathBuf> {
+        let dir = self.cfg.home.join(".lb-test-agent");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join(format!(
+            "a{}-{}.sock",
+            std::process::id(),
+            AGENT_N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).ok()?;
+        let t = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                if let Ok(ch) = handle.channel_open_agent().await {
+                    tokio::spawn(async move {
+                        let mut c = ch.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut c).await;
+                    });
+                }
+            }
+        });
+        if let Ok(mut ts) = self.tasks.lock() {
+            ts.push(t);
+        }
+        Some(path)
+    }
+
+    async fn session_channel(self, mut channel: Channel<Msg>, handle: server::Handle) {
         let mut pty: Option<(String, u32, u32)> = None;
+        let mut agent: Option<PathBuf> = None;
         while let Some(msg) = channel.wait().await {
             match msg {
+                ChannelMsg::AgentForward { .. } => {
+                    if agent.is_none() {
+                        agent = self.agent_socket(handle.clone());
+                    }
+                }
                 ChannelMsg::RequestPty {
                     term,
                     col_width,
@@ -353,7 +513,7 @@ impl Conn {
                     if let Ok(mut e) = self.execs.lock() {
                         e.push(cmd.lines().next().unwrap_or("").to_string());
                     }
-                    return run_exec(channel, &cmd, &self.cfg.home).await;
+                    return run_exec(channel, &cmd, &self.cfg.home, agent.as_deref()).await;
                 }
                 ChannelMsg::Eof | ChannelMsg::Close => return,
                 _ => {}
@@ -395,9 +555,14 @@ async fn fake_shell(channel: Channel<Msg>, (term, cols, rows): (String, u32, u32
     }
 }
 
-async fn run_exec(channel: Channel<Msg>, cmd: &str, home: &Path) {
+async fn run_exec(channel: Channel<Msg>, cmd: &str, home: &Path, agent: Option<&Path>) {
     let (mut rd, wr) = channel.split();
-    let child = tokio::process::Command::new("/bin/sh")
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.env_remove("SSH_AUTH_SOCK");
+    if let Some(a) = agent {
+        command.env("SSH_AUTH_SOCK", a);
+    }
+    let child = command
         .arg("-c")
         .arg(cmd)
         .env("HOME", home)

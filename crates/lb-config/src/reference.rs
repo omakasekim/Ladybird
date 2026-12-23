@@ -199,8 +199,14 @@ pub static SETTINGS: &[SettingDoc] = &[
     SettingDoc {
         key: "notifications",
         kind: "bool",
-        default: "true",
-        doc: "Allow desktop notifications.",
+        default: "false",
+        doc: "Desktop (OS) notifications when a background pane needs you or fails. Off by default; in-app badges, the activity list and the agents overview work either way. See attention.md.",
+    },
+    SettingDoc {
+        key: "attention",
+        kind: "table",
+        default: "{ input_after = 2, stall_after = 30, patterns = {} }",
+        doc: "Agent awareness: seconds of quiet before a running command's cursor line is checked for an input prompt, seconds before it counts as stalled, and extra case-insensitive substrings that mean an agent asks you something. See attention.md.",
     },
     SettingDoc {
         key: "bold_is_bright",
@@ -305,6 +311,10 @@ pub fn markdown() -> String {
         (
             "ladybird.resume_rule(program, argv)",
             "Set the command used to restart `program` after session restore.",
+        ),
+        (
+            "ladybird.layout(name, spec)",
+            "Declare a workspace layout (tabs, splits, cwd, commands, env, titles) for `lb layout load`; see docs/sessions.md.",
         ),
         (
             "ladybird.state()",

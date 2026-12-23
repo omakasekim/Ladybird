@@ -53,6 +53,10 @@ pub struct Meta {
     pub next_tab: u64,
     pub next_pane: u32,
     pub active_session: Option<String>,
+    /// Per-pane restore behaviour (v0.6, workspace.rs). Older servers ignore the field. Pairs,
+    /// not a map: `Op` is internally tagged, and serde cannot read integer map keys there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore: Vec<(u32, crate::workspace::PaneRestore)>,
 }
 
 impl Meta {
@@ -64,6 +68,7 @@ impl Meta {
             next_tab: m.next_tab,
             next_pane: m.next_pane,
             active_session: m.active_session.clone(),
+            restore: crate::workspace::live_restore(m),
         }
     }
 }
@@ -127,6 +132,7 @@ pub fn apply(m: &mut Model, op: Op) {
             m.next_tab = meta.next_tab;
             m.next_pane = meta.next_pane;
             m.active_session = meta.active_session;
+            m.restore = meta.restore.into_iter().collect();
         }
     }
 }

@@ -316,8 +316,10 @@ function el(tag, cls, text) {
   return e;
 }
 
+let tabsShown = '';
 function renderTabs() {
   const nav = $('tabs');
+  const keepScroll = nav.scrollLeft;
   nav.replaceChildren();
   const m = S.model;
   if (!m) return;
@@ -360,6 +362,16 @@ function renderTabs() {
       nav.append(c);
     }
   }
+  // A phone's bar fits two or three tabs. Re-rendering (status dots change all the time) keeps
+  // where the user scrolled it; switching tab or pane brings the current one into view.
+  nav.scrollLeft = keepScroll;
+  const shown = `${S.session}/${S.tab}/${S.focus}`;
+  if (shown !== tabsShown) for (const on of nav.querySelectorAll('.tab.on, .chip.on')) {
+    const nr = nav.getBoundingClientRect(), r = on.getBoundingClientRect();
+    if (r.left < nr.left) nav.scrollLeft -= nr.left - r.left + 8;
+    else if (r.right > nr.right) nav.scrollLeft += r.right - nr.right + 8;
+  }
+  tabsShown = shown;
   const active = tab && m.panes[S.focus || tab.active_pane];
   document.title = (active ? (active.label || active.title || 'Ladybird') + ' · ' : '') + 'Ladybird';
 }
@@ -1146,7 +1158,7 @@ function b64(s) {
 
 const ime = $('ime');
 const preedit = $('preedit');
-let composing = false, committed = null, enterAfterCompose = false;
+let composing = false, committed = null, committedTimer = null, enterAfterCompose = false;
 // Touch keyboards (Gboard, SwiftKey) compose whole Latin words; sending only at the end would
 // show nothing until a space. There, non-CJK compositions are sent as they change (`live`):
 // what changed since the last update is erased with DEL and retyped. Hangul, kana and Han
@@ -1196,6 +1208,7 @@ ime.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && isHangul(preedit.textContent)) enterAfterCompose = true;
     return;
   }
+  committed = null;
   const mods = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey ? 4 : 0) | (e.metaKey ? 8 : 0);
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   // Copy / paste shortcuts: cmd+c / cmd+v on macOS, ctrl+shift+c / ctrl+shift+v elsewhere.
@@ -1229,6 +1242,7 @@ ime.addEventListener('keydown', (e) => {
 
 ime.addEventListener('compositionstart', () => {
   composing = true;
+  committed = null;
   enterAfterCompose = false;
   live = false; liveSent = '';
   preedit.textContent = '';
@@ -1256,8 +1270,12 @@ ime.addEventListener('compositionend', (e) => {
   if (live) { if (v) sendDiff(v, liveSent, text); }
   else if (v && text) sendText(v, modText(text));
   live = false; liveSent = '';
-  committed = text;
-  setTimeout(() => { committed = null; }, 0);
+  // Some browsers follow compositionend with an `insertText` input carrying the same text, and
+  // not always in the same task (Chrome after an IME Enter: ~20 ms later). Drop that echo once,
+  // until the next key, composition or 100 ms, whichever comes first.
+  committed = text || null;
+  clearTimeout(committedTimer);
+  committedTimer = setTimeout(() => { committed = null; }, 100);
   if (enterAfterCompose && v) sendText(v, '\r');
   enterAfterCompose = false;
   ime.value = '';
@@ -1268,7 +1286,8 @@ ime.addEventListener('input', (e) => {
   if (!v) return;
   if (composing || e.isComposing) return;
   const t = e.inputType;
-  if (t === 'insertFromComposition' || (committed !== null && e.data === committed)) { ime.value = ''; return; }
+  if (t === 'insertFromComposition' || (committed !== null && e.data === committed)) { committed = null; ime.value = ''; return; }
+  committed = null;
   if (t === 'insertText' || t === 'insertReplacementText') {
     let d = e.data ?? ime.value;
     if (S.ctrl && d.length === 1) {
@@ -1569,6 +1588,8 @@ window.__lb = {
   images: () => [...IMG.cache.values()].map((e) => ({ w: e.w, h: e.h, fmt: e.fmt, state: e.state })),
   placements: (paneId) => ([...S.views.values()].find((x) => x.id === paneId) || focusView())?.placements() ?? [],
   zoom: () => S.zoom,
+  // Lines scrolled back into local history (0 = following the live screen).
+  offset: (paneId) => ([...S.views.values()].find((x) => x.id === paneId) || focusView())?.term.display_offset() ?? 0,
   // Canvas pixel (device px) at a cell's centre, for readback checks.
   cellPixel: (paneId, row, col) => {
     const v = [...S.views.values()].find((x) => x.id === paneId) || focusView();

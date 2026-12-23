@@ -1,13 +1,18 @@
 //! SSH domains in the GUI: the "New tab on host…" picker (`domain.pick`) and the questions a
-//! native SSH server raises (net/ssh.rs): an unknown host key, a host without `ladybirdd`.
-//! All of them use the finder's `ui.pick` surface with request ids under [`REQ`], answered here.
+//! native SSH server raises (net/ssh.rs).
+//!
+//! - The picker and "no `ladybirdd` here" use the finder's `ui.pick` surface with request ids
+//!   under [`REQ`], answered here.
+//! - (v0.6) A passphrase, an unknown host key and a changed host key use the SSH prompt overlay
+//!   (chrome/ssh_prompt.rs), one at a time, in arrival order. A changed key is refused unless
+//!   the user explicitly replaces it there (typing the host entry); refusing is the default.
 //!
 //! The picker lists the connected remote servers, the Host aliases of `~/.ssh/config` not yet
 //! registered (as a new native SSH server, or a plain shell), and "Other host…" (typed).
 //! A plain shell is a local tab running `lb ssh --plain HOST`: no remote server, so it ends
 //! when the connection drops, and its label says so.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -19,11 +24,26 @@ use crate::net::ServerId;
 /// Request-id prefix of the domain surfaces (answered locally).
 pub const REQ: &str = "lb.domain.";
 
+/// A question for the SSH prompt overlay.
+#[derive(Debug)]
+enum Ask {
+    Unknown(ServerId, Box<lb_remote::native::HostKeyQuestion>),
+    Changed(
+        ServerId,
+        Box<lb_remote::native::HostKeyQuestion>,
+        std::path::PathBuf,
+        usize,
+    ),
+    Pass(ServerId, u64, std::path::PathBuf),
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     choices: Vec<(String, Choice)>,
-    /// The unknown host key being asked about.
-    key: Option<(ServerId, Box<lb_remote::native::HostKeyQuestion>)>,
+    /// The question on screen (its overlay id) and the ones waiting behind it.
+    asking: Option<(u64, Ask)>,
+    queue: VecDeque<Ask>,
+    next_prompt: u64,
     /// Servers to open a tab on once they connect.
     open_on_connect: HashSet<ServerId>,
     /// A pane just created by the picker: focus it once the model shows it.
@@ -36,7 +56,6 @@ enum Choice {
     NewHost(String),
     Plain(String),
     Other,
-    Trust(bool),
     Install(ServerId),
     PlainFor(ServerId),
     Cancel,
@@ -122,9 +141,6 @@ impl App {
         }
         let Some(choice) = value.and_then(|v| choices.into_iter().find(|c| c.0 == v).map(|c| c.1))
         else {
-            if request_id == format!("{REQ}key") {
-                self.domains.key = None;
-            }
             return;
         };
         match choice {
@@ -139,26 +155,6 @@ impl App {
                     items: None,
                     placeholder: Some(i18n::t(K::DmOtherHint).to_owned()),
                 });
-            }
-            Choice::Trust(yes) => {
-                let Some((server, q)) = self.domains.key.take() else {
-                    return;
-                };
-                if yes {
-                    match q.accept() {
-                        Ok(()) => self.domain_note(
-                            server.clone(),
-                            i18n::f(K::DmTrusted, &[&q.host]),
-                            q.fingerprint.clone(),
-                        ),
-                        Err(e) => self.domain_note(
-                            server.clone(),
-                            i18n::t(K::RequestFailed).into(),
-                            format!("{e:#}"),
-                        ),
-                    }
-                }
-                self.net.ssh_forget_questions(&server);
             }
             Choice::Install(server) => {
                 self.net.ssh_allow_install(&server);
@@ -201,7 +197,7 @@ impl App {
             .get(server)
             .is_some_and(|s| s.conn == crate::model::Conn::Online);
         if online {
-            let id = self.net.call(server, "run", json!({ "split": "tab" }));
+            let id = self.net.call(server, "run", self.domain_run_params(server));
             self.calls.insert(id, Pending::Domain);
         } else {
             self.domains.open_on_connect.insert(server.to_string());
@@ -292,19 +288,171 @@ impl App {
         self.calls.insert(id, Pending::Domain);
     }
 
-    /// NetEvent::HostKey: ask whether to trust the key (never for a changed key: that is an error).
+    /// `run` params for a new tab on a native SSH server: with agent forwarding on, the pane
+    /// gets `SSH_AUTH_SOCK` pointing at the forwarded agent's stable link.
+    fn domain_run_params(&self, server: &str) -> Value {
+        match self.net.ssh_agent_socket(server) {
+            Some(sock) => json!({ "split": "tab", "env": { "SSH_AUTH_SOCK": sock } }),
+            None => json!({ "split": "tab" }),
+        }
+    }
+
+    /// NetEvent::HostKey: ask whether to trust the key (overlay; Cancel is the default).
     pub(crate) fn domain_host_key(
         &mut self,
         server: ServerId,
         question: Box<lb_remote::native::HostKeyQuestion>,
     ) {
-        let title = format!("{} · {}", self.server_name(&server), question.text());
-        self.domains.choices = vec![
-            (i18n::t(K::DmTrust).to_owned(), Choice::Trust(true)),
-            (i18n::t(K::Cancel).to_owned(), Choice::Trust(false)),
-        ];
-        self.domains.key = Some((server, question));
-        self.open_domain_choices(title, "key");
+        self.ssh_ask(Ask::Unknown(server, question));
+    }
+
+    /// NetEvent::HostKeyChanged: warn; refusing is the default, replacing needs the host typed.
+    pub(crate) fn domain_host_key_changed(
+        &mut self,
+        server: ServerId,
+        question: Box<lb_remote::native::HostKeyQuestion>,
+        path: std::path::PathBuf,
+        line: usize,
+    ) {
+        self.ssh_ask(Ask::Changed(server, question, path, line));
+    }
+
+    /// NetEvent::Passphrase: ask for an identity file's passphrase (masked field).
+    pub(crate) fn domain_passphrase(&mut self, server: ServerId, id: u64, key: std::path::PathBuf) {
+        self.ssh_ask(Ask::Pass(server, id, key));
+    }
+
+    /// NetEvent::SshNote: a forward failed and the like, to the activity list.
+    pub(crate) fn domain_ssh_note(&mut self, server: ServerId, text: String) {
+        let host = self.server_name(&server);
+        self.domain_note(server, i18n::f(K::SshNote, &[&host]), text);
+    }
+
+    fn ssh_ask(&mut self, a: Ask) {
+        self.domains.queue.push_back(a);
+        self.ssh_next();
+    }
+
+    /// Show the next queued question when none is on screen.
+    fn ssh_next(&mut self) {
+        if self.domains.asking.is_some() {
+            return;
+        }
+        let Some(a) = self.domains.queue.pop_front() else {
+            return;
+        };
+        self.domains.next_prompt += 1;
+        let id = self.domains.next_prompt;
+        let home = lb_remote::ssh_config::home_dir();
+        let tidy = |p: &std::path::Path| match home.as_deref().and_then(|h| p.strip_prefix(h).ok())
+        {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => p.display().to_string(),
+        };
+        use crate::chrome::ssh_prompt::{Prompt, PromptKind};
+        let prompt = match &a {
+            Ask::Unknown(server, q) => Prompt {
+                id,
+                kind: PromptKind::UnknownKey,
+                title: i18n::f(K::SshUnknownTitle, &[&self.server_name(server)]),
+                lines: q.text().lines().map(str::to_owned).collect(),
+            },
+            Ask::Changed(_, q, path, line) => {
+                let mut lines = vec![
+                    i18n::t(K::SshChangedBody).to_owned(),
+                    String::new(),
+                    i18n::f(K::SshRecorded, &[&format!("{}:{line}", tidy(path))]),
+                    i18n::f(
+                        K::SshOffered,
+                        &[&format!("{} {}", q.algorithm, q.fingerprint)],
+                    ),
+                ];
+                if let Some(v) = &q.via {
+                    lines.push(format!("ProxyJump {v}"));
+                }
+                Prompt {
+                    id,
+                    kind: PromptKind::ChangedKey { confirm: q.entry() },
+                    title: i18n::f(K::SshChangedTitle, &[&q.entry()]),
+                    lines,
+                }
+            }
+            Ask::Pass(server, _, key) => Prompt {
+                id,
+                kind: PromptKind::Passphrase,
+                title: i18n::f(K::SshPassTitle, &[&tidy(key)]),
+                lines: vec![i18n::f(K::SshPassBody, &[&self.server_name(server)])],
+            },
+        };
+        self.chrome.ssh.prompt = Some(prompt);
+        self.domains.asking = Some((id, a));
+        self.redraw();
+    }
+
+    /// Intent::SshPrompt: the overlay's answer.
+    pub(crate) fn ssh_prompt_answer(&mut self, id: u64, accept: bool, text: &crate::model::Secret) {
+        // Answered through accessibility: the overlay is still up.
+        self.chrome.ssh.answered(id);
+        let Some((cur, ask)) = self.domains.asking.take() else {
+            return;
+        };
+        if cur != id {
+            // Stale (should not happen): keep the current question.
+            self.domains.asking = Some((cur, ask));
+            return;
+        }
+        match ask {
+            Ask::Pass(_, nid, _) => {
+                let pass = (accept && !text.as_str().is_empty()).then(|| text.as_str().to_owned());
+                self.net.ssh_passphrase(nid, pass);
+            }
+            Ask::Unknown(server, q) => {
+                if accept {
+                    match q.accept() {
+                        Ok(()) => self.domain_note(
+                            server.clone(),
+                            i18n::f(K::DmTrusted, &[&q.host]),
+                            q.fingerprint.clone(),
+                        ),
+                        Err(e) => self.domain_note(
+                            server.clone(),
+                            i18n::t(K::RequestFailed).into(),
+                            format!("{e:#}"),
+                        ),
+                    }
+                    self.net.ssh_forget_questions(&server);
+                }
+                // Cancelled: not asked again for this key until the GUI restarts (the
+                // connection keeps failing quietly instead of re-opening the prompt).
+            }
+            Ask::Changed(server, q, _, _) => {
+                // Only the exact host entry typed in the overlay replaces the key.
+                if accept && text.as_str() == q.entry() {
+                    match q.replace() {
+                        Ok(_) => self.domain_note(
+                            server.clone(),
+                            i18n::f(K::SshReplaced, &[&q.entry()]),
+                            q.fingerprint.clone(),
+                        ),
+                        Err(e) => self.domain_note(
+                            server.clone(),
+                            i18n::t(K::RequestFailed).into(),
+                            format!("{e:#}"),
+                        ),
+                    }
+                    self.net.ssh_forget_questions(&server);
+                } else {
+                    self.domain_note(
+                        server.clone(),
+                        i18n::f(K::SshRefused, &[&q.entry()]),
+                        q.fingerprint.clone(),
+                    );
+                    // Not forgotten: the refused key is not asked about again until restart.
+                }
+            }
+        }
+        self.ssh_next();
+        self.redraw();
     }
 
     /// NetEvent::ServerMissing: offer the upload (Linux only), a plain shell, or nothing.
@@ -332,7 +480,7 @@ impl App {
     /// A server connected: open the tab the picker asked for.
     pub(crate) fn domain_connected(&mut self, server: &str) {
         if self.domains.open_on_connect.remove(server) {
-            let id = self.net.call(server, "run", json!({ "split": "tab" }));
+            let id = self.net.call(server, "run", self.domain_run_params(server));
             self.calls.insert(id, Pending::Domain);
         }
     }

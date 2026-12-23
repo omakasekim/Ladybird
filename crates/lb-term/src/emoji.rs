@@ -1,6 +1,15 @@
-//! Emoji grapheme clusters, mirroring lb_term/src/grapheme.rs (tables copied from it: Unicode 16.0
-//! emoji-data.txt). ZWJ sequences, modifiers, regional-indicator pairs and VS16 join the previous
-//! cell, widening it to two columns, so the web grid matches the server.
+//! Emoji grapheme rules shared by lb_term (`grapheme.rs`) and the web client (`lb-web`, which
+//! includes this file with `#[path]` because alacritty_terminal does not build for wasm). Keep
+//! it dependency-free apart from `unicode-width`: both grids must decide joins identically.
+//!
+//! Property tables (`EXTENDED_PICTOGRAPHIC` and `EMOJI`) are derived from Unicode 16.0
+//! `emoji-data.txt` (https://www.unicode.org/Public/16.0.0/ucd/emoji/emoji-data.txt).
+
+use unicode_width::UnicodeWidthChar;
+
+pub(crate) const ZWJ: char = '\u{200D}';
+pub(crate) const VS15: char = '\u{FE0E}';
+pub(crate) const VS16: char = '\u{FE0F}';
 
 /// Unicode 16.0 `Extended_Pictographic` ranges (sorted, merged, inclusive).
 const EXTENDED_PICTOGRAPHIC: &[(u32, u32)] = &[
@@ -254,18 +263,109 @@ fn in_ranges(c: char, table: &[(u32, u32)]) -> bool {
         .is_ok()
 }
 
-pub fn is_extended_pictographic(c: char) -> bool {
+#[inline]
+pub(crate) fn is_extended_pictographic(c: char) -> bool {
     in_ranges(c, EXTENDED_PICTOGRAPHIC)
 }
 
-pub fn is_emoji(c: char) -> bool {
+#[inline]
+pub(crate) fn is_emoji(c: char) -> bool {
     in_ranges(c, EMOJI)
 }
 
-pub fn is_emoji_modifier(c: char) -> bool {
+#[inline]
+pub(crate) fn is_emoji_modifier(c: char) -> bool {
     matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
 }
 
-pub fn is_regional_indicator(c: char) -> bool {
+#[inline]
+pub(crate) fn is_regional_indicator(c: char) -> bool {
     matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+/// Does `c` join the cluster in the previous cell (`base` plus its zero-width chars, of which
+/// `zw_last` is the last), and must that cell then widen to two columns?
+///
+/// `None`: `c` starts its own cell. `Some(widen)`: append `c` to the cluster, widening a narrow
+/// cell when `widen`. ZWJ sequences, emoji modifiers, regional-indicator pairs and VS16 join;
+/// tag characters, ZWJ itself, VS15, combining marks and keycap U+20E3 are left to the grid's
+/// ordinary zero-width handling.
+#[inline]
+pub(crate) fn join_rule(
+    base: char,
+    is_wide: bool,
+    zw_empty: bool,
+    zw_last: Option<char>,
+    c: char,
+) -> Option<bool> {
+    if zw_last == Some(ZWJ) && is_extended_pictographic(c) {
+        if !is_extended_pictographic(base) {
+            return None;
+        }
+        Some(!is_wide && c.width() == Some(2))
+    } else if is_emoji_modifier(c) {
+        let base_ok = is_extended_pictographic(base)
+            && (zw_empty || zw_last == Some(VS16) || zw_last.is_some_and(is_extended_pictographic));
+        if !base_ok {
+            return None;
+        }
+        Some(!is_wide && c.width() == Some(2))
+    } else if is_regional_indicator(c) {
+        if !(is_regional_indicator(base) && zw_empty) {
+            return None;
+        }
+        Some(!is_wide)
+    } else if c == VS16
+        && !is_wide
+        && ((is_emoji(base) && zw_empty)
+            || (zw_last != Some(VS15) && zw_last.is_some_and(is_extended_pictographic)))
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_rules() {
+        let man = '\u{1F468}';
+        // ZWJ + pictographic joins and widens a narrow base.
+        assert_eq!(
+            join_rule(man, true, false, Some(ZWJ), '\u{1F469}'),
+            Some(false)
+        );
+        assert_eq!(join_rule('a', false, false, Some(ZWJ), '\u{1F469}'), None);
+        // Skin tone on a pictographic base.
+        assert_eq!(
+            join_rule('\u{1F44D}', true, true, None, '\u{1F3FD}'),
+            Some(false)
+        );
+        assert_eq!(join_rule('x', false, true, None, '\u{1F3FD}'), None);
+        // Regional indicator pairs (narrow in unicode-width 0.2) widen.
+        assert_eq!(
+            join_rule('\u{1F1F0}', false, true, None, '\u{1F1F7}'),
+            Some(true)
+        );
+        assert_eq!(
+            join_rule('\u{1F1F0}', false, false, Some(ZWJ), '\u{1F1F7}'),
+            None
+        );
+        // VS16 widens a text-default emoji; not after VS15.
+        assert_eq!(join_rule('\u{2764}', false, true, None, VS16), Some(true));
+        assert_eq!(join_rule('\u{2764}', false, false, Some(VS15), VS16), None);
+        assert_eq!(join_rule('a', false, true, None, 'b'), None);
+        assert_eq!(join_rule(man, true, true, None, ZWJ), None);
+    }
+
+    #[test]
+    fn tables_are_sorted_and_disjoint() {
+        for t in [EXTENDED_PICTOGRAPHIC, EMOJI] {
+            assert!(t.iter().all(|&(lo, hi)| lo <= hi));
+            assert!(t.windows(2).all(|w| w[0].1 < w[1].0));
+        }
+    }
 }

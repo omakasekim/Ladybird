@@ -4,6 +4,7 @@
 mod agent;
 mod ask;
 mod attach;
+mod attention;
 mod completions;
 mod config;
 mod conn;
@@ -15,6 +16,7 @@ mod fuzz_targets;
 mod history;
 mod home;
 mod init;
+mod layout;
 mod man;
 mod mcp;
 mod open;
@@ -127,11 +129,35 @@ enum Cmd {
         command: Vec<String>,
     },
     /// Wait until a pane's process exits (or its status becomes done/failed). Exits with its code.
+    ///
+    /// --until exit: only the process exit; idle: not working any more; prompt: ready for input
+    /// (a shell prompt, or an agent or command asking you). --fresh only counts a command that
+    /// ends from now on (use it right after `lb send`).
     Wait {
         target: Option<String>,
+        /// Pane id or label (same as TARGET; default $LADYBIRD_PANE).
+        #[arg(long, conflicts_with = "target")]
+        pane: Option<String>,
+        /// What to wait for.
+        #[arg(long, value_parser = ["done", "exit", "idle", "prompt"])]
+        until: Option<String>,
+        /// Ignore the current state: wait for a command to end after this call.
+        #[arg(long)]
+        fresh: bool,
         /// Give up after this many seconds (exit 124).
         #[arg(long, short)]
         timeout: Option<f64>,
+    },
+    /// Panes that need you: waiting for approval or input, stalled, bell, finished, unread.
+    Attention {
+        #[command(subcommand)]
+        cmd: Option<attention::AttnCmd>,
+        /// Only agent panes.
+        #[arg(long)]
+        agents: bool,
+        /// Every pane, not only the ones that need you.
+        #[arg(long, short)]
+        all: bool,
     },
     /// Print a pane's text: the screen, scrollback (-b), the last N lines (-n) or a command block.
     Capture {
@@ -188,7 +214,8 @@ enum Cmd {
         #[arg(long, short)]
         reason: Option<String>,
     },
-    /// Show a desktop notification (through the GUI, or natively when no GUI is attached).
+    /// Show a notification in the Ladybird window (activity list). A desktop notification only
+    /// when the user opted in with `notifications = true`.
     Notify {
         title: String,
         #[arg(default_value = "")]
@@ -335,6 +362,11 @@ enum Cmd {
     Session {
         #[command(subcommand)]
         cmd: tree::SessionCmd,
+    },
+    /// Workspace layouts: list, show, save a session as one, load one as a session.
+    Layout {
+        #[command(subcommand)]
+        cmd: layout::LayoutCmd,
     },
     /// Spawn, list, watch and answer coding agents (claude, codex, gemini, agy).
     Agent {
@@ -650,62 +682,38 @@ fn send_bytes(ctx: &Ctx, target: &str, bytes: Vec<u8>) -> Result<()> {
 
 fn real_main(cli: Cli) -> Result<i32> {
     let ctx = Ctx { g: cli.g };
+    let ctx = &ctx;
     match cli.cmd {
-        Cmd::Mcp(a) => return mcp::run(&ctx, a),
-        Cmd::History(a) => return history::history(&ctx, a),
-        Cmd::Search(a) => return history::search(&ctx, a),
-        Cmd::Ask(a) => return ask::ask(&ctx, a),
-        Cmd::Explain(a) => return ask::explain(&ctx, a),
-        Cmd::Review(a) => return review::run(&ctx, a),
-        Cmd::Config { cmd } => return config::run(&ctx, cmd),
-        Cmd::Tree(a) => return tree::tree(&ctx, a),
-        Cmd::Branch(a) => return tree::branch(&ctx, a),
-        Cmd::Session { cmd } => return tree::session(&ctx, cmd),
-        Cmd::Agent { cmd } => return agent::run(&ctx, cmd),
-        Cmd::Plan { cmd } => return plan::run(&ctx, cmd),
-        Cmd::Runbook(a) => return runbook::run(&ctx, a),
-        Cmd::Connect(a) => return connect::connect(&ctx, a),
-        Cmd::Ssh(a) => return ssh::run(&ctx, a),
-        Cmd::Disconnect { name, forget } => return connect::disconnect(&ctx, &name, forget),
-        Cmd::Servers => return connect::servers(&ctx),
-        Cmd::Known { cmd } => return connect::known(&ctx, cmd),
-        Cmd::Forward(a) => return forward::run(&ctx, a),
-        Cmd::Share { cmd } => return share::run(&ctx, cmd),
-        Cmd::Record(a) => return record::record(&ctx, a),
-        Cmd::Replay(a) => return record::replay(&ctx, a),
-        Cmd::Init(a) => return init::run(&ctx, a),
-        Cmd::Theme { cmd } => return theme::run(&ctx, cmd),
-        Cmd::Completions { shell } => {
-            let script = completions::script(Cli::command(), shell);
-            std::io::stdout().lock().write_all(script.as_bytes())?;
-        }
-        Cmd::Complete { kind, shell } => return Ok(completions::complete(&ctx, kind, shell)),
-        Cmd::Man { dir } => {
-            let files = man::generate(Cli::command(), &dir)?;
-            ctx.out(&json!({ "files": files }), || {
-                format!("wrote {} man pages to {}", files.len(), dir.display())
-            })?;
-        }
-        Cmd::Version => {
-            let server = match ctx.connect_existing() {
-                Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),
-                _ => None,
-            };
-            let sv = server.as_ref().and_then(|s| s.get("version")).cloned();
-            let v = json!({ "lb": lb_proto::VERSION, "server": sv });
-            ctx.out(&v, || {
-                let mut s = format!("lb {}", lb_proto::VERSION);
-                if let Some(sv) = sv.as_ref().and_then(Value::as_str) {
-                    s.push_str(&format!("\nladybirdd {sv}"));
-                }
-                s
-            })?;
-        }
-        Cmd::Ls => {
-            let st = ctx.call("state.get", json!({}))?;
-            let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-            ctx.out(&st, || text::render_ls(&st, &text::Style { color }))?;
-        }
+        Cmd::Mcp(a) => mcp::run(ctx, a),
+        Cmd::History(a) => history::history(ctx, a),
+        Cmd::Search(a) => history::search(ctx, a),
+        Cmd::Ask(a) => ask::ask(ctx, a),
+        Cmd::Explain(a) => ask::explain(ctx, a),
+        Cmd::Review(a) => review::run(ctx, a),
+        Cmd::Config { cmd } => config::run(ctx, cmd),
+        Cmd::Tree(a) => tree::tree(ctx, a),
+        Cmd::Branch(a) => tree::branch(ctx, a),
+        Cmd::Session { cmd } => tree::session(ctx, cmd),
+        Cmd::Layout { cmd } => layout::run(ctx, cmd),
+        Cmd::Agent { cmd } => agent::run(ctx, cmd),
+        Cmd::Plan { cmd } => plan::run(ctx, cmd),
+        Cmd::Runbook(a) => runbook::run(ctx, a),
+        Cmd::Connect(a) => connect::connect(ctx, a),
+        Cmd::Ssh(a) => ssh::run(ctx, a),
+        Cmd::Disconnect { name, forget } => connect::disconnect(ctx, &name, forget),
+        Cmd::Servers => connect::servers(ctx),
+        Cmd::Known { cmd } => connect::known(ctx, cmd),
+        Cmd::Forward(a) => forward::run(ctx, a),
+        Cmd::Share { cmd } => share::run(ctx, cmd),
+        Cmd::Record(a) => record::record(ctx, a),
+        Cmd::Replay(a) => record::replay(ctx, a),
+        Cmd::Init(a) => init::run(ctx, a),
+        Cmd::Theme { cmd } => theme::run(ctx, cmd),
+        Cmd::Completions { shell } => print_completions(shell),
+        Cmd::Complete { kind, shell } => Ok(completions::complete(ctx, kind, shell)),
+        Cmd::Man { dir } => write_man_pages(ctx, &dir),
+        Cmd::Version => version(ctx),
+        Cmd::Ls => ls(ctx),
         Cmd::Run {
             label,
             split,
@@ -714,422 +722,581 @@ fn real_main(cli: Cli) -> Result<i32> {
             env,
             wait,
             command,
-        } => {
-            let mut p = json!({ "command": command_value(&command) });
-            insert_opt(&mut p, "label", label.map(Value::String));
-            insert_opt(&mut p, "split", split.map(|s| json!(s.as_str())));
-            insert_opt(&mut p, "session", session.map(Value::String));
-            insert_opt(&mut p, "cwd", local_cwd(&ctx, cwd).map(Value::String));
-            if !env.is_empty() {
-                let mut m = serde_json::Map::new();
-                for kv in env {
-                    let (k, v) = kv
-                        .split_once('=')
-                        .ok_or_else(|| anyhow!("--env needs KEY=VALUE, got {kv:?}"))?;
-                    m.insert(k.to_string(), Value::String(v.to_string()));
-                }
-                insert_opt(&mut p, "env", Some(Value::Object(m)));
+        } => run_command(
+            ctx,
+            RunOpts {
+                label,
+                split,
+                cwd,
+                session,
+                env,
+                wait,
+            },
+            &command,
+        ),
+        Cmd::Wait {
+            target,
+            pane,
+            until,
+            fresh,
+            timeout,
+        } => match (until, fresh) {
+            (None, false) => do_wait(ctx, &target_or_env(target.or(pane))?, timeout),
+            (until, fresh) => {
+                attention::wait(ctx, &target_or_env(target.or(pane))?, until, fresh, timeout)
             }
-            let res = ctx.call("run", p)?;
-            if wait {
-                let id = res
-                    .pointer("/pane/id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("run returned no pane id"))?;
-                if !ctx.g.json {
-                    eprintln!("{}", pane_line(&res));
-                }
-                return do_wait(&ctx, id, None);
-            }
-            ctx.out(&res, || pane_line(&res))?;
-        }
-        Cmd::Wait { target, timeout } => return do_wait(&ctx, &target_or_env(target)?, timeout),
+        },
+        Cmd::Attention { cmd, agents, all } => attention::run(ctx, cmd, agents, all),
         Cmd::Capture {
             target,
             scrollback,
             lines,
             last_block,
             block,
-        } => {
-            let mut p = json!({ "target": target_or_env(target)?, "scrollback": scrollback });
-            insert_opt(&mut p, "lines", lines.map(|l| json!(l)));
-            if last_block {
-                insert_opt(&mut p, "block", Some(json!("last")));
-            }
-            insert_opt(&mut p, "block", block.map(|b| json!(b)));
-            let res = ctx.call("pane.capture", p)?;
-            ctx.out(&res, || str_of(&res, "text").to_string())?;
-        }
-        Cmd::Blocks { target, last } => {
-            let mut p = json!({ "target": target_or_env(target)? });
-            insert_opt(&mut p, "last", last.map(|l| json!(l)));
-            let res = ctx.call("pane.blocks", p)?;
-            ctx.out(&res, || text::render_blocks(&res))?;
-        }
-        Cmd::Diff { target } => {
-            let p =
-                json!({ "target": target_or_env(target)?, "block": "last", "scrollback": true });
-            let res = ctx.call("pane.capture", p)?;
-            let Some(diff) = text::extract_diff(str_of(&res, "text")) else {
-                bail!("the last command output does not look like a unified diff");
-            };
-            ctx.out(&json!({ "diff": diff }), || diff.clone())?;
-        }
+        } => capture(ctx, target, scrollback, lines, last_block, block),
+        Cmd::Blocks { target, last } => blocks(ctx, target, last),
+        Cmd::Diff { target } => diff(ctx, target),
         Cmd::Send {
             target,
             text,
             raw,
             enter,
-        } => {
-            let mut bytes = if text == "-" {
-                let mut b = Vec::new();
-                std::io::stdin().read_to_end(&mut b)?;
-                b
-            } else if raw {
-                text.into_bytes()
-            } else {
-                text::unescape(&text)
-            };
-            if enter {
-                bytes.push(b'\r');
-            }
-            let n = bytes.len();
-            send_bytes(&ctx, &target, bytes)?;
-            ctx.out(&json!({ "sent": n }), String::new)?;
-        }
-        Cmd::Events { kind, session } => {
-            let mut c = ctx.connect()?;
-            let mut p = json!({});
-            if !kind.is_empty() {
-                insert_opt(&mut p, "kinds", Some(json!(kind)));
-            }
-            insert_opt(&mut p, "session", session.map(Value::String));
-            c.call("events.subscribe", p)?;
-            let mut o = std::io::stdout().lock();
-            while let Some(msg) = c.recv()? {
-                if let Incoming::Json(v) = msg
-                    && v.get("event").is_some()
-                {
-                    serde_json::to_writer(&mut o, &v)?;
-                    o.write_all(b"\n")?;
-                    o.flush()?;
-                }
-            }
-        }
-        Cmd::Status { args, reason } => {
-            let (target, state) = match args.as_slice() {
-                [s] => (target_or_env(None)?, s.clone()),
-                [t, s] => (t.clone(), s.clone()),
-                _ => bail!("usage: lb status [TARGET] STATE"),
-            };
-            if !matches!(
-                state.as_str(),
-                "idle" | "working" | "waiting" | "done" | "failed"
-            ) {
-                bail!("state must be one of idle, working, waiting, done, failed");
-            }
-            let mut p = json!({ "target": target, "state": state });
-            insert_opt(&mut p, "reason", reason.map(Value::String));
-            let res = ctx.call("status.set", p)?;
-            ctx.out(&res, String::new)?;
-        }
-        Cmd::Notify { title, body, pane } => {
-            let mut p = json!({ "title": title, "body": body });
-            let pane = pane.or_else(|| {
-                std::env::var("LADYBIRD_PANE")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
-            insert_opt(&mut p, "target", pane.map(Value::String));
-            let res = ctx.call("notify", p)?;
-            ctx.out(&res, String::new)?;
-        }
-        Cmd::Open { file, browser } => {
-            return match file {
-                Some(f) => open::open_file(&ctx, &f),
-                None => open::open_gui(&ctx, browser),
-            };
-        }
-        Cmd::Do { script } => {
-            let source = std::fs::read_to_string(&script)
-                .with_context(|| format!("reading {}", script.display()))?;
-            // `lua.exec { code }` runs the chunk with the init.lua API; its return value is `result`.
-            let res = ctx
-                .call("lua.exec", json!({ "code": source }))
-                .map_err(|e| match e.downcast_ref::<ServerError>() {
-                    Some(se) if se.code == "not_found" && se.message.contains("lua.exec") => {
-                        anyhow!("this server cannot run Lua scripts (upgrade ladybirdd)")
-                    }
-                    _ => e,
-                })?;
-            ctx.out(&res, || match res.get("result") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(v) => v.to_string(),
-            })?;
-        }
-        Cmd::Api { method } => {
-            let res = ctx.call("api.list", json!({}))?;
-            let empty = Vec::new();
-            let methods = res
-                .get("methods")
-                .and_then(Value::as_array)
-                .unwrap_or(&empty);
-            match method {
-                Some(m) => {
-                    let found = methods
-                        .iter()
-                        .find(|x| x.get("name").and_then(Value::as_str) == Some(m.as_str()))
-                        .ok_or_else(|| anyhow!("no such method: {m}"))?;
-                    ctx.out(found, || {
-                        serde_json::to_string_pretty(found).unwrap_or_default()
-                    })?;
-                }
-                None => ctx.out(&res, || {
-                    let w = methods
-                        .iter()
-                        .map(|x| str_of(x, "name").len())
-                        .max()
-                        .unwrap_or(0);
-                    methods
-                        .iter()
-                        .map(|x| format!("{:<w$}  {}\n", str_of(x, "name"), str_of(x, "summary")))
-                        .collect()
-                })?,
-            }
-        }
-        Cmd::Call { method, params } => {
-            let p: Value = serde_json::from_str(&params).context("params must be JSON")?;
-            let res = ctx.call(&method, p)?;
-            // `call` always prints JSON: it is the raw API.
-            if ctx.g.json {
-                println!("{res}");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            }
-        }
+        } => send(ctx, &target, text, raw, enter),
+        Cmd::Events { kind, session } => events(ctx, kind, session),
+        Cmd::Status { args, reason } => set_status(ctx, &args, reason),
+        Cmd::Notify { title, body, pane } => notify(ctx, title, body, pane),
+        Cmd::Open { file, browser } => match file {
+            Some(f) => open::open_file(ctx, &f),
+            None => open::open_gui(ctx, browser),
+        },
+        Cmd::Do { script } => run_lua_script(ctx, &script),
+        Cmd::Api { method } => api_list(ctx, method),
+        Cmd::Call { method, params } => raw_call(ctx, &method, &params),
         Cmd::Server { action } => match action.unwrap_or(ServerCmd::Status) {
             ServerCmd::Start {
                 port,
                 listen,
                 tls,
                 no_restore,
-            } => {
-                if ctx.remote().is_some() {
-                    bail!("lb server start only manages a local server");
-                }
-                let home = ctx.home()?;
-                if home::try_connect_local(&home).is_some() {
-                    ctx.out(&json!({ "started": false, "running": true }), || {
-                        "already running".into()
-                    })?;
-                    return Ok(0);
-                }
-                let mut args = Vec::new();
-                if let Some(p) = port {
-                    args.extend(["--port".to_string(), p.to_string()]);
-                }
-                if let Some(l) = listen {
-                    args.extend(["--listen".to_string(), l]);
-                }
-                if no_restore {
-                    args.push("--no-restore".into());
-                }
-                if tls {
-                    args.push("--tls".into());
-                }
-                home::spawn_server(&home, &args)?;
-                let mut c = home::wait_for_server(&home, Duration::from_secs(5))?;
-                let info = c.call("server.info", json!({}))?;
-                ctx.out(&info, || {
-                    format!(
-                        "started ladybirdd (pid {})",
-                        info.get("pid").unwrap_or(&Value::Null)
-                    )
-                })?;
-            }
-            ServerCmd::Stop => return stop_server(&ctx),
-            ServerCmd::Status => {
-                let Some(mut c) = ctx.connect_existing()? else {
-                    ctx.out(&json!({ "running": false }), || "not running".into())?;
-                    return Ok(3);
-                };
-                let mut info = c.call("server.info", json!({}))?;
-                // TLS identity of a local server, for checking a client's pin out of band.
-                let sf = match ctx.remote() {
-                    None => home::read_server_file(&ctx.home()?),
-                    Some(_) => None,
-                };
-                if let (Some(sf), Some(m)) = (&sf, info.as_object_mut()) {
-                    m.insert("port".into(), json!(sf.port));
-                    m.insert("tls".into(), json!(sf.tls));
-                    m.insert("fingerprint".into(), json!(sf.fingerprint));
-                }
-                ctx.out(&info, || {
-                    let g = |k: &str| match info.get(k) {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(v) => v.to_string(),
-                        None => String::new(),
-                    };
-                    let mut s = format!(
-                        "running  ladybirdd {}  pid {}  up {}s\nhome     {}\nhost     {}",
-                        g("version"),
-                        g("pid"),
-                        g("uptime_s"),
-                        g("home"),
-                        g("hostname")
-                    );
-                    if let Some(sf) = &sf {
-                        match &sf.fingerprint {
-                            Some(fp) if sf.tls => s.push_str(&format!(
-                                "\nport     {} (TLS, wss://)\ncert     {fp}",
-                                sf.port
-                            )),
-                            _ => s.push_str(&format!("\nport     {} (loopback, ws://)", sf.port)),
-                        }
-                    }
-                    s
-                })?;
-            }
+            } => start_server(ctx, port, listen, tls, no_restore),
+            ServerCmd::Stop => stop_server(ctx),
+            ServerCmd::Status => server_status(ctx),
         },
-        Cmd::KillServer => return stop_server(&ctx),
-        Cmd::Doctor { fix, no_probe } => return doctor::run(&ctx, fix, no_probe),
+        Cmd::KillServer => stop_server(ctx),
+        Cmd::Doctor { fix, no_probe } => doctor::run(ctx, fix, no_probe),
         Cmd::Attach { target, raw } => {
             let target = target_or_env(target)?;
             let c = ctx.connect()?;
-            return attach::run(c, &target, ctx.home_flag(), raw);
+            attach::run(c, &target, ctx.home_flag(), raw)
         }
-        Cmd::New { name, cwd, command } => {
-            let mut p = json!({});
-            insert_opt(&mut p, "name", name.map(Value::String));
-            insert_opt(&mut p, "cwd", local_cwd(&ctx, cwd).map(Value::String));
-            insert_opt(&mut p, "command", command_value(&command));
-            let res = ctx.call("session.create", p)?;
-            ctx.out(&res, || {
-                format!(
-                    "{} {}",
-                    res.pointer("/session/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                    res.pointer("/pane/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                )
-            })?;
-        }
+        Cmd::New { name, cwd, command } => new_session(ctx, name, cwd, &command),
         Cmd::Split {
             target,
             direction,
             label,
             cwd,
             command,
-        } => {
-            if !matches!(direction.as_str(), "right" | "left" | "below" | "above") {
-                bail!("direction must be right, left, below or above");
-            }
-            let mut p = json!({ "target": target_or_env(target)?, "direction": direction });
-            insert_opt(&mut p, "label", label.map(Value::String));
-            insert_opt(&mut p, "cwd", cwd.map(Value::String));
-            insert_opt(&mut p, "command", command_value(&command));
-            let res = ctx.call("pane.split", p)?;
-            ctx.out(&res, || pane_line(&res))?;
-        }
+        } => split(ctx, target, direction, label, cwd, &command),
         Cmd::Tab {
             session,
             title,
             command,
-        } => {
-            let mut conn = ctx.connect()?;
-            let session = match session {
-                Some(s) => s,
-                None => {
-                    let st = conn.call("state.get", json!({}))?;
-                    st.pointer("/sessions/0/id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("no session; create one with lb new"))?
-                        .to_string()
-                }
-            };
-            let mut p = json!({ "session": session });
-            insert_opt(&mut p, "title", title.map(Value::String));
-            insert_opt(&mut p, "command", command_value(&command));
-            let res = conn.call("tab.create", p)?;
-            ctx.out(&res, || {
-                format!(
-                    "{} {}",
-                    res.pointer("/tab/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?"),
-                    res.pointer("/pane/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                )
-            })?;
-        }
+        } => new_tab(ctx, session, title, &command),
         Cmd::Label { target, label } => simple(
-            &ctx,
+            ctx,
             "pane.label",
             json!({ "target": target, "label": label }),
-        )?,
+        ),
         Cmd::Close { target } => simple(
-            &ctx,
+            ctx,
             "pane.close",
             json!({ "target": target_or_env(target)? }),
-        )?,
-        Cmd::Focus { target } => simple(&ctx, "pane.focus", json!({ "target": target }))?,
+        ),
+        Cmd::Focus { target } => simple(ctx, "pane.focus", json!({ "target": target })),
         Cmd::Zoom { target } => simple(
-            &ctx,
+            ctx,
             "pane.zoom",
             json!({ "target": target_or_env(target)? }),
-        )?,
+        ),
         Cmd::Restart { target } => simple(
-            &ctx,
+            ctx,
             "pane.restart",
             json!({ "target": target_or_env(target)? }),
-        )?,
+        ),
         Cmd::Fork { target, direction } => {
             let mut p = json!({ "target": target_or_env(target)? });
             insert_opt(&mut p, "direction", direction.map(Value::String));
             let res = ctx.call("pane.fork", p)?;
             ctx.out(&res, || pane_line(&res))?;
+            Ok(0)
         }
-        Cmd::Rename { id, name } => {
-            let is_tab = id
-                .strip_prefix('t')
-                .is_some_and(|n| n.parse::<u64>().is_ok());
-            if is_tab {
-                simple(&ctx, "tab.rename", json!({ "tab": id, "title": name }))?;
-            } else {
-                simple(
-                    &ctx,
-                    "session.rename",
-                    json!({ "session": id, "name": name }),
-                )?;
-            }
+        Cmd::Rename { id, name } => rename(ctx, &id, name),
+        Cmd::KillSession { session } => simple(ctx, "session.kill", json!({ "session": session })),
+        Cmd::Upload { file } => upload(ctx, &file),
+        Cmd::Reload => reload_config(ctx),
+    }
+}
+
+fn print_completions(shell: completions::ShellArg) -> Result<i32> {
+    let script = completions::script(Cli::command(), shell);
+    std::io::stdout().lock().write_all(script.as_bytes())?;
+    Ok(0)
+}
+
+fn write_man_pages(ctx: &Ctx, dir: &std::path::Path) -> Result<i32> {
+    let files = man::generate(Cli::command(), dir)?;
+    ctx.out(&json!({ "files": files }), || {
+        format!("wrote {} man pages to {}", files.len(), dir.display())
+    })?;
+    Ok(0)
+}
+
+/// `lb version`: this binary's version, plus the server's when one is running.
+fn version(ctx: &Ctx) -> Result<i32> {
+    let server = match ctx.connect_existing() {
+        Ok(Some(mut c)) => c.call("server.info", json!({})).ok(),
+        _ => None,
+    };
+    let sv = server.as_ref().and_then(|s| s.get("version")).cloned();
+    let v = json!({ "lb": lb_proto::VERSION, "server": sv });
+    ctx.out(&v, || {
+        let mut s = format!("lb {}", lb_proto::VERSION);
+        if let Some(sv) = sv.as_ref().and_then(Value::as_str) {
+            s.push_str(&format!("\nladybirdd {sv}"));
         }
-        Cmd::KillSession { session } => {
-            simple(&ctx, "session.kill", json!({ "session": session }))?
+        s
+    })?;
+    Ok(0)
+}
+
+fn ls(ctx: &Ctx) -> Result<i32> {
+    let st = ctx.call("state.get", json!({}))?;
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    ctx.out(&st, || text::render_ls(&st, &text::Style { color }))?;
+    Ok(0)
+}
+
+/// The options of `lb run` (everything but the command).
+struct RunOpts {
+    label: Option<String>,
+    split: Option<SplitArg>,
+    cwd: Option<String>,
+    session: Option<String>,
+    env: Vec<String>,
+    wait: bool,
+}
+
+fn run_command(ctx: &Ctx, o: RunOpts, command: &[String]) -> Result<i32> {
+    let mut p = json!({ "command": command_value(command) });
+    insert_opt(&mut p, "label", o.label.map(Value::String));
+    insert_opt(&mut p, "split", o.split.map(|s| json!(s.as_str())));
+    insert_opt(&mut p, "session", o.session.map(Value::String));
+    insert_opt(&mut p, "cwd", local_cwd(ctx, o.cwd).map(Value::String));
+    if !o.env.is_empty() {
+        let mut m = serde_json::Map::new();
+        for kv in o.env {
+            let (k, v) = kv
+                .split_once('=')
+                .ok_or_else(|| anyhow!("--env needs KEY=VALUE, got {kv:?}"))?;
+            m.insert(k.to_string(), Value::String(v.to_string()));
         }
-        Cmd::Upload { file } => return upload(&ctx, &file),
-        Cmd::Reload => {
-            let res = ctx.call("config.reload", json!({}))?;
-            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            ctx.out(&res, || {
-                if ok {
-                    "config reloaded".into()
-                } else {
-                    format!("config error: {}", str_of(&res, "error"))
-                }
-            })?;
-            return Ok(if ok { 0 } else { 1 });
+        insert_opt(&mut p, "env", Some(Value::Object(m)));
+    }
+    let res = ctx.call("run", p)?;
+    if o.wait {
+        let id = res
+            .pointer("/pane/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("run returned no pane id"))?;
+        if !ctx.g.json {
+            eprintln!("{}", pane_line(&res));
+        }
+        return do_wait(ctx, id, None);
+    }
+    ctx.out(&res, || pane_line(&res))?;
+    Ok(0)
+}
+
+fn capture(
+    ctx: &Ctx,
+    target: Option<String>,
+    scrollback: bool,
+    lines: Option<u64>,
+    last_block: bool,
+    block: Option<u64>,
+) -> Result<i32> {
+    let mut p = json!({ "target": target_or_env(target)?, "scrollback": scrollback });
+    insert_opt(&mut p, "lines", lines.map(|l| json!(l)));
+    if last_block {
+        insert_opt(&mut p, "block", Some(json!("last")));
+    }
+    insert_opt(&mut p, "block", block.map(|b| json!(b)));
+    let res = ctx.call("pane.capture", p)?;
+    ctx.out(&res, || str_of(&res, "text").to_string())?;
+    Ok(0)
+}
+
+fn blocks(ctx: &Ctx, target: Option<String>, last: Option<u64>) -> Result<i32> {
+    let mut p = json!({ "target": target_or_env(target)? });
+    insert_opt(&mut p, "last", last.map(|l| json!(l)));
+    let res = ctx.call("pane.blocks", p)?;
+    ctx.out(&res, || text::render_blocks(&res))?;
+    Ok(0)
+}
+
+/// `lb diff`: the last block's output, when it looks like a unified diff.
+fn diff(ctx: &Ctx, target: Option<String>) -> Result<i32> {
+    let p = json!({ "target": target_or_env(target)?, "block": "last", "scrollback": true });
+    let res = ctx.call("pane.capture", p)?;
+    let Some(diff) = text::extract_diff(str_of(&res, "text")) else {
+        bail!("the last command output does not look like a unified diff");
+    };
+    ctx.out(&json!({ "diff": diff }), || diff.clone())?;
+    Ok(0)
+}
+
+/// `lb send`: `-` reads stdin; otherwise escapes are decoded unless `--raw`.
+fn send(ctx: &Ctx, target: &str, text: String, raw: bool, enter: bool) -> Result<i32> {
+    let mut bytes = if text == "-" {
+        let mut b = Vec::new();
+        std::io::stdin().read_to_end(&mut b)?;
+        b
+    } else if raw {
+        text.into_bytes()
+    } else {
+        text::unescape(&text)
+    };
+    if enter {
+        bytes.push(b'\r');
+    }
+    let n = bytes.len();
+    send_bytes(ctx, target, bytes)?;
+    ctx.out(&json!({ "sent": n }), String::new)?;
+    Ok(0)
+}
+
+/// `lb events`: one JSON event per line until the server goes away.
+fn events(ctx: &Ctx, kind: Vec<String>, session: Option<String>) -> Result<i32> {
+    let mut c = ctx.connect()?;
+    let mut p = json!({});
+    if !kind.is_empty() {
+        insert_opt(&mut p, "kinds", Some(json!(kind)));
+    }
+    insert_opt(&mut p, "session", session.map(Value::String));
+    c.call("events.subscribe", p)?;
+    let mut o = std::io::stdout().lock();
+    while let Some(msg) = c.recv()? {
+        if let Incoming::Json(v) = msg
+            && v.get("event").is_some()
+        {
+            serde_json::to_writer(&mut o, &v)?;
+            o.write_all(b"\n")?;
+            o.flush()?;
         }
     }
     Ok(0)
 }
 
-fn simple(ctx: &Ctx, method: &str, p: Value) -> Result<()> {
+fn set_status(ctx: &Ctx, args: &[String], reason: Option<String>) -> Result<i32> {
+    let (target, state) = match args {
+        [s] => (target_or_env(None)?, s.clone()),
+        [t, s] => (t.clone(), s.clone()),
+        _ => bail!("usage: lb status [TARGET] STATE"),
+    };
+    if !matches!(
+        state.as_str(),
+        "idle" | "working" | "waiting" | "done" | "failed"
+    ) {
+        bail!("state must be one of idle, working, waiting, done, failed");
+    }
+    let mut p = json!({ "target": target, "state": state });
+    insert_opt(&mut p, "reason", reason.map(Value::String));
+    let res = ctx.call("status.set", p)?;
+    ctx.out(&res, String::new)?;
+    Ok(0)
+}
+
+fn notify(ctx: &Ctx, title: String, body: String, pane: Option<String>) -> Result<i32> {
+    let mut p = json!({ "title": title, "body": body });
+    let pane = pane.or_else(|| {
+        std::env::var("LADYBIRD_PANE")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    insert_opt(&mut p, "target", pane.map(Value::String));
+    let res = ctx.call("notify", p)?;
+    ctx.out(&res, String::new)?;
+    Ok(0)
+}
+
+/// `lb do SCRIPT`: run a Lua chunk with the init.lua API on the server.
+fn run_lua_script(ctx: &Ctx, script: &std::path::Path) -> Result<i32> {
+    let source =
+        std::fs::read_to_string(script).with_context(|| format!("reading {}", script.display()))?;
+    // `lua.exec { code }` runs the chunk with the init.lua API; its return value is `result`.
+    let res = ctx
+        .call("lua.exec", json!({ "code": source }))
+        .map_err(|e| match e.downcast_ref::<ServerError>() {
+            Some(se) if se.code == "not_found" && se.message.contains("lua.exec") => {
+                anyhow!("this server cannot run Lua scripts (upgrade ladybirdd)")
+            }
+            _ => e,
+        })?;
+    ctx.out(&res, || match res.get("result") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    })?;
+    Ok(0)
+}
+
+/// `lb api [METHOD]`: the server's method list, or one method's parameters.
+fn api_list(ctx: &Ctx, method: Option<String>) -> Result<i32> {
+    let res = ctx.call("api.list", json!({}))?;
+    let empty = Vec::new();
+    let methods = res
+        .get("methods")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    match method {
+        Some(m) => {
+            let found = methods
+                .iter()
+                .find(|x| x.get("name").and_then(Value::as_str) == Some(m.as_str()))
+                .ok_or_else(|| anyhow!("no such method: {m}"))?;
+            ctx.out(found, || {
+                serde_json::to_string_pretty(found).unwrap_or_default()
+            })?;
+        }
+        None => ctx.out(&res, || {
+            let w = methods
+                .iter()
+                .map(|x| str_of(x, "name").len())
+                .max()
+                .unwrap_or(0);
+            methods
+                .iter()
+                .map(|x| format!("{:<w$}  {}\n", str_of(x, "name"), str_of(x, "summary")))
+                .collect()
+        })?,
+    }
+    Ok(0)
+}
+
+/// `lb call METHOD JSON`: the raw API; always prints JSON.
+fn raw_call(ctx: &Ctx, method: &str, params: &str) -> Result<i32> {
+    let p: Value = serde_json::from_str(params).context("params must be JSON")?;
     let res = ctx.call(method, p)?;
-    ctx.out(&res, String::new)
+    if ctx.g.json {
+        println!("{res}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    }
+    Ok(0)
+}
+
+fn start_server(
+    ctx: &Ctx,
+    port: Option<u16>,
+    listen: Option<String>,
+    tls: bool,
+    no_restore: bool,
+) -> Result<i32> {
+    if ctx.remote().is_some() {
+        bail!("lb server start only manages a local server");
+    }
+    let home = ctx.home()?;
+    if home::try_connect_local(&home).is_some() {
+        ctx.out(&json!({ "started": false, "running": true }), || {
+            "already running".into()
+        })?;
+        return Ok(0);
+    }
+    let mut args = Vec::new();
+    if let Some(p) = port {
+        args.extend(["--port".to_string(), p.to_string()]);
+    }
+    if let Some(l) = listen {
+        args.extend(["--listen".to_string(), l]);
+    }
+    if no_restore {
+        args.push("--no-restore".into());
+    }
+    if tls {
+        args.push("--tls".into());
+    }
+    home::spawn_server(&home, &args)?;
+    let mut c = home::wait_for_server(&home, Duration::from_secs(5))?;
+    let info = c.call("server.info", json!({}))?;
+    ctx.out(&info, || {
+        format!(
+            "started ladybirdd (pid {})",
+            info.get("pid").unwrap_or(&Value::Null)
+        )
+    })?;
+    Ok(0)
+}
+
+/// `lb server status`: exit 3 when no server is running.
+fn server_status(ctx: &Ctx) -> Result<i32> {
+    let Some(mut c) = ctx.connect_existing()? else {
+        ctx.out(&json!({ "running": false }), || "not running".into())?;
+        return Ok(3);
+    };
+    let mut info = c.call("server.info", json!({}))?;
+    // TLS identity of a local server, for checking a client's pin out of band.
+    let sf = match ctx.remote() {
+        None => home::read_server_file(&ctx.home()?),
+        Some(_) => None,
+    };
+    if let (Some(sf), Some(m)) = (&sf, info.as_object_mut()) {
+        m.insert("port".into(), json!(sf.port));
+        m.insert("tls".into(), json!(sf.tls));
+        m.insert("fingerprint".into(), json!(sf.fingerprint));
+    }
+    ctx.out(&info, || {
+        let g = |k: &str| match info.get(k) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        let mut s = format!(
+            "running  ladybirdd {}  pid {}  up {}s\nhome     {}\nhost     {}",
+            g("version"),
+            g("pid"),
+            g("uptime_s"),
+            g("home"),
+            g("hostname")
+        );
+        if let Some(sf) = &sf {
+            match &sf.fingerprint {
+                Some(fp) if sf.tls => s.push_str(&format!(
+                    "\nport     {} (TLS, wss://)\ncert     {fp}",
+                    sf.port
+                )),
+                _ => s.push_str(&format!("\nport     {} (loopback, ws://)", sf.port)),
+            }
+        }
+        s
+    })?;
+    Ok(0)
+}
+
+fn new_session(
+    ctx: &Ctx,
+    name: Option<String>,
+    cwd: Option<String>,
+    command: &[String],
+) -> Result<i32> {
+    let mut p = json!({});
+    insert_opt(&mut p, "name", name.map(Value::String));
+    insert_opt(&mut p, "cwd", local_cwd(ctx, cwd).map(Value::String));
+    insert_opt(&mut p, "command", command_value(command));
+    let res = ctx.call("session.create", p)?;
+    ctx.out(&res, || {
+        format!(
+            "{} {}",
+            res.pointer("/session/id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            res.pointer("/pane/id")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        )
+    })?;
+    Ok(0)
+}
+
+fn split(
+    ctx: &Ctx,
+    target: Option<String>,
+    direction: String,
+    label: Option<String>,
+    cwd: Option<String>,
+    command: &[String],
+) -> Result<i32> {
+    if !matches!(direction.as_str(), "right" | "left" | "below" | "above") {
+        bail!("direction must be right, left, below or above");
+    }
+    let mut p = json!({ "target": target_or_env(target)?, "direction": direction });
+    insert_opt(&mut p, "label", label.map(Value::String));
+    insert_opt(&mut p, "cwd", cwd.map(Value::String));
+    insert_opt(&mut p, "command", command_value(command));
+    let res = ctx.call("pane.split", p)?;
+    ctx.out(&res, || pane_line(&res))?;
+    Ok(0)
+}
+
+/// `lb tab`: a new tab in SESSION, or in the first session.
+fn new_tab(
+    ctx: &Ctx,
+    session: Option<String>,
+    title: Option<String>,
+    command: &[String],
+) -> Result<i32> {
+    let mut conn = ctx.connect()?;
+    let session = match session {
+        Some(s) => s,
+        None => {
+            let st = conn.call("state.get", json!({}))?;
+            st.pointer("/sessions/0/id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("no session; create one with lb new"))?
+                .to_string()
+        }
+    };
+    let mut p = json!({ "session": session });
+    insert_opt(&mut p, "title", title.map(Value::String));
+    insert_opt(&mut p, "command", command_value(command));
+    let res = conn.call("tab.create", p)?;
+    ctx.out(&res, || {
+        format!(
+            "{} {}",
+            res.pointer("/tab/id")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
+            res.pointer("/pane/id")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        )
+    })?;
+    Ok(0)
+}
+
+/// `lb rename ID NAME`: `tN` is a tab, anything else a session.
+fn rename(ctx: &Ctx, id: &str, name: String) -> Result<i32> {
+    let is_tab = id
+        .strip_prefix('t')
+        .is_some_and(|n| n.parse::<u64>().is_ok());
+    if is_tab {
+        simple(ctx, "tab.rename", json!({ "tab": id, "title": name }))
+    } else {
+        simple(
+            ctx,
+            "session.rename",
+            json!({ "session": id, "name": name }),
+        )
+    }
+}
+
+/// `lb reload`: exit 1 when the new config has an error.
+fn reload_config(ctx: &Ctx) -> Result<i32> {
+    let res = ctx.call("config.reload", json!({}))?;
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    ctx.out(&res, || {
+        if ok {
+            "config reloaded".into()
+        } else {
+            format!("config error: {}", str_of(&res, "error"))
+        }
+    })?;
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn simple(ctx: &Ctx, method: &str, p: Value) -> Result<i32> {
+    let res = ctx.call(method, p)?;
+    ctx.out(&res, String::new)?;
+    Ok(0)
 }
 
 /// Uploads in chunks (`fs.upload` chunked mode) so any size stays under the frame cap.

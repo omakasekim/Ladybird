@@ -58,10 +58,7 @@ impl Env {
     }
 
     fn route(&self, port: u16) -> Route {
-        Route {
-            target: self.endpoint(port),
-            jump: None,
-        }
+        Route::direct(self.endpoint(port))
     }
 
     fn trust(&self, srv: &TestServer) {
@@ -127,10 +124,7 @@ async fn agent_auth() {
     add.add_identity(&env.key, &[]).await.unwrap();
     let mut ep = env.endpoint(srv.port());
     ep.identity_files = vec![env.dir.path().join("no-such-key")];
-    let route = Route {
-        target: ep,
-        jump: None,
-    };
+    let route = Route::direct(ep);
     let mut o = opts();
     o.agent = Agent::Path(sock.clone());
     let s = Session::connect(&route, &o).await.unwrap();
@@ -202,9 +196,22 @@ async fn host_key_mismatch_is_refused_without_asking() {
     // A Domain does not retry it either.
     let d = Domain::new(env.route(srv.port()), opts());
     let t = std::time::Instant::now();
-    assert!(d.session().await.is_err());
+    let e2 = d.session().await.err().unwrap();
     assert!(t.elapsed() < Duration::from_millis(1500));
     assert_eq!(srv.accepted.load(Ordering::Relaxed), 2);
+    // Only an explicit replace (the GUI's typed confirmation) gets past it: the old line goes
+    // (kept in known_hosts.old), the new key is recorded, and the next connect works.
+    let SshError::HostKeyChanged { question, .. } = ssh_err(&e2) else {
+        panic!("{e2:#}")
+    };
+    assert_eq!(question.entry(), format!("[127.0.0.1]:{}", srv.port()));
+    assert_eq!(question.replace().unwrap(), 1);
+    let mut old = env.known_hosts.clone().into_os_string();
+    old.push(".old");
+    assert!(PathBuf::from(old).exists());
+    Session::connect(&env.route(srv.port()), &opts())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -490,8 +497,8 @@ async fn proxy_jump_through_second_server() {
     let mut j = env.endpoint(jump.port());
     j.alias = "hop".into();
     let route = Route {
-        target: env.endpoint(target.port()),
-        jump: Some(j),
+        jumps: vec![j],
+        ..Route::direct(env.endpoint(target.port()))
     };
     let s = Session::connect(&route, &opts()).await.unwrap();
     assert_eq!(s.exec("echo far", None).await.unwrap().stdout, b"far\n");
@@ -567,13 +574,371 @@ async fn reconnects_after_drop() {
     );
 }
 
+/// A loopback TCP echo server (the "service" a forward reaches).
+async fn echo_server() -> (u16, tokio::task::JoinHandle<()>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let t = tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&[b"echo:", &buf[..n]].concat()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, t)
+}
+
+async fn echo_through(port: u16, msg: &[u8]) -> Vec<u8> {
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    c.write_all(msg).await.unwrap();
+    let want = msg.len() + 5;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 256];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while got.len() < want {
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed after {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    got
+}
+
+async fn wait_for(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    let t = std::time::Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < Duration::from_secs(15), "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn local_forward_survives_reconnect() {
+    let env = Env::new();
+    let srv = TestServer::start(env.server_cfg()).await;
+    env.trust(&srv);
+    let (echo, _e) = echo_server().await;
+    let d = Arc::new(Domain::new(env.route(srv.port()), opts()));
+    let f = ForwardSpec::parse(&format!("0:127.0.0.1:{echo}")).unwrap();
+    let lf = d.forward_local(&f).await.unwrap();
+    assert!(lf.addr.ip().is_loopback(), "no bind address: loopback only");
+    assert_eq!(echo_through(lf.addr.port(), b"one").await, b"echo:one");
+    assert_eq!(d.connects(), 1);
+    srv.drop_sessions();
+    let old = d.session().await.ok();
+    wait_for("old session closed", async || {
+        old.as_ref().is_none_or(|s| s.is_closed())
+    })
+    .await;
+    // The listener stayed; the next connection brings the session back.
+    assert_eq!(echo_through(lf.addr.port(), b"two").await, b"echo:two");
+    assert!(d.connects() >= 2);
+    // A forward to something the remote side cannot reach fails that connection only.
+    let dead = ForwardSpec::parse("0:127.0.0.1:1").unwrap();
+    let lf2 = d.forward_local(&dead).await.unwrap();
+    let mut c = tokio::net::TcpStream::connect(lf2.addr).await.unwrap();
+    let mut b = [0u8; 4];
+    let n = tokio::time::timeout(Duration::from_secs(10), c.read(&mut b))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0);
+    drop(lf);
+    assert!(
+        tokio::net::TcpStream::connect(f_addr(&lf2)).await.is_ok(),
+        "the other forward still listens"
+    );
+}
+
+fn f_addr(l: &LocalForward) -> std::net::SocketAddr {
+    l.addr
+}
+
+#[tokio::test]
+async fn remote_forward_comes_back_after_reconnect() {
+    let env = Env::new();
+    let srv = TestServer::start(env.server_cfg()).await;
+    env.trust(&srv);
+    let (echo, _e) = echo_server().await;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    let mut o = opts();
+    o.events = Some(Arc::new(move |e| ev.lock().unwrap().push(e)));
+    let d = Arc::new(Domain::new(env.route(srv.port()), o));
+    let f = ForwardSpec::parse(&format!("0:127.0.0.1:{echo}")).unwrap();
+    let port = d.add_remote_forward(&f).await.unwrap();
+    assert_ne!(port, 0, "the server picked a port");
+    assert_eq!(
+        srv.forwards.lock().unwrap().as_slice(),
+        &[("127.0.0.1".to_string(), u32::from(port))]
+    );
+    assert_eq!(echo_through(port, b"r1").await, b"echo:r1");
+    // The server may not send us connections for ports we never asked for.
+    assert_eq!(srv.open_hostile_channels().await, 0);
+    let _w = d.watch(Duration::from_millis(50));
+    srv.drop_sessions();
+    wait_for("forward re-requested", async || {
+        srv.forwards.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(
+        srv.forwards.lock().unwrap()[0].1,
+        u32::from(port),
+        "the same remote port again"
+    );
+    assert_eq!(echo_through(port, b"r2").await, b"echo:r2");
+    assert!(d.connects() >= 2);
+    let ev = events.lock().unwrap().clone();
+    assert!(
+        ev.iter()
+            .filter(|e| matches!(e, DomainEvent::Connected { .. }))
+            .count()
+            >= 2,
+        "{ev:?}"
+    );
+}
+
+/// An in-process ssh-agent holding `key`; returns its socket.
+async fn test_agent(
+    env: &Env,
+    name: &str,
+    key: &russh::keys::PrivateKey,
+) -> (PathBuf, tokio::task::JoinHandle<()>) {
+    let sock = env.dir.path().join(name);
+    let t = crate::testing::start_agent(&sock, std::slice::from_ref(key)).await;
+    (sock, t)
+}
+
+#[tokio::test]
+async fn agent_forwarding_is_opt_in() {
+    let env = Env::new();
+    let srv = TestServer::start(env.server_cfg()).await;
+    env.trust(&srv);
+    let forwarded = random_key();
+    let (sock, _agent) = test_agent(&env, "a.sock", &forwarded).await;
+    // Off (the default): no request, no SSH_AUTH_SOCK, agent channels refused.
+    let mut o = opts();
+    o.agent = Agent::Path(sock.clone());
+    let s = Session::connect(&env.route(srv.port()), &o).await.unwrap();
+    let out = s
+        .exec("printf '%s' \"$SSH_AUTH_SOCK\"", None)
+        .await
+        .unwrap();
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(s.agent_link(None).await.is_err());
+    assert_eq!(srv.agent_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(srv.open_hostile_channels().await, 0);
+    // On: the plain shell asks for it, and bootstrap mode gets a stable link to it.
+    o.forward_agent = true;
+    let s = Session::connect(&env.route(srv.port()), &o).await.unwrap();
+    let _pty = s.open_pty("xterm", 80, 24).await.unwrap();
+    wait_for("agent request", async || {
+        srv.agent_requests.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    let rhome = env.dir.path().join("rlb");
+    let mut d = Domain::new(env.route(srv.port()), o.clone());
+    d.agent_link = true;
+    d.remote_home = Some(rhome.to_string_lossy().into_owned());
+    let d = Arc::new(d);
+    d.session().await.unwrap();
+    let link = d.agent_socket().unwrap();
+    assert_eq!(PathBuf::from(&link), rhome.join("ssh-agent.sock"));
+    let ids = |p: String| async move {
+        let mut c = AgentClient::connect_uds(&p).await.unwrap();
+        c.request_identities().await.unwrap()
+    };
+    let got = ids(link.clone()).await;
+    assert!(
+        got.iter().any(|i| matches!(i, AgentIdentity::PublicKey { key, .. } if key.key_data() == forwarded.public_key().key_data())),
+        "the forwarded agent lists our key"
+    );
+    // After a reconnect the same path works again (the link points at the new socket).
+    srv.drop_sessions();
+    wait_for("dropped", async || !d.is_live().await).await;
+    d.session().await.unwrap();
+    assert_eq!(d.agent_socket().as_deref(), Some(link.as_str()));
+    assert!(!ids(link).await.is_empty());
+}
+
+#[tokio::test]
+async fn agent_is_never_forwarded_to_jump_hosts() {
+    let env = Env::new();
+    let jump = TestServer::start(env.server_cfg()).await;
+    let target = TestServer::start(env.server_cfg()).await;
+    env.trust(&jump);
+    env.trust(&target);
+    let (sock, _agent) = test_agent(&env, "j.sock", &random_key()).await;
+    let mut o = opts();
+    o.agent = Agent::Path(sock);
+    o.forward_agent = true;
+    let route = Route {
+        jumps: vec![env.endpoint(jump.port())],
+        ..env.route(target.port())
+    };
+    let s = Session::connect(&route, &o).await.unwrap();
+    assert!(s.agent_link(None).await.is_ok());
+    assert_eq!(jump.agent_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(target.agent_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        jump.open_hostile_channels().await,
+        0,
+        "the hop gets nothing"
+    );
+}
+
+#[tokio::test]
+async fn two_hop_proxy_jump() {
+    let env = Env::new();
+    let a = TestServer::start(env.server_cfg()).await;
+    let b = TestServer::start(env.server_cfg()).await;
+    let t = TestServer::start(env.server_cfg()).await;
+    for s in [&a, &b, &t] {
+        env.trust(s);
+    }
+    let mut ja = env.endpoint(a.port());
+    ja.alias = "a".into();
+    let mut jb = env.endpoint(b.port());
+    jb.alias = "b".into();
+    let route = Route {
+        jumps: vec![ja, jb.clone()],
+        ..env.route(t.port())
+    };
+    assert_eq!(route.via().as_deref(), Some("a -> b"));
+    let s = Session::connect(&route, &opts()).await.unwrap();
+    assert_eq!(s.exec("echo far", None).await.unwrap().stdout, b"far\n");
+    for srv in [&a, &b, &t] {
+        assert_eq!(srv.logins.load(Ordering::Relaxed), 1);
+    }
+    // An unknown key on the second hop: refused, named, and the question says "through a".
+    let c = TestServer::start(env.server_cfg()).await;
+    let mut jc = env.endpoint(c.port());
+    jc.alias = "c".into();
+    let mut r2 = route.clone();
+    r2.jumps[1] = jc;
+    let e = Session::connect(&r2, &opts()).await.err().unwrap();
+    assert!(format!("{e:#}").contains("ProxyJump c"), "{e:#}");
+    match ssh_err(&e) {
+        SshError::UnknownHostKey { question, .. } => {
+            assert_eq!(question.via.as_deref(), Some("a"));
+            assert_eq!(question.port, c.port());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn passphrase_is_asked_then_cached() {
+    let env = Env::new();
+    // An encrypted copy of the test key (bcrypt-pbkdf, 1 round: fast in debug builds).
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+    let enc = env
+        .key
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: b"0123456789abcdef".to_vec(),
+                rounds: 1,
+            },
+            7,
+            "right",
+        )
+        .unwrap();
+    let path = env.dir.path().join("id_locked");
+    crate::write_private(&path, enc.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    let srv = TestServer::start(env.server_cfg()).await;
+    env.trust(&srv);
+    let mut ep = env.endpoint(srv.port());
+    ep.identity_files = vec![path.clone()];
+    let route = Route::direct(ep);
+    // No prompt: skipped with a hint.
+    let e = Session::connect(&route, &opts()).await.err().unwrap();
+    assert!(format!("{e}").contains("ssh-add"), "{e}");
+    // A wrong answer, then the right one; the next connection does not ask.
+    let asked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let a = asked.clone();
+    let answers = Arc::new(Mutex::new(vec!["right".to_string(), "wrong".to_string()]));
+    let mut o = opts();
+    o.passphrase = Some(Arc::new(move |p| {
+        a.lock().unwrap().push(p);
+        let next = answers.lock().unwrap().pop();
+        Box::pin(async move { next })
+    }));
+    Session::connect(&route, &o).await.unwrap();
+    assert_eq!(
+        asked.lock().unwrap().as_slice(),
+        &[path.clone(), path.clone()]
+    );
+    assert_eq!(o.keys.len(), 1);
+    Session::connect(&route, &o).await.unwrap();
+    assert_eq!(asked.lock().unwrap().len(), 2, "cached: not asked again");
+    // Every answer wrong (three tries), or skipped: auth fails naming the file only.
+    let mut o2 = opts();
+    o2.passphrase = Some(Arc::new(|_| Box::pin(async { Some("bad".to_string()) })));
+    let e = Session::connect(&route, &o2).await.err().unwrap();
+    assert!(format!("{e}").contains("wrong passphrase"), "{e}");
+    o2.passphrase = Some(Arc::new(|_| Box::pin(async { None })));
+    let e = Session::connect(&route, &o2).await.err().unwrap();
+    assert!(format!("{e}").contains("skipped"), "{e}");
+}
+
+#[test]
+fn route_follows_openssh_proxyjump() {
+    let home = Path::new("/home/me");
+    let cfg = SshConfig::parse(
+        "Host t\n ProxyJump a,b\n LocalForward 8080 web:80\n RemoteForward 9000 localhost:3000\n ForwardAgent yes\n\
+         Host a\n HostName a.internal\n ProxyJump z\n\
+         Host b\n ProxyJump ignored\n ProxyCommand nc %h %p\n\
+         Host z\n User zu\n\
+         Host loop1\n ProxyJump loop2\n\
+         Host loop2\n ProxyJump loop1\n\
+         Host self\n ProxyJump self\n\
+         Host long\n ProxyJump h1,h2,h3,h4,h5,h6,h7,h8,h9\n\
+         Host pc\n ProxyCommand nc %h %p\n",
+        home,
+    );
+    let r = Route::resolve_in("t", &cfg, None, None, home).unwrap();
+    let names: Vec<&str> = r.jumps.iter().map(|j| j.alias.as_str()).collect();
+    assert_eq!(
+        names,
+        ["z", "a", "b"],
+        "the first hop's own ProxyJump comes first"
+    );
+    assert_eq!(r.jumps[0].user, "zu");
+    assert_eq!(r.jumps[1].host, "a.internal");
+    assert_eq!(r.via().as_deref(), Some("z -> a -> b"));
+    assert!(r.config_forward_agent);
+    assert_eq!(r.local_forwards[0].to_string(), "8080:web:80");
+    assert_eq!(r.remote_forwards[0].host, "localhost");
+    // -J replaces the config's ProxyJump (and a ProxyCommand), `none` removes it.
+    let r = Route::resolve_jump_in("t", &cfg, None, None, Some("none"), home).unwrap();
+    assert!(r.jumps.is_empty());
+    let r = Route::resolve_jump_in("pc", &cfg, None, None, Some("x,y"), home).unwrap();
+    let names: Vec<&str> = r.jumps.iter().map(|j| j.alias.as_str()).collect();
+    assert_eq!(names, ["x", "y"]);
+    for bad in ["loop1", "self"] {
+        let e = Route::resolve_in(bad, &cfg, None, None, home).unwrap_err();
+        assert!(format!("{e:#}").contains("loops"), "{bad}: {e:#}");
+    }
+    let e = Route::resolve_in("long", &cfg, None, None, home).unwrap_err();
+    assert!(format!("{e:#}").contains("longer than"), "{e:#}");
+}
+
 #[test]
 fn route_from_config() {
     let home = Path::new("/home/me");
     let cfg = SshConfig::parse(
         "Host box\n HostName box.internal\n User u\n Port 2200\n IdentityFile %d/.ssh/id_%h\n ProxyJump j@hop:2201\n\
          Host hop\n HostName hop.internal\n IdentitiesOnly yes\n\
-         Host two\n ProxyJump a,b\n\
          Host pc\n ProxyCommand nc %h %p\n",
         home,
     );
@@ -589,7 +954,8 @@ fn route_from_config() {
         r.target.known_hosts[0],
         PathBuf::from("/home/me/.ssh/known_hosts")
     );
-    let j = r.jump.unwrap();
+    assert_eq!(r.jumps.len(), 1);
+    let j = r.jumps[0].clone();
     assert_eq!(
         (j.host.as_str(), j.port, j.user.as_str()),
         ("hop.internal", 2201, "j")
@@ -609,8 +975,7 @@ fn route_from_config() {
         ),
         ("plain", 23, "x")
     );
-    assert!(r.jump.is_none());
-    assert!(Route::resolve_in("two", &cfg, None, None, home).is_err());
+    assert!(r.jumps.is_empty());
     let e = Route::resolve_in("pc", &cfg, None, None, home).unwrap_err();
     assert!(e.to_string().contains("ProxyCommand"));
 }

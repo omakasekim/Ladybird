@@ -12,6 +12,8 @@ use std::sync::mpsc::Sender;
 pub struct ConfigState {
     pub result: ConfigResult,
     pub resume_rules: Vec<(String, Vec<String>)>,
+    /// `ladybird.layout` specs (workspace.rs).
+    pub layouts: std::collections::BTreeMap<String, lb_config::layout::LayoutSpec>,
     pub error: Option<String>,
 }
 
@@ -25,6 +27,7 @@ impl ConfigState {
         ConfigState {
             result,
             resume_rules: cfg.resume_rules.clone(),
+            layouts: cfg.layouts.clone(),
             error,
         }
     }

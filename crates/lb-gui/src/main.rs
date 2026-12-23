@@ -5,6 +5,8 @@ mod a11y;
 mod app;
 mod chrome;
 mod crash;
+#[cfg(test)]
+mod goldens;
 mod i18n;
 mod input;
 #[cfg(test)]

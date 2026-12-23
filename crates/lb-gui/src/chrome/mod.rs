@@ -6,6 +6,7 @@
 //! state (carets, list selection, drags, inline rename) lives in `Chrome`.
 
 pub mod activity;
+pub mod agents;
 pub mod ai;
 pub mod data;
 pub mod dialogs;
@@ -18,6 +19,7 @@ pub mod runbook;
 pub mod search;
 pub mod settings;
 pub mod sidebar;
+pub mod ssh_prompt;
 pub mod statusbar;
 pub mod style;
 pub mod tabbar;
@@ -106,6 +108,8 @@ pub fn layout(window: Rect, state: &AppState) -> ChromeLayout {
 /// Which modal surface is on top this frame (at most one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Modal {
+    /// (v0.6) A native SSH question (passphrase, host key): ssh_prompt.rs. Above everything.
+    Ssh,
     Paste,
     UiRequest,
     /// "Explain last failure" (ai.rs).
@@ -118,6 +122,8 @@ enum Modal {
     Activity,
     /// Agent worktree review (review/): a full-workspace overlay.
     Review,
+    /// Agents overview (agents.rs, v0.6).
+    Agents,
 }
 
 fn top_modal(state: &AppState) -> Option<Modal> {
@@ -140,6 +146,8 @@ fn top_modal(state: &AppState) -> Option<Modal> {
         Some(Modal::History)
     } else if o.picker {
         Some(Modal::Picker)
+    } else if o.agents {
+        Some(Modal::Agents)
     } else if o.activity {
         Some(Modal::Activity)
     } else {
@@ -160,6 +168,7 @@ pub struct Chrome {
     pub sidebar: sidebar::Sidebar,
     pub finder: finder::Finder,
     pub activity: activity::ActivityView,
+    pub agents: agents::AgentsView,
     pub settings: settings::SettingsView,
     pub search: search::SearchField,
     pub toast: toast::Toast,
@@ -168,9 +177,20 @@ pub struct Chrome {
     /// Runbook side panel (docked right while open).
     pub runbook: runbook::RunbookPanel,
     pub review: crate::review::ReviewView,
+    /// (v0.6) SSH passphrase / host-key prompt (set by app/domains.rs).
+    pub ssh: ssh_prompt::SshPromptView,
 }
 
 impl Chrome {
+    /// The top modal: the SSH prompt (state the chrome owns), else what `state` asks for.
+    fn modal(&self, state: &AppState) -> Option<Modal> {
+        if self.ssh.is_open() {
+            Some(Modal::Ssh)
+        } else {
+            top_modal(state)
+        }
+    }
+
     pub fn layout(&mut self, window: Rect, state: &AppState) -> ChromeLayout {
         self.last_window = window;
         let mut l = layout(window, state);
@@ -188,7 +208,7 @@ impl Chrome {
     }
 
     pub fn wants_keyboard(&self, state: &AppState) -> bool {
-        top_modal(state).is_some()
+        self.modal(state).is_some()
             || self.tabbar.editing()
             || self.runbook.focused()
             || (state.search.is_some() && self.search.focused())
@@ -197,14 +217,14 @@ impl Chrome {
     /// Empty tab-bar space where the core may start a native window drag (and zoom on
     /// double-click).
     pub fn is_window_drag_region(&self, pos: (f32, f32), state: &AppState) -> bool {
-        top_modal(state).is_none()
+        self.modal(state).is_none()
             && self
                 .tabbar
                 .is_drag_region(&layout(self.last_window, state), pos)
     }
 
     pub fn wants_mouse(&self, pos: (f32, f32), state: &AppState) -> bool {
-        if top_modal(state).is_some() {
+        if self.modal(state).is_some() {
             return true;
         }
         let l = layout(self.last_window, state);
@@ -232,7 +252,7 @@ impl Chrome {
             self.m.clear();
             self.last_scale = state.scale;
         }
-        let modal = top_modal(state);
+        let modal = self.modal(state);
         let opened = modal.is_some() && modal != self.last_modal;
         self.last_modal = modal;
 
@@ -288,6 +308,7 @@ impl Chrome {
                 cx.p.rect(window, 0.0, cx.t.scrim);
             }
             match m {
+                Modal::Ssh => self.ssh.draw(&mut cx),
                 Modal::Paste => {
                     if let Some(pc) = &state.paste_confirm {
                         dialogs::paste_confirm(&mut cx, pc);
@@ -305,6 +326,7 @@ impl Chrome {
                 Modal::History => self.finder.draw_history(&mut cx, opened),
                 Modal::Settings => self.settings.draw(&mut cx, opened),
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
+                Modal::Agents => self.agents.draw(&mut cx, opened),
                 Modal::Review => self.review.draw(&mut cx, l.workspace, opened),
             }
         }

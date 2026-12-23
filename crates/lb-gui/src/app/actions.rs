@@ -274,6 +274,10 @@ impl App {
             "session.picker" => self.toggle_overlay(Overlay::Picker),
             "palette.open" => self.toggle_overlay(Overlay::Palette),
             "activity.toggle" => self.toggle_overlay(Overlay::Activity),
+            "agents.overview" => {
+                self.toggle_overlay(Overlay::Agents);
+                self.refresh_agent_lines(true);
+            }
             "settings.open" => self.toggle_overlay(Overlay::Settings),
             "history.open" => self.toggle_overlay(Overlay::History),
             "ai.explain" => self.ai_explain(),
@@ -409,6 +413,7 @@ impl App {
             Overlay::Settings => &mut o.settings,
             Overlay::History => &mut o.history,
             Overlay::Review => &mut o.review,
+            Overlay::Agents => &mut o.agents,
         };
         *slot = !*slot;
         if matches!(which, Overlay::History) && self.state.overlays.history {
@@ -570,6 +575,7 @@ impl App {
                 }
                 self.state.focus = Some(f);
                 self.fix_focus();
+                self.ack_focused();
                 self.layout_tab = None;
             }
             Intent::SetOverlay { which, open } => {
@@ -583,6 +589,7 @@ impl App {
                     Overlay::Settings => o.settings = open,
                     Overlay::History => o.history = open,
                     Overlay::Review => o.review = open,
+                    Overlay::Agents => o.agents = open,
                 }
                 if !was_history && self.state.overlays.history {
                     self.load_history();
@@ -590,6 +597,7 @@ impl App {
                 if !was && self.state.overlays.picker {
                     self.refresh_previews();
                 }
+                self.refresh_agent_lines(false);
             }
             Intent::ToggleSidebar => self.state.sidebar_open = !self.state.sidebar_open,
             Intent::SetTheme(name) => {
@@ -636,7 +644,8 @@ impl App {
                         self.redraw();
                         return;
                     }
-                    if req.request_id.starts_with(super::domains::REQ) {
+                    // Local surfaces only: a server's own ui.request never reaches them.
+                    if req.server.is_empty() && req.request_id.starts_with(super::domains::REQ) {
                         // The domain picker and native SSH questions: ours.
                         self.domain_respond(&req.request_id, value);
                         self.redraw();
@@ -655,6 +664,7 @@ impl App {
                     );
                 }
             }
+            Intent::SshPrompt { id, accept, text } => self.ssh_prompt_answer(id, accept, &text),
             Intent::MarkActivityRead => {
                 for a in &mut self.state.activity {
                     a.read = true;
@@ -1043,7 +1053,7 @@ impl App {
         match t {
             // Program output picks link targets: only safe schemes reach the opener.
             Target::Url(u) => match open::url_action(&u) {
-                open::UrlAction::Open(u) => spawn_detached(&open_url_argv(u)),
+                open::UrlAction::Open(u) => spawn_detached(&open::url_opener_argv(&u)),
                 open::UrlAction::File(path) => self.open_target(
                     k,
                     Target::File {
@@ -1082,33 +1092,19 @@ impl App {
             Some((p, l, c)) if p == path => (l.or(line), c.or(col)),
             _ => (line, col),
         };
-        let tpl = self
+        let configured = self
             .state
             .config
             .as_ref()
             .and_then(|c| c.settings.get("open_handler"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                open::default_handler(
-                    std::env::var("VISUAL").ok().as_deref(),
-                    std::env::var("EDITOR").ok().as_deref(),
-                )
-            });
-        if tpl.trim() == "open {file}" {
-            // The system opener runs apps and scripts: open those as text or reveal them.
-            let meta = std::fs::metadata(path).ok();
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-            #[cfg(unix)]
-            let exec = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.as_ref()
-                    .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            };
-            #[cfg(not(unix))]
-            let exec = false;
-            spawn_detached(&open::system_open_argv(path, is_dir, exec));
-        } else if let Some(argv) = open::expand(&tpl, &open::not_an_option(path), line, col) {
+            .and_then(|v| v.as_str());
+        let tpl = open::handler_template(
+            configured,
+            std::env::var("VISUAL").ok().as_deref(),
+            std::env::var("EDITOR").ok().as_deref(),
+        );
+        let (is_dir, exec) = open::file_kind(path);
+        if let Some(argv) = open::file_argv(&tpl, path, line, col, is_dir, exec) {
             spawn_detached(&argv);
         }
     }
@@ -1163,16 +1159,6 @@ impl App {
         let args = Value::Null;
         self.run_action(name, args);
     }
-}
-
-/// The platform's "open this URL with the default app" command.
-fn open_url_argv(url: String) -> Vec<String> {
-    #[cfg(all(unix, not(target_os = "macos")))]
-    return super::linux::open_url_argv(&url);
-    #[cfg(windows)]
-    return super::windows::open_url_argv(&url);
-    #[cfg(target_os = "macos")]
-    vec!["open".to_string(), url]
 }
 
 /// Is a Korean input method selected? (Only macOS needs the Hangul commit-key replay.)

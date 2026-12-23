@@ -7,9 +7,11 @@ publish.workspace = true
 description = "Fuzz targets, a stable-toolchain mutation fuzzer (lbfuzz) and corpus regression tests."
 
 [dependencies]
+lb_common = { path = "../crates/lb-common" }
 lb_proto = { path = "../crates/lb-proto" }
 lb_term = { path = "../crates/lb-term" }
 lb_config = { path = "../crates/lb-config" }
+lb_remote = { path = "../crates/lb-remote" }
 lb_server = { path = "../crates/lb-server" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

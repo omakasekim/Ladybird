@@ -1,18 +1,31 @@
 //! Native SSH servers (servers.json entries with `ssh.native`, made by `lb ssh`, native
 //! `lb connect ssh` or the domain picker): one [`Domain`] per server, kept across reconnects,
-//! so a dropped link reuses the resolved route and the remote socket path.
+//! so a dropped link reuses the resolved route, the remote socket path, unlocked keys and the
+//! port forwards (the connection loop in conn.rs backs off between attempts; panes live on the
+//! remote server and are attached again).
 //!
-//! Nothing here prompts. An unknown host key becomes [`NetEvent::HostKey`] and a host without
-//! `ladybirdd` becomes [`NetEvent::ServerMissing`] (each once per server and key); the app asks
-//! in the finder (app/domains.rs) and the next retry of the connection loop picks up the answer:
-//! the key is then in known_hosts, or [`Net::ssh_allow_install`] lets the upload run. A changed
-//! host key is never asked about: it stays an error.
+//! Nothing here shows UI. An unknown host key becomes [`NetEvent::HostKey`], a changed one
+//! [`NetEvent::HostKeyChanged`] (refused; the app may offer an explicit replace), and a host
+//! without `ladybirdd` [`NetEvent::ServerMissing`] (each once per server and key); the app asks
+//! in its SSH prompt overlay (app/domains.rs) and the next retry picks up the answer. An
+//! encrypted identity file becomes [`NetEvent::Passphrase`]; the connection waits for
+//! [`Net::ssh_passphrase`].
+//!
+//! From the servers.json entry (v0.6): `jump` (a `-J` override), `local_forwards` /
+//! `remote_forwards` (started with the domain, re-established on reconnect) and
+//! `forward_agent` (opt-in; new tabs from the domain picker get `SSH_AUTH_SOCK`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lb_remote::native::{ConnectOptions, Domain, Route, SshError};
+use lb_remote::native::{
+    ConnectOptions, Domain, DomainEvent, LocalForward, PassphrasePrompt, Route, SshError,
+};
 use lb_remote::ssh::SshSpec;
+use lb_remote::ssh_config::ForwardSpec;
+use tokio::sync::oneshot;
 
 use super::{Net, NetEvent, Shared, lock};
 
@@ -23,9 +36,19 @@ pub(crate) struct SshState {
     install_ok: Mutex<HashSet<String>>,
     /// Questions already sent to the app (server + fingerprint, server + "missing").
     reported: Mutex<HashSet<String>>,
+    /// Passphrase questions waiting for the app's answer.
+    asks: Mutex<HashMap<u64, oneshot::Sender<Option<String>>>>,
+    next_ask: AtomicU64,
+    /// Listening `-L` forwards per server (dropped with the server).
+    locals: Mutex<HashMap<String, Vec<LocalForward>>>,
+    /// Servers whose `-R` forwards were requested (the Domain renews them on reconnect).
+    remotes_started: Mutex<HashSet<String>>,
     /// Tests: this config instead of ~/.ssh/config.
     #[cfg(test)]
     config: Mutex<Option<lb_remote::ssh_config::SshConfig>>,
+    /// Tests: this agent socket instead of none.
+    #[cfg(test)]
+    agent: Mutex<Option<PathBuf>>,
 }
 
 impl Net {
@@ -39,9 +62,51 @@ impl Net {
         let p = format!("{server}/");
         lock(&self.shared.ssh.reported).retain(|k| !k.starts_with(&p));
     }
+
+    /// Answer [`NetEvent::Passphrase`] `id` (`None`: skip that key). Unknown ids are ignored.
+    pub fn ssh_passphrase(&self, id: u64, pass: Option<String>) {
+        if let Some(tx) = lock(&self.shared.ssh.asks).remove(&id) {
+            let _ = tx.send(pass);
+        }
+    }
+
+    /// The forwarded agent's link on `server` (with `forward_agent`), for new panes' env.
+    pub fn ssh_agent_socket(&self, server: &str) -> Option<String> {
+        lock(&self.shared.ssh.domains)
+            .get(server)
+            .and_then(|d| d.agent_socket())
+    }
+
+    /// Stop the forwards of `server` and forget its session (it was removed or disconnected).
+    pub(crate) fn ssh_stop_forwards(&self, server: &str) {
+        lock(&self.shared.ssh.locals).remove(server);
+        lock(&self.shared.ssh.remotes_started).remove(server);
+        lock(&self.shared.ssh.domains).remove(server);
+    }
 }
 
-fn domain(shared: &Shared, server: &str, spec: &SshSpec) -> Result<Arc<Domain>, String> {
+fn passphrase_prompt(shared: &Arc<Shared>, server: &str) -> PassphrasePrompt {
+    let (shared, server) = (Arc::downgrade(shared), server.to_string());
+    Arc::new(move |key: PathBuf| {
+        let (shared, server) = (shared.clone(), server.clone());
+        Box::pin(async move {
+            let shared = shared.upgrade()?;
+            let id = shared.ssh.next_ask.fetch_add(1, Ordering::Relaxed) + 1;
+            let (tx, rx) = oneshot::channel();
+            lock(&shared.ssh.asks).insert(id, tx);
+            shared.push(NetEvent::Passphrase { server, id, key });
+            drop(shared);
+            // No answer within ten minutes: skip the key (the app may have closed the prompt).
+            tokio::time::timeout(std::time::Duration::from_secs(600), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        })
+    })
+}
+
+fn domain(shared: &Arc<Shared>, server: &str, spec: &SshSpec) -> Result<Arc<Domain>, String> {
     let mut m = lock(&shared.ssh.domains);
     if let Some(d) = m.get(server) {
         return Ok(d.clone());
@@ -50,22 +115,42 @@ fn domain(shared: &Shared, server: &str, spec: &SshSpec) -> Result<Arc<Domain>, 
     let cfg = lock(&shared.ssh.config).clone().unwrap_or_default();
     #[cfg(not(test))]
     let cfg = lb_remote::ssh_config::SshConfig::load_user().map_err(|e| format!("{e:#}"))?;
-    let route =
-        Route::resolve(&spec.target, &cfg, spec.port, None).map_err(|e| format!("{e:#}"))?;
+    let route = Route::resolve_jump(&spec.target, &cfg, spec.port, None, spec.jump.as_deref())
+        .map_err(|e| format!("{e:#}"))?;
+    let weak = Arc::downgrade(shared);
+    let name = server.to_string();
+    let events: lb_remote::native::DomainEvents = Arc::new(move |e| {
+        let text = match e {
+            DomainEvent::ForwardFailed { forward, error } => format!("{forward}: {error}"),
+            _ => return,
+        };
+        if let Some(s) = weak.upgrade() {
+            s.push(NetEvent::SshNote {
+                server: name.clone(),
+                text,
+            });
+        }
+    });
     let opts = ConnectOptions {
         // The connection loop (conn.rs) already backs off between attempts.
         reconnect_attempts: 0,
         // Tests never talk to the user's real agent.
-        agent: if cfg!(test) {
-            lb_remote::native::Agent::Off
-        } else {
-            lb_remote::native::Agent::Env
+        #[cfg(test)]
+        agent: match lock(&shared.ssh.agent).clone() {
+            Some(p) => lb_remote::native::Agent::Path(p),
+            None => lb_remote::native::Agent::Off,
         },
+        #[cfg(not(test))]
+        agent: lb_remote::native::Agent::Env,
+        forward_agent: spec.forward_agent,
+        passphrase: Some(passphrase_prompt(shared, server)),
+        events: Some(events),
         ..Default::default()
     };
     let mut d = Domain::new(route, opts);
     d.remote_home = spec.remote_home.clone();
     d.remote_bin = spec.remote_bin.clone();
+    d.agent_link = spec.forward_agent;
     let d = Arc::new(d);
     m.insert(server.to_string(), d.clone());
     Ok(d)
@@ -73,6 +158,45 @@ fn domain(shared: &Shared, server: &str, spec: &SshSpec) -> Result<Arc<Domain>, 
 
 fn report_once(shared: &Shared, key: String) -> bool {
     lock(&shared.ssh.reported).insert(key)
+}
+
+fn note(shared: &Shared, server: &str, text: String) {
+    shared.push(NetEvent::SshNote {
+        server: server.to_string(),
+        text,
+    });
+}
+
+/// The servers.json forwards, once per server: `-L` listeners now, `-R` once a session is up
+/// (the Domain asks again after every reconnect). Bad specs and failed binds become notes.
+async fn start_forwards(shared: &Shared, server: &str, spec: &SshSpec, d: &Arc<Domain>) {
+    let first_locals = !lock(&shared.ssh.locals).contains_key(server);
+    if first_locals {
+        let mut held = Vec::new();
+        for s in &spec.local_forwards {
+            match ForwardSpec::parse(s) {
+                Ok(f) => match d.forward_local(&f).await {
+                    Ok(lf) => held.push(lf),
+                    Err(e) => note(shared, server, format!("{e:#}")),
+                },
+                Err(e) => note(shared, server, format!("-L {s}: {e:#}")),
+            }
+        }
+        lock(&shared.ssh.locals).insert(server.to_string(), held);
+    }
+    if !lock(&shared.ssh.remotes_started).insert(server.to_string()) {
+        return;
+    }
+    for s in &spec.remote_forwards {
+        match ForwardSpec::parse(s) {
+            Ok(f) => {
+                if let Err(e) = d.add_remote_forward(&f).await {
+                    note(shared, server, format!("{e:#}"));
+                }
+            }
+            Err(e) => note(shared, server, format!("-R {s}: {e:#}")),
+        }
+    }
 }
 
 /// Install from the local release that matches the remote arch; returns a Domain pointed at it.
@@ -97,6 +221,7 @@ async fn install(
     let mut nd = Domain::new(d.route.clone(), d.opts.clone());
     nd.remote_home = d.remote_home.clone();
     nd.remote_bin = Some(bin);
+    nd.agent_link = d.agent_link;
     let nd = Arc::new(nd);
     lock(&shared.ssh.domains).insert(server.to_string(), nd.clone());
     lock(&shared.ssh.install_ok).remove(server);
@@ -106,13 +231,16 @@ async fn install(
 /// A stream to the server's remote `ladybirdd`, over the native SSH session.
 #[cfg(unix)]
 pub(crate) async fn connect(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     server: &str,
     spec: &SshSpec,
 ) -> Result<tokio::net::UnixStream, String> {
     let d = domain(shared, server, spec)?;
     let e = match d.open_unix().await {
-        Ok(s) => return Ok(s),
+        Ok(s) => {
+            start_forwards(shared, server, spec, &d).await;
+            return Ok(s);
+        }
         Err(e) => e,
     };
     match e.downcast_ref::<SshError>() {
@@ -124,11 +252,28 @@ pub(crate) async fn connect(
                 });
             }
         }
+        Some(SshError::HostKeyChanged {
+            question,
+            path,
+            line,
+            ..
+        }) => {
+            if report_once(shared, format!("{server}/changed/{}", question.fingerprint)) {
+                shared.push(NetEvent::HostKeyChanged {
+                    server: server.to_string(),
+                    question: question.clone(),
+                    path: path.clone(),
+                    line: *line,
+                });
+            }
+        }
         Some(SshError::ServerMissing { os, arch }) => {
             let allowed = lock(&shared.ssh.install_ok).contains(server);
             if allowed && os == "Linux" {
                 let nd = install(shared, server, &d, arch).await?;
-                return nd.open_unix().await.map_err(|e| format!("{e:#}"));
+                let s = nd.open_unix().await.map_err(|e| format!("{e:#}"))?;
+                start_forwards(shared, server, spec, &nd).await;
+                return Ok(s);
             }
             if report_once(shared, format!("{server}/missing")) {
                 shared.push(NetEvent::ServerMissing {
@@ -148,6 +293,7 @@ mod tests {
     use super::super::Endpoint;
     use super::*;
     use lb_remote::testing::{ServerConfig, TestServer, random_key, write_key};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
 
@@ -262,5 +408,306 @@ mod tests {
         assert_eq!(first.unwrap().unwrap(), b'J');
         assert_eq!(srv.logins.load(std::sync::atomic::Ordering::Relaxed), 1);
         net.disconnect("x-t");
+    }
+
+    /// The pieces of a loopback native-SSH rig: an in-process russh server, a stand-in remote
+    /// ladybirdd (live pid, a socket that accepts any number of connections), a config.
+    struct Rig {
+        d: tempfile::TempDir,
+        rt: tokio::runtime::Runtime,
+        srv: TestServer,
+        key: russh_key::PrivateKey,
+        id: PathBuf,
+        kh: PathBuf,
+        rhome: PathBuf,
+    }
+
+    use lb_remote::native::russh::keys as russh_key;
+
+    fn rig(trust: bool) -> Rig {
+        let d = tempfile::Builder::new()
+            .prefix("lbg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = random_key();
+        let id = d.path().join("id");
+        write_key(&key, &id).unwrap();
+        let rhome = d.path().join("rh");
+        std::fs::create_dir_all(&rhome).unwrap();
+        let srv = rt.block_on(TestServer::start(ServerConfig {
+            user: "tester".into(),
+            authorized: vec![key.public_key().clone()],
+            home: d.path().to_path_buf(),
+        }));
+        std::fs::write(
+            rhome.join("server.json"),
+            format!("{{\"pid\": {}}}", std::process::id()),
+        )
+        .unwrap();
+        let l = std::os::unix::net::UnixListener::bind(rhome.join("ladybird.sock")).unwrap();
+        l.set_nonblocking(true).unwrap();
+        rt.spawn(async move {
+            let l = tokio::net::UnixListener::from_std(l).unwrap();
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 4096];
+                    while matches!(s.read(&mut b).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let kh = d.path().join("known_hosts");
+        if trust {
+            std::fs::write(&kh, srv.known_hosts_line("127.0.0.1")).unwrap();
+        }
+        Rig {
+            d,
+            rt,
+            srv,
+            key,
+            id,
+            kh,
+            rhome,
+        }
+    }
+
+    impl Rig {
+        fn net(&self, identity: &std::path::Path, tweak: impl FnOnce(&mut SshSpec)) -> Net {
+            self.net_with(identity, None, tweak)
+        }
+
+        fn net_with(
+            &self,
+            identity: &std::path::Path,
+            agent: Option<PathBuf>,
+            tweak: impl FnOnce(&mut SshSpec),
+        ) -> Net {
+            let net = Net::start(Arc::new(|| {}));
+            *lock(&net.shared.ssh.agent) = agent;
+            *lock(&net.shared.ssh.config) = Some(lb_remote::ssh_config::SshConfig::parse(
+                &format!(
+                    "Host 127.0.0.1\n User tester\n IdentityFile {}\n UserKnownHostsFile {}\n",
+                    identity.display(),
+                    self.kh.display()
+                ),
+                self.d.path(),
+            ));
+            let mut spec =
+                SshSpec::new("127.0.0.1", Some(self.srv.port()), std::path::Path::new(""));
+            spec.native = true;
+            spec.remote_home = Some(self.rhome.to_string_lossy().into_owned());
+            tweak(&mut spec);
+            net.connect(
+                "x-t".into(),
+                Endpoint::Ssh {
+                    socket: self.d.path().join("unused.sock"),
+                    spec: Box::new(spec),
+                },
+            );
+            net
+        }
+    }
+
+    fn connected(e: &NetEvent) -> bool {
+        matches!(e, NetEvent::Connected { server } if server == "x-t")
+    }
+
+    #[test]
+    fn passphrase_is_asked_through_the_app_and_the_answer_connects() {
+        let r = rig(true);
+        use russh_key::ssh_key::{Cipher, Kdf, LineEnding};
+        let enc = r
+            .key
+            .encrypt_with(
+                Cipher::Aes256Ctr,
+                Kdf::Bcrypt {
+                    salt: b"0123456789abcdef".to_vec(),
+                    rounds: 1,
+                },
+                3,
+                "pw",
+            )
+            .unwrap();
+        let locked = r.d.path().join("id_locked");
+        lb_remote::write_private(&locked, enc.to_openssh(LineEnding::LF).unwrap().as_bytes())
+            .unwrap();
+        let net = r.net(&locked, |_| {});
+        let ev = wait(&net, "Passphrase", |e| {
+            matches!(e, NetEvent::Passphrase { .. })
+        });
+        let (id, key) = ev
+            .iter()
+            .find_map(|e| match e {
+                NetEvent::Passphrase { server, id, key } if server == "x-t" => {
+                    Some((*id, key.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(key, locked);
+        assert!(
+            !format!("{ev:?}").contains("pw\""),
+            "events carry no secret"
+        );
+        net.ssh_passphrase(id, Some("pw".into()));
+        wait(&net, "Connected", connected);
+        assert_eq!(r.srv.logins.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Reconnects reuse the unlocked key: no second question.
+        r.srv.drop_sessions();
+        let ev = wait(&net, "Connected again", connected);
+        assert!(
+            !ev.iter().any(|e| matches!(e, NetEvent::Passphrase { .. })),
+            "{ev:?}"
+        );
+        net.disconnect("x-t");
+    }
+
+    #[test]
+    fn changed_key_is_reported_once_and_only_replace_connects() {
+        let r = rig(false);
+        let other = TestServer::known_hosts_line_for(&random_key(), "127.0.0.1", r.srv.port());
+        std::fs::write(&r.kh, &other).unwrap();
+        let net = r.net(&r.id, |_| {});
+        let ev = wait(&net, "HostKeyChanged", |e| {
+            matches!(e, NetEvent::HostKeyChanged { .. })
+        });
+        let (q, line) = ev
+            .into_iter()
+            .find_map(|e| match e {
+                NetEvent::HostKeyChanged { question, line, .. } => Some((question, line)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(line, 1);
+        std::thread::sleep(Duration::from_millis(400));
+        let mut more = Vec::new();
+        net.drain(&mut more);
+        assert!(
+            !more.iter().any(|e| matches!(
+                e,
+                NetEvent::HostKeyChanged { .. } | NetEvent::Connected { .. }
+            )),
+            "asked once, never connected: {more:?}"
+        );
+        assert_eq!(r.srv.logins.load(std::sync::atomic::Ordering::Relaxed), 0);
+        q.replace().unwrap();
+        net.ssh_forget_questions("x-t");
+        wait(&net, "Connected", connected);
+        net.disconnect("x-t");
+    }
+
+    #[test]
+    fn a_dropped_link_reconnects_and_keeps_the_forwards() {
+        let r = rig(true);
+        // A local "service" and a free port for the -L forward from servers.json.
+        let svc = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let svc_port = svc.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in svc.incoming() {
+                let Ok(mut s) = s else { break };
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut b = [0u8; 64];
+                    while let Ok(n) = s.read(&mut b) {
+                        if n == 0 || s.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lport = free.local_addr().unwrap().port();
+        drop(free);
+        let net = r.net(&r.id, |s| {
+            s.local_forwards = vec![format!("{lport}:127.0.0.1:{svc_port}")];
+            s.remote_forwards = vec![format!("0:127.0.0.1:{svc_port}")];
+            s.local_forwards.push("bad".into());
+        });
+        let ev = wait(&net, "Connected", connected);
+        let roundtrip = |port: u16| -> bool {
+            use std::io::{Read, Write};
+            let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+                return false;
+            };
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut b = [0u8; 4];
+            c.write_all(b"ping").is_ok() && c.read_exact(&mut b).is_ok() && &b == b"ping"
+        };
+        let t = Instant::now();
+        while !roundtrip(lport) {
+            assert!(t.elapsed() < Duration::from_secs(10), "-L never worked");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rport = || r.srv.forwards.lock().unwrap().first().map(|f| f.1 as u16);
+        let t = Instant::now();
+        while rport().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "-R never requested");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rp = rport().unwrap();
+        assert!(roundtrip(rp));
+        let mut all = ev;
+        net.drain(&mut all);
+        assert!(
+            all.iter()
+                .any(|e| matches!(e, NetEvent::SshNote { text, .. } if text.contains("-L bad"))),
+            "a bad spec is a note, not a failure: {all:?}"
+        );
+        // Cut the link: Disconnected, then the loop reconnects the same Domain.
+        r.srv.drop_sessions();
+        let ev = wait(
+            &net,
+            "Disconnected",
+            |e| matches!(e, NetEvent::Disconnected { server, .. } if server == "x-t"),
+        );
+        if !ev.iter().rev().any(connected) {
+            wait(&net, "Connected again", connected);
+        }
+        assert_eq!(r.srv.logins.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(roundtrip(lport), "-L kept listening across the reconnect");
+        let t = Instant::now();
+        while rport() != Some(rp) || !roundtrip(rp) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "-R did not come back on {rp}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        net.disconnect("x-t");
+        // Disconnecting stops the -L listener.
+        let t = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", lport)).is_ok() {
+            assert!(t.elapsed() < Duration::from_secs(5), "-L still listening");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn agent_link_is_offered_for_new_tabs_only_with_forward_agent() {
+        let r = rig(true);
+        let sock = r.d.path().join("ag.sock");
+        let _agent =
+            r.rt.block_on(lb_remote::testing::start_agent(&sock, &[random_key()]));
+        let net = r.net_with(&r.id, Some(sock.clone()), |s| s.forward_agent = true);
+        wait(&net, "Connected", connected);
+        let t = Instant::now();
+        while net.ssh_agent_socket("x-t").is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no agent link");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            net.ssh_agent_socket("x-t").map(PathBuf::from),
+            Some(r.rhome.join("ssh-agent.sock"))
+        );
+        net.disconnect("x-t");
+        let net2 = r.net(&r.id, |_| {});
+        wait(&net2, "Connected", connected);
+        assert_eq!(net2.ssh_agent_socket("x-t"), None);
+        net2.disconnect("x-t");
     }
 }

@@ -97,7 +97,10 @@ fn delay(secs: f64) -> mlua::Result<Duration> {
             "timer delay must be a number of seconds >= 0, got {secs}"
         )));
     }
-    Ok(Duration::from_secs_f64(secs).clamp(MIN_DELAY, MAX_DELAY))
+    // `from_secs_f64` panics past ~1.8e19 s: a huge delay is simply the maximum.
+    Ok(Duration::try_from_secs_f64(secs)
+        .unwrap_or(MAX_DELAY)
+        .clamp(MIN_DELAY, MAX_DELAY))
 }
 
 /// Install `after`, `every`, `cancel` and `reload` on the `ladybird` table.
@@ -213,5 +216,8 @@ mod tests {
         assert!(delay(f64::NAN).is_err());
         assert_eq!(delay(0.0).ok(), Some(MIN_DELAY));
         assert_eq!(delay(1e12).ok(), Some(MAX_DELAY));
+        // Regression (hardening v6): these panicked in `Duration::from_secs_f64`.
+        assert_eq!(delay(1e20).ok(), Some(MAX_DELAY));
+        assert_eq!(delay(f64::MAX).ok(), Some(MAX_DELAY));
     }
 }

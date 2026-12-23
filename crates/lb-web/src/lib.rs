@@ -7,7 +7,9 @@
 
 pub mod emu;
 pub mod gfx;
-mod grapheme;
+// The emoji grapheme rules and tables, shared with lb_term (which cannot build for wasm).
+#[path = "../../lb-term/src/emoji.rs"]
+mod emoji;
 pub mod keys;
 pub mod mouse;
 

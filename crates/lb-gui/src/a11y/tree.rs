@@ -111,6 +111,8 @@ pub struct Snapshot<'a> {
     pub review: Option<crate::review::a11y::ReviewSnap>,
     /// The runbook side panel, when open (chrome/runbook.rs).
     pub runbook: Option<crate::chrome::runbook::RunbookSnap>,
+    /// The SSH prompt overlay, when open (chrome/ssh_prompt.rs, v0.6). The topmost modal.
+    pub ssh: Option<crate::chrome::ssh_prompt::Prompt>,
 }
 
 /// What an accessibility action on a node does.
@@ -132,10 +134,15 @@ pub enum Target {
     Ai(Option<String>),
     /// An activity row: focus its pane and close the popover.
     Activity(Focus),
+    /// An agents overview row: focus its pane and close the overview (v0.6).
+    Agents(Focus),
     /// A command block: focus its pane and jump to the block (`block.goto`).
     Block(Focus, u64),
     /// Review overlay: a file, a hunk or a button (review/a11y.rs).
     Review(crate::review::a11y::Act),
+    /// SSH prompt: (prompt id, accept). Only answers that need no typed text: trusting an
+    /// unknown key, and cancel / skip / refuse (v0.6).
+    Ssh(u64, bool),
 }
 
 /// Activity rows exposed to assistive tech (newest first).
@@ -349,10 +356,21 @@ impl Builder {
                 )),
                 None => node.set_label(name),
             }
-            if let Some(pn) = pane
-                && let Some(reason) = pn.status.reason.as_deref().filter(|r| !r.is_empty())
-            {
-                node.set_description(reason);
+            if let Some(pn) = pane {
+                // [attention] "needs approval · Do you want…": badge first, then the reason.
+                let mut d = String::new();
+                if let Some(b) = crate::chrome::agents::Badge::of(&pn.attention) {
+                    b.text(&mut d);
+                }
+                if let Some(reason) = pn.status.reason.as_deref().filter(|r| !r.is_empty()) {
+                    if !d.is_empty() {
+                        d.push_str(" · ");
+                    }
+                    d.push_str(reason);
+                }
+                if !d.is_empty() {
+                    node.set_description(d);
+                }
             }
             node.set_bounds(ax_rect(p.rect, 1.0));
             node.add_action(Action::Focus);
@@ -487,8 +505,62 @@ impl Builder {
         close
     }
 
+    /// [sshux] The SSH prompt (chrome/ssh_prompt.rs): title and text, a password field for a
+    /// passphrase (typed with the keyboard; its value is never exposed), and the buttons that
+    /// need no typed text. Focus lands on the field or on the safe button.
+    fn ssh_overlay(
+        &mut self,
+        pr: &crate::chrome::ssh_prompt::Prompt,
+        nodes: &mut Vec<(NodeId, Node)>,
+    ) -> NodeId {
+        use crate::chrome::ssh_prompt::PromptKind;
+        let changed = matches!(pr.kind, PromptKind::ChangedKey { .. });
+        let mut dialog = Node::new(if changed {
+            Role::AlertDialog
+        } else {
+            Role::Dialog
+        });
+        dialog.set_modal();
+        dialog.set_label(pr.title.as_str());
+        let mut desc = pr.lines.join("\n");
+        if let PromptKind::ChangedKey { confirm } = &pr.kind {
+            desc.push('\n');
+            desc.push_str(&i18n::f(K::SshReplaceHint, &[confirm]));
+        }
+        dialog.set_description(desc);
+        let mut focus = None;
+        if pr.kind == PromptKind::Passphrase {
+            let id = id_of(&["ssh", "field"]);
+            let mut f = Node::new(Role::PasswordInput);
+            f.set_label(i18n::t(K::SshPassHint));
+            dialog.push_child(id);
+            nodes.push((id, f));
+            focus = Some(id);
+        }
+        let buttons: &[(K, bool)] = match &pr.kind {
+            PromptKind::Passphrase => &[(K::SshSkipKey, false)],
+            PromptKind::UnknownKey => &[(K::Cancel, false), (K::DmTrust, true)],
+            PromptKind::ChangedKey { .. } => &[(K::SshRefuse, false)],
+        };
+        for &(key, accept) in buttons {
+            let id = id_of(&["ssh", if accept { "accept" } else { "safe" }]);
+            let mut b = Node::new(Role::Button);
+            b.set_label(i18n::t(key));
+            b.add_action(Action::Click);
+            self.targets.insert(id, Target::Ssh(pr.id, accept));
+            dialog.push_child(id);
+            nodes.push((id, b));
+            focus.get_or_insert(id);
+        }
+        nodes.push((OVERLAY, dialog));
+        focus.unwrap_or(OVERLAY)
+    }
+
     fn overlay(&mut self, snap: &Snapshot, nodes: &mut Vec<(NodeId, Node)>) -> Option<NodeId> {
         let st = snap.state;
+        if let Some(pr) = &snap.ssh {
+            return Some(self.ssh_overlay(pr, nodes));
+        }
         if let Some(pc) = &st.paste_confirm {
             // Topmost modal: "Paste 6.0 MB?" with Cancel and Paste.
             let mut size = String::new();
@@ -636,6 +708,34 @@ impl Builder {
             nodes.push((lang, group));
             nodes.push((OVERLAY, dialog));
             return first;
+        }
+        if st.overlays.agents {
+            let mut list = Node::new(Role::ListBox);
+            list.set_label(i18n::t(K::AxAgents));
+            let rows = crate::chrome::agents::rows(st);
+            let n = rows.len().min(ACTIVITY_MAX);
+            let mut first = None;
+            for (i, k) in rows.iter().take(n).enumerate() {
+                let id = id_of(&["agents", &k.0, &k.1]);
+                let mut o = Node::new(Role::ListBoxOption);
+                o.set_label(crate::chrome::agents::row_label(st, k));
+                o.set_position_in_set(i + 1);
+                o.set_size_of_set(n);
+                o.set_selected(i == 0);
+                if let Some(f) = st
+                    .servers
+                    .get(&k.0)
+                    .and_then(|sv| data::focus_pane(sv, &k.1))
+                {
+                    o.add_action(Action::Click);
+                    self.targets.insert(id, Target::Agents(f));
+                }
+                first.get_or_insert(id);
+                list.push_child(id);
+                nodes.push((id, o));
+            }
+            nodes.push((OVERLAY, list));
+            return first.or(Some(OVERLAY));
         }
         if st.overlays.activity {
             let mut list = Node::new(Role::ListBox);

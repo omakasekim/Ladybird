@@ -1,0 +1,9 @@
+Host *.corp !bad.corp
+  HostName %h.internal
+  User me
+  Port 2200
+  LocalForward 8080 localhost:80
+  ProxyJump jump@bastion:22
+Match host foo* originalhost bar
+  IdentityFile ~/.ssh/id_%r
+*a*a*a*a*b aaaaaaaaaaaaaaaaaaaaaaaa

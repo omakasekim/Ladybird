@@ -53,6 +53,7 @@ struct Builder {
     font_size: Option<f32>,
     settings: serde_json::Map<String, Value>,
     resume_rules: Vec<(String, Vec<String>)>,
+    layouts: std::collections::BTreeMap<String, crate::layout::LayoutSpec>,
     handlers: Vec<String>,
     anon: u32,
 }
@@ -445,6 +446,24 @@ fn install_api(
         })?,
     )?;
 
+    // layout(name, spec): a declarative workspace (layout.rs, docs/sessions.md).
+    let sh = shared.clone();
+    lb.set(
+        "layout",
+        lua.create_function(move |lua, (name, spec): (String, LV)| {
+            if !crate::layout::valid_name(&name) {
+                return Err(lua_err(format!(
+                    "layout: bad name {name:?} (1-64 of A-Z a-z 0-9 . _ -)"
+                )));
+            }
+            let v = to_json(lua, spec)?;
+            let spec = crate::layout::LayoutSpec::parse(&v)
+                .map_err(|e| lua_err(format!("layout {name:?}: {e}")))?;
+            sh.with_builder(|b| b.layouts.insert(name, spec));
+            Ok(())
+        })?,
+    )?;
+
     // Host calls.
     let call = |shared: &Arc<Shared>, method: &'static str| {
         let sh = shared.clone();
@@ -755,6 +774,7 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
             c.settings.insert(k, v);
         }
         c.resume_rules = std::mem::take(&mut b.resume_rules);
+        c.layouts = std::mem::take(&mut b.layouts);
         c.handlers = std::mem::take(&mut b.handlers);
     });
     // Warnings: bindings to unknown actions.

@@ -3,6 +3,7 @@
 
 pub mod ai;
 pub mod api;
+pub mod attention;
 pub mod conn;
 pub mod crash;
 pub mod git;
@@ -27,6 +28,7 @@ pub mod watch;
 pub mod web;
 #[cfg(windows)]
 pub mod windows;
+pub mod workspace;
 
 use lb_proto::ServerFile;
 use server::{Options, Server};

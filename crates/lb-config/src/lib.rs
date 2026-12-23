@@ -21,6 +21,7 @@ pub mod check;
 pub mod defaults;
 pub mod keyboard;
 pub mod keys;
+pub mod layout;
 pub mod overrides;
 pub mod recipes;
 pub mod reference;
@@ -55,7 +56,9 @@ pub fn default_settings() -> Map<String, Value> {
         "option_as_alt": true,
         "cursor_blink": false,
         "cursor_smooth": false,
-        "notifications": true,
+        // Desktop (OS) notifications: off unless the user opts in (docs/attention.md).
+        // In-app badges, the activity list and the agents overview work either way.
+        "notifications": false,
         "bold_is_bright": false,
         "theme_light": themes::DEFAULT_LIGHT,
         "theme_dark": themes::DEFAULT_DARK,
@@ -86,6 +89,14 @@ pub fn default_settings() -> Map<String, Value> {
         // Built-in quick-select kinds (hints.rs) and user regex patterns added to them.
         "hint_kinds": keyboard::HINT_KINDS,
         "hint_patterns": [],
+        // Agent awareness (docs/attention.md): seconds of quiet before a running command's
+        // cursor line is checked for an input prompt / before it counts as stalled, and extra
+        // case-insensitive "the agent asks you something" substrings.
+        "attention": {
+            "input_after": 2,
+            "stall_after": 30,
+            "patterns": [],
+        },
         // Opt-in local model help (lb ask / lb explain / "Explain last failure"), crates/lb-ai.
         "ai": {
             "enabled": false,
@@ -113,6 +124,8 @@ pub struct Config {
     pub settings: Map<String, Value>,
     /// `ladybird.resume_rule(program, command)`.
     pub resume_rules: Vec<(String, Vec<String>)>,
+    /// `ladybird.layout(name, spec)` (v0.6, docs/sessions.md).
+    pub layouts: BTreeMap<String, layout::LayoutSpec>,
     /// Event kinds that have `on` handlers (the server only emits these).
     pub handlers: Vec<String>,
     /// Non-fatal problems (e.g. a binding to an unknown action).
@@ -145,6 +158,7 @@ impl Config {
             },
             settings: default_settings(),
             resume_rules: Vec::new(),
+            layouts: BTreeMap::new(),
             handlers: Vec::new(),
             warnings: Vec::new(),
         }

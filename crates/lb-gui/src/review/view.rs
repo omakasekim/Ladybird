@@ -202,8 +202,8 @@ impl ReviewView {
         let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Bold);
         let y = r.center_v(lh);
         let mut x = r.x;
-        x +=
-            cx.p.text(x, y, i18n::t(K::RvTitle), FONT_LG, Weight::Bold, t.text);
+        let title = i18n::t(K::RvTitle);
+        let title_w = cx.m.width(cx.p, title, FONT_LG, Weight::Bold);
         // Buttons, right to left.
         let bh = 28.0;
         let by = r.center_v(bh);
@@ -221,9 +221,33 @@ impl ReviewView {
             (K::RvDiscard, i18n::t(K::RvDiscard), ButtonKind::Secondary),
             (K::RvSplit, view_label, ButtonKind::Ghost),
         ];
+        // A narrow window keeps the buttons that fit, most important first (every action
+        // also has its key in the footer), then the title if there is room: nothing overlaps.
+        let widths: Vec<f32> = buttons
+            .iter()
+            .map(|(_, label, _)| cx.m.width(cx.p, label, FONT, Weight::Medium) + 24.0)
+            .collect();
+        let need = |n: usize| -> f32 { widths[..n].iter().map(|w| w + GRID * 2.0).sum() };
+        let fits = |n: usize, lead: f32| r.x + lead + need(n) <= right;
+        let with_title = title_w + GRID * 3.0;
+        let mut shown = buttons.len();
+        while shown > 0 && !fits(shown, with_title) {
+            shown -= 1;
+        }
+        let mut show_title = true;
+        if shown == 0 {
+            // Not even Approve next to the title: the buttons win.
+            while shown < buttons.len() && fits(shown + 1, 0.0) {
+                shown += 1;
+            }
+            show_title = shown == 0 && fits(0, with_title);
+        }
+        if show_title {
+            x += cx.p.text(x, y, title, FONT_LG, Weight::Bold, t.text);
+        }
         let mut clicked = None;
-        for (k, label, kind) in buttons.iter().rev() {
-            let w = cx.m.width(cx.p, label, FONT, Weight::Medium) + 24.0;
+        for ((k, label, kind), w) in buttons[..shown].iter().zip(&widths).rev() {
+            let w = *w;
             let br = Rect::new(right - w, by, w, bh);
             right -= w + GRID * 2.0;
             if widgets::button(cx.p, cx.m, cx.input, br, label, *kind, t) && cx.keys {

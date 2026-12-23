@@ -12,6 +12,7 @@
 //!   `q` stops, Escape closes. Before the runner has written its sidecar (it is still asking
 //!   about trust or variables in the terminal), Enter focuses the runner pane instead.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use accesskit::{Node, NodeId, Rect as AxRect, Role};
@@ -538,6 +539,15 @@ impl RunbookPanel {
         v.top = v.top.min(len.saturating_sub(visible));
         let failed_c = readable(t.failed, t.sidebar, t.text);
         let rl = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
+        // Step numbers right-aligned in one column, so the names line up ("1." is narrower
+        // than "2." in the UI font).
+        let mut num = String::new();
+        let mut num_col: f32 = 0.0;
+        for r in v.rows.iter().skip(v.top).take(visible) {
+            num.clear();
+            let _ = write!(num, "{}.", r.index);
+            num_col = num_col.max(cx.m.width(cx.p, &num, FONT_SM, Weight::Regular));
+        }
         cx.p.push_clip(list);
         for (i, r) in v.rows.iter().enumerate().skip(v.top).take(visible) {
             let row = Rect::new(
@@ -563,10 +573,18 @@ impl RunbookPanel {
                 Weight::Regular
             };
             cx.p.text(row.x + 8.0, y, r.state.mark(), FONT_SM, weight, mark_c);
-            let num = format!("{}.", r.index);
+            num.clear();
+            let _ = write!(num, "{}.", r.index);
             let nx = row.x + 24.0;
-            let nw =
-                cx.p.text(nx, y, &num, FONT_SM, Weight::Regular, t.text_faint);
+            let nw = cx.m.width(cx.p, &num, FONT_SM, Weight::Regular);
+            cx.p.text(
+                nx + num_col - nw,
+                y,
+                &num,
+                FONT_SM,
+                Weight::Regular,
+                t.text_faint,
+            );
             let status = status_text(r);
             let sw = cx.m.width(cx.p, &status, FONT_XS, Weight::Regular);
             let sl = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
@@ -583,7 +601,7 @@ impl RunbookPanel {
                 Weight::Regular,
                 sc,
             );
-            let name_x = nx + nw + 6.0;
+            let name_x = nx + num_col + 6.0;
             cx.m.draw_fit(
                 cx.p,
                 name_x,

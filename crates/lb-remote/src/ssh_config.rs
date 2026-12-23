@@ -3,12 +3,13 @@
 //! Supported: `Host` blocks (several patterns, `*` and `?` wildcards, `!` negation), `Match all`,
 //! `Match host`/`originalhost` (other `Match` criteria never match), `Include` (with `*` in the
 //! file name, relative paths under `~/.ssh`), and the keys `HostName`, `User`, `Port`,
-//! `IdentityFile`, `IdentitiesOnly`, `ProxyJump` (first hop), `ProxyCommand` (only to refuse it),
-//! `UserKnownHostsFile`, `ConnectTimeout`, `ServerAliveInterval`, `ForwardAgent` and
-//! `ForwardX11` (read, then ignored: the native client never forwards either).
+//! `IdentityFile`, `IdentitiesOnly`, `ProxyJump` (every hop, or `none`), `ProxyCommand` (only to
+//! refuse it), `UserKnownHostsFile`, `ConnectTimeout`, `ServerAliveInterval`, `LocalForward`,
+//! `RemoteForward`, `ForwardAgent` and `ForwardX11` (X11 is never forwarded; agent forwarding
+//! is opt-in, see docs/ssh.md).
 //!
-//! As in OpenSSH the first value obtained for a key wins, except `IdentityFile` and
-//! `UserKnownHostsFile`, which accumulate. Tokens `%h %p %r %u %d %%` and a leading `~` are
+//! As in OpenSSH the first value obtained for a key wins, except `IdentityFile`,
+//! `LocalForward` and `RemoteForward`, which accumulate. Tokens `%h %p %r %u %d %%` and a leading `~` are
 //! expanded in paths.
 
 use anyhow::{Result, anyhow, bail};
@@ -51,29 +52,162 @@ pub struct HostConfig {
     pub identities_only: bool,
     /// First ProxyJump hop, `[user@]host[:port]` (`none` clears it).
     pub proxy_jump: Option<String>,
-    /// More than one hop was configured (only the first is used: we refuse instead).
+    /// How many hops ProxyJump lists.
     pub proxy_jump_hops: usize,
+    /// (v0.6) Every ProxyJump hop, in order (`a,b` dials a, then b through a, then the target).
+    pub proxy_jumps: Vec<String>,
     pub proxy_command: Option<String>,
     pub user_known_hosts_files: Vec<String>,
     pub connect_timeout: Option<u64>,
     pub server_alive_interval: Option<u64>,
-    /// Read but never honoured.
+    /// `ForwardAgent yes`. Honoured only when the user also opts in (`lb ssh -A`, or
+    /// `ssh.forward_agent` in servers.json); see docs/ssh.md.
     pub forward_agent: bool,
+    /// Read but never honoured.
     pub forward_x11: bool,
+    /// (v0.6) `LocalForward` / `RemoteForward` lines, parsed.
+    pub local_forwards: Vec<ForwardSpec>,
+    pub remote_forwards: Vec<ForwardSpec>,
+}
+
+/// One port forward: `[bind:]port:host:hostport` (`-L`/`-R`, or the two-argument
+/// `LocalForward port host:hostport` form of ~/.ssh/config). IPv6 addresses go in brackets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ForwardSpec {
+    /// Listen address. Empty means loopback (OpenSSH's default without GatewayPorts).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bind: String,
+    /// Listen port (0 for a remote forward: the server picks one).
+    pub port: u16,
+    pub host: String,
+    pub host_port: u16,
+}
+
+/// Split `s` at `:` outside `[...]`.
+fn colon_fields(s: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0u32;
+    for c in s.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        if c != '[' && c != ']' {
+            cur.push(c);
+        }
+    }
+    if depth != 0 {
+        bail!("unbalanced [ ] in {s:?}");
+    }
+    out.push(cur);
+    Ok(out)
+}
+
+impl ForwardSpec {
+    /// `[bind:]port:host:hostport`.
+    pub fn parse(s: &str) -> Result<ForwardSpec> {
+        let s = s.trim();
+        if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("bad forward {s:?}: use [bind:]port:host:hostport");
+        }
+        let f = colon_fields(s)?;
+        let (bind, port, host, hp) = match f.as_slice() {
+            [p, h, hp] => (String::new(), p, h, hp),
+            [b, p, h, hp] => (b.clone(), p, h, hp),
+            _ => bail!("bad forward {s:?}: use [bind:]port:host:hostport"),
+        };
+        let port: u16 = port
+            .parse()
+            .map_err(|_| anyhow!("bad port {port:?} in forward {s:?}"))?;
+        let host_port: u16 = hp
+            .parse()
+            .map_err(|_| anyhow!("bad port {hp:?} in forward {s:?}"))?;
+        if host.is_empty() || host.starts_with('-') || host_port == 0 {
+            bail!("bad forward {s:?}: no target host or port");
+        }
+        let bind = match bind.as_str() {
+            "localhost" => String::new(),
+            _ => bind,
+        };
+        Ok(ForwardSpec {
+            bind,
+            port,
+            host: host.clone(),
+            host_port,
+        })
+    }
+
+    /// The config-file form: `LocalForward [bind:]port host:hostport` (or one `:`-joined word).
+    pub fn parse_config(args: &[String]) -> Result<ForwardSpec> {
+        match args {
+            [one] => ForwardSpec::parse(one),
+            [a, b] => ForwardSpec::parse(&format!("{a}:{b}")),
+            _ => bail!("bad forward {:?}", args.join(" ")),
+        }
+    }
+
+    /// The listen address to bind (`127.0.0.1` when none was given).
+    pub fn bind_addr(&self) -> &str {
+        match self.bind.as_str() {
+            "" => "127.0.0.1",
+            "*" => "0.0.0.0",
+            b => b,
+        }
+    }
+}
+
+impl std::fmt::Display for ForwardSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let br = |h: &str| {
+            if h.contains(':') {
+                format!("[{h}]")
+            } else {
+                h.to_string()
+            }
+        };
+        if !self.bind.is_empty() {
+            write!(f, "{}:", br(&self.bind))?;
+        }
+        write!(f, "{}:{}:{}", self.port, br(&self.host), self.host_port)
+    }
 }
 
 /// `*` and `?` glob match (OpenSSH `match_pattern`), case-insensitive like ssh does for hosts.
+///
+/// Iterative with one backtrack point (the last `*`): O(pattern × text) time and no recursion,
+/// so a hostile known_hosts or config line (`***…`, `*a*a*a…b`) can neither overflow the stack
+/// nor take exponential time.
 pub fn glob(pattern: &str, text: &str) -> bool {
-    fn rec(p: &[u8], t: &[u8]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..])),
-            (Some(b'?'), Some(_)) => rec(&p[1..], &t[1..]),
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => rec(&p[1..], &t[1..]),
-            _ => false,
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        match p.get(pi) {
+            Some(b'*') => {
+                star = Some((pi, ti));
+                pi += 1;
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&t[ti]) => {
+                pi += 1;
+                ti += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    pi = sp + 1;
+                    ti = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
         }
     }
-    rec(pattern.as_bytes(), text.as_bytes())
+    p[pi.min(p.len())..].iter().all(|&c| c == b'*')
 }
 
 /// A pattern list (`a,b !c` style, already split): some positive pattern matches and no negated one.
@@ -170,6 +304,8 @@ pub fn local_user() -> String {
 }
 
 const MAX_INCLUDE_DEPTH: usize = 16;
+/// Included files read in total: depth alone does not bound `Include self self` (2^16 reads).
+const MAX_INCLUDE_FILES: usize = 256;
 
 impl SshConfig {
     /// Parse config text. `Include` paths resolve against `ssh_dir` (normally `~/.ssh`).
@@ -180,7 +316,7 @@ impl SshConfig {
                 opts: Vec::new(),
             }],
         };
-        cfg.feed(text, ssh_dir, 0);
+        cfg.feed(text, ssh_dir, 0, &mut { MAX_INCLUDE_FILES });
         cfg
     }
 
@@ -208,7 +344,7 @@ impl SshConfig {
         }
     }
 
-    fn feed(&mut self, text: &str, ssh_dir: &Path, depth: usize) {
+    fn feed(&mut self, text: &str, ssh_dir: &Path, depth: usize, budget: &mut usize) {
         for line in text.lines() {
             let Some((key, args)) = split_line(line) else {
                 continue;
@@ -225,8 +361,12 @@ impl SshConfig {
                 "include" if depth < MAX_INCLUDE_DEPTH => {
                     for a in &args {
                         for path in include_paths(a, ssh_dir) {
+                            if *budget == 0 {
+                                return;
+                            }
+                            *budget -= 1;
                             if let Ok(t) = std::fs::read_to_string(&path) {
-                                self.feed(&t, ssh_dir, depth + 1);
+                                self.feed(&t, ssh_dir, depth + 1, budget);
                             }
                         }
                     }
@@ -263,6 +403,7 @@ impl SshConfig {
             ..HostConfig::default()
         };
         let mut seen_jump = false;
+        let mut seen_fa = false;
         for b in &self.blocks {
             let hit = match &b.cond {
                 Cond::All => true,
@@ -299,6 +440,7 @@ impl SshConfig {
                             let hops: Vec<&str> = v.split(',').filter(|h| !h.is_empty()).collect();
                             hc.proxy_jump_hops = hops.len();
                             hc.proxy_jump = hops.first().map(|h| h.to_string());
+                            hc.proxy_jumps = hops.iter().map(|h| h.to_string()).collect();
                         }
                     }
                     ("proxycommand", Some(_)) if hc.proxy_command.is_none() => {
@@ -320,7 +462,24 @@ impl SshConfig {
                     ("serveraliveinterval", Some(v)) if hc.server_alive_interval.is_none() => {
                         hc.server_alive_interval = v.parse().ok()
                     }
-                    ("forwardagent", Some(v)) => hc.forward_agent = hc.forward_agent || yes(v),
+                    ("forwardagent", Some(v)) if !seen_fa => {
+                        seen_fa = true;
+                        hc.forward_agent = yes(v);
+                    }
+                    ("localforward", Some(_)) => {
+                        if let Ok(f) = ForwardSpec::parse_config(args)
+                            && !hc.local_forwards.contains(&f)
+                        {
+                            hc.local_forwards.push(f);
+                        }
+                    }
+                    ("remoteforward", Some(_)) => {
+                        if let Ok(f) = ForwardSpec::parse_config(args)
+                            && !hc.remote_forwards.contains(&f)
+                        {
+                            hc.remote_forwards.push(f);
+                        }
+                    }
                     ("forwardx11", Some(v)) => hc.forward_x11 = hc.forward_x11 || yes(v),
                     _ => {}
                 }
@@ -500,6 +659,13 @@ Host agent
     ForwardAgent yes
     ForwardX11=yes
     UserKnownHostsFile ~/.ssh/kh1 ~/.ssh/kh2
+    LocalForward 8080 localhost:80
+    LocalForward 0.0.0.0:8443:web:443
+    RemoteForward 9000 127.0.0.1:3000
+    LocalForward 8080 localhost:80
+
+Host agent agentoff
+    ForwardAgent no
 
 Host *
     User fallback
@@ -546,6 +712,7 @@ Host *
         let m = cfg().resolve("multi");
         assert_eq!(m.proxy_jump.as_deref(), Some("a"));
         assert_eq!(m.proxy_jump_hops, 2);
+        assert_eq!(m.proxy_jumps, vec!["a", "b"]);
         let n = cfg().resolve("nojump");
         assert_eq!(n.proxy_jump, None, "`none` is a first value too");
         let p = cfg().resolve("proxied");
@@ -557,6 +724,56 @@ Host *
         let a = cfg().resolve("agent");
         assert!(a.forward_agent && a.forward_x11);
         assert_eq!(a.user_known_hosts_files, vec!["~/.ssh/kh1", "~/.ssh/kh2"]);
+        assert_eq!(
+            a.local_forwards,
+            vec![
+                ForwardSpec::parse("8080:localhost:80").unwrap(),
+                ForwardSpec::parse("0.0.0.0:8443:web:443").unwrap()
+            ],
+            "accumulated, duplicates dropped"
+        );
+        assert_eq!(
+            a.remote_forwards,
+            vec![ForwardSpec::parse("9000:127.0.0.1:3000").unwrap()]
+        );
+        // First value wins: a later `ForwardAgent no` does not undo it, an earlier one does.
+        assert!(!cfg().resolve("agentoff").forward_agent);
+    }
+
+    #[test]
+    fn forward_specs() {
+        let f = ForwardSpec::parse("8080:localhost:80").unwrap();
+        assert_eq!(
+            (f.bind.as_str(), f.port, f.host.as_str(), f.host_port),
+            ("", 8080, "localhost", 80)
+        );
+        assert_eq!(f.bind_addr(), "127.0.0.1");
+        assert_eq!(f.to_string(), "8080:localhost:80");
+        let f = ForwardSpec::parse("[::1]:2222:[fe80::1]:22").unwrap();
+        assert_eq!((f.bind.as_str(), f.host.as_str()), ("::1", "fe80::1"));
+        assert_eq!(f.to_string(), "[::1]:2222:[fe80::1]:22");
+        assert_eq!(ForwardSpec::parse("localhost:1:h:2").unwrap().bind, "");
+        assert_eq!(
+            ForwardSpec::parse("*:1:h:2").unwrap().bind_addr(),
+            "0.0.0.0"
+        );
+        assert_eq!(ForwardSpec::parse("0:h:2").unwrap().port, 0);
+        for bad in [
+            "",
+            "80",
+            "80:h",
+            "x:h:80",
+            "80:h:0",
+            "80:h:99999",
+            "80:-oProxy:1",
+            "80:h :1",
+            "[::1:1:h:2",
+            "a:b:c:d:e",
+        ] {
+            assert!(ForwardSpec::parse(bad).is_err(), "{bad:?}");
+        }
+        let two = ["8080".to_string(), "web:80".to_string()];
+        assert_eq!(ForwardSpec::parse_config(&two).unwrap().host, "web");
     }
 
     #[test]
@@ -633,6 +850,35 @@ Host *
         assert!(!glob("h?st", "hoost"));
         assert!(glob("*", ""));
         assert!(!glob("a*b", "ac"));
+        assert!(glob("A*B", "axxb"));
+        assert!(glob("*a?c*", "zzabcz"));
+        assert!(!glob("", "a"));
+        assert!(glob("**", "x"));
+        assert!(!glob("*x", "aaa"));
+    }
+
+    /// Regression (hardening v6): the recursive matcher overflowed the stack on a long `*` run
+    /// and took exponential time on `*a*a…b`; both come from known_hosts or config lines.
+    #[test]
+    fn hostile_globs_are_fast_and_shallow() {
+        let t0 = std::time::Instant::now();
+        assert!(glob(&"*".repeat(300_000), "host"));
+        let p = format!("{}b", "*a".repeat(30));
+        assert!(!glob(&p, &"a".repeat(5_000)));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Regression (hardening v6): `Include self self` re-read the file 2^16 times.
+    #[test]
+    fn self_include_fan_out_is_bounded() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("config");
+        std::fs::write(&f, "Include config config config config\nHost h\n").unwrap();
+        let t0 = std::time::Instant::now();
+        let text = std::fs::read_to_string(&f).unwrap();
+        let cfg = SshConfig::parse(&text, d.path());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        assert!(cfg.blocks.len() <= 2 + MAX_INCLUDE_FILES);
     }
 
     #[test]

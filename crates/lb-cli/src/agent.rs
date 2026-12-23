@@ -96,8 +96,8 @@ pub enum AgentCmd {
         /// Initial prompt from a file.
         #[arg(long, value_name = "FILE", conflicts_with = "prompt")]
         prompt_file: Option<PathBuf>,
-        /// Initial prompt text.
-        #[arg(long)]
+        /// Initial prompt text (may start with `-`: `--prompt "-v is broken"`).
+        #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
         /// Unique pane label (any command accepts it as a target).
         #[arg(long, short)]
@@ -368,10 +368,7 @@ pub(crate) fn build_spawn_cmd(
     command.push(bin.to_string());
     command.extend(args.iter().cloned());
     if let Some(p) = prompt {
-        if let Some(flag) = r.prompt_flag {
-            command.push(flag.to_string());
-        }
-        command.push(p.to_string());
+        push_prompt(&mut command, r.prompt_flag, p);
     }
 
     let mut resume = Vec::with_capacity(1 + args.len() + r.resume_args.len());
@@ -380,6 +377,29 @@ pub(crate) fn build_spawn_cmd(
     resume.extend(r.resume_args.iter().map(|s| (*s).to_string()));
 
     (command, resume, r.agent)
+}
+
+/// Append the initial prompt so the agent never reads it as a flag, even when it starts with `-`.
+///
+/// Positional prompts (claude, codex) get a `--` end-of-options marker first; both CLIs use
+/// standard parsers (commander, clap) that honour it. Flag prompts (gemini's yargs, agy's Go
+/// `flag`) would take a leading-dash value for another flag after `-i`, so the long form
+/// `--prompt-interactive=PROMPT` is used there instead. Ordinary prompts keep the plain shape.
+fn push_prompt(command: &mut Vec<String>, flag: Option<&str>, prompt: &str) {
+    let dashed = prompt.starts_with('-');
+    match flag {
+        Some(_) if dashed => command.push(format!("--prompt-interactive={prompt}")),
+        Some(flag) => {
+            command.push(flag.to_string());
+            command.push(prompt.to_string());
+        }
+        None => {
+            if dashed {
+                command.push("--".to_string());
+            }
+            command.push(prompt.to_string());
+        }
+    }
 }
 
 fn read_prompt_file(path: &Path) -> Result<String> {
@@ -1317,6 +1337,41 @@ fn wait(ctx: &Ctx, target: String, states: Vec<String>, timeout: Option<f64>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_starting_with_a_dash_stay_prompts() {
+        let extra = vec!["--model".to_string(), "opus".to_string()];
+        let (cmd, _, _) = build_spawn_cmd(Kind::Claude, None, &extra, Some("--help me"));
+        assert_eq!(cmd, ["claude", "--model", "opus", "--", "--help me"]);
+        let (cmd, _, _) = build_spawn_cmd(Kind::Codex, None, &[], Some("-v is broken"));
+        assert_eq!(cmd, ["codex", "--", "-v is broken"]);
+        let (cmd, _, _) = build_spawn_cmd(Kind::Gemini, None, &[], Some("--yolo"));
+        assert_eq!(cmd, ["gemini", "--prompt-interactive=--yolo"]);
+        let (cmd, _, _) = build_spawn_cmd(Kind::Agy, None, &[], Some("-x"));
+        assert_eq!(cmd, ["agy", "--prompt-interactive=-x"]);
+        // A plain prompt keeps the old shape.
+        let (cmd, _, _) = build_spawn_cmd(Kind::Claude, None, &[], Some("fix -v"));
+        assert_eq!(cmd, ["claude", "fix -v"]);
+    }
+
+    #[test]
+    fn spawn_accepts_a_dashed_prompt_and_extra_args_after_double_dash() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T {
+            #[command(subcommand)]
+            cmd: AgentCmd,
+        }
+        let t = T::try_parse_from([
+            "agent", "spawn", "claude", "--prompt", "-v fails", "--", "--model", "opus",
+        ])
+        .unwrap();
+        let AgentCmd::Spawn { prompt, args, .. } = t.cmd else {
+            panic!("not spawn");
+        };
+        assert_eq!(prompt.as_deref(), Some("-v fails"));
+        assert_eq!(args, ["--model", "opus"]);
+    }
 
     #[test]
     fn rules_all_kinds_without_prompt() {

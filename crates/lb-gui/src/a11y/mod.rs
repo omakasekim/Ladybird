@@ -77,6 +77,11 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
         }
         (Target::Paste(yes), Action::Click) => e.intents.push(Intent::PasteConfirm(*yes)),
         (Target::Ai(None), Action::Click) => e.intents.push(Intent::AiClose),
+        (Target::Ssh(id, accept), Action::Click) => e.intents.push(Intent::SshPrompt {
+            id: *id,
+            accept: *accept,
+            text: crate::model::Secret::default(),
+        }),
         (Target::Ai(Some(text)), Action::Click) => e
             .intents
             .push(Intent::AiPasteCommand { text: text.clone() }),
@@ -84,6 +89,13 @@ pub fn effect(target: &Target, req: &ActionRequest, st: &AppState) -> Effect {
             e.intents.push(Intent::Focus(f.clone()));
             e.intents.push(Intent::SetOverlay {
                 which: crate::model::Overlay::Activity,
+                open: false,
+            });
+        }
+        (Target::Agents(f), Action::Click) => {
+            e.intents.push(Intent::Focus(f.clone()));
+            e.intents.push(Intent::SetOverlay {
+                which: crate::model::Overlay::Agents,
                 open: false,
             });
         }

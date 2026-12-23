@@ -95,6 +95,7 @@ impl App {
                 panes: snaps,
                 finder: chrome.finder.a11y_view(state),
                 runbook: chrome.runbook.a11y_view(),
+                ssh: chrome.ssh.a11y_view(),
                 review: (state.overlays.review && !state.overlays.palette)
                     .then(|| chrome.review.a11y_snap()),
             }

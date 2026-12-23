@@ -600,6 +600,7 @@ fn whole_tree_with_review_on_top() {
         finder: None,
         review: Some(v.a11y_snap()),
         runbook: None,
+        ssh: None,
     };
     let mut b = crate::a11y::Builder::default();
     let u = b.update(&snap, std::time::Instant::now());

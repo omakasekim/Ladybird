@@ -56,6 +56,8 @@ pub struct Overlays {
     pub history: bool,
     /// Agent worktree review (`review.open`, review/).
     pub review: bool,
+    /// Agents overview (`agents.overview`, chrome/agents.rs, v0.6).
+    pub agents: bool,
 }
 
 /// One `history.search` entry (newest first in [`HistoryView::rows`]).
@@ -148,6 +150,8 @@ pub struct AppState {
     pub block_info: Option<BlockInfo>,
     /// "Explain last failure" overlay (`ai.explain`, chrome/ai.rs), Some while open.
     pub ai: Option<AiView>,
+    /// Last screen line per agent pane, from `attention.list` (agents overview, v0.6).
+    pub agent_lines: BTreeMap<(ServerId, String), String>,
 }
 
 /// The "Explain last failure" overlay: a local model's streamed answer (chrome/ai.rs).
@@ -305,6 +309,38 @@ pub enum Intent {
     AiPasteCommand {
         text: String,
     },
+    /// (v0.6) Answer to the SSH prompt overlay `id` (chrome/ssh_prompt.rs): `accept` unlocks
+    /// with the passphrase in `text`, trusts an unknown key, or (only with `text` equal to the
+    /// host entry) replaces a changed one. `false` skips, cancels or refuses.
+    SshPrompt {
+        id: u64,
+        accept: bool,
+        text: Secret,
+    },
+}
+
+/// Typed text that must not linger or be printed (an SSH key passphrase): `Debug` hides it and
+/// the bytes are wiped on drop.
+#[derive(Clone, Default, PartialEq)]
+pub struct Secret(pub String);
+
+impl Secret {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret({} bytes)", self.0.len())
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.0.zeroize();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,4 +351,6 @@ pub enum Overlay {
     Settings,
     History,
     Review,
+    /// Agents overview (v0.6).
+    Agents,
 }

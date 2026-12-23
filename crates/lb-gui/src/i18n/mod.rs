@@ -139,6 +139,13 @@ keys! {
     // SSH domains (app/domains.rs).
     ActDomainTab, DmPick, DmNewHost, DmPlain, DmOther, DmOtherHint, DmBadHost, DmTrust, DmTrusted,
     DmMissing, DmInstall, DmInstalling,
+    // SSH prompt overlay (chrome/ssh_prompt.rs, app/domains.rs).
+    SshPassTitle, SshPassBody, SshPassHint, SshUnlock, SshSkipKey, SshUnknownTitle,
+    SshChangedTitle, SshChangedBody, SshRecorded, SshOffered, SshRefuse, SshReplace,
+    SshReplaceHint, SshReplaceGo, SshReplaced, SshRefused, SshNote,
+    // Agent awareness (chrome/agents.rs, v0.6).
+    ActAgents, AgNone, AgAsking, AtApproval, AtInput, AtBell, AtStalled, AtFailed, AtFinished,
+    AtUnread, AgOverview, AxAgents,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that
@@ -257,6 +264,7 @@ pub fn action(name: &str) -> Option<&'static str> {
         "paste" => ActPaste,
         "clear" => ActClear,
         "activity.toggle" => ActActivity,
+        "agents.overview" => ActAgents,
         "sidebar.toggle" => ActToggleSidebar,
         "settings.open" => ActSettings,
         "font.bigger" => ActFontBigger,

@@ -901,6 +901,7 @@ mod tests {
                 forked_at: 1,
                 worktree: None,
             }),
+            attention: Default::default(),
         }
     }
 

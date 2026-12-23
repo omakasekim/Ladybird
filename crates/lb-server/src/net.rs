@@ -144,6 +144,7 @@ async fn handle_binary(
             }
             if let Some(rt) = srv.pane_rt(pane) {
                 rt.inner.lock().tracker.on_input(std::time::Instant::now());
+                crate::attention::on_input(srv, &rt);
                 srv.shares.tap(pane, data);
                 rt.write_input(data).await;
             }

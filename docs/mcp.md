@@ -41,13 +41,15 @@ synchronous, single-binary CLI.
 |---|---|---|
 | `list_panes` | `session?`, `blocks?` (0-10, default 1) | Each pane: id, label, title, cwd, command, agent, status, git, lineage, session, tab, active, `self` (the caller's pane), last blocks |
 | `run` | `command` (shell line) or `argv`, `label?`, `split?` (right/left/below/above/tab), `target?` (pane to split), `cwd?` (defaults to the agent's own directory), `session?`, `env?`, `wait?`, `timeout_s?` | Returns the pane. With `wait: true` it also returns `exit_code`, `state` and the last 200 lines of `output`. A pane started from inside a Ladybird pane is recorded as that pane's child in the session tree |
-| `wait` | `target`, `states?`, `timeout_s?` (default 600, max 3600) | Without `states` it returns on exit or done/failed. With `states` (e.g. `["waiting","done","failed"]`) it returns on any of those. A timeout is a tool error that names the current state |
+| `wait` | `target`, `until?` (done, exit, idle, prompt), `fresh?`, `states?`, `timeout_s?` (default 600, max 3600) | Without `states` or `until` it returns on exit or done/failed. `until`: `exit` = process exit only, `idle` = not working, `prompt` = ready for input (a shell prompt, or an agent or command asking); `fresh` counts only a command that ends after the call (use it right after `send`). These wait on the server, no polling, and return `attention` too. With `states` (e.g. `["waiting","done","failed"]`) it returns on any of those. A timeout is a tool error that names the current state |
 | `capture` | `target`, `lines?` (default 100), `block?` (`"last"` or an id), `screen?` | Plain text, cut to the last 100 KiB |
 | `send` | `target`, `text`, `enter?`, `escapes?` | **Types into the pane**: a shell runs it, an agent takes it as input |
 | `set_status` | `state`, `reason?`, `target?` (default `$LADYBIRD_PANE`) | idle, working, waiting, done, failed |
-| `notify` | `title`, `body?`, `target?` | Shown in the GUI, or as a silent desktop notification when no GUI is attached |
+| `notify` | `title`, `body?`, `target?` | Shown in the GUI's activity list. A desktop notification only if the user turned `notifications` on (off by default) |
 | `fork_pane` | `target?` (default own pane), `label?`, `direction?`, `block?` | Records the lineage. A Claude Code pane forks as `claude --continue --fork-session` |
 | `session_tree` | `session?` | The fork forest (same as `lb tree --json`) |
+| `attention` | `agents?`, `all?` | Panes that need the user (docs/attention.md): `attention.need` (approval, input, stalled, bell, prompt), `unread`, `bell`, `finished` (exit code), with state, `last_line`, `elapsed_s`, session and tab. `all` includes quiet panes |
+| `ack_attention` | `target` | Clears unread, bell and finished on a pane, as if the user looked at it |
 | `pending_prompts` | none | Agents in `waiting`, with the prompt text taken from their screen. Answer one with `send` |
 | `spawn_agent` | `kind`, `prompt?`, `label?`, `worktree?` (true or a name), `base?`, `cwd?`, `split?`, `target?`, `session?`, `args?`, `bin?` | Starts an agent with its resume rule. With `worktree`, in a new git worktree on branch `lb/NAME` (docs/plans.md) |
 | `finish_agent` | `target`, `mode?` (report, merge, pr, discard), `into?`, `commit?`, `keep?`, `force?` | Finishes an agent's worktree. `discard` refuses unmerged work and `merge` refuses a dirty main checkout unless `force`; `pr` never force-pushes and needs `gh` |
@@ -57,7 +59,7 @@ synchronous, single-binary CLI.
 | `search_history` | `query?`, `regex?`, `output?`, `cwd?`, `under?`, `failed?`, `exit?`, `since?` (30m, 2h, 7d), `unique?`, `limit?` (20, max 200) | Commands recorded from shell integration, newest first, with cwd, exit, time, pane and (with `output`) the first and last output lines. Secrets are excluded or redacted at record time |
 | `search_scrollback` | `pattern`, `case_sensitive?`, `literal?`, `limit?` | Regex over the live scrollback of every pane: pane, absolute line, matching text |
 
-`--read-only` exposes only `list_panes`, `wait`, `capture`, `session_tree`, `pending_prompts`,
+`--read-only` exposes only `list_panes`, `wait`, `capture`, `session_tree`, `attention`, `pending_prompts`,
 `plan_status`, `search_history` and `search_scrollback`.
 Calling any other tool is a protocol error (`-32602`). Validation and runtime failures (unknown
 pane, timeout) come back as `isError: true` results, so the model can correct itself. Every result
@@ -195,7 +197,9 @@ lb agent answer PANE KEYS [--enter] [--raw] [--force]
 lb agent wait PANE [--state waiting,done,failed] [--timeout S]
 ```
 
-Spawn rules (`EXTRA ARGS` go before the prompt and are kept in the resume command):
+Spawn rules (`EXTRA ARGS` go before the prompt and are kept in the resume command). A prompt
+that starts with `-` is passed after `--` (claude, codex) or as `--prompt-interactive=PROMPT`
+(gemini, agy), so it is never read as a flag; `lb agent spawn --prompt "-v fails"` works.
 
 | Kind | Command | Resume (after a server restart) |
 |---|---|---|

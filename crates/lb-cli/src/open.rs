@@ -1,108 +1,11 @@
-//! `lb open`: the GUI, the browser URL, or `file[:line[:col]]` in the user's editor via `open_handler`.
+//! `lb open`: the GUI, the browser URL, or `file[:line[:col]]` in the user's editor via
+//! `open_handler`. Files and URLs follow the GUI's policy: both use `lb_common::open`.
 
 use crate::{Ctx, home};
 use anyhow::{Context, Result, anyhow, bail};
+use lb_common::open::{self as policy, UrlAction};
 use serde_json::{Value, json};
 use std::process::{Command, Stdio};
-
-/// `path:line:col` → (path, line, col). Only trailing all-digit parts count, so `C:x` style names survive.
-pub fn parse_location(s: &str) -> (String, Option<u32>, Option<u32>) {
-    let parts: Vec<&str> = s.rsplitn(3, ':').collect();
-    let num = |p: &str| {
-        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| p.parse().ok())
-            .flatten()
-    };
-    match parts.as_slice() {
-        [c, l, f] if num(c).is_some() && num(l).is_some() && !f.is_empty() => {
-            (f.to_string(), num(l), num(c))
-        }
-        [l, rest @ ..] if num(l).is_some() && !rest.is_empty() => {
-            let f = s[..s.len() - l.len() - 1].to_string();
-            (f, num(l), None)
-        }
-        _ => (s.to_string(), None, None),
-    }
-}
-
-/// Default handler template from $VISUAL / $EDITOR when they name a GUI-capable editor.
-pub fn default_handler(editor: Option<&str>) -> String {
-    let Some(ed) = editor.map(str::trim).filter(|e| !e.is_empty()) else {
-        return "open {file}".into();
-    };
-    let prog = ed.split_whitespace().next().unwrap_or("");
-    let base = prog.rsplit('/').next().unwrap_or(prog);
-    match base {
-        "code" | "code-insiders" | "cursor" | "windsurf" | "codium" => {
-            format!("{prog} -g {{file}}:{{line}}:{{col}}")
-        }
-        "zed" | "zeditor" => format!("{prog} {{file}}:{{line}}:{{col}}"),
-        "subl" | "sublime_text" => format!("{prog} {{file}}:{{line}}:{{col}}"),
-        "mate" => format!("{prog} -l {{line}} {{file}}"),
-        "idea" | "rustrover" | "clion" | "goland" | "pycharm" | "webstorm" | "fleet" => {
-            format!("{prog} --line {{line}} --column {{col}} {{file}}")
-        }
-        "bbedit" => format!("{prog} +{{line}} {{file}}"),
-        _ => "open {file}".into(),
-    }
-}
-
-/// Split a template on whitespace (simple single/double quotes honoured), then fill placeholders.
-pub fn expand(template: &str, file: &str, line: u32, col: u32) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut any = false;
-    for ch in template.chars() {
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => cur.push(c),
-            (None, '\'' | '"') => {
-                quote = Some(ch);
-                any = true;
-            }
-            (None, c) if c.is_whitespace() => {
-                if any || !cur.is_empty() {
-                    words.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            }
-            (None, c) => cur.push(c),
-        }
-    }
-    if any || !cur.is_empty() {
-        words.push(cur);
-    }
-    words
-        .into_iter()
-        .map(|w| fill(&w, file, line, col))
-        .collect()
-}
-
-/// Substitute placeholders in one pass, so a file name containing `{line}` stays literal.
-fn fill(word: &str, file: &str, line: u32, col: u32) -> String {
-    let mut out = String::with_capacity(word.len() + file.len());
-    let mut rest = word;
-    while let Some(i) = rest.find('{') {
-        out.push_str(&rest[..i]);
-        let t = &rest[i..];
-        if let Some(r) = t.strip_prefix("{file}") {
-            out.push_str(file);
-            rest = r;
-        } else if let Some(r) = t.strip_prefix("{line}") {
-            out.push_str(&line.to_string());
-            rest = r;
-        } else if let Some(r) = t.strip_prefix("{col}") {
-            out.push_str(&col.to_string());
-            rest = r;
-        } else {
-            out.push('{');
-            rest = &t[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
 
 fn spawn_detached(argv: &[String]) -> Result<()> {
     let (prog, args) = argv
@@ -124,29 +27,56 @@ fn spawn_detached(argv: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `lb open FILE[:LINE[:COL]]` or `lb open URL`, with the same rules as a click in the GUI.
 pub fn open_file(ctx: &Ctx, spec: &str) -> Result<i32> {
-    let (file, line, col) = parse_location(spec);
-    let path = std::fs::canonicalize(&file).with_context(|| format!("no such file: {file}"))?;
+    if names_a_url(spec) {
+        match policy::url_action(spec) {
+            UrlAction::Open(url) => {
+                let argv = policy::url_opener_argv(&url);
+                spawn_detached(&argv)?;
+                ctx.out(&json!({ "opened": url, "command": argv }), String::new)?;
+                return Ok(0);
+            }
+            UrlAction::File(path) => return open_path(ctx, &path, None, None),
+            UrlAction::Copy(u) => {
+                bail!("refusing to open {u:?}: only http, https, mailto and file URLs open")
+            }
+        }
+    }
+    let (file, line, col) = policy::split_location(spec);
+    open_path(ctx, file, line, col)
+}
+
+/// Only an explicit scheme (`x://`, `mailto:`) makes the argument a URL, so `main.rs:42` or
+/// `notes.md:7` (which the GUI's bare `host:port` rule would read as http) stay files.
+fn names_a_url(spec: &str) -> bool {
+    let s = spec.trim();
+    s.contains("://")
+        || s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+}
+
+fn open_path(ctx: &Ctx, file: &str, line: Option<u32>, col: Option<u32>) -> Result<i32> {
+    let path = std::fs::canonicalize(file).with_context(|| format!("no such file: {file}"))?;
     let path = path.to_string_lossy().into_owned();
     // Setting `open_handler` from the server config when one is running; never start one just for this.
     let configured = match ctx.connect_existing() {
-        Ok(Some(mut c)) => c
-            .call("config.get", json!({}))
-            .ok()
-            .and_then(|cfg| {
-                cfg.pointer("/settings/open_handler")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .filter(|s| !s.trim().is_empty()),
+        Ok(Some(mut c)) => c.call("config.get", json!({})).ok().and_then(|cfg| {
+            cfg.pointer("/settings/open_handler")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }),
         _ => None,
     };
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("EDITOR").ok());
-    let template = configured.unwrap_or_else(|| default_handler(editor.as_deref()));
-    let argv = expand(&template, &path, line.unwrap_or(1), col.unwrap_or(1));
+    let env = |k: &str| std::env::var(k).ok();
+    let template = policy::handler_template(
+        configured.as_deref(),
+        env("VISUAL").as_deref(),
+        env("EDITOR").as_deref(),
+    );
+    let (is_dir, exec) = policy::file_kind(&path);
+    let argv = policy::file_argv(&template, &path, line, col, is_dir, exec)
+        .ok_or_else(|| anyhow!("open_handler is empty"))?;
     spawn_detached(&argv)?;
     ctx.out(
         &json!({ "opened": path, "line": line, "col": col, "command": argv }),
@@ -215,66 +145,44 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::names_a_url;
+    use lb_common::open::{UrlAction, url_action};
 
     #[test]
-    fn locations() {
-        assert_eq!(
-            parse_location("src/main.rs:42:9"),
-            ("src/main.rs".into(), Some(42), Some(9))
-        );
-        assert_eq!(
-            parse_location("src/main.rs:42"),
-            ("src/main.rs".into(), Some(42), None)
-        );
-        assert_eq!(
-            parse_location("README.md"),
-            ("README.md".into(), None, None)
-        );
-        assert_eq!(parse_location("a:b:3"), ("a:b".into(), Some(3), None));
+    fn only_explicit_schemes_are_urls() {
+        for u in [
+            "https://a.b",
+            "file:///x",
+            "MAILTO:me@x.y",
+            "javascript://x",
+        ] {
+            assert!(names_a_url(u), "{u}");
+        }
+        for f in [
+            "main.rs:42",
+            "notes.md:7:2",
+            "example.com:443",
+            "a b",
+            "-x",
+            "www.a.b",
+        ] {
+            assert!(!names_a_url(f), "{f}");
+        }
     }
 
+    /// What `open_file` does with a spec before touching the file system.
     #[test]
-    fn handlers() {
+    fn urls_follow_the_gui_policy() {
         assert_eq!(
-            default_handler(Some("code --wait")),
-            "code -g {file}:{line}:{col}"
-        );
-        assert_eq!(
-            default_handler(Some("/usr/local/bin/zed")),
-            "/usr/local/bin/zed {file}:{line}:{col}"
-        );
-        assert_eq!(default_handler(Some("vim")), "open {file}");
-        assert_eq!(default_handler(None), "open {file}");
-    }
-
-    #[test]
-    fn expansion() {
-        assert_eq!(
-            expand("code -g {file}:{line}:{col}", "/a b/c.rs", 4, 2),
-            vec!["code", "-g", "/a b/c.rs:4:2"]
+            url_action("https://a.b"),
+            UrlAction::Open("https://a.b".into())
         );
         assert_eq!(
-            expand("'my editor' +{line} {file}", "/x", 7, 1),
-            vec!["my editor", "+7", "/x"]
+            url_action("file:///tmp/x"),
+            UrlAction::File("/tmp/x".into())
         );
-    }
-}
-
-#[cfg(test)]
-mod security_tests {
-    use super::expand;
-
-    #[test]
-    fn file_names_are_one_literal_argument() {
-        let v = expand(
-            "code -g {file}:{line}:{col}",
-            "/tmp/a {line} $(rm -rf ~);x",
-            3,
-            4,
-        );
-        assert_eq!(v, ["code", "-g", "/tmp/a {line} $(rm -rf ~);x:3:4"]);
-        let v = expand("open {file}", "/tmp/{col}{file}", 1, 1);
-        assert_eq!(v, ["open", "/tmp/{col}{file}"]);
+        for bad in ["javascript:alert(1)", "vscode://x", "smb://h/s", "ssh://h"] {
+            assert!(matches!(url_action(bad), UrlAction::Copy(_)), "{bad}");
+        }
     }
 }

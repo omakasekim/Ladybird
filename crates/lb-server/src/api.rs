@@ -152,8 +152,18 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "wait",
-        "Wait until a pane's process exits or its status is done/failed",
-        r#"{"target":"pane","timeout_s?":"float"}"#,
+        "Wait until a pane's process exits or its status is done/failed (until: exit, idle = not working, prompt = ready for input or asking you; fresh: only after a command ends from now on)",
+        r#"{"target":"pane","timeout_s?":"float","until?":"done|exit|idle|prompt","fresh?":"bool"}"#,
+    ),
+    (
+        "attention.list",
+        "Panes with their attention state (need, unread, bell, finished), status, last line and elapsed time",
+        r#"{"agents?":"bool (only agent panes)","needs?":"bool (only panes that need you)"}"#,
+    ),
+    (
+        "attention.ack",
+        "Mark a pane seen: clears unread, bell and finished",
+        r#"{"target":"pane"}"#,
     ),
     (
         "status.set",
@@ -365,7 +375,7 @@ fn os(p: &Value, k: &str) -> Option<String> {
 }
 
 /// `command` param: array of strings, or a shell string run with `$SHELL -lc`.
-fn command_param(p: &Value, k: &str) -> ApiResult<Option<Vec<String>>> {
+pub(crate) fn command_param(p: &Value, k: &str) -> ApiResult<Option<Vec<String>>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(c)) if c.trim().is_empty() => Err(ApiErr::bad("empty command")),
@@ -470,6 +480,7 @@ pub async fn input_b64(srv: &Arc<Server>, target: &str, b64: &str) -> ApiResult<
         .pane_rt(num)
         .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
     rt.inner.lock().tracker.on_input(std::time::Instant::now());
+    crate::attention::on_input(srv, &rt);
     srv.shares.tap_b64(num, b64);
     match rt.write_input_b64(b64).await {
         Ok(n) => Ok(json!({ "written": n })),
@@ -544,8 +555,52 @@ pub async fn call(
     p: Value,
 ) -> ApiResult<Value> {
     match method {
+        "api.list" | "server.info" | "server.stop" | "state.get" | "conn.binary" | "conn.flow" => {
+            server_call(srv, conn, method, p).await
+        }
+        "session.create" | "session.rename" | "session.kill" | "tab.create" | "tab.rename"
+        | "tab.close" | "tab.focus" | "tab.move" | "session.tree" | "session.export"
+        | "session.import" => session_call(srv, conn, method, p).await,
+        "pane.split" | "pane.close" | "pane.focus" | "pane.zoom" | "pane.resize_split"
+        | "pane.set_ratios" | "pane.label" | "pane.resize" | "pane.reveal" => {
+            pane_layout_call(srv, conn, method, p).await
+        }
+        "pane.input" | "pane.detach" | "pane.capture" | "pane.blocks" | "pane.clear"
+        | "pane.restart" | "pane.fork" => pane_io_call(srv, conn, method, p).await,
+        "run" | "wait" | "status.set" | "notify" | "events.subscribe" => {
+            job_call(srv, conn, method, p).await
+        }
+        "attention.list" | "attention.ack" => crate::attention::call(srv, method, &p),
+        "config.get" | "config.reload" | "config.set" | "action.run" | "lua.exec"
+        | "config.error" | "ui.respond" | "clipboard.set" | "themes.list" => {
+            config_call(srv, conn, method, p).await
+        }
+        "fs.upload" | "history.search" | "history.get" | "history.delete" | "history.prune"
+        | "history.stats" | "ai.context" | "history.private" | "search.scrollback" => {
+            data_call(srv, conn, method, p).await
+        }
+        "presence.set" | "presence.list" | "share.create" | "share.list" | "share.revoke"
+        | "pane.tap" | "pane.feed" => crate::share::call(srv, conn, method, &p).await,
+        m if m.starts_with("layout.") && crate::workspace::METHODS.iter().any(|x| x.0 == m) => {
+            let (srv, m) = (srv.clone(), m.to_string());
+            tokio::task::spawn_blocking(move || crate::workspace::call(&srv, &m, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Server, connection and API introspection methods.
+async fn server_call(
+    srv: &Arc<Server>,
+    conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "api.list" => Ok(
-            json!({ "methods": METHODS.iter().map(|(n, s, params)| json!({
+            json!({ "methods": METHODS.iter().chain(crate::workspace::METHODS).map(|(n, s, params)| json!({
             "name": n, "summary": s, "params": serde_json::from_str::<Value>(params).unwrap_or(Value::Null)
         })).collect::<Vec<_>>() }),
         ),
@@ -578,6 +633,18 @@ pub async fn call(
             };
             Ok(json!({ "window": c.set_flow(window) }))
         }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Sessions and tabs: create, rename, close, focus, reorder, tree, export/import.
+async fn session_call(
+    srv: &Arc<Server>,
+    _conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "session.create" => {
             let spec = NewPane {
                 cwd: os(&p, "cwd"),
@@ -723,6 +790,31 @@ pub async fn call(
             srv.changed();
             Ok(json!({}))
         }
+        "session.tree" => crate::tree::tree(&srv.model.lock(), os(&p, "session").as_deref()),
+        "session.export" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::tree::export(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        "session.import" => {
+            let srv = srv.clone();
+            tokio::task::spawn_blocking(move || crate::tree::import(&srv, &p))
+                .await
+                .map_err(|e| ApiErr::internal(e.to_string()))?
+        }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Pane placement: split, close, focus, zoom, sizes and labels.
+async fn pane_layout_call(
+    srv: &Arc<Server>,
+    _conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "pane.split" => {
             let target = srv.resolve(s(&p, "target")?)?;
             let dir = split_dir(s(&p, "direction")?)
@@ -897,6 +989,33 @@ pub async fn call(
             }
             Ok(json!({}))
         }
+        "pane.reveal" => {
+            let num = srv.resolve(s(&p, "target")?)?;
+            let line = p
+                .get("line")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| ApiErr::bad("missing int param `line`"))?;
+            let id = format!("p{num}");
+            {
+                let mut m = srv.model.lock();
+                focus_in_model(&mut m, &id);
+            }
+            srv.changed();
+            srv.emit("pane.reveal", json!({ "pane": id, "line": line }));
+            Ok(json!({ "pane": id, "line": line }))
+        }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Pane contents and processes: input, capture, blocks, clear, restart, fork.
+async fn pane_io_call(
+    srv: &Arc<Server>,
+    conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "pane.input" => {
             let num = srv.resolve(s(&p, "target")?)?;
             let data: Vec<u8> = match (
@@ -911,6 +1030,7 @@ pub async fn call(
                 .pane_rt(num)
                 .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
             rt.inner.lock().tracker.on_input(std::time::Instant::now());
+            crate::attention::on_input(srv, &rt);
             srv.shares.tap(num, &data);
             if !rt.write_input(&data).await {
                 return Err(ApiErr::conflict("pane process is not running"));
@@ -1051,6 +1171,18 @@ pub async fn call(
             let pane = srv.start_pane(num, Vec::new(), None)?;
             Ok(json!({ "pane": pane }))
         }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Commands and coordination: run, wait, status, notify, event subscriptions.
+async fn job_call(
+    srv: &Arc<Server>,
+    conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "run" => {
             let command =
                 command_param(&p, "command")?.ok_or_else(|| ApiErr::bad("missing `command`"))?;
@@ -1166,14 +1298,21 @@ pub async fn call(
                 .get("timeout_s")
                 .and_then(Value::as_f64)
                 .filter(|t| *t > 0.0);
+            let until = match os(&p, "until").as_deref() {
+                None | Some("done") => Until::Done,
+                Some("exit") => Until::Exit,
+                Some("idle") => Until::Idle,
+                Some("prompt") => Until::Prompt,
+                Some(_) => return Err(ApiErr::bad("`until` is done, exit, idle or prompt")),
+            };
+            let fresh = p.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             let mut rx = rt.wait_tx.subscribe();
+            let start_ends = rx.borrow().ends;
             let fut = async {
                 loop {
                     {
                         let w = rx.borrow_and_update();
-                        if w.exit_code.is_some()
-                            || matches!(w.state, StatusState::Done | StatusState::Failed)
-                        {
+                        if until.reached(&w, fresh.then_some(start_ends)) {
                             return Some(w.clone());
                         }
                     }
@@ -1196,7 +1335,14 @@ pub async fn call(
                 .get(&num)
                 .map(|x| json!(x.status))
                 .unwrap_or(json!({ "state": w.state }));
-            Ok(json!({ "exit_code": w.exit_code, "status": status }))
+            let attention = srv
+                .model
+                .lock()
+                .panes
+                .get(&num)
+                .map(|x| json!(x.attention))
+                .unwrap_or(json!({}));
+            Ok(json!({ "exit_code": w.exit_code, "status": status, "attention": attention }))
         }
         "status.set" => {
             let num = srv.resolve(s(&p, "target")?)?;
@@ -1240,6 +1386,18 @@ pub async fn call(
             });
             Ok(json!({}))
         }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Configuration, actions, Lua, UI replies, clipboard and themes.
+async fn config_call(
+    srv: &Arc<Server>,
+    conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "config.get" => Ok(json!(srv.config.read().result)),
         "config.reload" => {
             let err = crate::watch::reload(srv).await.map_err(ApiErr::internal)?;
@@ -1344,6 +1502,25 @@ pub async fn call(
             srv.emit("clipboard", ev);
             Ok(json!({}))
         }
+        "themes.list" => {
+            let home = srv.home.clone();
+            let themes = tokio::task::spawn_blocking(move || crate::luahost::themes(&home))
+                .await
+                .unwrap_or_default();
+            Ok(json!({ "themes": themes }))
+        }
+        _ => Err(unknown_method(method)),
+    }
+}
+
+/// Uploads, shell history, AI context and scrollback search.
+async fn data_call(
+    srv: &Arc<Server>,
+    _conn: Option<&Arc<ConnQueue>>,
+    method: &str,
+    p: Value,
+) -> ApiResult<Value> {
+    match method {
         "fs.upload" => {
             let data = B64
                 .decode(s(&p, "data_b64")?)
@@ -1375,19 +1552,6 @@ pub async fn call(
                 Err(upload::UploadError::NotFound) => Err(ApiErr::not_found("no such upload")),
                 Err(upload::UploadError::Io(e)) => Err(ApiErr::internal(e)),
             }
-        }
-        "session.tree" => crate::tree::tree(&srv.model.lock(), os(&p, "session").as_deref()),
-        "session.export" => {
-            let srv = srv.clone();
-            tokio::task::spawn_blocking(move || crate::tree::export(&srv, &p))
-                .await
-                .map_err(|e| ApiErr::internal(e.to_string()))?
-        }
-        "session.import" => {
-            let srv = srv.clone();
-            tokio::task::spawn_blocking(move || crate::tree::import(&srv, &p))
-                .await
-                .map_err(|e| ApiErr::internal(e.to_string()))?
         }
         "history.search" | "history.get" | "history.delete" | "history.prune" | "history.stats" => {
             let h = srv
@@ -1443,32 +1607,12 @@ pub async fn call(
                 .await
                 .map_err(|e| ApiErr::internal(e.to_string()))?
         }
-        "pane.reveal" => {
-            let num = srv.resolve(s(&p, "target")?)?;
-            let line = p
-                .get("line")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| ApiErr::bad("missing int param `line`"))?;
-            let id = format!("p{num}");
-            {
-                let mut m = srv.model.lock();
-                focus_in_model(&mut m, &id);
-            }
-            srv.changed();
-            srv.emit("pane.reveal", json!({ "pane": id, "line": line }));
-            Ok(json!({ "pane": id, "line": line }))
-        }
-        "themes.list" => {
-            let home = srv.home.clone();
-            let themes = tokio::task::spawn_blocking(move || crate::luahost::themes(&home))
-                .await
-                .unwrap_or_default();
-            Ok(json!({ "themes": themes }))
-        }
-        "presence.set" | "presence.list" | "share.create" | "share.list" | "share.revoke"
-        | "pane.tap" | "pane.feed" => crate::share::call(srv, conn, method, &p).await,
-        _ => Err(ApiErr::not_found(format!("unknown method {method}"))),
+        _ => Err(unknown_method(method)),
     }
+}
+
+fn unknown_method(method: &str) -> ApiErr {
+    ApiErr::not_found(format!("unknown method {method}"))
 }
 
 fn tail_lines(text: &str, n: usize) -> String {
@@ -1535,4 +1679,76 @@ fn split_model(
     tab.zoomed = None;
     focus_in_model(&mut m, &nid);
     Ok(num)
+}
+
+/// `wait { until }` conditions (v0.6, docs/attention.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Until {
+    /// Process exit, or status done / failed (the default).
+    Done,
+    Exit,
+    /// Not working: idle, waiting, done or failed.
+    Idle,
+    /// Ready for input: a shell prompt, an agent or command asking (approval, input, bell).
+    Prompt,
+}
+
+impl Until {
+    /// With `fresh`, prompt / done / idle also need a command end or exit after the call.
+    fn reached(self, w: &crate::pty::WaitState, fresh: Option<u64>) -> bool {
+        use lb_proto::model::Need;
+        if w.exit_code.is_some() {
+            return true;
+        }
+        if fresh.is_some_and(|start| w.ends <= start) {
+            return false;
+        }
+        match self {
+            Until::Done => matches!(w.state, StatusState::Done | StatusState::Failed),
+            Until::Exit => false,
+            Until::Idle => w.state != StatusState::Working,
+            Until::Prompt => w.need.is_some_and(|n| {
+                matches!(n, Need::Prompt | Need::Approval | Need::Input | Need::Bell)
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod until_tests {
+    use super::*;
+    use crate::pty::WaitState;
+    use lb_proto::model::Need;
+
+    fn w(state: StatusState, need: Option<Need>, ends: u64) -> WaitState {
+        WaitState {
+            exit_code: None,
+            state,
+            need,
+            ends,
+        }
+    }
+
+    #[test]
+    fn until_conditions() {
+        let busy = w(StatusState::Working, None, 0);
+        for u in [Until::Done, Until::Exit, Until::Idle, Until::Prompt] {
+            assert!(!u.reached(&busy, None), "{u:?}");
+            let mut x = busy.clone();
+            x.exit_code = Some(1);
+            assert!(u.reached(&x, Some(5)), "exit always ends {u:?}");
+        }
+        let prompt = w(StatusState::Done, Some(Need::Prompt), 2);
+        assert!(Until::Prompt.reached(&prompt, None));
+        assert!(Until::Idle.reached(&prompt, None));
+        assert!(Until::Done.reached(&prompt, None));
+        assert!(!Until::Exit.reached(&prompt, None));
+        // fresh: the prompt that was already there does not count.
+        assert!(!Until::Prompt.reached(&prompt, Some(2)));
+        assert!(Until::Prompt.reached(&prompt, Some(1)));
+        let stalled = w(StatusState::Working, Some(Need::Stalled), 0);
+        assert!(!Until::Prompt.reached(&stalled, None));
+        let asks = w(StatusState::Waiting, Some(Need::Approval), 0);
+        assert!(Until::Prompt.reached(&asks, None) && Until::Idle.reached(&asks, None));
+    }
 }

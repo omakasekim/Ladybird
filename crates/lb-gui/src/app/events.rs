@@ -151,6 +151,14 @@ impl App {
                 self.domain_tick();
             }
             NetEvent::HostKey { server, question } => self.domain_host_key(server, question),
+            NetEvent::HostKeyChanged {
+                server,
+                question,
+                path,
+                line,
+            } => self.domain_host_key_changed(server, question, path, line),
+            NetEvent::Passphrase { server, id, key } => self.domain_passphrase(server, id, key),
+            NetEvent::SshNote { server, text } => self.domain_ssh_note(server, text),
             NetEvent::ServerMissing { server, os, arch } => self.domain_missing(server, os, arch),
             NetEvent::Output { server, pane, data } => {
                 self.trace.out_bytes += data.len() as u64;
@@ -382,6 +390,7 @@ impl App {
             }
             Pending::AiContext(generation) => self.ai_context(generation, Ok(v)),
             Pending::Domain => self.domain_ran(server, &v),
+            Pending::AgentLines => self.agent_lines(server, &v),
             Pending::Ignore => {}
         }
     }
@@ -419,6 +428,7 @@ impl App {
         }
         self.fix_focus();
         self.update_badge();
+        self.after_attention();
         self.layout_tab = None;
         self.redraw();
     }
@@ -614,6 +624,7 @@ impl App {
                 }
             }
             "pane.bell" => {}
+            "pane.attention" => self.attention_event(server, &data),
             "pane.reveal" => {
                 // After `lb search --jump` focused the pane: show the hit's absolute line.
                 let pane = data
@@ -742,6 +753,10 @@ impl App {
     }
 
     pub(crate) fn native_notify(&self, title: &str, body: &str) {
+        // Opt-in only (`notifications = true`); the activity list and badges always work.
+        if !self.os_notifications_on() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             super::macos::notify(title, body);

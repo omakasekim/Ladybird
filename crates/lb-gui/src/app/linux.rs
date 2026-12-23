@@ -1,5 +1,7 @@
 //! Linux and BSD desktop integration (Wayland and X11): freedesktop notifications over D-Bus,
-//! the `xdg-open` opener, and the app id that matches `packaging/linux/dev.ladybird.Ladybird.desktop`.
+//! and the app id that matches
+//! `packaging/linux/dev.ladybird.Ladybird.desktop` (the `xdg-open` URL opener lives in
+//! `lb_common::open::url_opener_argv`).
 //!
 //! No dock badge: freedesktop has no portable badge API. Waiting panes raise the window's
 //! urgency hint instead (X11 `_NET_WM_STATE_DEMANDS_ATTENTION`, Wayland xdg-activation).
@@ -67,11 +69,6 @@ pub fn notify(title: &str, body: &str) {
         .ok();
 }
 
-/// argv that opens a URL with the desktop's default handler.
-pub fn open_url_argv(url: &str) -> Vec<String> {
-    vec!["xdg-open".to_string(), url.to_string()]
-}
-
 /// Set the Wayland app id and X11 class so compositors match the .desktop file (icon, pinning).
 pub fn window_attributes(
     attrs: winit::window::WindowAttributes,
@@ -93,14 +90,6 @@ mod tests {
         assert!(rate_ok(&mut last, t0));
         assert!(!rate_ok(&mut last, t0 + Duration::from_millis(100)));
         assert!(rate_ok(&mut last, t0 + NOTIFY_MIN_GAP));
-    }
-
-    #[test]
-    fn opener() {
-        assert_eq!(
-            open_url_argv("https://example.com"),
-            ["xdg-open", "https://example.com"]
-        );
     }
 
     #[test]

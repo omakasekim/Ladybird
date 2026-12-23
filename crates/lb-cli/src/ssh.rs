@@ -10,18 +10,25 @@
 //!   It does not survive a disconnect, and says so.
 //!
 //! Host keys: strict known_hosts; an unknown key is shown with its fingerprint and needs a typed
-//! `yes` on the terminal; a changed key is refused. No agent forwarding, no X11.
+//! `yes` on the terminal; a changed key is refused. No X11.
+//!
+//! Also (v0.6): `-L`/`-R` port forwards (and `LocalForward`/`RemoteForward` from ~/.ssh/config),
+//! re-established after a reconnect; `-A` agent forwarding (opt-in, never to jump hosts; in
+//! bootstrap mode new panes get `SSH_AUTH_SOCK` pointing at a link that survives reconnects);
+//! `-J` jump hosts; `-N` forwards only. A dropped connection is retried for `--reconnect-for`
+//! seconds (default 600) before giving up; the remote pane keeps running either way.
 
 use crate::Ctx;
 use crate::conn::Conn;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use lb_remote::native::{
-    Agent, ConnectOptions, Domain, HostKeyPrompt, PassphrasePrompt, Route, Session, SshError,
+    Agent, ConnectOptions, Domain, DomainEvent, HostKeyPrompt, LocalForward, PassphrasePrompt,
+    Route, Session, SshError,
 };
 use lb_remote::registry::{Registry, ServerEntry, Transport, valid_name};
 use lb_remote::ssh::SshSpec;
-use lb_remote::ssh_config::SshConfig;
+use lb_remote::ssh_config::{ForwardSpec, SshConfig};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, OnceLock};
@@ -63,6 +70,27 @@ pub struct SshArgs {
     /// Pass pane output to this terminal unfiltered (as `lb attach --raw`).
     #[arg(long)]
     pub raw: bool,
+    /// Local forward: listen here on [BIND:]PORT and connect to HOST:HOSTPORT from the remote
+    /// host (repeatable; BIND defaults to loopback).
+    #[arg(short = 'L', value_name = "[BIND:]PORT:HOST:HOSTPORT")]
+    pub local: Vec<String>,
+    /// Remote forward: the remote host listens on [BIND:]PORT (its loopback by default, 0 picks
+    /// a port) and connections come to HOST:HOSTPORT here (repeatable).
+    #[arg(short = 'R', value_name = "[BIND:]PORT:HOST:HOSTPORT")]
+    pub remote: Vec<String>,
+    /// Forward ssh-agent to the host (opt-in; never to jump hosts). Anyone with root there can
+    /// use your keys while connected.
+    #[arg(short = 'A', long = "forward-agent")]
+    pub forward_agent: bool,
+    /// Jump hosts, as `ssh -J` (`a,b` or `none`); replaces ProxyJump from ~/.ssh/config.
+    #[arg(short = 'J', long = "jump", value_name = "HOSTS")]
+    pub jump: Option<String>,
+    /// Only the forwards: no pane, no remote server (as `ssh -N`). Runs until interrupted.
+    #[arg(short = 'N')]
+    pub no_pane: bool,
+    /// Keep retrying a dropped connection for this many seconds before giving up (0: once).
+    #[arg(long, value_name = "SECS", default_value_t = 600)]
+    pub reconnect_for: u64,
     /// Command for the new remote pane (default: the remote login shell).
     #[arg(last = true)]
     pub command: Vec<String>,
@@ -130,6 +158,28 @@ fn ask(question: &str, hide: bool) -> Option<String> {
     Some(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
+/// [`options`] for an interactive `lb ssh`: agent forwarding as asked, and progress lines on
+/// stderr (reconnects, forwards that failed).
+fn session_options(no_agent: bool, forward_agent: bool, label: &str) -> ConnectOptions {
+    let mut o = options(no_agent);
+    o.forward_agent = forward_agent;
+    let label = label.to_string();
+    o.events = Some(Arc::new(move |e| match e {
+        DomainEvent::Reconnecting { attempt, delay, .. } => eprint!(
+            "\r\n[{label}: reconnecting in {:.1} s (attempt {attempt})]\r\n",
+            delay.as_secs_f32()
+        ),
+        DomainEvent::Connected { connects } if connects > 1 => {
+            eprint!("\r\n[{label}: reconnected]\r\n")
+        }
+        DomainEvent::Connected { .. } => {}
+        DomainEvent::ForwardFailed { forward, error } => {
+            eprint!("\r\n[{label}: {forward}: {error}]\r\n")
+        }
+    }));
+    o
+}
+
 /// Connect options for the CLI: host keys and passphrases asked on the terminal when there is
 /// one. A host key needs the word `yes` (as OpenSSH asks).
 pub fn options(no_agent: bool) -> ConnectOptions {
@@ -175,28 +225,36 @@ pub fn options(no_agent: bool) -> ConnectOptions {
     o
 }
 
-/// Resolve `dest` through ~/.ssh/config, warning about settings the native client ignores.
-pub fn route(dest: &str, port: Option<u16>, user: Option<&str>) -> Result<Route> {
+/// Resolve `dest` through ~/.ssh/config (`jump`: a `-J` override), warning about settings the
+/// native client ignores.
+pub fn route(
+    dest: &str,
+    port: Option<u16>,
+    user: Option<&str>,
+    jump: Option<&str>,
+) -> Result<Route> {
     let cfg = SshConfig::load_user()?;
     let d = lb_remote::ssh_config::Dest::parse(dest)?;
     let hc = cfg.resolve(&d.host);
-    if hc.forward_agent || hc.forward_x11 {
+    if hc.forward_x11 {
         eprintln!(
-            "lb: ~/.ssh/config asks for {} forwarding for {}; the native client never forwards it",
-            match (hc.forward_agent, hc.forward_x11) {
-                (true, true) => "agent and X11",
-                (true, false) => "agent",
-                _ => "X11",
-            },
+            "lb: ~/.ssh/config asks for X11 forwarding for {}; the native client never forwards it",
             d.host
         );
     }
-    Route::resolve(dest, &cfg, port, user)
+    Route::resolve_jump(dest, &cfg, port, user, jump)
+}
+
+/// Parse `-L`/`-R` values (all of them, before anything connects).
+pub fn parse_forwards(list: &[String], flag: &str) -> Result<Vec<ForwardSpec>> {
+    list.iter()
+        .map(|s| ForwardSpec::parse(s).with_context(|| format!("{flag} {s}")))
+        .collect()
 }
 
 /// A Domain for a servers.json entry made by `lb ssh` / native `lb connect ssh`.
 pub fn domain_for(spec: &SshSpec) -> Result<Domain> {
-    let r = route(&spec.target, spec.port, None)?;
+    let r = route(&spec.target, spec.port, None, spec.jump.as_deref())?;
     let mut d = Domain::new(r, options(false));
     d.remote_home = spec.remote_home.clone();
     d.remote_bin = spec.remote_bin.clone();
@@ -310,7 +368,17 @@ pub fn ensure_server(
     Ok(Ready::Server(rt.block_on(domain.bootstrap())?))
 }
 
+/// What a native servers.json entry carries besides the destination (v0.6). `None` in
+/// `forwards` keeps what the entry already had (so `lb ssh` does not wipe the forwards that
+/// `lb connect ssh -L ...` saved for the GUI).
+#[derive(Default)]
+pub struct Saved {
+    pub jump: Option<String>,
+    pub forwards: Option<(Vec<String>, Vec<String>, bool)>,
+}
+
 /// The servers.json entry for a native SSH server.
+#[allow(clippy::too_many_arguments)]
 pub fn register(
     home: &std::path::Path,
     name: &str,
@@ -319,6 +387,7 @@ pub fn register(
     domain: &Domain,
     remote_socket: &str,
     clipboard: Option<lb_remote::registry::ClipboardSync>,
+    saved: Saved,
 ) -> Result<()> {
     let (local_sock, _) = lb_remote::ssh::paths(home, name);
     let mut spec = SshSpec::new(dest, port, std::path::Path::new(""));
@@ -326,7 +395,27 @@ pub fn register(
     spec.remote_home = domain.remote_home.clone();
     spec.remote_bin = domain.remote_bin.clone();
     spec.remote_socket = Some(remote_socket.to_string());
+    spec.jump = saved.jump;
     let mut reg = Registry::load(home)?;
+    match saved.forwards {
+        Some((l, r, a)) => {
+            spec.local_forwards = l;
+            spec.remote_forwards = r;
+            spec.forward_agent = a;
+        }
+        None => {
+            if let Some(ServerEntry {
+                transport: Transport::Ssh { ssh: old, .. },
+                ..
+            }) = reg.get(name)
+                && old.native
+            {
+                spec.local_forwards = old.local_forwards.clone();
+                spec.remote_forwards = old.remote_forwards.clone();
+                spec.forward_agent = old.forward_agent;
+            }
+        }
+    }
     let clipboard_sync = clipboard
         .or_else(|| reg.get(name).map(|e| e.clipboard_sync))
         .unwrap_or_default();
@@ -353,18 +442,89 @@ pub fn server_name(name: Option<String>, dest: &str) -> Result<String> {
     }
 }
 
+/// Start the `-L`/`-R` forwards (flags plus ~/.ssh/config's LocalForward/RemoteForward). A
+/// forward that fails is reported and skipped, as ssh does without ExitOnForwardFailure.
+fn start_forwards(
+    domain: &Arc<Domain>,
+    local: &[ForwardSpec],
+    remote: &[ForwardSpec],
+    label: &str,
+) -> Vec<LocalForward> {
+    let rt = runtime();
+    let mut held = Vec::new();
+    for f in local {
+        match rt.block_on(domain.forward_local(f)) {
+            Ok(lf) => {
+                eprintln!(
+                    "lb: -L {} -> {}:{} (from {label})",
+                    lf.addr, f.host, f.host_port
+                );
+                held.push(lf);
+            }
+            Err(e) => eprintln!("lb: {e:#}"),
+        }
+    }
+    for f in remote {
+        match rt.block_on(domain.add_remote_forward(f)) {
+            Ok(p) => eprintln!("lb: -R {label} port {p} -> {}:{} here", f.host, f.host_port),
+            Err(e) => eprintln!("lb: {e:#}"),
+        }
+    }
+    held
+}
+
+fn merged(config: &[ForwardSpec], flags: Vec<ForwardSpec>) -> Vec<ForwardSpec> {
+    let mut out = flags;
+    for f in config {
+        if !out.contains(f) {
+            out.push(f.clone());
+        }
+    }
+    out
+}
+
 pub fn run(ctx: &Ctx, a: SshArgs) -> Result<i32> {
     let home = ctx.home()?;
-    let r = route(&a.dest, a.port, a.user.as_deref())?;
+    let local = parse_forwards(&a.local, "-L")?;
+    let remote = parse_forwards(&a.remote, "-R")?;
+    let r = route(&a.dest, a.port, a.user.as_deref(), a.jump.as_deref())?;
+    if r.config_forward_agent && !a.forward_agent {
+        eprintln!(
+            "lb: ~/.ssh/config has ForwardAgent yes for {}; the native client forwards the agent only with -A",
+            a.dest
+        );
+    }
+    let local = merged(&r.local_forwards, local);
+    let remote = merged(&r.remote_forwards, remote);
     let label = lb_remote::known_hosts::host_entry(&r.target.host, r.target.port);
-    let mut domain = Domain::new(r, options(a.no_agent));
+    if a.no_pane && local.is_empty() && remote.is_empty() {
+        bail!("-N needs at least one -L or -R forward");
+    }
+    let mut domain = Domain::new(r, session_options(a.no_agent, a.forward_agent, &label));
     domain.remote_home = a.remote_home.clone();
     domain.remote_bin = a.remote_bin.clone();
-    if a.plain {
-        return plain(&domain, &label);
+    let _enter = runtime().enter();
+    if a.no_pane || a.plain {
+        let domain = Arc::new(domain);
+        runtime().block_on(domain.session())?;
+        let _fw = start_forwards(&domain, &local, &remote, &label);
+        let _watch = domain.watch(std::time::Duration::from_secs(1));
+        if a.plain {
+            return plain(&domain, &label);
+        }
+        eprintln!("lb: forwarding through {label} (no pane); Ctrl-C stops");
+        loop {
+            std::thread::park();
+        }
     }
+    domain.agent_link = a.forward_agent;
     let boot = match ensure_server(&mut domain, &home, a.install, a.yes, true)? {
-        Ready::Plain => return plain(&domain, &label),
+        Ready::Plain => {
+            let domain = Arc::new(domain);
+            let _fw = start_forwards(&domain, &local, &remote, &label);
+            let _watch = domain.watch(std::time::Duration::from_secs(1));
+            return plain(&domain, &label);
+        }
         Ready::Server(b) => b,
     };
     let name = server_name(a.name.clone(), &a.dest)?;
@@ -375,19 +535,50 @@ pub fn run(ctx: &Ctx, a: SshArgs) -> Result<i32> {
         ),
         None => a.dest.clone(),
     };
-    register(&home, &name, &dest, a.port, &domain, &boot.socket, None)?;
+    register(
+        &home,
+        &name,
+        &dest,
+        a.port,
+        &domain,
+        &boot.socket,
+        None,
+        Saved {
+            jump: a.jump.clone(),
+            forwards: None,
+        },
+    )?;
     if boot.started {
         eprintln!("lb: started ladybirdd on {label}");
     }
+    let domain = Arc::new(domain);
+    let _fw = start_forwards(&domain, &local, &remote, &label);
+    let _watch = (!remote.is_empty()).then(|| domain.watch(std::time::Duration::from_secs(1)));
+    let agent_sock = domain.agent_socket();
+    if a.forward_agent && agent_sock.is_none() {
+        eprintln!("lb: agent forwarding is not available on {label}");
+    }
     let mut conn = open_conn(&domain)?;
     let pane = match &a.attach {
-        Some(p) => p.clone(),
+        Some(p) => {
+            if agent_sock.is_some() {
+                eprintln!(
+                    "lb: -A: an existing pane keeps its environment; new panes get SSH_AUTH_SOCK"
+                );
+            }
+            p.clone()
+        }
         None => {
             let mut p = json!({ "split": "tab" });
             if let Some(c) = crate::command_value(&a.command)
                 && let Some(m) = p.as_object_mut()
             {
                 m.insert("command".into(), c);
+            }
+            if let Some(sock) = &agent_sock
+                && let Some(m) = p.as_object_mut()
+            {
+                m.insert("env".into(), json!({ "SSH_AUTH_SOCK": sock }));
             }
             let res = conn.call("run", p)?;
             res.pointer("/pane/id")
@@ -404,10 +595,35 @@ pub fn run(ctx: &Ctx, a: SshArgs) -> Result<i32> {
         )?;
         return Ok(0);
     }
-    attach_with_reconnect(&domain, conn, &pane, ctx.home_flag(), a.raw, &name)
+    let patience = std::time::Duration::from_secs(a.reconnect_for);
+    attach_with_reconnect(
+        &domain,
+        conn,
+        &pane,
+        ctx.home_flag(),
+        a.raw,
+        &name,
+        patience,
+    )
 }
 
-/// Attach; when the connection drops, reconnect (the Domain backs off) and attach the same pane.
+/// Reconnect for up to `patience` (the Domain backs off inside each try; between tries we wait
+/// a little more). Host key and auth errors end it at once.
+pub fn reconnect(domain: &Domain, patience: std::time::Duration) -> Result<Conn> {
+    let until = std::time::Instant::now() + patience;
+    loop {
+        match open_conn(domain) {
+            Ok(c) => return Ok(c),
+            Err(e) if lb_remote::native::is_final(&e) || std::time::Instant::now() >= until => {
+                return Err(e);
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
+        }
+    }
+}
+
+/// Attach; when the connection drops, reconnect (with backoff, for up to `patience`) and attach
+/// the same pane: it lives on the remote server, so nothing is lost meanwhile.
 fn attach_with_reconnect(
     domain: &Domain,
     mut conn: Conn,
@@ -415,6 +631,7 @@ fn attach_with_reconnect(
     home_flag: Option<&std::path::Path>,
     raw: bool,
     name: &str,
+    patience: std::time::Duration,
 ) -> Result<i32> {
     loop {
         let (id, end) = crate::attach::session(conn, pane, home_flag, raw)?;
@@ -422,8 +639,11 @@ fn attach_with_reconnect(
             return Ok(crate::attach::report(&id, end));
         }
         eprintln!("[connection to {name} lost; reconnecting…]");
-        conn = match open_conn(domain) {
-            Ok(c) => c,
+        conn = match reconnect(domain, patience) {
+            Ok(c) => {
+                eprintln!("[reconnected to {name}; attaching {id} again]");
+                c
+            }
             Err(e) => {
                 eprintln!(
                     "[could not reconnect: {e:#}; the pane keeps running: lb ssh {name} --attach {id}]"

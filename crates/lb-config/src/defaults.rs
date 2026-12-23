@@ -113,6 +113,10 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
         "domain.pick",
         "New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell",
     ),
+    (
+        "agents.overview",
+        "Agents overview: every agent pane with its state, what it waits for, last line and time",
+    ),
 ];
 
 /// Built-in actions with no default key: reached from the palette and the block menu
@@ -131,6 +135,7 @@ pub const PALETTE_ONLY: &[&str] = &[
     "ai.explain",
     "review.open",
     "domain.pick",
+    "agents.overview",
 ];
 
 pub fn is_builtin(name: &str) -> bool {

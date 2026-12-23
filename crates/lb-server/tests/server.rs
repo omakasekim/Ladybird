@@ -943,3 +943,42 @@ fn explicit_shells_settings_shell_and_clear() {
     );
     srv.stop();
 }
+
+/// `api.rs` `call` dispatches by method group: every listed method must reach a handler (an
+/// empty-params call may fail on its parameters, never with "unknown method").
+#[test]
+fn every_listed_method_is_routed() {
+    let home = Home::new("routed");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let api = c.call("api.list", json!({}));
+    let names: Vec<String> = api["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut checked = 0;
+    for name in &names {
+        // server.stop would end the test server; attach and tcp.* are handled before `call`.
+        if matches!(
+            name.as_str(),
+            "server.stop" | "pane.attach" | "tcp.forward" | "tcp.close"
+        ) {
+            continue;
+        }
+        let v = c.call_raw(name, json!({}));
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(!msg.contains("unknown method"), "{name}: {v}");
+        checked += 1;
+    }
+    assert!(checked > 40, "{checked}");
+    let v = c.call_raw("no.such.method", json!({}));
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown method"),
+        "{v}"
+    );
+}

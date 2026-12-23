@@ -3,6 +3,7 @@
 
 mod actions;
 pub(crate) mod ai;
+mod attention;
 pub(crate) mod blocks;
 mod domains;
 mod events;
@@ -105,6 +106,8 @@ pub(crate) enum Pending {
     AiContext(u64),
     /// `run` for a tab opened by the domain picker (app/domains.rs): focus the new pane.
     Domain,
+    /// `attention.list` for the agents overview's last lines (app/attention.rs).
+    AgentLines,
     Ignore,
 }
 
@@ -192,6 +195,8 @@ pub struct App {
     pub(crate) trace: Trace,
     pub(crate) term_events: Vec<lb_term::TermEvent>,
     pub(crate) badge: usize,
+    /// Attention acks and overview refreshes (app/attention.rs).
+    pub(crate) attn: attention::AttnState,
     pub(crate) remotes: Vec<(String, String, String)>,
     pub(crate) search_query: Option<(String, bool, bool)>,
     pub(crate) pending_open: Option<(String, Option<u32>, Option<u32>)>,
@@ -252,6 +257,7 @@ fn default_state() -> AppState {
         history: Default::default(),
         block_info: None,
         ai: None,
+        agent_lines: Default::default(),
     }
 }
 
@@ -397,6 +403,7 @@ impl App {
             },
             term_events: Vec::new(),
             badge: 0,
+            attn: Default::default(),
             remotes: Vec::new(),
             search_query: None,
             pending_open: None,
@@ -1523,6 +1530,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Focused(f) => {
                 self.focused_window = f;
+                self.ack_focused();
                 self.blink_on = true;
                 self.blink_at = Instant::now();
                 if let Some(k) = self.focused_key()

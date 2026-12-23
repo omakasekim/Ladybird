@@ -109,10 +109,13 @@ button.pill:hover { color: var(--fg); }
 }
 body.kb #keys { padding-bottom: 4px; }
 #keys::-webkit-scrollbar { display: none; }
+/* Eleven keys share the row: they shrink to fit a 360 px phone instead of pushing the last
+   ones off screen (the row still scrolls below 28 px a key). */
 #keys button {
-  flex: 1 0 auto; min-width: 34px; height: 32px; padding: 0 4px; border-radius: 6px;
-  border: 1px solid var(--border); color: var(--fg); font: 13px ui-monospace, Menlo, monospace;
+  flex: 1 1 0; min-width: 28px; height: 32px; padding: 0 1px; border-radius: 6px;
+  border: 1px solid var(--border); color: var(--fg); font: 12px ui-monospace, Menlo, monospace;
 }
+@media (max-width: 380px) { #keys button { font-size: 11px; } }
 #keys button.on { border-color: var(--accent); color: var(--accent); }
 
 #login {

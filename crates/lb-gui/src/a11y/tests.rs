@@ -63,6 +63,7 @@ fn snap(st: &crate::model::AppState, panes: Vec<PaneSnap>) -> Snapshot<'_> {
         finder: None,
         review: None,
         runbook: None,
+        ssh: None,
     }
 }
 
@@ -710,4 +711,117 @@ fn command_blocks_are_groups_with_status_and_a_jump_action() {
     let d = group.children().nth(1).and_then(|c| c.description());
     assert_eq!(d.as_deref(), Some("종료 코드 1 · 0.1초"));
     i18n::set(Locale::En);
+}
+
+#[test]
+fn agents_overview_rows_are_labelled_and_focus_on_click() {
+    // [attention] every agent pane: name, state, badge, last line, time.
+    let mut st = fixture();
+    st.now = 1000;
+    let sv = st.servers.get_mut("local").unwrap();
+    let p1 = sv.panes.get_mut("p1").unwrap();
+    p1.attention.need = Some(lb_proto::model::Need::Approval);
+    p1.status.since = 1000 - 300;
+    st.agent_lines.insert(
+        ("local".into(), "p1".into()),
+        "Do you want to proceed?".into(),
+    );
+    st.overlays.agents = true;
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
+    let list = by_id(&tree, OVERLAY);
+    assert_eq!(list.role(), Role::ListBox);
+    assert_eq!(list.label().as_deref(), Some("Agents overview"));
+    let rows: Vec<NodeRef> = list.children().collect();
+    assert!(rows.len() >= 2, "every agent pane");
+    let label = rows[0].label().unwrap_or_default();
+    assert!(label.starts_with("claude, "), "{label}");
+    assert!(label.contains("needs approval"), "{label}");
+    assert!(label.contains("Do you want to proceed?"), "{label}");
+    assert!(label.ends_with("5m"), "{label}");
+    let id = rows[0].locate().0;
+    let req = ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: id,
+        data: None,
+    };
+    let e = effect(b.target(id).unwrap(), &req, &st);
+    assert!(matches!(e.intents.as_slice(),
+        [Intent::Focus(f), Intent::SetOverlay { which: crate::model::Overlay::Agents, open: false }] if f.pane == "p1"));
+}
+
+#[test]
+fn ssh_prompt_is_a_modal_dialog_with_safe_focus() {
+    use crate::chrome::ssh_prompt::{Prompt, PromptKind};
+    i18n::set(Locale::En);
+    let st = fixture();
+    let ask = |kind: PromptKind| Prompt {
+        id: 9,
+        kind,
+        title: "Unknown host key for devbox".into(),
+        lines: vec!["SHA256:abc".into()],
+    };
+    // Unknown key: Cancel has focus, Trust is a second button; both answer without text.
+    let mut s = snap(&st, vec![]);
+    s.ssh = Some(ask(PromptKind::UnknownKey));
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let dialog = by_id(&tree, OVERLAY);
+    assert_eq!(dialog.role(), Role::Dialog);
+    assert!(dialog.is_modal());
+    assert_eq!(
+        dialog.label().as_deref(),
+        Some("Unknown host key for devbox")
+    );
+    assert!(
+        dialog
+            .description()
+            .unwrap_or_default()
+            .contains("SHA256:abc")
+    );
+    let focus = tree.state().focus().expect("focus");
+    assert_eq!(focus.label().as_deref(), Some(i18n::t(i18n::K::Cancel)));
+    let buttons: Vec<NodeRef> = dialog.children().collect();
+    assert_eq!(buttons.len(), 2);
+    let click = |id: NodeId| ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: id,
+        data: None,
+    };
+    for (n, want) in [(&buttons[0], false), (&buttons[1], true)] {
+        let id = n.locate().0;
+        let e = effect(b.target(id).unwrap(), &click(id), &st);
+        assert!(
+            matches!(e.intents.as_slice(), [Intent::SshPrompt { id: 9, accept, text }] if *accept == want && text.as_str().is_empty()),
+            "{:?}",
+            e.intents
+        );
+    }
+    // Passphrase: a password field (no value) has focus; only "Skip" is a button.
+    s.ssh = Some(ask(PromptKind::Passphrase));
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let focus = tree.state().focus().expect("focus");
+    assert_eq!(focus.role(), Role::PasswordInput);
+    assert!(focus.value().is_none());
+    // Changed key: an alert dialog whose only button refuses; the description says what to type.
+    s.ssh = Some(ask(PromptKind::ChangedKey {
+        confirm: "[devbox]:2222".into(),
+    }));
+    let mut b = Builder::default();
+    let tree = Tree::new(b.update(&s, Instant::now()), true);
+    let dialog = by_id(&tree, OVERLAY);
+    assert_eq!(dialog.role(), Role::AlertDialog);
+    assert!(
+        dialog
+            .description()
+            .unwrap_or_default()
+            .contains("[devbox]:2222")
+    );
+    let only: Vec<NodeRef> = dialog.children().collect();
+    assert_eq!(only.len(), 1);
+    let id = only[0].locate().0;
+    assert_eq!(b.target(id), Some(&tree::Target::Ssh(9, false)));
 }

@@ -191,6 +191,27 @@ Added in v0.5
   `config.error` (the Lua host's internal log line). Both stay callable; the list is what agents and
   `lb api` should discover.
 
+Added in v0.6
+- Agent awareness (docs/attention.md): every `Pane` gains `attention { need?: "approval"|"input"|"stalled"|"bell"|"prompt",
+  since, unread, bell, finished? }` (additive, omitted when empty). `attention.list { agents?, needs? }` →
+  `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd,
+  session, tab }] }`;
+  `attention.ack { target }` clears unread/bell/finished. `wait` gains `until: "done"|"exit"|"idle"|"prompt"` and
+  `fresh` (only a command that ends after the call counts) and its result gains `attention`. New event
+  `pane.attention { pane, attention }`. Desktop notifications (GUI and the server's fallback) need `notifications = true`.
+- Workspaces (docs/sessions.md): `layout.list`, `layout.get { name }`, `layout.save { name, session?, force? }`,
+  `layout.load { name, session_name?, run?, new? }`, `layout.delete { name }`. `state.json` gains `schema: 2` and a
+  per-pane `restore` map (`rerun`, pinned title); the journal's meta op carries the same as pairs. Panes marked
+  `rerun` start their command again on restore, with env looked up again in init.lua.
+- SSH (docs/ssh.md): port forwarding (`-L`/`-R`, re-established on reconnect), opt-in agent forwarding,
+  multi-hop ProxyJump and the GUI's in-window passphrase/host-key prompt are all client-side (lb-remote, lb-cli,
+  lb-gui); `servers.json` SSH entries gain `jump`, `local_forwards`, `remote_forwards`, `forward_agent` (additive).
+- Internals: `api.rs` `call` dispatches to method groups (a new method needs a name in `call` and an arm in its
+  group; a test checks every `api.list` method is routed). `lb_common::open` is the one open-file/URL policy for
+  the GUI and `lb open`. lb-web includes lb-term's `emoji.rs` instead of its own grapheme tables.
+- Tests: golden images of the GUI rendered offscreen (`tests/goldens/macos/`, docs/goldens.md) and a real-browser
+  suite for the web client (`scripts/web-e2e.sh`, headless Chrome over the DevTools protocol).
+
 ### Theme JSON
 `{ "name", "appearance": "dark"|"light", "background", "foreground", "cursor", "selection",
    "ansi": [16 hex colors], "ui": { "accent", "sidebar", "border", "muted", "working", "waiting", "done", "failed" } }`
@@ -341,7 +362,7 @@ No new components, no webview, no plugin host (customization = Lua `init.lua` + 
   - Use a fast read: parse `.git/HEAD`, plus `git status --porcelain=v2 --branch -uno` with a timeout, run with low priority. No libgit2 unless measured faster.
   - D shows `repo · branch` plus a dot when dirty, in the sidebar and as a tab tooltip; the tab title stays clean.
 - CLI (E):
-  - `lb open [file[:line[:col]]]`: no argument opens the GUI; with a file it uses `open_handler` (the same logic, implemented in lb).
+  - `lb open [file[:line[:col]]]`: no argument opens the GUI; with a file it uses `open_handler` (the GUI's code and policy: `lb_common::open`); with an http(s)/mailto/file URL it opens what a click would.
   - `lb capture L --last-block | --block ID | -n N`; `lb blocks L`; `lb send`; `lb wait`; `lb notify`.
   - `lb diff L`: capture the last block and, if it looks like a unified diff, print it clean (for agent hand-off).
 - `notify` falls back to a native macOS notification from the server when no GUI is attached (`osascript -e 'display notification ...'` with no sound, rate-limited).

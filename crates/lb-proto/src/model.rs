@@ -107,6 +107,89 @@ pub struct Pane {
     /// Where this pane was forked from (session tree, v0.2). Absent for panes that were not forked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<Lineage>,
+    /// What the pane wants from the user (v0.6, docs/attention.md). Absent when nothing.
+    #[serde(default, skip_serializing_if = "Attention::is_empty")]
+    pub attention: Attention,
+}
+
+/// Why a pane is waiting on the user (v0.6, docs/attention.md).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Need {
+    /// An agent CLI asks for approval or an answer (screen patterns, OSC 7711 `waiting`,
+    /// OSC 9/777 notifications).
+    Approval,
+    /// A running command shows an input prompt (`Password:`, `Continue? [y/N]`) and is quiet.
+    Input,
+    /// A running command (OSC 133 C without D) has printed nothing for `attention.stall_after`.
+    Stalled,
+    /// The program rang the bell.
+    Bell,
+    /// A shell sits idle at its prompt (OSC 133). Lowest priority: no badge on its own.
+    Prompt,
+}
+
+impl Need {
+    /// The user is asked something (everything but a quiet stall or an idle prompt).
+    ///
+    /// ```
+    /// use lb_proto::model::Need;
+    /// assert!(Need::Approval.asks() && Need::Input.asks() && Need::Bell.asks());
+    /// assert!(!Need::Prompt.asks() && !Need::Stalled.asks());
+    /// ```
+    pub fn asks(self) -> bool {
+        matches!(self, Need::Approval | Need::Input | Need::Bell)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Need::Approval => "approval",
+            Need::Input => "input",
+            Need::Stalled => "stalled",
+            Need::Bell => "bell",
+            Need::Prompt => "prompt",
+        }
+    }
+}
+
+/// Attention state of one pane (v0.6). Changes only on transitions (never per output chunk),
+/// so it rides on `state.changed` and the `pane.attention` event without extra traffic.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attention {
+    /// Why the pane waits on the user, if it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<Need>,
+    /// Unix seconds when `need` was set (0 when none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub since: u64,
+    /// Output finished (the pane went quiet, a command ended) that nobody has looked at:
+    /// cleared by `attention.ack` or input to the pane.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unread: bool,
+    /// A bell rang since the last ack or input.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bell: bool,
+    /// The last command (OSC 133 D) or the process finished with this exit code, not acked
+    /// yet. Cleared by `attention.ack` and when the next command starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<i32>,
+}
+
+impl Attention {
+    /// ```
+    /// assert!(lb_proto::model::Attention::default().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        *self == Attention::default()
+    }
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// A pane's place in the session tree: the pane it was forked from and the fork point.

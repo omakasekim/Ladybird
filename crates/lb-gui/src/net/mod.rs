@@ -107,6 +107,27 @@ pub enum NetEvent {
         server: ServerId,
         question: Box<lb_remote::native::HostKeyQuestion>,
     },
+    /// (v0.6) A native SSH server sent a key that differs from the one recorded in known_hosts.
+    /// The connection is refused; this is sent once per server and key so the app can show the
+    /// warning (and, behind a typed confirmation, offer `question.replace()`).
+    HostKeyChanged {
+        server: ServerId,
+        question: Box<lb_remote::native::HostKeyQuestion>,
+        path: std::path::PathBuf,
+        line: usize,
+    },
+    /// (v0.6) An encrypted identity file needs its passphrase. Answer with
+    /// `Net::ssh_passphrase(id, ..)`; the connection waits (and skips the key on `None`).
+    Passphrase {
+        server: ServerId,
+        id: u64,
+        key: std::path::PathBuf,
+    },
+    /// (v0.6) A native SSH domain's progress worth showing (a forward failed, reconnected).
+    SshNote {
+        server: ServerId,
+        text: String,
+    },
     /// (v0.5) A native SSH server has no `ladybirdd`. Sent once per server; after
     /// `Net::ssh_allow_install` the next retry uploads a verified local tarball.
     ServerMissing {
@@ -550,6 +571,8 @@ impl Net {
         if let Some(c) = &self.cmd {
             let _ = c.send(Cmd::Disconnect { id: id.to_string() });
         }
+        // Native SSH: stop its port forwards (a later connect starts them again).
+        self.ssh_stop_forwards(id);
     }
 
     /// Send a JSON request {"id","method","params"}; returns the id (unique per Net, from 1). If the server is

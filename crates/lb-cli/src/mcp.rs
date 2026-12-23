@@ -53,7 +53,8 @@ const INSTRUCTIONS: &str = "Ladybird is the terminal multiplexer this agent may 
 Panes are addressed by id (p3) or unique label. Use run to start commands or other agents in new \
 panes or splits (wait: true returns their output), wait to block until a pane finishes or reaches \
 a status, capture to read output (block: \"last\" = the last command's output), send to type into \
-a pane, pending_prompts to see agents waiting on a permission prompt, fork_pane to branch a pane \
+a pane, attention to see panes that need the user (waiting, stalled, finished, unread), \
+pending_prompts to see agents waiting on a permission prompt, fork_pane to branch a pane \
 in the session tree, and set_status / notify to report your own progress. Tools act on the user's \
 real terminals: send and run execute input there.";
 
@@ -367,11 +368,15 @@ const TOOLS: &[Tool] = &[
         title: "Wait for a pane",
         read_only: true,
         description: "Block until a pane's command exits or its status becomes done/failed. \
-            With states, wait until the status is one of them instead (e.g. [\"waiting\",\"done\", \
-            \"failed\"] for an agent).",
+            With until: exit (process exit only), idle (not working), prompt (ready for input: a \
+            shell prompt, or an agent or command asking); with fresh, only a command that ends \
+            after this call counts (use it right after send). With states, wait until the \
+            status is one of them instead (e.g. [\"waiting\",\"done\",\"failed\"] for an agent).",
         props: || {
             json!({
                 "target": s(TARGET),
+                "until": enum_s("What to wait for (default done)", &["done", "exit", "idle", "prompt"]),
+                "fresh": boolean("Ignore the current state: wait for a command to end after this call"),
                 "states": { "type": "array", "items": { "type": "string", "enum": STATES },
                             "description": "Return when the status is one of these" },
                 "timeout_s": int("Give up after this many seconds (default 600, max 3600)"),
@@ -432,8 +437,8 @@ const TOOLS: &[Tool] = &[
         name: "notify",
         title: "Notify the user",
         read_only: false,
-        description: "Show the user a notification (in the Ladybird window, or a silent \
-            desktop notification).",
+        description: "Show the user a notification in the Ladybird window (activity list and \
+            badges). It becomes a desktop notification only if the user turned notifications on.",
         props: || {
             json!({
                 "title": s("Title"),
@@ -468,6 +473,30 @@ const TOOLS: &[Tool] = &[
             command block, with branch labels.",
         props: || json!({ "session": s("Only this session (id or name)") }),
         required: &[],
+    },
+    Tool {
+        name: "attention",
+        title: "Panes that need the user",
+        read_only: true,
+        description: "Panes waiting on the user or with news: need (approval = an agent asks, \
+            input = a command prompts, stalled = a command is quiet for long, bell, prompt = a \
+            shell is idle), unread output, bell, finished (exit code), with status, last line \
+            and seconds in the current status.",
+        props: || {
+            json!({
+                "agents": boolean("Only agent panes"),
+                "all": boolean("Every pane, not only the ones that need the user"),
+            })
+        },
+        required: &[],
+    },
+    Tool {
+        name: "ack_attention",
+        title: "Mark a pane seen",
+        read_only: false,
+        description: "Clear a pane's unread, bell and finished marks (as if the user looked at it).",
+        props: || json!({ "target": s(TARGET) }),
+        required: &["target"],
     },
     Tool {
         name: "pending_prompts",
@@ -776,8 +805,18 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
                 Some(_) => bail!("states must be an array"),
             };
             let timeout = clamp_timeout(a);
+            let until = arg_str(a, "until");
+            if let Some(u) = until
+                && !["done", "exit", "idle", "prompt"].contains(&u)
+            {
+                bail!("until must be done, exit, idle or prompt, not {u:?}");
+            }
+            let fresh = a.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+            if !states.is_empty() && (until.is_some() || fresh) {
+                bail!("pass states or until/fresh, not both");
+            }
             if states.is_empty() {
-                wait_exit(ctx, target, timeout).and_then(ok)
+                wait_until(ctx, target, until, fresh, timeout).and_then(ok)
             } else {
                 wait_states(ctx, target, &states, timeout).and_then(ok)
             }
@@ -967,6 +1006,19 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
             let mut p = json!({});
             insert_opt(&mut p, "session", arg_str(a, "session").map(|x| json!(x)));
             ok(ctx.connect()?.call("session.tree", p)?)
+        }
+        "attention" => {
+            let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let r = ctx.connect()?.call(
+                "attention.list",
+                json!({ "agents": flag("agents"), "needs": !flag("all") }),
+            )?;
+            ok(r)
+        }
+        "ack_attention" => {
+            ctx.connect()?
+                .call("attention.ack", json!({ "target": need_str(a, "target")? }))?;
+            ok(json!({ "ok": true }))
         }
         "pending_prompts" => ok(json!({ "pending": crate::agent::pending(ctx)? })),
         "spawn_agent" => spawn_agent_tool(ctx, a),
@@ -1239,13 +1291,32 @@ fn run_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
 
 /// Server-side `wait`; a timeout becomes a tool error that says what the pane is doing.
 fn wait_exit(ctx: &Ctx, target: &str, timeout: f64) -> Result<Value> {
+    wait_until(ctx, target, None, false, timeout)
+}
+
+/// Server-side `wait` (no polling), optionally with `until` / `fresh` (v0.6).
+fn wait_until(
+    ctx: &Ctx,
+    target: &str,
+    until: Option<&str>,
+    fresh: bool,
+    timeout: f64,
+) -> Result<Value> {
     let mut conn = ctx.connect()?;
-    match conn.call("wait", json!({ "target": target, "timeout_s": timeout })) {
+    let mut p = json!({ "target": target, "timeout_s": timeout });
+    if let Some(u) = until {
+        p["until"] = json!(u);
+    }
+    if fresh {
+        p["fresh"] = json!(true);
+    }
+    match conn.call("wait", p) {
         Ok(r) => Ok(json!({
             "pane": target,
             "exit_code": r.get("exit_code"),
             "state": r.pointer("/status/state"),
             "reason": r.pointer("/status/reason"),
+            "attention": r.get("attention"),
         })),
         Err(e)
             if e.downcast_ref::<ServerError>()
@@ -1345,6 +1416,7 @@ mod tests {
                 "wait",
                 "capture",
                 "session_tree",
+                "attention",
                 "pending_prompts",
                 "plan_status",
                 "search_history",

@@ -279,8 +279,32 @@ Kitty animation and relative placements, animated GIFs and one memory budget for
 **Documentation**<br>
 [CLI](docs/cli.md), [config](docs/config.md), [MCP](docs/mcp.md), [plans](docs/plans.md),
 [SSH](docs/ssh.md), [web](docs/web.md), [sharing](docs/sharing.md), [runbooks](docs/runbooks.md),
-[bidi](docs/bidi.md), [graphics](docs/graphics.md), [security](docs/SECURITY.md),
+[bidi](docs/bidi.md), [graphics](docs/graphics.md), [attention](docs/attention.md),
+[sessions](docs/sessions.md), [goldens](docs/goldens.md), [security](docs/SECURITY.md),
 [architecture](docs/ARCHITECTURE.md).
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+**Agent awareness**<br>
+Badges show which panes ask for approval or input, rang the bell or finished; an agents
+overview lists them all, and `lb wait --until prompt` waits for one ([`docs/attention.md`](docs/attention.md)).
+
+</td>
+<td valign="top">
+
+**Workspaces**<br>
+`ladybird.layout()` in init.lua and `lb layout save/load`; panes marked `rerun` start their
+command again after a restart or reboot ([`docs/sessions.md`](docs/sessions.md)).
+
+</td>
+<td valign="top">
+
+**SSH forwarding**<br>
+`lb ssh -L/-R/-A/-J`: port and agent forwarding, multi-hop ProxyJump, reconnects that keep
+forwards, and passphrase and host-key prompts inside the window ([`docs/ssh.md`](docs/ssh.md)).
 
 </td>
 </tr>
@@ -479,6 +503,16 @@ Measured for 0.5.0 (see `docs/agents/*-v5.md`); the end-to-end table above was n
 - Bidi on Latin text, full 120x40 screen build (offscreen, min of 3x300): 0.144 ms with bidi
   off, 0.147 ms with it on. A screen of RTL and Arabic text takes 0.694 ms.
 - Web client: 112,627 B gzipped (was 75,071 B), with mouse, images and the PWA shell added.
+
+### 0.6.0 changes
+
+Measured for 0.6.0 (see `docs/agents/*-v6.md`); the end-to-end table above was not re-run.
+
+- Attention tracking on the feed path: 0.03 % of a parse turn at 64 KiB chunks, 0.17 % at
+  4 KiB (release, in-loop timing).
+- 42 golden-image scenes render and compare offscreen in about 4 s; the real-browser web
+  suite runs 90 checks in about 4 minutes.
+- Web client: 113,122 B gzipped (was 112,627 B).
 
 ## Architecture
 

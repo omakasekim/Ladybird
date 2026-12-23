@@ -40,6 +40,18 @@ pub struct SshSpec {
     /// master: no `control_path`, no forwarded socket file; each client opens its own session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native: bool,
+    /// (v0.6, native) ProxyJump override, as `-J` (`a,b` or `none`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump: Option<String>,
+    /// (v0.6, native) `-L` forwards (`[bind:]port:host:hostport`) a GUI domain sets up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_forwards: Vec<String>,
+    /// (v0.6, native) `-R` forwards, requested again after every reconnect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_forwards: Vec<String>,
+    /// (v0.6, native) Forward ssh-agent to the host (opt-in; never to jump hosts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward_agent: bool,
 }
 
 /// The ssh binary: `$LADYBIRD_SSH` (tests) or `ssh`.
@@ -74,6 +86,10 @@ impl SshSpec {
             remote_bin: None,
             options: Vec::new(),
             native: false,
+            jump: None,
+            local_forwards: Vec::new(),
+            remote_forwards: Vec::new(),
+            forward_agent: false,
         }
     }
 

@@ -66,6 +66,18 @@ pub enum ConnectSub {
         /// Native: answer yes to the install question (never to host keys).
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Native: a local forward the GUI sets up for this server (repeatable).
+        #[arg(short = 'L', value_name = "[BIND:]PORT:HOST:HOSTPORT")]
+        local: Vec<String>,
+        /// Native: a remote forward the GUI requests for this server (repeatable).
+        #[arg(short = 'R', value_name = "[BIND:]PORT:HOST:HOSTPORT")]
+        remote: Vec<String>,
+        /// Native: forward ssh-agent to this server from the GUI (opt-in).
+        #[arg(short = 'A', long = "forward-agent")]
+        forward_agent: bool,
+        /// Native: jump hosts, as `ssh -J` (`a,b` or `none`).
+        #[arg(short = 'J', long = "jump", value_name = "HOSTS")]
+        jump: Option<String>,
     },
 }
 
@@ -192,12 +204,18 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
             openssh,
             install,
             yes,
+            local,
+            remote,
+            forward_agent,
+            jump,
         }) if !openssh && std::env::var_os("LADYBIRD_SSH").is_none_or(|s| s.is_empty()) => {
             if !options.is_empty() {
                 bail!("-o options are for OpenSSH; pass --openssh, or put them in ~/.ssh/config");
             }
+            crate::ssh::parse_forwards(&local, "-L")?;
+            crate::ssh::parse_forwards(&remote, "-R")?;
             let name = crate::ssh::server_name(args.name, &target)?;
-            let r = crate::ssh::route(&target, port, None)?;
+            let r = crate::ssh::route(&target, port, None, jump.as_deref())?;
             let mut domain = lb_remote::native::Domain::new(r, crate::ssh::options(false));
             domain.remote_home = remote_home;
             domain.remote_bin = remote_bin;
@@ -216,6 +234,10 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
                 &domain,
                 &boot.socket,
                 Some(clipboard_sync),
+                crate::ssh::Saved {
+                    jump,
+                    forwards: Some((local, remote, forward_agent)),
+                },
             )?;
             let mut conn = crate::ssh::open_conn(&domain)?;
             let info = conn.call("server.info", json!({}))?;
@@ -239,8 +261,17 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
             remote_home,
             remote_bin,
             options,
+            local,
+            remote,
+            forward_agent,
+            jump,
             ..
         }) => {
+            if !local.is_empty() || !remote.is_empty() || forward_agent || jump.is_some() {
+                bail!(
+                    "-L, -R, -A and -J are for the native client; with --openssh put them in ~/.ssh/config"
+                );
+            }
             let name = match args.name {
                 Some(n) => {
                     if !valid_name(&n) {

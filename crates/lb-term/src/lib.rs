@@ -17,6 +17,7 @@
 pub mod bidi;
 mod cold;
 mod counting;
+mod emoji;
 mod fast;
 mod grapheme;
 pub mod graphics;

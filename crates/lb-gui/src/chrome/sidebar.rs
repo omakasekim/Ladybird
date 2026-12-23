@@ -20,6 +20,8 @@ pub struct Sidebar {
     scroll: f32,
     content_h: f32,
     scratch: String,
+    /// Attention badge text (agents.rs).
+    badge: String,
 }
 
 /// Row drawing cursor (content coordinates, scrolled).
@@ -342,6 +344,27 @@ impl Sidebar {
             });
             return false;
         }
+        // [attention] "Overview" chip: the agents overview (agents.rs).
+        let label = i18n::t(K::AgOverview);
+        let ow = cx.m.width(cx.p, label, FONT_XS, Weight::Medium) + 12.0;
+        let chip = Rect::new((chip.right() + 4.0).round(), chip.y, ow, 18.0);
+        let oh = hit(cx.input, chip);
+        cx.p.rect(chip, RADIUS_SM, if oh.hover { t.hover } else { t.selected });
+        cx.p.text(
+            chip.x + 6.0,
+            chip.center_v(lh),
+            label,
+            FONT_XS,
+            Weight::Medium,
+            t.text_muted,
+        );
+        if oh.clicked {
+            cx.out.push(Intent::Action {
+                name: "agents.overview".into(),
+                args: serde_json::json!({}),
+            });
+            return false;
+        }
         let mut x = r.right() - 8.0;
         for (st, n) in c.by_state().into_iter().rev() {
             if n == 0 {
@@ -456,6 +479,27 @@ impl Sidebar {
             }
         }
         let indent = if indent == 0.0 { 12.0 } else { indent };
+        // [attention] badge at the right end (not on the focused pane: you are looking at it).
+        let mut r = r;
+        let looking = cx
+            .state
+            .focus
+            .as_ref()
+            .is_some_and(|f| f.server == sv.id && f.pane == p.id);
+        if !looking && let Some(b) = super::agents::Badge::of(&p.attention) {
+            let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
+            let cy = if r.h >= ROW2 {
+                (r.y + 5.0).round() + lh * 0.5
+            } else {
+                r.y + r.h * 0.5
+            };
+            let mut s = std::mem::take(&mut self.badge);
+            let w = super::agents::draw_badge(cx, r.right() - 6.0, cy, b, &mut s, r.w * 0.45);
+            self.badge = s;
+            if w > 0.0 {
+                r.w -= w + 4.0;
+            }
+        }
         self.labelled(
             cx,
             r,
@@ -780,8 +824,11 @@ mod tests {
         let first = texts.iter().position(|t| *t == "Agents").expect("overview");
         assert!(first < texts.iter().position(|t| *t == "Needs you").unwrap());
         // Drawn right to left: failed/done are zero and skipped, then waiting 2, working 1.
-        // [review] then the "Review" chip.
-        assert_eq!(&texts[first + 1..first + 4], &["Review", "2", "1"]);
+        // [review] then the "Review" chip, [attention] then "Overview".
+        assert_eq!(
+            &texts[first + 1..first + 5],
+            &["Review", "Overview", "2", "1"]
+        );
         let t = Resolved::default();
         let (_, y) = p.text_pos("Agents").unwrap();
         let dots_on_row = |c| {
@@ -818,5 +865,24 @@ mod tests {
         let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
         assert!(!p.has_text("Agents"));
         assert!(p.has_text("Sessions"));
+    }
+
+    #[test]
+    fn attention_badges_on_pane_rows_but_not_the_focused_one() {
+        let mut st = fixture();
+        st.focus = None;
+        let sv = st.servers.get_mut("local").unwrap();
+        sv.panes.get_mut("p4").unwrap().attention.finished = Some(3);
+        sv.panes.get_mut("p2").unwrap().attention.need = Some(lb_proto::model::Need::Approval);
+        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
+        let (p, out) = frame(&mut sb, &mut m, &st, &Input::default());
+        assert!(out.is_empty());
+        assert!(p.has_text(i18n::t(K::AtApproval)), "{:?}", p.texts());
+        assert!(p.has_text("exit 3"), "{:?}", p.texts());
+        assert_eq!(p.clip_depth, 0);
+        // The focused pane shows no badge: the user is looking at it.
+        st.focus = data::focus_pane(&st.servers["local"], "p4");
+        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        assert!(!p.has_text("exit 3"), "{:?}", p.texts());
     }
 }

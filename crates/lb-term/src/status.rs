@@ -11,6 +11,7 @@
 //! All methods take `now`, so tests inject time. Call [`StatusTracker::next_deadline`] to sleep
 //! exactly until the next possible change: no polling, idle CPU stays at zero.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lb_proto::model::{Agent, StatusState};
@@ -139,6 +140,8 @@ pub struct StatusTracker {
     /// The screen has not been checked since the last output.
     screen_dirty: bool,
     exited: bool,
+    /// User patterns (setting `attention.patterns`, lowercase) that also mean "waiting".
+    extra_waiting: Option<Arc<[String]>>,
 }
 
 impl StatusTracker {
@@ -160,7 +163,20 @@ impl StatusTracker {
             shell_integration: false,
             screen_dirty: false,
             exited: false,
+            extra_waiting: None,
         }
+    }
+
+    /// Extra "the program asks you something" patterns, matched like the built-in ones
+    /// (case-insensitive substrings of the last screen lines, only once output settles).
+    /// Patterns must already be lowercase; empty ones are ignored.
+    pub fn set_extra_waiting(&mut self, patterns: Option<Arc<[String]>>) {
+        self.extra_waiting = patterns.filter(|p| p.iter().any(|x| !x.is_empty()));
+    }
+
+    /// Whether a shell command (OSC 133 C without D yet) is running.
+    pub fn command_running(&self) -> bool {
+        self.command_running
     }
 
     pub fn state(&self) -> StatusState {
@@ -314,7 +330,9 @@ impl StatusTracker {
 
     /// Process restarted in the same pane.
     pub fn on_restart(&mut self) {
+        let extra = self.extra_waiting.take();
         *self = StatusTracker::with_timings(self.is_agent, self.timings);
+        self.extra_waiting = extra;
     }
 
     /// Time-based transitions. Returns the new state if it changed.
@@ -372,7 +390,13 @@ impl StatusTracker {
         for line in lines.iter().rev() {
             lower.clear();
             lower.extend(line.chars().flat_map(char::to_lowercase));
-            if !waiting && WAITING_PATTERNS.iter().any(|p| lower.contains(p)) {
+            if !waiting
+                && (WAITING_PATTERNS.iter().any(|p| lower.contains(p))
+                    || self.extra_waiting.as_deref().is_some_and(|x| {
+                        x.iter()
+                            .any(|p| !p.is_empty() && lower.contains(p.as_str()))
+                    }))
+            {
                 waiting = true;
             }
             if !busy && WORKING_PATTERNS.iter().any(|p| lower.contains(p)) {
@@ -521,6 +545,31 @@ mod tests {
         );
         assert_eq!(b.reason(), Some("Do you want to proceed?"));
         assert_eq!(b.tick_with_screen(ms(900), &term), None);
+    }
+
+    #[test]
+    fn extra_patterns_mean_waiting() {
+        let mut term = Terminal::new(60, 5, 100);
+        term.feed("Deploy to PROD now? type the name to confirm".as_bytes());
+        let t0 = Instant::now();
+        let mut a = StatusTracker::new(true);
+        a.on_output(t0, b"x");
+        assert_eq!(
+            a.tick_with_screen(t0 + Duration::from_millis(400), &term),
+            None
+        );
+        let mut b = StatusTracker::new(true);
+        b.set_extra_waiting(Some(vec!["type the name to confirm".to_string()].into()));
+        b.on_output(t0, b"x");
+        assert_eq!(
+            b.tick_with_screen(t0 + Duration::from_millis(400), &term),
+            Some(StatusState::Waiting)
+        );
+        b.on_restart();
+        assert!(b.extra_waiting.is_some());
+        let mut c = StatusTracker::new(true);
+        c.set_extra_waiting(Some(vec![String::new()].into()));
+        assert!(c.extra_waiting.is_none());
     }
 
     #[test]
