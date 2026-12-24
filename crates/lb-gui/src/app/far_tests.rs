@@ -97,10 +97,11 @@ impl Drive {
         }
     }
 
-    /// Until nothing has come over the link for a second.
+    /// Until nothing has come over the link for two seconds: one second after the last key the window asks for older
+    /// lines, and what the end of a command means for its pane comes 1.3 s after it.
     fn quiet(&mut self) {
         let mut last = (Instant::now(), self.way().from_server());
-        while last.0.elapsed() < Duration::from_secs(1) {
+        while last.0.elapsed() < Duration::from_secs(2) {
             self.rest(20);
             let n = self.way().from_server();
             if n != last.1 {
@@ -348,6 +349,7 @@ fn a_tab_that_was_shown_before() {
     d.at_last("the other tab", |a| prompt(a, "p3"));
     d.quiet();
     d.elsewhere("p1", "echo while away\r", "\nwhile away\n$");
+    d.quiet();
     let bytes = d.way().from_server();
     d.key("cmd+shift+[");
     assert!(prompt(&d.app, "p1") && prompt(&d.app, "p2"), "at once");
