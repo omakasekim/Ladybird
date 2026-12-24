@@ -541,7 +541,7 @@ fn load(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
         started: Vec::new(),
         warnings: Vec::new(),
     };
-    let sid = {
+    let (sid, mut goes) = {
         let mut m = srv.model.lock();
         if !always_new && let Some(si) = m.sessions.iter().position(|s| s.name == session_name) {
             let s = m.sessions[si].clone();
@@ -601,13 +601,13 @@ fn load(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
             created_at: now_s(),
         });
         m.active_session = Some(sid.clone());
-        sid
+        let nums: Vec<u32> = b.started.iter().map(|s| s.num).collect();
+        (sid, crate::resume::start(&mut m, &nums))
     };
     let mut failed = Vec::new();
     let mut panes = Vec::new();
     for s in std::mem::take(&mut b.started) {
-        let prelude = (!s.prelude.is_empty()).then_some(s.prelude.as_slice());
-        match srv.start_pane(s.num, s.env, prelude) {
+        match srv.start_going(s.num, s.env, s.prelude, goes.remove(&s.num)) {
             Ok(p) => panes.push(p.id),
             Err(e) => failed.push(json!({ "pane": format!("p{}", s.num), "error": e.message })),
         }

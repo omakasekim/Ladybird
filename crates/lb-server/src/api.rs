@@ -11,7 +11,7 @@ use lb_proto::{Request, ServerInfo};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// (name, summary, params schema-ish)
 pub const METHODS: &[(&str, &str, &str)] = &[
@@ -151,7 +151,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "pane.fork",
-        "New split in the same cwd running the resume command (or the command); records lineage",
+        "New split in the same folder: an agent goes on in a copy of the conversation, anything else runs again; records lineage",
         r#"{"target":"pane","direction?":"right|left|below|above","label?":"string","block?":"\"last\"|int"}"#,
     ),
     (
@@ -1115,6 +1115,7 @@ async fn pane_io_call(
             };
             let rt = srv.terminal(num)?;
             crate::attention::on_input(srv, &rt, &data);
+            srv.may_choose(&rt, &data);
             srv.shares.tap(num, &data);
             rt.note_sent();
             if !rt.write_input(&data).await {
@@ -1203,7 +1204,7 @@ async fn pane_io_call(
         }
         "pane.restart" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            let pane = srv.restart_pane(num, None)?;
+            let pane = srv.restart_pane(num)?;
             Ok(json!({ "pane": pane }))
         }
         "pane.fork" => {
@@ -1212,13 +1213,22 @@ async fn pane_io_call(
                 Some(d) => split_dir(&d).ok_or_else(|| ApiErr::bad("bad direction"))?,
                 None => Direction::Right,
             };
-            let (command, shell) = {
+            let rules = srv.config.read().resume_rules.clone();
+            let still = srv.untouched(target);
+            // A shell may be back at its prompt since the last look.
+            if let Some(rt) = srv.pane_rt(target) {
+                srv.check_foreground(&rt, Instant::now());
+            }
+            let (go, command, agent, shell) = {
                 let m = srv.model.lock();
                 let x = m
                     .panes
                     .get(&target)
                     .ok_or_else(|| ApiErr::not_found("no such pane"))?;
-                (crate::tree::fork_command(x), m.shells.contains(&target))
+                let go = crate::resume::fork(&m, target, &rules, still);
+                let own = || x.resume.clone().unwrap_or_else(|| x.command.clone());
+                let command = go.as_ref().map_or_else(own, |g| g.command.clone());
+                (go, command, x.agent, m.shells.contains(&target))
             };
             let label = os(&p, "label").filter(|l| !l.is_empty());
             if let Some(l) = &label
@@ -1247,8 +1257,11 @@ async fn pane_io_call(
                     forked_at: now_s(),
                     worktree: None,
                 });
+                if go.is_some() {
+                    x.agent = x.agent.or(agent);
+                }
             }
-            let pane = srv.start_pane(num, Vec::new(), None)?;
+            let pane = srv.start_going(num, Vec::new(), Vec::new(), go)?;
             Ok(json!({ "pane": pane }))
         }
         _ => Err(unknown_method(method)),

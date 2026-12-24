@@ -3,9 +3,8 @@
 Three features make Ladybird a place to run many coding agents at once:
 
 - **Worktree isolation.** Each agent gets its own git worktree and branch. Agents never edit the
-  same checkout, and `claude --continue` (and the other resume rules) resume each agent's own
-  conversation after a server restart, not whichever conversation ran last in a shared
-  directory.
+  same checkout, and after a server restart each is back in its own conversation without a question
+  ([sessions.md](sessions.md), "Agents and their conversations").
 - **Plans.** A TOML file describes a DAG of tasks: shell commands or agents with prompts. Tasks
   start in panes as their dependencies succeed, with timeouts, retries and success criteria. The
   plan survives a server restart.

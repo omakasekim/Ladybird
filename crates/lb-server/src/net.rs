@@ -139,6 +139,7 @@ async fn handle_binary(
             }
             if let Some(rt) = srv.pane_rt(pane) {
                 crate::attention::on_input(srv, &rt, data);
+                srv.may_choose(&rt, data);
                 srv.shares.tap(pane, data);
                 rt.write_input(data).await;
             }

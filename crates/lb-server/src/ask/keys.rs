@@ -34,6 +34,18 @@ impl Keys {
         }
         all
     }
+
+    /// Whether Enter is pressed in `data`, plain or as the kitty keyboard protocol has it.
+    ///
+    /// ```
+    /// use lb_server::ask::Keys;
+    /// assert!(Keys::enter(b"\r") && Keys::enter(b"fix it\r") && Keys::enter(b"\x1b[13u"));
+    /// assert!(!Keys::enter(b"\x1b[B") && !Keys::enter(b"13"));
+    /// ```
+    pub fn enter(data: &[u8]) -> bool {
+        let coded = |w: &[u8]| w.starts_with(b"\x1b[13") && matches!(w[4], b'u' | b';');
+        data.contains(&b'\r') || data.windows(5).any(coded)
+    }
 }
 
 /// The first key or report of `data`, and how many bytes it has.

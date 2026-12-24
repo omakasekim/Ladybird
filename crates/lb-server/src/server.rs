@@ -4,11 +4,10 @@ use crate::conn::ConnQueue;
 use crate::layout;
 use crate::luahost::{self, ConfigState, Host, LuaHandle};
 use crate::pty::{self, PaneInner, PaneRt, Spawn};
+use crate::resume::Go;
 use crate::term::{self, Started, TermEvent};
 use crate::{git, procinfo, shellint, upload};
-use lb_proto::model::{
-    Agent, Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab,
-};
+use lb_proto::model::{Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab};
 use lb_proto::{ErrorCode, RpcError, StateSnapshot};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
@@ -365,6 +364,9 @@ pub struct Server {
     pub save: crate::journal::SaveHealth,
     /// One task, several agents (fleet/mod.rs).
     pub fleets: crate::fleet::Fleets,
+    /// Agents that were just started to go on with a conversation: when, and the command to run
+    /// when there is none (resume.rs).
+    going_on: Mutex<HashMap<u32, (Instant, Vec<String>)>>,
     /// The computer's clock against the time since it started, in milliseconds, as the `since`
     /// times in the model have it (`redate`).
     clock_offset: Mutex<i128>,
@@ -427,6 +429,7 @@ impl Server {
             shares: crate::share::Shares::load(&home),
             hosts: crate::hosts::Hosts::load(&home),
             fleets: crate::fleet::Fleets::load(&home),
+            going_on: Mutex::default(),
             home,
             token,
             started_at: now_s(),
@@ -828,19 +831,82 @@ impl Server {
         )
     }
 
-    /// Respawn the pane's command in place (keeps scrollback).
-    pub fn restart_pane(
+    /// Start a new pane that may go on with a conversation (resume.rs). `prelude` is shown first.
+    pub fn start_going(
         self: &Arc<Self>,
         num: u32,
-        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+        mut prelude: Vec<u8>,
+        go: Option<Go>,
     ) -> ApiResult<Pane> {
+        if let Some(go) = &go {
+            prelude.extend_from_slice(&dim(&go.note));
+            self.goes_on(num, go);
+        }
+        let prelude = (!prelude.is_empty()).then_some(prelude.as_slice());
+        let pane = self.start_pane(num, env, prelude)?;
+        if go.is_some_and(|g| g.asks)
+            && let Some(rt) = self.pane_rt(num)
+        {
+            self.asks_which(&rt);
+        }
+        Ok(pane)
+    }
+
+    /// The program of pane `num` is about to start with `go`.
+    fn goes_on(&self, num: u32, go: &Go) {
+        let mut list = self.going_on.lock();
+        match &go.fresh {
+            Some(fresh) => list.insert(num, (Instant::now(), fresh.clone())),
+            None => list.remove(&num),
+        };
+    }
+
+    /// Nobody typed into the pane since its program was started.
+    pub fn untouched(&self, num: u32) -> bool {
+        let typed = |rt: Arc<PaneRt>| rt.inner.lock().tracker.last_input().is_some();
+        !self.pane_rt(num).is_some_and(typed)
+    }
+
+    /// The agent in this pane shows its conversations. The user sees which panes wait for that.
+    fn asks_which(&self, rt: &Arc<PaneRt>) {
+        let which = lb_proto::model::WHICH;
+        self.track(rt, |i| i.tracker.on_notify(Instant::now(), which));
+        crate::attention::with(self, rt, |_| {});
+    }
+
+    /// `data` is typed into a pane. Enter ends the wait for a choice.
+    pub fn may_choose(&self, rt: &Arc<PaneRt>, data: &[u8]) {
+        if crate::ask::Keys::enter(data) {
+            self.track(rt, |i| i.tracker.on_chosen(Instant::now()));
+        }
+    }
+
+    /// Start the pane's command again in place (keeps scrollback).
+    pub fn restart_pane(self: &Arc<Self>, num: u32) -> ApiResult<Pane> {
+        let rules = self.config.read().resume_rules.clone();
+        let still = self.untouched(num);
+        let go = crate::resume::once_again(&self.model.lock(), num, &rules, still);
+        let mut text = RESTARTED.to_vec();
+        if let Some(go) = &go {
+            text.extend_from_slice(&dim(&go.note));
+        }
+        let pane = self.respawn(num, go.as_ref(), &text)?;
+        if go.is_some_and(|g| g.asks)
+            && let Some(rt) = self.pane_rt(num)
+        {
+            self.asks_which(&rt);
+        }
+        Ok(pane)
+    }
+
+    /// Start the program of a pane in place, below `text`: what `go` says, else its command.
+    fn respawn(self: &Arc<Self>, num: u32, go: Option<&Go>, text: &[u8]) -> ApiResult<Pane> {
         let rt = self
             .pane_rt(num)
             .ok_or_else(|| ApiErr::not_found("no such pane"))?;
         rt.kill();
-        rt.renew(
-            b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restarted \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n",
-        );
+        rt.renew(text);
         // Nothing about the old program is published from here on.
         let mut done = rt.published.lock();
         let pane = {
@@ -849,9 +915,8 @@ impl Server {
                 .panes
                 .get_mut(&num)
                 .ok_or_else(|| ApiErr::not_found("no such pane"))?;
-            if let Some(c) = command {
-                p.agent = term::detect_agent(&agent_cmdline(&c));
-                p.command = c;
+            if let Some(go) = go {
+                p.command = go.command.clone();
             } else if pty::is_interactive_shell(&p.command) {
                 // An agent that was typed into it has ended with it.
                 p.agent = None;
@@ -881,6 +946,10 @@ impl Server {
         });
         drop(done);
         crate::attention::with(self, &rt, |_| {});
+        match go {
+            Some(go) => self.goes_on(num, go),
+            None => drop(self.going_on.lock().remove(&num)),
+        }
         let pid = self
             .spawn_into(
                 &rt,
@@ -902,10 +971,45 @@ impl Server {
         out.ok_or_else(|| ApiErr::not_found("pane vanished"))
     }
 
+    /// An agent that was to go on with a conversation has ended at once, with an error and before
+    /// anybody typed: there is none, or it cannot be opened. A new one starts instead. Once: the
+    /// next end is the end.
+    fn starts_afresh(self: &Arc<Self>, rt: &Arc<PaneRt>, code: i32) -> bool {
+        let Some((at, command)) = self.going_on.lock().remove(&rt.num) else {
+            return false;
+        };
+        let typed = rt.inner.lock().tracker.last_input().is_some();
+        if !is_error(code) || typed || at.elapsed() > NOTHING_THERE {
+            return false;
+        }
+        let (srv, rt) = (self.clone(), rt.clone());
+        // Not here: this is the thread that reads from all panes.
+        self.rt.spawn_blocking(move || {
+            if srv.shutting.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut text = b"\r\n".to_vec();
+            text.extend_from_slice(&dim(&format!(
+                "It ended with exit code {code}, so a new conversation starts."
+            )));
+            let go = Go {
+                command,
+                note: String::new(),
+                asks: false,
+                fresh: None,
+            };
+            if let Err(e) = srv.respawn(rt.num, Some(&go), &text) {
+                srv.stays_without(&rt, &go.command, &e.message);
+            }
+        });
+        true
+    }
+
     /// Close a pane: kill its process, remove it from the layout.
     pub fn close_pane(&self, num: u32) -> bool {
         let removed = self.model.lock().remove_pane(num);
         self.closed.forget(num);
+        self.going_on.lock().remove(&num);
         if let Some(h) = self.history.get() {
             h.forget_pane(num);
         }
@@ -1137,7 +1241,7 @@ impl Server {
 
     /// See which agent runs in the foreground of a pane (`claude` that was typed into a shell, say).
     /// Returns whether that is another one than before, or none any more.
-    fn check_foreground(&self, rt: &Arc<PaneRt>, now: Instant) -> bool {
+    pub fn check_foreground(&self, rt: &Arc<PaneRt>, now: Instant) -> bool {
         let Some(leader) = rt.foreground_pid() else {
             return false;
         };
@@ -1341,7 +1445,8 @@ impl Server {
     }
 
     pub fn on_exit(self: &Arc<Self>, rt: &Arc<PaneRt>, epoch: u64, code: i32) {
-        if self.shutting.load(Ordering::SeqCst) || !rt.finish(epoch) {
+        if self.shutting.load(Ordering::SeqCst) || !rt.finish(epoch) || self.starts_afresh(rt, code)
+        {
             return;
         }
         let cfg = self.attn.get();
@@ -1584,6 +1689,7 @@ impl Server {
         model.version = model.version.max(1);
         model.repair();
         let rules = self.config.read().resume_rules.clone();
+        let mut goes = crate::resume::all_again(&model, &rules);
         // (pane, prelude hint, env)
         type Plan = (u32, Vec<u8>, Vec<(String, String)>);
         let mut plans: Vec<Plan> = Vec::new();
@@ -1598,9 +1704,10 @@ impl Server {
                     .get(&num)
                     .and_then(|r| crate::workspace::rerun_plan(self, r));
                 let shell;
-                (hint, env, shell) = self.next_program(p, &rules, rerun);
+                (hint, env, shell) = self.next_program(p, goes.get(&num), rerun);
                 if shell {
                     model.shells.insert(num);
+                    goes.remove(&num);
                 }
             } else {
                 // An agent that was typed into it has ended with it.
@@ -1636,7 +1743,13 @@ impl Server {
                 rt.renew(RESTORED);
             }
             rt.inject(&hint);
-            self.start_restored(&rt, env);
+            let go = goes.remove(&rt.num);
+            if let Some(go) = &go {
+                self.goes_on(rt.num, go);
+            }
+            if self.start_restored(&rt, env) && go.is_some_and(|g| g.asks) {
+                self.asks_which(&rt);
+            }
         }
         self.changed();
     }
@@ -1663,18 +1776,17 @@ impl Server {
         self.tell("Older Ladybird server", &text);
     }
 
-    /// Set what a restored pane that was no shell runs now: its resume command, the same command
+    /// Set what a restored pane that was no shell runs now: what it goes on with, the same command
     /// again (`rerun`, with its env), or a shell. Returns what to tell in the pane, the env, and
     /// whether it is a shell.
     fn next_program(
         &self,
         p: &mut Pane,
-        rules: &[(String, Vec<String>)],
+        go: Option<&Go>,
         rerun: Option<Vec<(String, String)>>,
     ) -> (Vec<u8>, Vec<(String, String)>, bool) {
         let (mut hint, mut env, mut shell) = (Vec::new(), Vec::new(), false);
-        let resume = p.resume.clone().or_else(|| resume_rule(rules, p));
-        let resume = match (resume, rerun) {
+        let resume = match (go.map(|g| g.command.clone()), rerun) {
             (Some(r), Some(e)) => {
                 env = e;
                 Some(r)
@@ -1701,7 +1813,10 @@ impl Server {
             );
         }
         match resume.filter(|_| lost.is_none()) {
-            Some(cmd) => p.command = cmd,
+            Some(cmd) => {
+                p.command = cmd;
+                hint.extend_from_slice(&go.map(|g| dim(&g.note)).unwrap_or_default());
+            }
             None => {
                 hint.extend_from_slice(
                     format!(
@@ -1752,18 +1867,13 @@ impl Server {
     /// removes the pane: its place in the layout, its scrollback and its command are the user's.
     /// A program that is gone (a shell uninstalled or moved by an upgrade) falls back to the
     /// default shell; when even that fails (no file descriptors, no processes) the pane stays,
-    /// says why, and can be restarted.
-    fn start_restored(self: &Arc<Self>, rt: &Arc<PaneRt>, mut env: Vec<(String, String)>) {
+    /// says why, and can be restarted. Returns whether it is its own program that runs.
+    fn start_restored(self: &Arc<Self>, rt: &Arc<PaneRt>, mut env: Vec<(String, String)>) -> bool {
         let num = rt.num;
         let Some(pane) = self.model.lock().panes.get(&num).cloned() else {
-            return;
+            return false;
         };
         env.extend(self.fleets.pane_env(&pane));
-        let note = |what: &[String], e: &anyhow::Error, then: &str| {
-            crate::log(&format!("restore p{num}: {}: {e:#}", lb_shell_join(what)));
-            let text = lb_term::clean_text(&format!("{}: {e:#}", lb_shell_join(what)));
-            rt.inject(format!("\x1b[31m(could not start {text})\x1b[0m\r\n{then}").as_bytes());
-        };
         let started = match self.spawn_into(rt, &pane.command, &pane.cwd, env, pane.cols, pane.rows)
         {
             Ok(pid) => Ok((pid, None)),
@@ -1772,7 +1882,7 @@ impl Server {
                 if shell == pane.command {
                     Err(e)
                 } else {
-                    note(&pane.command, &e, "");
+                    self.says_no(rt, &pane.command, &format!("{e:#}"));
                     // No agent, and what it prints first is a greeting.
                     rt.inner.lock().set_agent(None);
                     rt.set_shell(&shell);
@@ -1781,45 +1891,60 @@ impl Server {
                 }
             }
         };
-        let mut m = self.model.lock();
-        let Some(p) = m.panes.get_mut(&num) else {
-            return;
-        };
         match started {
             Ok((pid, shell)) => {
+                let own = shell.is_none();
+                let mut m = self.model.lock();
+                let Some(p) = m.panes.get_mut(&num) else {
+                    return false;
+                };
                 p.pid = pid;
                 let (id, cwd) = (p.id.clone(), p.cwd.clone());
                 if let Some(s) = shell {
                     p.command = s;
                     p.agent = None;
                     m.shells.insert(num);
+                    self.going_on.lock().remove(&num);
                 }
                 drop(m);
                 if let Some(g) = self.git.get() {
                     g.request(&id, &cwd);
                 }
+                own
             }
             Err(e) => {
-                p.status = Status {
-                    state: StatusState::Failed,
-                    reason: Some("could not start".into()),
-                    since: now_s(),
-                    source: StatusSource::Exit,
-                };
-                p.exit_code = Some(127);
-                let cmd = p.command.clone();
-                drop(m);
-                rt.wait_tx.send_modify(|w| {
-                    w.exit_code = Some(127);
-                    w.state = StatusState::Failed;
-                });
-                note(
-                    &cmd,
-                    &e,
-                    "\x1b[2m(restart this pane to try again)\x1b[0m\r\n",
-                );
+                self.stays_without(rt, &pane.command, &format!("{e:#}"));
+                false
             }
         }
+    }
+
+    /// Say in the pane and in the log that `command` could not be started.
+    fn says_no(&self, rt: &Arc<PaneRt>, command: &[String], why: &str) {
+        let text = lb_term::clean_text(&format!("{}: {why}", lb_shell_join(command)));
+        crate::log(&format!("{}: could not start {text}", rt.id));
+        rt.inject(format!("\x1b[31m(could not start {text})\x1b[0m\r\n").as_bytes());
+    }
+
+    /// Nothing could be started in a pane. It stays, says why, and can be started again.
+    fn stays_without(&self, rt: &Arc<PaneRt>, command: &[String], why: &str) {
+        self.says_no(rt, command, why);
+        rt.inject(&dim("restart this pane to try again"));
+        self.going_on.lock().remove(&rt.num);
+        if let Some(p) = self.model.lock().panes.get_mut(&rt.num) {
+            p.status = Status {
+                state: StatusState::Failed,
+                reason: Some("could not start".into()),
+                since: now_s(),
+                source: StatusSource::Exit,
+            };
+            p.exit_code = Some(127);
+        }
+        rt.wait_tx.send_modify(|w| {
+            w.exit_code = Some(127);
+            w.state = StatusState::Failed;
+        });
+        self.changed();
     }
 }
 
@@ -1914,27 +2039,6 @@ pub fn resume_allowed(cmd: &[String], pane_cmd: &[String], fg: &[String]) -> boo
         || (name == prog_name(fg) && lb_term::status::detect_agent(fg).is_some())
 }
 
-fn resume_rule(rules: &[(String, Vec<String>)], p: &Pane) -> Option<Vec<String>> {
-    let base = p
-        .command
-        .first()
-        .map(|c| c.rsplit('/').next().unwrap_or(c).to_string())
-        .unwrap_or_default();
-    let agent = p.agent.map(|a| match a {
-        Agent::Claude => "claude",
-        Agent::Codex => "codex",
-        Agent::Gemini => "gemini",
-        Agent::Aider => "aider",
-        Agent::Other => "",
-    });
-    for (k, v) in rules {
-        if *k == base || Some(k.as_str()) == agent {
-            return Some(v.clone());
-        }
-    }
-    p.agent.and_then(term::default_resume)
-}
-
 /// `timeout_s` of a Lua `ui.pick`/`ui.input`: default 60 s, capped at 600 s.
 pub fn ui_timeout(params: &Value) -> Duration {
     let t = params
@@ -2007,6 +2111,25 @@ pub fn default_title(command: &[String]) -> String {
 /// Shown between the old text of a pane and its new program after a server start.
 const RESTORED: &[u8] =
     b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restored \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
+/// The same after `pane.restart`.
+const RESTARTED: &[u8] =
+    b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restarted \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
+
+/// An agent that ends with an error so soon after it was told to go on has found nothing there.
+const NOTHING_THERE: Duration = Duration::from_secs(30);
+
+/// Whether a program has ended with an error of its own. 128 and more is for one that a signal has ended.
+fn is_error(code: i32) -> bool {
+    (1..128).contains(&code)
+}
+
+/// A remark of Ladybird in a pane. Nothing for an empty one.
+fn dim(note: &str) -> Vec<u8> {
+    if note.is_empty() {
+        return Vec::new();
+    }
+    format!("\x1b[2m({})\x1b[0m\r\n", lb_term::clean_text(note)).into_bytes()
+}
 
 /// Keep at most the last 4 MiB, cut at a line start so we never begin inside an escape.
 pub fn trim_snapshot(snap: &[u8]) -> &[u8] {

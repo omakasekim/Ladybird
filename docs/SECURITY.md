@@ -213,6 +213,10 @@ itself:
 Residual risk: an agent that passes raw escapes from tool output can still name *itself* with
 hostile arguments.
 
+After a restart `claude --resume TITLE` may take the title of the terminal, which is program output too. It is one
+argument, never part of a shell command, starts with no `-`, and has no control characters. A false title can make
+Claude Code show its list or open another conversation of the user, nothing else.
+
 Tests: `server::resume_tests` and `tests/security.rs::printed_resume_commands_cannot_hijack_restore`.
 
 ### git in a pane's cwd (new, remote code execution)

@@ -61,41 +61,6 @@ pub fn fork_block(srv: &Server, parent: u32, p: Option<&Value>) -> ApiResult<Opt
     }
 }
 
-/// What a fork of `parent` runs: its resume command, else its command. A Claude Code fork
-/// continues the parent's latest conversation in a new session (`--continue --fork-session`)
-/// instead of replaying the first prompt or sharing the parent's conversation.
-pub fn fork_command(parent: &Pane) -> Vec<String> {
-    let base = parent
-        .resume
-        .clone()
-        .unwrap_or_else(|| parent.command.clone());
-    if parent.agent != Some(Agent::Claude) {
-        return base;
-    }
-    let resuming = base
-        .iter()
-        .skip(1)
-        .any(|a| matches!(a.as_str(), "--continue" | "-c" | "--resume" | "-r"));
-    let mut cmd = if resuming {
-        base
-    } else {
-        // Keep the executable (it may be a wrapper path); drop the prompt and flags. In a shell the
-        // agent was typed.
-        let own = parent
-            .command
-            .first()
-            .filter(|_| !crate::pty::is_shell(&parent.command));
-        vec![
-            own.cloned().unwrap_or_else(|| "claude".into()),
-            "--continue".into(),
-        ]
-    };
-    if !cmd.iter().any(|a| a == "--fork-session") {
-        cmd.push("--fork-session".into());
-    }
-    cmd
-}
-
 /// `lineage` param of `run`: `{ parent, block?, label?, origin?, worktree? }`. Without `origin`
 /// the parent must be a pane of this server (id or label; stored as its id). With `worktree`
 /// (`{ name, path, branch, repo, base? }`) the parent may be left out (stored as "").
@@ -524,7 +489,7 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     let mut map: HashMap<String, String> = HashMap::new();
     let mut plans: Vec<Plan> = Vec::new();
     let mut resumes: Vec<(u32, Option<Vec<String>>, Option<Lineage>)> = Vec::new();
-    let sid = 'made: {
+    let (sid, mut goes) = {
         let mut m = srv.model.lock();
         let into = match p.get("into").and_then(Value::as_str) {
             Some(s) => Some(
@@ -644,33 +609,37 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
             .and_then(|i| tabs.get(i as usize))
             .or(tabs.first())
             .map(|t| t.id.clone());
-        if let Some(i) = into {
+        let sid = if let Some(i) = into {
             let s = &mut m.sessions[i];
             s.tabs.extend(tabs);
             s.active_tab = s.active_tab.take().or(active_tab);
-            break 'made s.id.clone();
-        }
-        let sid = m.alloc_session();
-        let name = p
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| dsess.get("name").and_then(Value::as_str))
-            .map(|s| clip(s, 128))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| sid.clone());
-        m.sessions.push(Session {
-            id: sid.clone(),
-            name,
-            tabs,
-            active_tab,
-            created_at: now_s(),
-        });
-        m.active_session = Some(sid.clone());
-        sid
+            s.id.clone()
+        } else {
+            let sid = m.alloc_session();
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| dsess.get("name").and_then(Value::as_str))
+                .map(|s| clip(s, 128))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sid.clone());
+            m.sessions.push(Session {
+                id: sid.clone(),
+                name,
+                tabs,
+                active_tab,
+                created_at: now_s(),
+            });
+            m.active_session = Some(sid.clone());
+            sid
+        };
+        let nums: Vec<u32> = plans.iter().map(|p| p.num).collect();
+        (sid, crate::resume::start(&mut m, &nums))
     };
     let mut failed = Vec::new();
     for plan in plans {
-        if let Err(e) = srv.start_pane(plan.num, Vec::new(), Some(&plan.prelude)) {
+        let go = goes.remove(&plan.num);
+        if let Err(e) = srv.start_going(plan.num, Vec::new(), plan.prelude, go) {
             failed.push(json!({ "pane": plan.old, "error": e.message }));
         }
     }

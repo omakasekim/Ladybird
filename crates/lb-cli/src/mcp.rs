@@ -453,9 +453,10 @@ const TOOLS: &[Tool] = &[
         name: "fork_pane",
         title: "Fork a pane",
         read_only: false,
-        description: "Branch a pane in the session tree: a new split in the same directory that \
-            resumes the same program (an agent continues its conversation in a new session). \
-            Records parent, fork point and branch label.",
+        description: "Branch a pane in the session tree: a new split in the same directory. Claude \
+            Code and Codex go on in a copy of the pane's conversation, any other program runs \
+            again. The new pane waits with the reason \"which conversation?\" when the user has to \
+            choose the one to copy. Records parent, fork point and branch label.",
         props: || {
             json!({
                 "target": s("Pane to fork (default: this agent's own pane)"),

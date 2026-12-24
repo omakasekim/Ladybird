@@ -147,9 +147,10 @@ Panes
   (docs/graphics.md "Sizing"; the web client uses it).
 - `pane.detach { target }`.
 - `pane.capture { target, scrollback?: bool, lines?: int }` → `{ text }` (plain text, no escapes).
-- `pane.restart { target }` (respawn command in same pane, keeps scrollback, writes a dim separator line).
-- `pane.fork { target, direction? }` → `{ pane }`: new split with same cwd running the pane's `resume`
-  command if set, else its command (agent "branch" like Pi's session fork).
+- `pane.restart { target }` (respawn command in same pane, keeps scrollback, writes a dim separator line). An agent that
+  was started with a conversation keeps the one it has.
+- `pane.fork { target, direction? }` → `{ pane }`: new split in the same folder. An agent gets a copy of the pane's
+  conversation if it can make one (Claude Code, Codex), else a new one; any other program runs again.
 
 Run / automation (what agents and scripts use)
 - `run { command: [..] | "shell string", label?, cwd?, session?, split?: direction|"tab", env?: {} }` → `{ pane }`.
@@ -295,10 +296,13 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
   acknowledged change survives `kill -9` or power loss; recovery replays the journal up to the first
   torn record. Scrollback is flushed every 2 s.
 - On start the server restores sessions, tabs, layouts and scrollback. Each pane is respawned in its last
-  cwd: shells always; other programs only if they have a `resume` command (from the protocol, a known
-  agent rule — `claude` → `claude --continue`, `codex` → `codex resume --last`, `gemini` → `gemini --resume`?
-  only where the CLI supports it — or a Lua `ladybird.resume_rule`). Otherwise a shell is started and the old
-  command is shown, dimmed, as a hint line.
+  cwd: shells always; Claude Code and Codex with their conversation; other programs only if they have a `resume`
+  command (from the protocol, or a Lua `ladybird.resume_rule`). Otherwise a shell is started and the old command is
+  shown, dimmed, as a hint line.
+- Which conversation an agent goes on with is decided in `lb-server/src/resume.rs`, for all panes at once, so that no
+  two open the same (docs/sessions.md, "Agents and their conversations"). A pane whose agent shows its list is
+  `waiting` with the reason `which conversation?` (`lb_proto::model::WHICH`). An agent that ends with an error at
+  once, before anybody typed, found nothing to go on with: it is started once more with a new conversation.
 - `ladybirdd --no-restore` starts empty. `lb kill-server` stops the server gracefully (state kept).
 
 ## Snapshots

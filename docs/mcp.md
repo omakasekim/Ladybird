@@ -46,7 +46,7 @@ synchronous, single-binary CLI.
 | `send` | `target`, `text`, `enter?`, `escapes?` | **Types into the pane**: a shell runs it, an agent takes it as input |
 | `set_status` | `state`, `reason?`, `target?` (default `$LADYBIRD_PANE`) | idle, working, waiting, done, failed |
 | `notify` | `title`, `body?`, `target?` | Shown in the GUI's activity list. A desktop notification only if the user turned `notifications` on (off by default) |
-| `fork_pane` | `target?` (default own pane), `label?`, `direction?`, `block?` | Records the lineage. A Claude Code pane forks as `claude --continue --fork-session` |
+| `fork_pane` | `target?` (default own pane), `label?`, `direction?`, `block?` | Records the lineage. Claude Code and Codex go on in a copy of the pane's conversation; when it is not known which one that is, the new pane asks |
 | `session_tree` | `session?` | The fork forest (same as `lb tree --json`) |
 | `attention` | `agents?`, `all?` | Panes that need the user (docs/attention.md): `attention.need` (approval, input, stalled, bell, prompt), `unread`, `bell`, `finished` (exit code), with state, `last_line`, `elapsed_s`, session and tab. `all` includes quiet panes |
 | `ack_attention` | `target` | Clears unread, bell and finished on a pane, as if the user looked at it |
@@ -155,9 +155,10 @@ s1 main
 └─ p6 ↖p2  zsh  idle          (parent p2 is closed)
 ```
 
-Forking runs the parent's `resume` command, falling back to its command, in the same cwd. For
-Claude Code it runs `claude --continue --fork-session`, which branches the conversation instead of
-sharing it. Panes started by `lb agent spawn`, MCP `run` or `run {lineage}` from inside a pane
+A fork runs in the same folder. Claude Code (`claude --continue --fork-session`) and Codex (`codex fork --last`)
+get a copy of the parent's conversation instead of sharing it; where other panes of the folder may have the newest
+one, the copy is made of the one with the parent's title, or you choose it from the agent's list. An agent that
+cannot copy a conversation starts a new one, and any other program runs again. Panes started by `lb agent spawn`, MCP `run` or `run {lineage}` from inside a pane
 become children of that pane.
 
 ### Session files
@@ -217,9 +218,11 @@ that starts with `-` is passed after `--` (claude, codex) or as `--prompt-intera
 | gemini | `gemini ARGS [-i PROMPT]` | `gemini ARGS --resume latest` |
 | agy | `agy ARGS [-i PROMPT]` | `agy ARGS --continue` |
 
-`--continue`-style resume picks the most recent conversation in that directory. Give parallel
-agents separate directories: `lb agent spawn ... --worktree [NAME]` creates a git worktree on a
-new branch for each agent, and `lb agent finish NAME --merge|--pr|--discard` brings it home.
+These commands pick the newest conversation of the folder. Where several agents of one kind share it, each
+goes on with its own instead, or asks which one that is (docs/sessions.md, "Agents and their
+conversations"). With a folder of its own no agent has to ask, and none edits the files of
+another: `lb agent spawn ... --worktree [NAME]` creates a git worktree on a new branch for each,
+and `lb agent finish NAME --merge|--pr|--discard` brings it home.
 See docs/plans.md for worktrees and for `lb plan`, which runs a DAG of agents and commands.
 
 **Across servers:** `lb --server ws://host:7711 --token T agent spawn ...` starts the agent on

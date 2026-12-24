@@ -145,7 +145,7 @@ lb capture diff-1 -b                            # -b: with scrollback, not only 
 
 ## Parallel Agents: Worktrees and Plans
 
-Give every parallel agent its own git worktree. Then agents never edit the same checkout, and each one resumes its own conversation after a server restart:
+Give every parallel agent its own git worktree. Then agents never edit the same checkout, and after a server restart each one is back in its own conversation without asking the user which one that is:
 
 ```bash
 lb agent spawn claude --label fix-a --worktree --prompt 'Fix A. Commit, then: lb status done --reason "<summary>"'
@@ -190,7 +190,7 @@ lb plan resume feature                 # after the runner died; server restarts 
 ## Session Tree and Session Files
 
 ```bash
-lb branch [PANE] --label try-cache   # fork: same cwd, resumes the program (claude: --continue --fork-session); records parent + fork block
+lb branch [PANE] --label try-cache   # fork: same cwd, claude and codex with a copy of the conversation; records parent + fork block
 lb tree                              # fork tree per session (--json for machine use)
 lb session export main -o main.lbsession     # layout, commands, cwd, labels, lineage, scrollback; JSON + zstd, mode 0600
 lb session import main.lbsession --name copy  # commands do NOT run unless --run; scrollback is sanitized

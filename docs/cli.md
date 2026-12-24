@@ -39,7 +39,7 @@ Commands:
   focus         Focus a pane
   zoom          Toggle zoom on a pane
   restart       Restart a pane's command in place
-  fork          Fork a pane: same cwd, resume command, new split
+  fork          Fork a pane: a new split in the same folder, for an agent with a copy of its conversation
   rename        Rename a session (s1) or tab (t1)
   kill-session  Kill a session and all its panes
   upload        Upload a file to the server's uploads/ dir; prints the stored path
@@ -588,7 +588,7 @@ Options:
 ## lb fork
 
 ```
-Fork a pane: same cwd, resume command, new split
+Fork a pane: a new split in the same folder, for an agent with a copy of its conversation
 
 Usage: lb fork [OPTIONS] [TARGET]
 

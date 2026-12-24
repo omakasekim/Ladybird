@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lb_proto::model::{Agent, RESTORED, StatusState};
+use lb_proto::model::{Agent, RESTORED, StatusState, WHICH};
 
 use crate::Terminal;
 use crate::question::{self, Question};
@@ -174,16 +174,6 @@ impl Started {
 /// numbers ends a program on either.
 pub fn is_stopped(exit_code: Option<i32>) -> bool {
     matches!(exit_code, Some(145..=150))
-}
-
-/// Default resume command for a known agent (ARCHITECTURE "Persistence and restore").
-pub fn default_resume(agent: Agent) -> Option<Vec<String>> {
-    let v = |s: &[&str]| Some(s.iter().map(|x| (*x).to_owned()).collect());
-    match agent {
-        Agent::Claude => v(&["claude", "--continue"]),
-        Agent::Codex => v(&["codex", "resume", "--last"]),
-        Agent::Gemini | Agent::Aider | Agent::Other => None,
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -403,8 +393,24 @@ impl StatusTracker {
     pub fn on_input(&mut self, now: Instant) {
         self.last_input = Some(now);
         self.ended_since_input = false;
-        self.restored = false;
+        // Whoever chooses the conversation has not given it anything to do yet.
+        self.restored &= self.asks_which();
         self.waiting_for_input = false;
+    }
+
+    /// The agent shows its conversations, and the user has to choose one ([`WHICH`]).
+    fn asks_which(&self) -> bool {
+        self.state == StatusState::Waiting && !self.asked && self.reason.as_deref() == Some(WHICH)
+    }
+
+    /// Enter was pressed in the agent's list of conversations. It shows the chosen one now.
+    pub fn on_chosen(&mut self, now: Instant) -> bool {
+        if !self.asks_which() || !self.heuristics_on() {
+            return false;
+        }
+        self.waiting_for_input = false;
+        self.last_output = Some(now);
+        self.set(StatusState::Working, None)
     }
 
     /// The terminal wrote into the pane by itself: it has the focus now, or the mouse moved over it.
@@ -755,10 +761,6 @@ mod tests {
             detect_agent(&s(&["/Users/x/My Tools/claude"])),
             Some(Agent::Claude)
         );
-        assert_eq!(
-            default_resume(Agent::Claude),
-            Some(s(&["claude", "--continue"]))
-        );
     }
 
     #[test]
@@ -1096,6 +1098,38 @@ mod tests {
         assert!(s.ended_since_input() && s.last_input() == Some(t0));
         s.on_input(t0);
         assert!(!s.ended_since_input());
+    }
+
+    /// It waits until Enter chooses a conversation. That is no work, however quick the agent shows
+    /// it, and what a restart brought back is still not finished by itself.
+    #[test]
+    fn a_choice_of_a_conversation_is_no_work() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for restored in [true, false] {
+            let mut s = StatusTracker::new(true);
+            if restored {
+                s.set_restored();
+            }
+            assert!(!s.on_chosen(at(0)));
+            s.on_notify(at(0), WHICH);
+            s.on_output(at(10), b"the list");
+            s.on_input(at(5000));
+            s.on_output(at(5010), b"the next one is marked");
+            s.tick(at(10_000));
+            assert_eq!((s.state(), s.reason()), (StatusState::Waiting, Some(WHICH)));
+            s.on_input(at(11_000));
+            assert!(s.on_chosen(at(11_000)) && !s.on_chosen(at(11_001)));
+            s.on_output(at(11_010), b"the conversation");
+            assert_eq!(s.state(), StatusState::Working);
+            s.tick(at(15_100));
+            let why = restored.then_some(RESTORED);
+            assert_eq!((s.state(), s.reason()), (StatusState::Done, why));
+            s.on_input(at(16_000));
+            s.on_output(at(17_000), b"work");
+            s.tick(at(22_000));
+            assert_eq!((s.state(), s.reason()), (StatusState::Done, None));
+        }
     }
 
     /// What follows an answer at once comes within the time that counts as its echo.

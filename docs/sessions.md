@@ -18,14 +18,43 @@ every 2 seconds, also with an atomic rename. This covers a crash, `kill -9`, pow
 - each pane's last working directory (from OSC 7; if the directory is gone, your home);
 - each pane's scrollback, followed by a dim `── restored ──` line;
 - each pane's process, by these rules:
-  - shells start again as shells;
-  - agents and programs with a resume command (OSC 7711 `resume=`, `ladybird.resume_rule`,
-    or the built-in agent rules) run that command;
+  - shells start again as shells; an agent that was typed into one has ended with it;
+  - agents go on with their conversation (below), and programs with a command to go on with
+    (OSC 7711 `resume=`, `ladybird.resume_rule`) run that;
   - panes whose layout says `restore = "rerun"` run their command again;
   - anything else becomes a shell, with `(was running: …)` shown dimmed. Ladybird never
     re-runs an arbitrary command silently.
 
 `ladybirdd --no-restore` starts empty and keeps the saved sessions in `state.json.old`.
+
+### Agents and their conversations
+
+After a restart every agent goes on with the conversation it had, and no conversation is opened in two panes:
+two programs that write into the same one lose messages.
+
+- **One Claude Code or one Codex in a folder** goes on with the newest conversation of that folder:
+  `claude --continue`, `codex resume --last`.
+- **Several of one kind in a folder** would all open that same one. So each goes on with its own, as far as it is
+  known. Claude Code shows the title of its conversation as the title of the terminal: when no other pane has the
+  same title, the pane runs `claude --resume "TITLE"`. A pane that was started with a certain conversation
+  (`codex resume ID`) goes on with that one.
+- **Where it is not known which one a pane had**, the agent shows its list of conversations, and the pane says which
+  other panes were open in the folder. It waits for you with the reason `which conversation?`, in the window, in
+  `lb attention` and in `lb agent`.
+- **Gemini CLI, agy and others** have no such list on their command line. They go on when you or
+  `lb agent spawn` have set how, and only while they are alone in their folder; else a new conversation starts.
+- **When there is no conversation**, because nothing was said yet, the agent starts a new one.
+
+The program is started as it was, with the options that hold for the next start too, such as `--mcp-config`,
+`--add-dir` or `--sandbox`. Its first message is not sent again. A command of your own (`ladybird.resume_rule`) runs
+word for word, except that the part that chooses the conversation is replaced when another pane is open in the folder.
+
+The same goes for a restarted pane, for a fork (a copy of the pane's own conversation), for layouts and for
+`lb session import --run`. To be sure that each agent finds its own without a question, give each a folder of its
+own: `lb agent spawn claude --worktree` ([plans.md](plans.md)).
+
+Only the name on the terminal's title is used to tell conversations apart; Ladybird does not read the files in which
+agents keep them. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` therefore means more questions.
 
 ### When something goes wrong
 

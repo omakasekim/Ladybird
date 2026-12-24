@@ -341,7 +341,7 @@ enum Cmd {
     Zoom { target: Option<String> },
     /// Restart a pane's command in place.
     Restart { target: Option<String> },
-    /// Fork a pane: same cwd, resume command, new split.
+    /// Fork a pane: a new split in the same folder, for an agent with a copy of its conversation.
     Fork {
         target: Option<String>,
         /// right, left, below or above.

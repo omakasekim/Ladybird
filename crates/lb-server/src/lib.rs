@@ -21,6 +21,7 @@ pub mod luahost;
 pub mod net;
 pub mod procinfo;
 pub mod pty;
+pub mod resume;
 pub mod search;
 pub mod server;
 pub mod share;
