@@ -100,8 +100,6 @@ What clients of versions up to 0.7.0 have to know is summed up in docs/contract-
 - [text] lb-term `Terminal::snapshot_last(lines)`, `primary_history()`; lb-web `WebTerm::lacks_older()`. Additive.
 - [text] lb-cli attach.rs (`lb attach`, `lb ssh`): flow control, and a resync snapshot replaces the screen. / it ignored them: after a flood the screen was wrong and showed no prompt. New dev-dependency lb_term, tests/attach.rs.
 - [text] lb-web e2e: `LB_E2E_ONLY=v8:link`, and `v8:flood` with `LB_E2E_TIMES`.
-
-## Unreleased
 - [move] `session.import` takes `into` (id or name of a session): the tabs are added to it, and what it shows stays. Additive. / a second import could only make a second session.
 - [move] lb-server tree.rs: the scrollback of a session document is decoded before the model is touched. / a document refused halfway left panes without a session.
 - [move] lb-cli: new herdr.rs and import.rs (`lb import herdr`). `init::Prompter` and `tree::read_capped` are `pub(crate)` for it.
