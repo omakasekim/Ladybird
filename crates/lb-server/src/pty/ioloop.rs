@@ -491,6 +491,13 @@ impl Entry {
     /// parse wake per 64 KiB instead of per KiB.
     /// Returns the bytes read.
     fn read(&mut self, io: &'static Loop, buf: &mut [u8]) -> usize {
+        self.rt.reading.store(true, Ordering::SeqCst);
+        let n = self.read_all(io, buf);
+        self.rt.reading.store(false, Ordering::SeqCst);
+        n
+    }
+
+    fn read_all(&mut self, io: &'static Loop, buf: &mut [u8]) -> usize {
         let mut hit_eof = false;
         let mut total = 0;
         'wake: while !self.paused && total < READS_PER_WAKE * buf.len() {

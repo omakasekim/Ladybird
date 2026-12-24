@@ -205,6 +205,9 @@ pub struct PaneRt {
     current: Mutex<()>,
     /// The PTY has unflushed output (cheap check for the flusher).
     pub dirty: AtomicBool,
+    /// The I/O loop is taking output from the terminal: some of it may be in neither place, not there any
+    /// more and not in `feed` yet ([`PaneRt::behind`]).
+    reading: AtomicBool,
     /// Bytes parsed so far, and how many there were at the last [`compact`](PaneRt::compact).
     fed: AtomicU64,
     fed_seen: AtomicU64,
@@ -289,6 +292,7 @@ impl PaneRt {
             epoch: AtomicU64::new(0),
             current: Mutex::new(()),
             dirty: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
             fed: AtomicU64::new(0),
             fed_seen: AtomicU64::new(0),
             flush: Mutex::new((None, Duration::ZERO)),
@@ -557,6 +561,22 @@ impl PaneRt {
                 break;
             }
         }
+    }
+
+    /// Whether the program has printed something that is not on `inner`'s screen yet. Ask with `inner` locked:
+    /// then nothing gets there in between. The places are looked at in the order in which output passes them,
+    /// so none of it goes by unseen.
+    pub fn behind(&self) -> bool {
+        // Whoever has `io` just now may want `inner`: do not wait for it, but look again.
+        let waits = self.io.try_lock().is_none_or(|io| {
+            let io = io.as_ref();
+            io.is_some_and(|io| unread(io.master.as_ref()))
+        });
+        if waits || self.reading.load(Ordering::SeqCst) {
+            return true;
+        }
+        let f = self.feed.lock();
+        !f.closed && (!f.pending.is_empty() || f.parsing || self.gfx_q.lock().busy())
     }
 
     /// Clear screen and scrollback (and the blocks in them), in order with pending output.
@@ -921,6 +941,28 @@ fn master_file(master: &(dyn MasterPty + Send)) -> std::io::Result<ioloop::Strea
         reader: master.try_clone_reader().map_err(std::io::Error::other)?,
         writer: master.take_writer().map_err(std::io::Error::other)?,
     })
+}
+
+/// Whether the terminal has output that nobody has read. (Its programs have ended: no.)
+#[cfg(unix)]
+fn unread(master: &(dyn MasterPty + Send)) -> bool {
+    let Some(fd) = master.as_raw_fd() else {
+        return false;
+    };
+    let mut look = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one `pollfd`, and `fd` is open as long as `master` is there. It does not wait.
+    let one = unsafe { libc::poll(&mut look, 1, 0) } == 1;
+    one && look.revents & (libc::POLLIN | libc::POLLHUP) == libc::POLLIN
+}
+
+/// Windows: the pipe is read by a thread that always waits in it.
+#[cfg(windows)]
+fn unread(_: &(dyn MasterPty + Send)) -> bool {
+    false
 }
 
 /// A non-blocking handle on the master side for the I/O loop.
@@ -1362,6 +1404,83 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         assert!(due >= free + settle, "{:?} too early", free + settle - due);
+    }
+
+    /// Output is noticed wherever it waits: in the terminal, or to be parsed.
+    #[test]
+    fn what_is_printed_and_not_on_the_screen_yet_is_known() {
+        let home = lb_common::testdir::TestDir::new("behind");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.to_path_buf(), "t".into(), tokio.handle().clone());
+        let srv = Arc::new(srv);
+        let rt = PaneRt::new(1, 80, 24, false);
+        spawn_parser(&srv, &rt).unwrap();
+        let on_the_screen = |want: &str| {
+            let t = Instant::now();
+            loop {
+                let g = rt.inner.lock();
+                if g.term.row_text(0).contains(want) && !rt.behind() {
+                    break;
+                }
+                drop(g);
+                assert!(t.elapsed() < Duration::from_secs(30), "no {want:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        {
+            let _no_parsing = rt.inner.lock();
+            assert!(!rt.behind());
+            rt.push_output(Bytes::from_static(b"one"), None);
+            assert!(rt.behind());
+        }
+        on_the_screen("one");
+        {
+            let _no_parsing = rt.inner.lock();
+            rt.reading.store(true, Ordering::SeqCst);
+            assert!(rt.behind());
+            rt.reading.store(false, Ordering::SeqCst);
+            assert!(!rt.behind());
+            let _busy = rt.io.lock();
+            assert!(rt.behind(), "nobody knows");
+        }
+        rt.close();
+        assert!(!rt.behind(), "nothing is parsed any more");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_says_whether_something_waits_in_it() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize::default())
+            .unwrap();
+        let mut c = CommandBuilder::new("/bin/sh");
+        c.args(["-c", "printf one; read x; printf two"]);
+        let mut child = pair.slave.spawn_command(c).unwrap();
+        let master = pair.master.as_ref();
+        let mut file = master_file(master).unwrap();
+        let mut write = file.try_clone().unwrap();
+        let mut waits = |want: &str| {
+            let t = Instant::now();
+            while !unread(master) {
+                assert!(t.elapsed() < Duration::from_secs(30), "no {want:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (mut got, mut b) = (String::new(), [0; 64]);
+            while !got.ends_with(want) {
+                match std::io::Read::read(&mut file, &mut b) {
+                    Ok(n) => got.push_str(std::str::from_utf8(&b[..n]).unwrap()),
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+                }
+                assert!(t.elapsed() < Duration::from_secs(30), "{got:?}");
+            }
+        };
+        waits("one");
+        assert!(!unread(master), "it is read");
+        std::io::Write::write_all(&mut write, b"\n").unwrap();
+        waits("two");
+        child.wait().unwrap();
+        drop(pair.slave);
+        assert!(!unread(master), "nobody prints any more");
     }
 
     /// Nobody waits for a snapshot to be put together. Output that comes meanwhile is in neither

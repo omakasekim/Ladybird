@@ -48,6 +48,8 @@ const MAX_TEXT: usize = 4000;
 const ENTER_AFTER: Duration = Duration::from_millis(60);
 /// An answer waits so long at most for a screen on which something is being drawn.
 const DRAWN_AFTER: Duration = Duration::from_secs(1);
+/// How long an answer waits for output that is printed already, before it looks again.
+const BEHIND: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -643,8 +645,12 @@ fn ready<'a>(inner: &'a mut PaneInner, num: u32, id: &str) -> ApiResult<&'a Ask>
     } else if let Some(ask) = current(inner) {
         return Ok(ask);
     } else {
-        ApiErr::conflict(format!("p{num} is drawing something just now"))
+        drawing(num)
     })
+}
+
+fn drawing(num: u32) -> ApiErr {
+    ApiErr::conflict(format!("p{num} is drawing something just now"))
 }
 
 /// `attention.answer { target, ask, choice | text | enter }`. A guest's right to type is checked in share.rs
@@ -669,9 +675,15 @@ pub async fn answer(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
             // `[y/n]` may take the key alone.
             let alone = !ask.choices.is_empty();
             let now = Instant::now();
+            // The next question may be printed already, and is only not on this screen yet.
+            let behind = rt.behind();
+            if behind && now >= last {
+                return Err(drawing(num));
+            }
             // Half of the next question can look like this one: not while something is drawn.
             let drawn = inner.attn.question.drawing(settle);
             match drawn.filter(|t| *t > now && now < last) {
+                _ if behind => now + BEHIND,
                 Some(t) => t.min(last),
                 None => {
                     let line = alone.then(|| cursor_line(&inner.term));

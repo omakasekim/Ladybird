@@ -1246,6 +1246,40 @@ mod tests {
         assert!(due(&l).0 > Some(l.now + settle));
     }
 
+    /// The next question may be printed already when the answer to the one before comes, and is only not on the
+    /// screen yet, because this computer is busy. No key goes to it.
+    #[test]
+    fn an_answer_waits_for_what_is_printed_already() {
+        let home = lb_common::testdir::TestDir::new("printed");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.to_path_buf(), "t".into(), tokio.handle().clone());
+        let srv = Arc::new(srv);
+        let mut l = Lab::new(true);
+        let spec = crate::server::NewPane::default();
+        srv.meta_pane(&mut srv.model.lock(), &spec, 1).ok().unwrap();
+        srv.panes.lock().insert(1, l.rt.clone());
+        crate::pty::spawn_parser(&srv, &l.rt).unwrap();
+        l.now = l.now.checked_sub(Duration::from_secs(9)).unwrap();
+        l.prints(ASKS);
+        l.passes(400);
+        let answer = json!({ "target": "p1", "ask": l.id(), "choice": "1" });
+        let answered = {
+            let _busy = l.rt.inner.lock();
+            let srv = srv.clone();
+            let answered = tokio.spawn(async move { crate::ask::answer(&srv, &answer).await });
+            // So it is the first to see the screen when that is free, before the output is parsed.
+            std::thread::sleep(Duration::from_millis(100));
+            let next = ASKS.replace("proceed", "delete it");
+            l.rt.inject(format!("\x1b[H\x1b[2J{next}").as_bytes());
+            std::thread::sleep(Duration::from_millis(100));
+            answered
+        };
+        let e = tokio.block_on(answered).unwrap().unwrap_err();
+        // It would say so if it had come to typing.
+        assert_ne!(e.message, "pane process is not running");
+        assert_eq!(json!(e.code), "conflict", "{}", e.message);
+    }
+
     /// The program says itself that it waits (OSC 7711), or a notification does, before its question is
     /// drawn.
     #[test]
