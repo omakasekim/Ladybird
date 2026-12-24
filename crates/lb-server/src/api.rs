@@ -1537,14 +1537,14 @@ async fn config_call(
             if BUILTIN_ACTIONS.contains(&name.as_str()) || lb_config::is_builtin(&name) {
                 return Ok(json!({ "builtin": true }));
             }
-            if !srv
-                .config
-                .read()
-                .result
-                .actions
-                .iter()
-                .any(|a| a.name == name)
-            {
+            let known = {
+                let config = &srv.config.read().result;
+                // A function that is bound to a key has a name as well, but is not in the palette.
+                let bound = || config.keymap.iter().any(|b| b.action == name);
+                config.actions.iter().any(|a| a.name == name)
+                    || name.starts_with("lua.bind.") && bound()
+            };
+            if !known {
                 return Err(ApiErr::not_found(format!("no action {name}")));
             }
             let lua = srv

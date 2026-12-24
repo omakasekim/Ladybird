@@ -644,6 +644,30 @@ fn events_and_status() {
     assert_eq!(p["status"]["source"], "protocol");
 }
 
+/// The window finds the function under the name that the keymap has for it.
+#[test]
+fn a_key_that_is_bound_to_a_function_runs_it() {
+    let home = Home::new("bound");
+    std::fs::write(
+        home.dir.join("init.lua"),
+        r#"ladybird.bind("ctrl+b g", function(ctx) ladybird.send(ctx.pane, "echo bound-$((1+1))\r") end)"#,
+    )
+    .unwrap();
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let r = c.call("session.create", json!({ "command": ["sh"] }));
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    let cfg = c.call("config.get", json!({}));
+    let keymap = cfg["keymap"].as_array().unwrap();
+    let key = keymap.iter().find(|b| b["keys"] == "ctrl+b g").unwrap();
+    let run = json!({ "name": key["action"], "args": null, "context": { "pane": id } });
+    c.call("action.run", run);
+    c.wait_text(&id, "bound-2", 10);
+    // There is no second one.
+    let r = c.call_raw("action.run", json!({ "name": "lua.bind.2" }));
+    assert_eq!(r["error"]["code"], "not_found", "{r}");
+}
+
 #[test]
 fn lua_action_with_ui_pick_and_handlers() {
     let home = Home::new("lua");
