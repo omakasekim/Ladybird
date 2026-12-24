@@ -635,16 +635,19 @@ fn waiting() {
     let bins = std::env::var_os("LB_BINS").map(PathBuf::from);
     for run in 1..=env("LB_RUNS", 3) {
         let srv = Server::of("farwait", bins.clone());
-        let pane = built(&srv, 8000);
         let name = |who: &str| format!("{who} {kb} KB/s, run {run}");
 
+        // Each time a pane of its own: a flood takes the place of the log.
+        let pane = built(&srv, 8000);
         let tty = || Tty::start(in_an_ssh(&srv, &pane), Way::ssh(kb, ping));
         waits(&name("terminal"), tty, &|tty| tty.read as u64);
 
+        let pane = built(&srv, 8000);
         let link = link_to(&srv, speed);
         let tty = || Tty::start(from_elsewhere(&srv, link.port(), &pane), Way::NEAR);
         waits(&name("server"), tty, &|_| link.from_server());
 
+        let pane = built(&srv, 8000);
         let far = Remote::start("waiting", speed).expect("an OpenSSH server");
         let tty = || Tty::start(far.lb_ssh(&srv, &pane), Way::NEAR);
         let bytes = |_: &Tty| far.link.from_server();
