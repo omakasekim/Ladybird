@@ -1,0 +1,32 @@
+name: Something does not work
+description: A crash, a wrong picture, a command that does not do what it says
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+      description: With the steps to see it, if you know them. For something on the screen a picture helps.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: macOS 26.2 on an M2, or Ubuntu 24.04 x86_64 with GNOME on Wayland
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: What `lb doctor` says
+      description: It names the version, the graphics card and what is wrong with the installation. Look it over first, it shows the path of your home folder.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log or crash report
+      description: From `~/.ladybird/logs` and `~/.ladybird/crashes`, the part from when it happened. Look it over too.
+      render: text
