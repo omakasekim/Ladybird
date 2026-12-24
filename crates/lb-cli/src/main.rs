@@ -28,6 +28,7 @@ mod open;
 mod overview;
 mod plan;
 mod record;
+mod restart;
 mod review;
 mod runbook;
 mod share;
@@ -478,6 +479,14 @@ enum ServerCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Let the installed server take over from the running one, after an update or just so. What runs in the
+    /// panes goes on running.
+    Restart {
+        /// The ladybirdd that takes over (default: the one that belongs to this lb; with --server, the file
+        /// that the server there was started from).
+        #[arg(long, value_name = "FILE")]
+        program: Option<PathBuf>,
+    },
     /// Show server info (exit 3 when not running).
     Status,
 }
@@ -808,6 +817,7 @@ fn real_main(cli: Cli) -> Result<i32> {
                 no_restore,
             } => start_server(ctx, port, listen, tls, no_restore),
             ServerCmd::Stop { force } => stop_server(ctx, force),
+            ServerCmd::Restart { program } => restart::run(ctx, program.as_deref()),
             ServerCmd::Status => server_status(ctx),
         },
         Cmd::KillServer { force } => stop_server(ctx, force),

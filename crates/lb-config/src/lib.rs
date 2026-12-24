@@ -40,7 +40,7 @@ use lb_proto::{ActionInfo, Binding, ConfigResult, Font};
 use serde_json::{Map, Value, json};
 
 pub use defaults::{BUILTIN_ACTIONS, Platform, default_keymap, default_modes, is_builtin};
-pub use runtime::{Host, Lua, LuaHandle, NullHost};
+pub use runtime::{Host, Lua, LuaHandle, NullHost, Paused};
 pub use themes::themes;
 
 /// Default settings (merged under `settings` in `config.get`). Unknown keys from `set{}` are

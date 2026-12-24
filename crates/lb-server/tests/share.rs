@@ -223,6 +223,7 @@ fn viewer_cannot_send_input_or_drive_the_server() {
         ("session.export", json!({})),
         ("fs.upload", json!({ "name": "x", "data_b64": "eA==" })),
         ("server.stop", json!({})),
+        ("server.restart", json!({})),
     ] {
         assert_eq!(g.err_code(m, p), "unauthorized", "{m}");
     }

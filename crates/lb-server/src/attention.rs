@@ -109,7 +109,18 @@ impl Shared {
 }
 
 /// How far the quiet-time checks of a running command got since its last output.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 enum Quiet {
     #[default]
     Fresh,
@@ -120,18 +131,23 @@ enum Quiet {
 }
 
 /// Per-pane attention state (lives in `PaneInner`, under the pane lock).
-#[derive(Debug, Default)]
+///
+/// Serde: another server goes on with the pane (`handover`).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Attn {
     /// The live state (events edit it directly).
     cur: Attention,
     /// What was published last (`update` reports a difference).
     published: Attention,
+    #[serde(with = "lb_common::mono::opt")]
     last_output: Option<Instant>,
     quiet: Quiet,
     /// The cursor line looked like an input prompt at the `input_after` check.
     input_line: bool,
     /// Something was printed at that prompt, and nobody has typed: whether the program still waits there is
     /// seen a moment after this time.
+    #[serde(with = "lb_common::mono::opt")]
     doubt: Option<Instant>,
     /// Something happened that may change `cur` (checked after the parse turn).
     dirty: bool,
@@ -146,6 +162,7 @@ pub struct Attn {
     pub question: Standing,
     /// There is news of that question which `cur` does not show.
     tell: bool,
+    #[serde(skip)]
     cfg_gen: u64,
 }
 

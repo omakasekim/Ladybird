@@ -2,6 +2,8 @@
 //! `$LADYBIRD_HOME/tls/` (dir 0700, files 0600). Clients pin its SHA-256 fingerprint (trust on
 //! first use, see lb_remote::pin), so no CA is involved and the key never leaves this machine.
 
+#[cfg(unix)]
+use crate::handover::doc::{Blobs, TlsPart};
 use anyhow::{Context, Result};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -12,6 +14,29 @@ pub struct Tls {
     pub acceptor: tokio_rustls::TlsAcceptor,
     /// "sha256:<hex>" of the certificate DER.
     pub fingerprint: String,
+    /// What it was made of, for another server that goes on from here.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "nothing goes over there"))]
+    made_of: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+}
+
+#[cfg(unix)]
+impl Tls {
+    pub(crate) fn hand_over(&self, blobs: &Blobs) -> TlsPart {
+        let (certs, key) = &self.made_of;
+        TlsPart {
+            certs: certs.iter().map(|c| blobs.add(c.to_vec())).collect(),
+            key: blobs.add(key.secret_der().to_vec()),
+        }
+    }
+
+    /// The same certificate, without a look at the disk.
+    pub(crate) fn take_over(part: &TlsPart, data: &[u8]) -> Result<Tls> {
+        let certs = part.certs.iter();
+        let certs = certs.map(|c| CertificateDer::from(c.of(data).to_vec()));
+        let key = PrivateKeyDer::try_from(part.key.of(data).to_vec());
+        let key = key.map_err(anyhow::Error::msg).context("the TLS key")?;
+        serve(certs.collect(), key)
+    }
 }
 
 const CERT: &str = "cert.pem";
@@ -105,7 +130,13 @@ pub fn load_or_create(home: &Path, listen: &str) -> Result<Tls> {
     };
     tighten(&dir.join(CERT));
     tighten(&dir.join(KEY));
-    let fingerprint = lb_remote::pin::fingerprint(certs[0].as_ref());
+    serve(certs, key)
+}
+
+fn serve(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Tls> {
+    let first = certs.first().context("there is no certificate")?;
+    let fingerprint = lb_remote::pin::fingerprint(first.as_ref());
+    let made_of = (certs.clone(), key.clone_key());
     let provider = lb_remote::provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -117,6 +148,7 @@ pub fn load_or_create(home: &Path, listen: &str) -> Result<Tls> {
     Ok(Tls {
         acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(cfg)),
         fingerprint,
+        made_of,
     })
 }
 

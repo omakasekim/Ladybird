@@ -80,6 +80,14 @@ pub const TABLE: &[(K, &str)] = &[
         ServerOlderBody,
         "이 창은 {0}입니다. 서버를 다시 시작해야 모든 기능을 쓸 수 있습니다. lb kill-server를 실행한 뒤 Ladybird를 다시 여세요. 세션, 레이아웃, 스크롤백은 그대로 남고 실행 중인 프로그램은 종료됩니다.",
     ),
+    (
+        ServerOlderGoesOn,
+        "이 창은 {0}입니다. lb server restart를 실행하면 서버도 이 버전이 됩니다. 실행 중인 프로그램은 그대로 계속 실행됩니다.",
+    ),
+    (
+        ServerOlderThere,
+        "이 창은 {0}입니다. 그 컴퓨터에도 이 버전을 설치한 뒤 거기서 lb server restart를 실행하세요. 실행 중인 프로그램은 그대로 계속 실행됩니다.",
+    ),
     (ServerNewer, "서버가 더 새로운 버전입니다({0})"),
     (
         ServerNewerBody,

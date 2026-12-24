@@ -362,16 +362,16 @@ impl Conn {
             && let Some(e) = e.downcast_mut::<ServerError>()
             && e.code == "not_found"
             && e.message.starts_with("unknown method")
-            && let Some(v) = self.server_version()
+            && let Ok(info) = self.request("server.info", json!({}))
+            && let Some(v) = info["version"].as_str()
             && v != lb_proto::VERSION
         {
             e.message = format!(
                 "{} (the running server is Ladybird {v}, this lb is {}). {}",
                 e.message,
                 lb_proto::VERSION,
-                if lb_common::version::newer(lb_proto::VERSION, &v) {
-                    "Restart it to upgrade: lb kill-server, then any lb command. Sessions, \
-                     layouts and scrollback are kept; running programs are stopped"
+                if lb_common::version::newer(lb_proto::VERSION, v) {
+                    crate::restart::how_to_upgrade(&info)
                 } else {
                     "Use the lb that came with that server"
                 }

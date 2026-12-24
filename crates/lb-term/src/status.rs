@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lb_proto::model::{Agent, RESTORED, StatusState, WHICH};
+use serde::{Deserialize, Serialize};
 
 use crate::Terminal;
 use crate::question::{self, Question};
@@ -149,15 +150,22 @@ pub fn is_stopped(exit_code: Option<i32>) -> bool {
     matches!(exit_code, Some(145..=150))
 }
 
-#[derive(Clone, Debug)]
+/// Serde: for the server that goes on with the pane (docs/ARCHITECTURE.md, "Replacing the server while
+/// programs run"). Settings are not in it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatusTracker {
     is_agent: bool,
     state: StatusState,
     reason: Option<String>,
+    #[serde(skip)]
     timings: Timings,
+    #[serde(with = "lb_common::mono::opt")]
     last_output: Option<Instant>,
+    #[serde(with = "lb_common::mono::opt")]
     last_input: Option<Instant>,
     /// The last time the terminal itself wrote into the pane ([`StatusTracker::on_report`]).
+    #[serde(with = "lb_common::mono::opt")]
     last_report: Option<Instant>,
     /// Work ended (done or failed) after the last input.
     ended_since_input: bool,
@@ -174,13 +182,18 @@ pub struct StatusTracker {
     /// The shell speaks OSC 133 and a command is running.
     command_running: bool,
     /// When that command started.
+    #[serde(with = "lb_common::mono::opt")]
     command_at: Option<Instant>,
     /// When to look which program runs in the foreground.
+    #[serde(with = "lb_common::mono::opt")]
     look_who: Option<Instant>,
-    /// The process group that was there at the last look, since when, and when to search it again.
+    /// The process group that was there at the last look, since when, and when to search it again. Without it
+    /// the next look searches.
+    #[serde(skip)]
     front: Option<(i32, Instant, Instant)>,
     shell_integration: bool,
     /// When the screen may have changed last; `None` once it was looked at.
+    #[serde(with = "lb_common::mono::opt")]
     stirred: Option<Instant>,
     /// Something was printed since then, it did not only get another size.
     printed: bool,
@@ -188,7 +201,14 @@ pub struct StatusTracker {
     /// Started again by a server restart, and nobody typed into it yet.
     restored: bool,
     /// User patterns (setting `attention.patterns`, lowercase) that also mean "waiting".
+    #[serde(skip)]
     extra_waiting: Option<Arc<[String]>>,
+}
+
+impl Default for StatusTracker {
+    fn default() -> StatusTracker {
+        StatusTracker::new(false)
+    }
 }
 
 impl StatusTracker {
@@ -662,6 +682,30 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// Another server goes on with the pane: the same state, and the same times to look again.
+    #[test]
+    fn another_tracker_goes_on() {
+        let t = Instant::now();
+        let mut agent = StatusTracker::new(true);
+        agent.on_input(t);
+        agent.on_output(t + Duration::from_secs(1), b"thinking");
+        agent.on_report(t + Duration::from_secs(2));
+        let mut shell = StatusTracker::new(false);
+        shell.set_shell(true);
+        shell.on_command_start(t);
+        assert!(shell.who_due(t + LOOKS[0]), "an agent may have been typed");
+        for a in [agent, shell] {
+            let text = serde_json::to_string(&a).unwrap();
+            let mut b: StatusTracker = serde_json::from_str(&text).unwrap();
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+            assert_eq!(b.state(), StatusState::Working);
+            assert_eq!(a.next_deadline(), b.next_deadline());
+            assert!(b.next_deadline().is_some());
+            // What only saves work is not told: the other one searches once more.
+            assert!(b.is_worth_a_search(t + Duration::from_secs(60), 7));
+        }
     }
 
     #[test]

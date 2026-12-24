@@ -220,3 +220,15 @@ fn pem_decodes() {
     assert_eq!(pem_der(pem), Some(vec![0, 1, 2, 3]));
     assert_eq!(pem_der("junk"), None);
 }
+
+/// Nobody is told to stop a server that can be replaced while it runs.
+#[test]
+fn an_older_server_is_not_stopped_needlessly() {
+    use serde_json::json;
+    let new = json!({ "hands_over": true });
+    let old = json!({});
+    assert!(how_to_change(Some(&new), "2.0.0", "2.0.1").contains("lb server restart"));
+    assert!(how_to_change(Some(&old), "1.0.0", "2.0.0").contains("lb kill-server"));
+    // An older version never takes over from a newer one.
+    assert!(how_to_change(Some(&new), "2.0.1", "2.0.0").contains("lb server stop"));
+}

@@ -17,6 +17,17 @@ mod ioloop;
 mod ioloop;
 // Kitty graphics file reads off the I/O loop thread, in output order.
 mod gfxread;
+// To another server and from one.
+#[cfg(unix)]
+pub(crate) mod over;
+#[cfg(unix)]
+pub(crate) use ioloop::{Hold, Program};
+
+/// Start what reads and writes the terminals, so that it is known to work.
+#[cfg(unix)]
+pub(crate) fn prepare() -> std::io::Result<()> {
+    ioloop::get().map(|_| ())
+}
 pub mod sane;
 
 use crate::conn::{ConnQueue, Lines, Most, Plan, Snapshot};
@@ -710,6 +721,12 @@ impl PaneRt {
         }
     }
 
+    /// Another server is about to go on with this pane, and with its input.
+    fn leaves(&self) -> bool {
+        let srv = self.srv.get().and_then(Weak::upgrade);
+        srv.is_some_and(|s| s.gate.is_closed())
+    }
+
     /// Queue one chunk for the I/O loop; waits while `INPUT_LIMIT` bytes are queued.
     async fn send_chunk(&self, v: Vec<u8>) -> bool {
         loop {
@@ -721,7 +738,7 @@ impl PaneRt {
             };
             {
                 let mut q = self.inq.lock();
-                if q.bytes < INPUT_LIMIT {
+                if q.bytes < INPUT_LIMIT || self.leaves() {
                     q.bytes += v.len();
                     q.bufs.push_back(v);
                     drop(q);
@@ -1000,6 +1017,8 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
     }
     let io = ioloop::get()?;
     let child = pair.slave.spawn_command(cmd)?;
+    #[cfg(unix)]
+    let child = over::started(child);
     drop(pair.slave);
     let pid = child.process_id();
     let file = match master_file(pair.master.as_ref()) {
@@ -1019,16 +1038,18 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
     let token = io.token();
     rt.wait_tx.send_modify(|w| w.exit_code = None);
     rt.inq.lock().clear();
-    // The loop sees `Add` before any `Write` for this token: those are sent once `io` is set.
+    // Locked, so that a program that ends right away is not finished before `io` is set, and stays
+    // there for good. And the loop sees `Add` before any `Write` for this token.
+    let mut slot = rt.io.lock();
     io.send(ioloop::Cmd::Add(Box::new(ioloop::Entry::new(
         srv.clone(),
         rt.clone(),
         epoch,
         token,
         file,
-        child,
+        Some(child),
     ))));
-    *rt.io.lock() = Some(PtyIo {
+    *slot = Some(PtyIo {
         master: pair.master,
         killer,
         token,
@@ -1300,6 +1321,9 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     let more = !f.pending.is_empty() && !f.closed;
     if !more {
         f.scheduled = false;
+        drop(f);
+        // For `settle`.
+        rt.feed_cv.notify_all();
     }
     more
 }

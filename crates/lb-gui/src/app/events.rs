@@ -409,7 +409,8 @@ impl App {
             }
             Pending::Info => {
                 let theirs = v.get("version").and_then(Value::as_str).unwrap_or("");
-                if let Some((title, body)) = version_note(theirs, lb_proto::VERSION) {
+                let goes_on = (v["hands_over"] == true).then_some(server == super::LOCAL);
+                if let Some((title, body)) = version_note(theirs, lb_proto::VERSION, goes_on) {
                     self.server_note(server, title, body);
                 }
             }
@@ -1012,19 +1013,26 @@ fn presence_name() -> String {
 
 /// Title and body for a server whose minor version differs from this window's; patch releases
 /// speak the same protocol. `None` too for a version that does not parse.
-fn version_note(theirs: &str, mine: &str) -> Option<(String, String)> {
+///
+/// `goes_on`: `lb server restart` replaces it and ends nothing, and whether it is the one on this computer.
+/// That one is worth a word for a patch release, too: the new version is installed here already.
+fn version_note(theirs: &str, mine: &str, goes_on: Option<bool>) -> Option<(String, String)> {
     let parse = |v: &str| {
-        let mut it = v.split(['.', '-', '+']);
-        Some((
-            it.next()?.parse::<u32>().ok()?,
-            it.next()?.parse::<u32>().ok()?,
-        ))
+        let mut it = v.split(['.', '-', '+']).map(|n| n.parse::<u32>().ok());
+        Some(((it.next()??, it.next()??), it.next().flatten()))
     };
-    let (t, m) = (parse(theirs)?, parse(mine)?);
+    let ((t, t_patch), (m, m_patch)) = (parse(theirs)?, parse(mine)?);
     let (title, body) = match t.cmp(&m) {
-        std::cmp::Ordering::Equal => return None,
-        std::cmp::Ordering::Less => (K::ServerOlder, K::ServerOlderBody),
+        std::cmp::Ordering::Equal if goes_on != Some(true) || t_patch >= m_patch => return None,
         std::cmp::Ordering::Greater => (K::ServerNewer, K::ServerNewerBody),
+        _ => {
+            let body = match goes_on {
+                Some(true) => K::ServerOlderGoesOn,
+                Some(false) => K::ServerOlderThere,
+                None => K::ServerOlderBody,
+            };
+            (K::ServerOlder, body)
+        }
     };
     Some((i18n::f(title, &[theirs]), i18n::f(body, &[mine])))
 }
@@ -1041,7 +1049,7 @@ mod preview_tests {
 
     #[test]
     fn another_server_version_is_explained() {
-        let note = |a, b| super::version_note(a, b);
+        let note = |a, b| super::version_note(a, b, None);
         let (title, body) = note("0.5.0", "0.7.0").unwrap();
         assert!(
             title.contains("older") && title.contains("0.5.0"),
@@ -1056,6 +1064,29 @@ mod preview_tests {
         assert_eq!(note("0.7.3", "0.7.0"), None);
         assert_eq!(note("mock", "0.7.0"), None);
         assert_eq!(note("", "0.7.0"), None);
+    }
+
+    /// Nobody is told to end their programs when that is not needed.
+    #[test]
+    fn a_server_that_can_be_replaced_is_not_to_be_killed() {
+        let note = |a, b, here| super::version_note(a, b, Some(here));
+        for (here, theirs, mine) in [
+            (true, "2.0.0", "2.0.1"),
+            (true, "2.0.9", "2.1.0"),
+            (false, "2.0.9", "2.1.0"),
+        ] {
+            let (title, body) = note(theirs, mine, here).unwrap();
+            assert!(title.contains("older") && title.contains(theirs), "{title}");
+            assert!(body.contains(mine) && body.contains("lb server restart"));
+            assert!(!body.contains("kill") && body.contains(" there") != here);
+        }
+        // Elsewhere somebody has to install it first, and for that it is too little.
+        assert_eq!(note("2.0.0", "2.0.1", false), None);
+        assert_eq!(note("2.0.1", "2.0.1", true), None);
+        // The server went ahead of a window that is still open.
+        assert_eq!(note("2.0.2", "2.0.1", true), None);
+        assert!(note("2.1.0", "2.0.1", true).unwrap().0.contains("newer"));
+        assert_eq!(note("mock", "2.0.1", true), None);
     }
 }
 

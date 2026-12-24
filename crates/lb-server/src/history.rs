@@ -26,6 +26,7 @@ use crate::server::{ApiErr, ApiResult, Server};
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{Connection, params_from_iter, types::Value as Sql};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -222,7 +223,8 @@ pub fn settings_of(settings: &Value) -> Value {
 }
 
 /// One finished command, as captured on the parse thread.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Record {
     pub command: String,
     pub cwd: Option<String>,
@@ -326,13 +328,26 @@ enum Job {
     Delete(Box<Query>, Option<i64>, Reply),
     Prune(Reply),
     Stats(Reply),
+    /// Once everything before it is done: what could not be written.
+    Unwritten(mpsc::Sender<Vec<Record>>),
 }
 
+/// A command that runs.
+#[derive(Clone, Serialize, Deserialize)]
 struct Start {
     clocks: crate::shareclock::Reading,
+    #[serde(with = "lb_common::mono")]
     at: Instant,
     cwd: Option<String>,
     branch: Option<String>,
+}
+
+/// [`History::hand_over`]
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+struct Given {
+    starts: Vec<(u32, Start)>,
+    unwritten: Vec<Record>,
 }
 
 /// What the history thread tells the server.
@@ -370,10 +385,10 @@ impl History {
         Self::open_with(home, settings, Box::new(|_| {}))
     }
 
-    /// Open (or create) `home/history.db` and start the writer thread. A database that cannot be
-    /// opened (full disk, no permission) is tried again until it works; the server runs without
-    /// it, commands wait in memory and queries say what is wrong. A damaged database is moved aside and a
-    /// new one is started. `report` hears about every write and about a damaged database.
+    /// Start the writer thread, which opens (or creates) `home/history.db`: nobody waits for the disk, and
+    /// commands wait in memory until then. A database that cannot be opened (full disk, no permission) is tried
+    /// again until it works; the server runs without it and queries say what is wrong. A damaged database is
+    /// moved aside and a new one is started. `report` hears about every write and about a damaged database.
     pub fn open_with(home: &Path, settings: &Value, report: Report) -> Arc<History> {
         let v = settings_of(settings);
         let h = Arc::new(History {
@@ -387,18 +402,8 @@ impl History {
             settings: Mutex::new((Arc::new(v.clone()), quick(&v))),
             thread: OnceLock::new(),
         });
-        let opened = open_db(&h.path).or_else(|e| {
-            if !is_damaged(&e) {
-                return Err(e);
-            }
-            replace_damaged(&h.path, &e.to_string(), &report)
-        });
-        if let Err(e) = &opened {
-            crate::log(&format!("history: {}: {e:#}", h.path.display()));
-        }
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         *h.tx.lock() = Some(tx);
-        let cfg = Cfg::from(&v);
         let path = h.path.clone();
         match std::thread::Builder::new()
             .name("lb-history".into())
@@ -407,12 +412,21 @@ impl History {
             .stack_size(2 << 20)
             .spawn(move || {
                 let mut early = VecDeque::new();
+                let opened = open_db(&path).or_else(|e| {
+                    if !is_damaged(&e) {
+                        return Err(e);
+                    }
+                    replace_damaged(&path, &e.to_string(), &report)
+                });
                 let db = match opened {
                     Ok(db) => Some(db),
-                    Err(e) => wait_for_db(&path, &rx, e, &report, &mut early),
+                    Err(e) => {
+                        crate::log(&format!("history: {}: {e:#}", path.display()));
+                        wait_for_db(&path, &rx, e, &report, &mut early)
+                    }
                 };
                 if let Some(db) = db {
-                    writer(db, rx, early, cfg, path, report);
+                    writer(db, rx, early, Cfg::from(&v), path, report);
                 }
             }) {
             Ok(j) => {
@@ -424,6 +438,54 @@ impl History {
             }
         }
         h
+    }
+
+    /// What is not in the database, for another server that goes on from here: the commands that run, and
+    /// those that could not be written. `None` when the writer is busy for longer than until `until`.
+    #[cfg(unix)]
+    pub(crate) fn hand_over(&self, until: Instant) -> Option<Value> {
+        let tx = self.tx.lock().clone();
+        let mut unwritten = Vec::new();
+        if let Some(tx) = tx {
+            let (reply, answer) = mpsc::channel();
+            // Not `send`, which waits for as long as the queue is full.
+            let mut job = Job::Unwritten(reply);
+            loop {
+                match tx.try_send(job) {
+                    Err(TrySendError::Full(j)) if Instant::now() < until => job = j,
+                    Err(TrySendError::Full(_)) => return None,
+                    // Without a writer there is no answer either.
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => break,
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(v) => unwritten = v,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+        }
+        let starts = self.starts.lock();
+        Some(crate::handover::soft::give(&Given {
+            starts: starts.iter().map(|(n, s)| (*n, s.clone())).collect(),
+            unwritten,
+        }))
+    }
+
+    /// Go on with what another server had.
+    #[cfg(unix)]
+    pub(crate) fn take_over(&self, given: &Value) {
+        let Some(given) = crate::handover::soft::take::<Given>("history", given) else {
+            return;
+        };
+        self.starts.lock().extend(given.starts);
+        let settings = self.settings.lock().0.clone();
+        if let Some(tx) = &*self.tx.lock() {
+            for r in given.unwritten {
+                // The queue is empty, and has room for as many as were kept.
+                let _ = tx.try_send(Job::Insert(Box::new(r), settings.clone()));
+            }
+        }
     }
 
     /// Stop the writer after it drains the queue (shutdown).
@@ -780,6 +842,14 @@ fn wait_for_db(
                             early.push_back(job);
                             continue;
                         }
+                        Job::Unwritten(reply) => {
+                            let kept = early.iter().filter_map(|j| match j {
+                                Job::Insert(r, _) => Some((**r).clone()),
+                                _ => None,
+                            });
+                            let _ = reply.send(kept.collect());
+                            continue;
+                        }
                         Job::Search(_, r)
                         | Job::Get(_, r)
                         | Job::Delete(_, _, r)
@@ -907,6 +977,9 @@ fn writer(
             Job::Stats(reply) => {
                 let r = look(&mut dates, &db).and_then(|d| stats(&db, &path, d));
                 let _ = reply.send(r.map_err(|e| e.to_string()));
+            }
+            Job::Unwritten(reply) => {
+                let _ = reply.send(batch.clone());
             }
         }
     }

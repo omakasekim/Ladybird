@@ -9,7 +9,7 @@ inputs:
     description: '"true" downloads every crate of Cargo.lock first, also those of other systems: scripts/gate.sh works offline'
     default: "true"
   tests:
-    description: '"true" also installs the shells, the SSH server, the fonts and the software renderer that tests use'
+    description: '"true" also installs the shells, the editor, the SSH server, the fonts and the software renderer that tests use'
     default: "false"
 
 runs:
@@ -41,13 +41,13 @@ runs:
       shell: bash
       run: cargo fetch --locked --quiet
 
-    - name: Shells, SSH server, fonts and renderer
+    - name: Shells, editor, SSH server, fonts and renderer
       if: inputs.tests == 'true' && runner.os == 'Linux'
       shell: bash
       run: |
         sudo apt-get update -q
         sudo apt-get install -yq --no-install-recommends \
-          zsh fish openssh-server mesa-vulkan-drivers \
+          zsh fish vim openssh-server mesa-vulkan-drivers \
           fonts-dejavu-core fonts-firacode fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core
         # On GitHub's computers everybody may write to /usr/share. zsh asks about that before its first
         # prompt, in every shell a test starts.

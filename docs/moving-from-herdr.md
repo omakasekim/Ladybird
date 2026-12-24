@@ -77,13 +77,14 @@ Korean switched on as well, and the syllable you were writing is typed first. he
   Ladybird types it there again. Claude Code and Codex go on with their own conversation
   ([sessions.md](sessions.md#agents-and-their-conversations)).
 - The text of every pane survives a restart, always. In herdr that is an option.
+- An update leaves your programs running: install it, then `lb server restart`. In herdr that is
+  `herdr update --handoff`.
 - Every command is a block with its exit code, so `lb capture PANE --last-block` gives exactly the output
   of the last one, and `lb search` looks through all panes.
 
 ## What herdr does better
 
 - It runs inside any terminal, over SSH and in a narrow window, with everything it has.
-- An update can keep your programs running (`herdr update --handoff`). Here an update ends them.
 - Its integrations tell it the state and the conversation of 18 kinds of agents, and it goes on with all of
   them by itself after a restart. Ladybird knows claude, codex, gemini and agy. When two of one kind work in the
   same folder and it is not known whose conversation is whose, it asks you.

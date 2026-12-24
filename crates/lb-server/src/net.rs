@@ -5,11 +5,17 @@
 //! (so a token is never accepted in clear text from the network).
 
 use crate::api;
-use crate::conn::{ConnQueue, Out};
+#[cfg(unix)]
+use crate::conn::Open;
+use crate::conn::{ConnQueue, Out, Packed};
+#[cfg(unix)]
+use crate::handover::doc::{Blobs, ConnPart};
+use crate::handover::gate::{Pass, Task};
 use crate::server::Server;
 use crate::tcpfwd::TcpMux;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use bytes::{Buf, Bytes};
 use futures_util::{SinkExt, StreamExt};
 use lb_proto::frame::{
     self, FRAME_BINARY, FRAME_JSON, KIND_ACK, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT,
@@ -78,18 +84,28 @@ fn start_resyncs(srv: &Arc<Server>, conn: &Arc<ConnQueue>) -> Option<Duration> {
     let (due, next) = conn.due_resyncs();
     for pane in due {
         let (srv, conn) = (srv.clone(), conn.clone());
-        tokio::task::spawn_blocking(move || match srv.pane_rt(pane) {
-            Some(rt) => rt.resync(&conn),
-            None => conn.finish_resync(pane, None, false),
+        let pass = srv.gate.join("a snapshot");
+        tokio::task::spawn_blocking(move || {
+            let _pass = pass;
+            match srv.pane_rt(pane) {
+                Some(rt) => rt.resync(&conn),
+                None => conn.finish_resync(pane, None, false),
+            }
         });
     }
     next
 }
 
-async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, mux: &Arc<TcpMux>, bytes: &[u8]) {
+async fn handle_text(
+    srv: &Arc<Server>,
+    conn: &Arc<ConnQueue>,
+    mux: &Arc<TcpMux>,
+    bytes: &[u8],
+    pass: Pass,
+) {
     // Share-token connections: every request is scope-checked first (share.rs).
     if let Some(g) = conn.grant.get() {
-        return crate::share::handle_scoped(srv, conn, g, bytes).await;
+        return crate::share::handle_scoped(srv, conn, g, bytes, pass).await;
     }
     // Per-connection TCP channels live here, next to the transport.
     if let Ok(peek) = serde_json::from_slice::<Peek>(bytes)
@@ -109,12 +125,13 @@ async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, mux: &Arc<TcpMux>
         && let Some(raw) = peek.params
         && let Ok(inp) = serde_json::from_str::<InputB64>(raw.get())
     {
+        pass.name(crate::handover::gate::INPUT);
         let r = api::input_b64(srv, &inp.target, inp.data_b64).await;
         api::respond(conn, peek.id, r);
         return;
     }
     match serde_json::from_slice::<Request>(bytes) {
-        Ok(req) => api::handle(srv, conn, req).await,
+        Ok(req) => api::handle(srv, conn, req, pass).await,
         Err(e) => {
             let err = RpcError {
                 code: ErrorCode::BadRequest,
@@ -125,14 +142,19 @@ async fn handle_text(srv: &Arc<Server>, conn: &Arc<ConnQueue>, mux: &Arc<TcpMux>
     }
 }
 
+/// `pass`: for one that [`changes`] something.
 async fn handle_binary(
     srv: &Arc<Server>,
     conn: &Arc<ConnQueue>,
     mux: &Arc<TcpMux>,
     payload: &[u8],
+    pass: Option<Pass>,
 ) {
     match frame::decode_data(payload) {
         Some((KIND_INPUT, pane, data)) => {
+            if let Some(p) = &pass {
+                p.name(crate::handover::gate::INPUT);
+            }
             conn.binary.store(true, Ordering::Relaxed);
             if !crate::share::may_input(srv, conn, pane) {
                 return;
@@ -190,9 +212,19 @@ fn peer_is_owner(stream: &UnixStream) -> std::io::Result<bool> {
 
 #[cfg(unix)]
 pub async fn unix_accept(srv: Arc<Server>, listener: UnixListener) {
+    use std::os::fd::AsRawFd as _;
     let mut errors = AcceptErrors::default();
+    let mut task = srv.tasks.join();
     loop {
-        match listener.accept().await {
+        let r = tokio::select! {
+            r = listener.accept() => r,
+            // Who comes now waits in the listener, for the next server or for this one.
+            _ = task.asked() => {
+                task.rest().await;
+                continue;
+            }
+        };
+        match r {
             Ok((stream, _)) => {
                 match peer_is_owner(&stream) {
                     Ok(true) => {}
@@ -204,31 +236,106 @@ pub async fn unix_accept(srv: Arc<Server>, listener: UnixListener) {
                     // refused, but it is not somebody else.
                     Err(_) => continue,
                 }
-                let srv = srv.clone();
-                tokio::spawn(async move { unix_conn(srv, stream).await });
+                let conn = srv.new_conn();
+                let _ = conn.fd.set(stream.as_raw_fd());
+                serve_unix(&srv, conn, stream);
             }
             Err(e) => errors.pause("unix", &e).await,
         }
     }
 }
 
+/// Read and write a client on the Unix socket from now on.
 #[cfg(unix)]
-async fn unix_conn(srv: Arc<Server>, stream: UnixStream) {
+pub(crate) fn serve_unix(srv: &Arc<Server>, conn: Arc<ConnQueue>, stream: UnixStream) {
     let (rd, wr) = stream.into_split();
-    stream_conn(srv, rd, wr).await;
+    tokio::spawn(stream_conn(srv.clone(), conn, srv.tasks.join(), rd, wr));
 }
 
-/// J/B frames over any byte stream: Unix socket halves, or a Windows named pipe.
-pub(crate) async fn stream_conn<R, W>(srv: Arc<Server>, mut rd: R, wr: W)
-where
+/// May this frame change something? Then it is only handled inside the gate.
+fn changes(kind: u8, payload: &[u8]) -> bool {
+    kind == FRAME_JSON || payload.first() == Some(&KIND_INPUT)
+}
+
+/// The reader stops here. `unread`: what it has read and not used.
+async fn park_reader(conn: &ConnQueue, task: &mut Task, unread: &[u8]) {
+    conn.parked.lock().unread = unread.to_vec();
+    task.rest().await;
+    conn.parked.lock().unread = Vec::new();
+}
+
+/// J/B frames over any byte stream: Unix socket halves, or a Windows named pipe. It starts with what `conn`
+/// has [`parked`](ConnQueue::parked).
+pub(crate) async fn stream_conn<R, W>(
+    srv: Arc<Server>,
+    conn: Arc<ConnQueue>,
+    mut task: Task,
+    mut rd: R,
+    wr: W,
+) where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let conn = srv.new_conn();
     let (mux, tcp_rx) = TcpMux::new();
-    let writer = tokio::spawn(unix_writer(srv.clone(), conn.clone(), wr, tcp_rx));
-    let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let _ = conn.mux.set(Arc::downgrade(&mux));
+    let writer = tokio::spawn(unix_writer(
+        srv.clone(),
+        conn.clone(),
+        srv.tasks.join(),
+        wr,
+        tcp_rx,
+    ));
+    let mut buf: Vec<u8> = std::mem::take(&mut conn.parked.lock().unread);
     'outer: loop {
+        let mut off = 0;
+        loop {
+            match frame::decode_frame(&buf[off..]) {
+                Ok(Some((kind, payload, used))) => {
+                    let start = off + 5;
+                    let end = start + payload.len();
+                    let mut pass = None;
+                    if changes(kind, payload) {
+                        pass = srv.gate.try_enter("a request");
+                        if pass.is_none() {
+                            tokio::select! {
+                                _ = srv.gate.opened() => {}
+                                _ = task.asked() => park_reader(&conn, &mut task, &buf[off..]).await,
+                            }
+                            continue;
+                        }
+                    }
+                    off += used;
+                    let payload = &buf[start..end];
+                    match (kind, pass) {
+                        (FRAME_JSON, Some(pass)) => {
+                            handle_text(&srv, &conn, &mux, payload, pass).await;
+                        }
+                        (FRAME_BINARY, pass) => {
+                            let work = handle_binary(&srv, &conn, &mux, payload, pass);
+                            tokio::pin!(work);
+                            loop {
+                                // A port may take its bytes as slowly as it likes. That goes on also
+                                // while this task rests.
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut work => break,
+                                    _ = task.asked() => {
+                                        park_reader(&conn, &mut task, &buf[off..]).await;
+                                    }
+                                }
+                            }
+                        }
+                        _ => break 'outer,
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break 'outer,
+            }
+        }
+        buf.drain(..off);
+        if buf.capacity() > 4 * READ_CHUNK && buf.len() < READ_CHUNK {
+            buf.shrink_to(READ_CHUNK);
+        }
         // Reserve exactly what a large frame needs (one allocation), else a read chunk.
         let want = if buf.len() >= 5 {
             let len = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
@@ -241,32 +348,21 @@ where
         if buf.capacity() - buf.len() < want {
             buf.reserve(want);
         }
-        match rd.read_buf(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        if task.is_asked() {
+            park_reader(&conn, &mut task, &buf).await;
         }
-        let mut off = 0;
-        loop {
-            match frame::decode_frame(&buf[off..]) {
-                Ok(Some((kind, payload, used))) => {
-                    let start = off + 5;
-                    let end = start + payload.len();
-                    off += used;
-                    match kind {
-                        FRAME_JSON => handle_text(&srv, &conn, &mux, &buf[start..end]).await,
-                        FRAME_BINARY => handle_binary(&srv, &conn, &mux, &buf[start..end]).await,
-                        _ => break 'outer,
-                    }
+        tokio::select! {
+            biased;
+            r = rd.read_buf(&mut buf) => {
+                if matches!(r, Ok(0) | Err(_)) {
+                    break;
                 }
-                Ok(None) => break,
-                Err(_) => break 'outer,
             }
-        }
-        buf.drain(..off);
-        if buf.capacity() > 4 * READ_CHUNK && buf.len() < READ_CHUNK {
-            buf.shrink_to(READ_CHUNK);
+            _ = task.asked() => {}
         }
     }
+    // The writer may take a while to find out, and nobody has to wait for that.
+    drop(task);
     mux.shutdown();
     srv.drop_conn(&conn);
     let _ = writer.await;
@@ -286,15 +382,141 @@ fn drain_tcp(rx: &mut mpsc::Receiver<Vec<u8>>, mut each: impl FnMut(Vec<u8>)) {
     }
 }
 
+/// `o` as a frame at the end of `buf`, with the output that directly follows it in `items`. The bytes of a
+/// snapshot, which can be megabytes, go into `big` as they are: that comes right after `buf`.
+fn encode(
+    o: Out,
+    items: &mut VecDeque<Out>,
+    binary: bool,
+    buf: &mut Vec<u8>,
+    big: &mut VecDeque<Bytes>,
+) {
+    match o {
+        // Pages only, and they come by WebSocket.
+        Out::Ping => {}
+        Out::Json(s) => frame::encode_frame(FRAME_JSON, s.as_bytes(), buf),
+        Out::Data(pane, b) if binary => {
+            let start = buf.len();
+            buf.extend_from_slice(&[FRAME_BINARY, 0, 0, 0, 0, KIND_OUTPUT]);
+            buf.extend_from_slice(&pane.to_le_bytes());
+            buf.extend_from_slice(&b);
+            merge_into(items, pane, buf);
+            let len = (buf.len() - start - 5) as u32;
+            buf[start + 1..start + 5].copy_from_slice(&len.to_le_bytes());
+        }
+        Out::Data(pane, b) => {
+            let mut data = b.to_vec();
+            merge_into(items, pane, &mut data);
+            frame::encode_frame(FRAME_JSON, output_json(pane, &data).as_bytes(), buf);
+        }
+        Out::SnapshotZ(pane, z) => {
+            let mut p = Vec::with_capacity(z.len() + 5);
+            frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut p);
+            frame::encode_frame(FRAME_BINARY, &p, buf);
+        }
+        Out::Lines(l) => {
+            // As many frames as it takes, each with a head of its own.
+            let head = |part: frame::Lines| {
+                let mut head = vec![FRAME_BINARY, 0, 0, 0, 0];
+                part.encode_head(l.pane, &mut head);
+                let len = (head.len() - 5 + part.bytes.len()) as u32;
+                head[1..5].copy_from_slice(&len.to_le_bytes());
+                (head, part.bytes.len())
+            };
+            let parts: Vec<(Vec<u8>, usize)> = l.frame().parts().map(head).collect();
+            let (Packed::Plain(b) | Packed::Deflated(b)) = l.lines.data;
+            let mut bytes = Bytes::from(b);
+            for (head, len) in parts {
+                if big.is_empty() {
+                    buf.extend_from_slice(&head);
+                } else {
+                    big.push_back(head.into());
+                }
+                big.push_back(bytes.split_to(len));
+            }
+        }
+        Out::Snapshot(pane, s) if binary => {
+            let len = (s.len() + 5) as u32;
+            buf.push(FRAME_BINARY);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.push(KIND_SNAPSHOT);
+            buf.extend_from_slice(&pane.to_le_bytes());
+            big.push_back(s.into());
+        }
+        Out::Snapshot(pane, s) => {
+            frame::encode_frame(FRAME_JSON, resync_json(pane, &s).as_bytes(), buf);
+        }
+    }
+}
+
+/// All of them.
+fn frames(items: &mut VecDeque<Out>, binary: bool) -> Vec<u8> {
+    let (mut buf, mut big) = (Vec::new(), VecDeque::new());
+    while let Some(o) = items.pop_front() {
+        encode(o, items, binary, &mut buf, &mut big);
+        for b in big.drain(..) {
+            buf.extend_from_slice(&b);
+        }
+    }
+    buf
+}
+
+enum Sent {
+    All,
+    /// The task is to stop, and so many of the bytes are written.
+    Some(usize),
+    /// Nobody reads them.
+    Gone,
+}
+
+async fn send<W: AsyncWrite + Unpin>(wr: &mut W, task: &mut Task, bytes: &[u8]) -> Sent {
+    let mut done = 0;
+    while done < bytes.len() {
+        if task.is_asked() {
+            return Sent::Some(done);
+        }
+        tokio::select! {
+            biased;
+            // Either it has written so many bytes, or none.
+            r = wr.write(&bytes[done..]) => match r {
+                Ok(0) | Err(_) => return Sent::Gone,
+                Ok(n) => done += n,
+            },
+            _ = task.asked() => return Sent::Some(done),
+        }
+    }
+    Sent::All
+}
+
+/// The writer stops here, with `owed` not written.
+async fn park_writer(conn: &ConnQueue, task: &mut Task, owed: &mut VecDeque<Bytes>) {
+    conn.parked.lock().unsent = std::mem::take(owed);
+    task.rest().await;
+    *owed = std::mem::take(&mut conn.parked.lock().unsent);
+}
+
 async fn unix_writer<W: AsyncWrite + Unpin>(
     srv: Arc<Server>,
     conn: Arc<ConnQueue>,
+    mut task: Task,
     mut wr: W,
     mut tcp_rx: mpsc::Receiver<Vec<u8>>,
 ) {
     let mut items = VecDeque::new();
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
+    let mut big = VecDeque::new();
+    let mut owed = std::mem::take(&mut conn.parked.lock().unsent);
     'outer: loop {
+        while let Some(b) = owed.pop_front() {
+            match send(&mut wr, &mut task, &b).await {
+                Sent::All => {}
+                Sent::Some(n) => {
+                    owed.push_front(b.slice(n..));
+                    park_writer(&conn, &mut task, &mut owed).await;
+                }
+                Sent::Gone => break 'outer,
+            }
+        }
         drain_tcp(&mut tcp_rx, |p| {
             frame::encode_frame(FRAME_BINARY, &p, &mut buf)
         });
@@ -307,82 +529,125 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
             tokio::select! {
                 _ = conn.wait(next) => {}
                 Some(p) = tcp_rx.recv() => frame::encode_frame(FRAME_BINARY, &p, &mut buf),
+                _ = task.asked() => park_writer(&conn, &mut task, &mut owed).await,
             }
             continue;
         }
         let binary = conn.binary.load(Ordering::Relaxed);
-        while let Some(o) = items.pop_front() {
-            match o {
-                // Pages only, and they come by WebSocket.
-                Out::Ping => {}
-                Out::Json(s) => frame::encode_frame(FRAME_JSON, s.as_bytes(), &mut buf),
-                Out::Data(pane, b) => {
-                    if binary {
-                        let start = buf.len();
-                        buf.extend_from_slice(&[FRAME_BINARY, 0, 0, 0, 0, KIND_OUTPUT]);
-                        buf.extend_from_slice(&pane.to_le_bytes());
-                        buf.extend_from_slice(&b);
-                        merge_into(&mut items, pane, &mut buf);
-                        let len = (buf.len() - start - 5) as u32;
-                        buf[start + 1..start + 5].copy_from_slice(&len.to_le_bytes());
-                    } else {
-                        let mut data = b.to_vec();
-                        merge_into(&mut items, pane, &mut data);
-                        frame::encode_frame(
-                            FRAME_JSON,
-                            output_json(pane, &data).as_bytes(),
-                            &mut buf,
-                        );
+        loop {
+            // Up to the next big snapshot, or all.
+            while big.is_empty()
+                && let Some(o) = items.pop_front()
+            {
+                encode(o, &mut items, binary, &mut buf, &mut big);
+            }
+            let last = big.is_empty();
+            let mut left = None;
+            let parts = std::iter::once(&buf[..]).chain(big.iter().map(|b| &b[..]));
+            for (i, part) in parts.enumerate() {
+                match send(&mut wr, &mut task, part).await {
+                    Sent::All => {}
+                    Sent::Some(n) => {
+                        left = Some((i, n));
+                        break;
                     }
-                }
-                Out::SnapshotZ(pane, z) => {
-                    let mut p = Vec::with_capacity(z.len() + 5);
-                    frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut p);
-                    frame::encode_frame(FRAME_BINARY, &p, &mut buf);
-                }
-                Out::Lines(l) => {
-                    for part in l.frame().parts() {
-                        let start = buf.len();
-                        buf.extend_from_slice(&[FRAME_BINARY, 0, 0, 0, 0]);
-                        part.encode_head(l.pane, &mut buf);
-                        let len = (buf.len() - start - 5 + part.bytes.len()) as u32;
-                        buf[start + 1..start + 5].copy_from_slice(&len.to_le_bytes());
-                        // They can be megabytes: straight from their buffer.
-                        if wr.write_all(&buf).await.is_err()
-                            || wr.write_all(part.bytes).await.is_err()
-                        {
-                            break 'outer;
-                        }
-                        buf.clear();
-                    }
-                }
-                Out::Snapshot(pane, s) => {
-                    if binary {
-                        // Snapshots can be megabytes: write them straight from their buffer.
-                        let len = (s.len() + 5) as u32;
-                        buf.push(FRAME_BINARY);
-                        buf.extend_from_slice(&len.to_le_bytes());
-                        buf.push(KIND_SNAPSHOT);
-                        buf.extend_from_slice(&pane.to_le_bytes());
-                        if wr.write_all(&buf).await.is_err() || wr.write_all(&s).await.is_err() {
-                            break 'outer;
-                        }
-                        buf.clear();
-                    } else {
-                        frame::encode_frame(FRAME_JSON, resync_json(pane, &s).as_bytes(), &mut buf);
-                    }
+                    Sent::Gone => break 'outer,
                 }
             }
+            if let Some((i, n)) = left {
+                owed.push_back(std::mem::take(&mut buf).into());
+                owed.append(&mut big);
+                owed.drain(..i);
+                if let Some(first) = owed.front_mut() {
+                    first.advance(n);
+                }
+                owed.push_back(frames(&mut items, binary).into());
+                park_writer(&conn, &mut task, &mut owed).await;
+                continue 'outer;
+            }
+            buf.clear();
+            big.clear();
+            if last {
+                break;
+            }
         }
-        if wr.write_all(&buf).await.is_err() {
-            break;
-        }
-        buf.clear();
         if buf.capacity() > 1 << 20 {
             buf.shrink_to(READ_CHUNK);
         }
     }
     conn.close();
+}
+
+/// What another server needs to go on with a client on the Unix socket, whose tasks rest. `None` when it is
+/// over, or came another way.
+#[cfg(unix)]
+pub(crate) fn hand_over(srv: &Server, conn: &ConnQueue, blobs: &Blobs) -> Option<ConnPart> {
+    let fd = *conn.fd.get()?;
+    if conn.is_closed() {
+        return None;
+    }
+    let mux = conn.mux.get().and_then(std::sync::Weak::upgrade);
+    let (channels, connecting) = mux.map(|m| m.open()).unwrap_or_default();
+    let binary = conn.binary.load(Ordering::Relaxed);
+    // Together: an answer goes from the one to the other as soon as what it says is saved.
+    let held = srv.journal.held(conn.id, || {
+        let mut items = VecDeque::new();
+        conn.take(&mut items);
+        let more = frames(&mut items, binary);
+        if !more.is_empty() {
+            conn.parked.lock().unsent.push_back(more.into());
+        }
+    });
+    let (unread, unsent) = {
+        let p = conn.parked.lock();
+        let unsent: Vec<u8> = p.unsent.iter().flat_map(|b| b.iter().copied()).collect();
+        (p.unread.clone(), unsent)
+    };
+    let (flow, behind) = conn.hand_over_flow(blobs);
+    let open = conn.open.lock().clone();
+    let connecting = connecting.into_iter().map(|id| (id, Open::Connect));
+    Some(ConnPart {
+        id: conn.id,
+        fd,
+        unread: blobs.add(unread),
+        unsent: blobs.add(unsent),
+        held: held.iter().map(|m| m.to_string()).collect(),
+        open: open.into_iter().chain(connecting).collect(),
+        binary,
+        deflate: conn.deflate.load(Ordering::Relaxed),
+        numbered: conn.numbered.load(Ordering::Relaxed),
+        filter: conn.filter.lock().clone(),
+        attached: conn.attached.lock().iter().copied().collect(),
+        flow,
+        behind,
+        channels,
+    })
+}
+
+/// The same client for this server, which goes on with it. Its requests are answered when it is served.
+#[cfg(unix)]
+pub(crate) fn take_over(srv: &Arc<Server>, part: &ConnPart, data: &[u8]) -> Arc<ConnQueue> {
+    let conn = ConnQueue::take_over(part, data);
+    let mut p = conn.parked.lock();
+    p.unread = part.unread.of(data).to_vec();
+    p.unsent
+        .push_back(Bytes::copy_from_slice(part.unsent.of(data)));
+    let mut ends = Vec::new();
+    for &c in &part.channels {
+        frame::encode_frame(FRAME_BINARY, &crate::tcpfwd::eof_frame(c), &mut ends);
+    }
+    p.unsent.push_back(ends.into());
+    drop(p);
+    for &pane in &part.attached {
+        match srv.pane_rt(pane) {
+            Some(rt) => rt.follow(&conn),
+            None => {
+                conn.attached.lock().remove(&pane);
+            }
+        }
+    }
+    srv.conns.lock().push(conn.clone());
+    conn
 }
 
 // ---------- TCP: HTTP + WebSocket (+ TLS) ----------
@@ -393,8 +658,16 @@ pub async fn tcp_accept(
     tls: Option<Arc<crate::tls::Tls>>,
 ) {
     let mut errors = AcceptErrors::default();
+    let mut task = srv.tasks.join();
     loop {
-        match listener.accept().await {
+        let r = tokio::select! {
+            r = listener.accept() => r,
+            _ = task.asked() => {
+                task.rest().await;
+                continue;
+            }
+        };
+        match r {
             Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
                 let srv = srv.clone();
@@ -895,8 +1168,17 @@ async fn ws_conn<S>(
             srv.shares.presence_dirty.notify_one();
         }
         match msg {
-            Ok(Message::Text(t)) => handle_text(&srv, &conn, &mux, t.as_bytes()).await,
-            Ok(Message::Binary(b)) => handle_binary(&srv, &conn, &mux, &b).await,
+            Ok(Message::Text(t)) => {
+                let pass = srv.gate.enter("a request").await;
+                handle_text(&srv, &conn, &mux, t.as_bytes(), pass).await;
+            }
+            Ok(Message::Binary(b)) => {
+                let pass = match changes(FRAME_BINARY, &b) {
+                    true => Some(srv.gate.enter("a request").await),
+                    false => None,
+                };
+                handle_binary(&srv, &conn, &mux, &b, pass).await;
+            }
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => {}
         }

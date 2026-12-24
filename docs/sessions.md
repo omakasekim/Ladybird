@@ -113,6 +113,38 @@ load the rest. Layout environment values are never written to `state.json` or th
 re-run pane from an `init.lua` layout looks its env up again in the current config by layout
 name and pane path.
 
+## Updating while programs run
+
+`lb server restart` lets the installed `ladybirdd` take over from the running one (macOS and Linux). Nothing in a pane
+ends: shells, agents, editors and builds go on, with their scrollback, their size, what you have typed and what they
+print meanwhile. For a moment nothing moves, usually for less than a tenth of a second. Windows, `lb attach`, `lb plan`
+and agents on this computer keep their connection. Browsers and windows on other computers lose it and are back by
+themselves after about a second; what you type into them in that second is not sent.
+
+```
+lb server restart                      # after an update, or just so
+lb server restart --program FILE       # another ladybirdd
+lb --server NAME server restart        # on another computer: the file that its server was started from
+```
+
+- The new program first shows in a process of its own that it can take over: it rebuilds every pane from the live state
+  and answers questions about them. If it is the wrong file, crashes, hangs or is an older version, you get the reason,
+  and nothing has changed.
+- If it fails later, in the moment of the change itself, the old program takes over again, with all programs still running.
+- A Mac may refuse to run a downloaded version until you have opened its app once and allowed it. Then you are told that
+  it does not run, and nothing has changed.
+- `init.lua` is read again, as after saving it, and its timers start anew. Connections that go through the server to a port
+  (`tcp.forward`) end.
+- The change waits for up to 20 seconds while something is going on that cannot be interrupted, such as a script with
+  an open prompt. Then it says what that is.
+- A server from before 2.0 cannot do this, and `lb server restart` says so. Upgrade it once as before: `lb kill-server`,
+  then any `lb` command. Sessions, layouts and scrollback come back and agents get their conversations, but everything else that
+  runs in a pane ends. The same goes for Windows, and for going back to an older version.
+
+After an update of the app, the window says in its activity list that the server on this computer is still the older one.
+
+How it works, and what happens at which fault: docs/ARCHITECTURE.md, "Replacing the server while programs run".
+
 ## Undoing a close
 
 The GUI closes tabs, panes and sessions with `undo_s` (setting `undo_close_s`, 8 seconds; 0 turns it
@@ -122,7 +154,8 @@ programs, scrollback, splits and ratios. When the tab or the session is gone too
 
 - When the time is up the programs are ended as a normal close ends them. Quitting the GUI does not
   shorten the time.
-- A closed pane cannot be typed into, read or listed meanwhile, and a restart of `ladybirdd` ends it.
+- A closed pane cannot be typed into, read or listed meanwhile, and it ends when `ladybirdd` stops (not with
+  `lb server restart`).
 - Closing from the CLI (`lb close`, `lb kill-session`) is immediate.
 
 ## Declaring layouts in init.lua
@@ -240,3 +273,4 @@ Errors: `bad_request` (bad name or spec), `not_found`, `conflict` (the file exis
 - `crates/lb-server/tests/close_undo.rs`: a closed pane, tab and session come back with their process and scrollback; the time runs out; nothing can reach a closed pane. Unit tests in `src/closed.rs`.
 - `crates/lb-gui/src/chrome/layouts_tests.rs`: what the picker says will run, and what its buttons send.
 - `crates/lb-cli/tests/layouts.rs`: `lb layout list/show/load/save/rm` end to end, across a server restart.
+- `crates/lb-server/tests/handover.rs`, `handover_state.rs`: another program takes over while programs count, type, flood and end; a hundred panes; twenty changes in a row; a crash, a hang and `kill -9` at every stage; a full disk. `handover_load.rs`: under a flood of output, with an editor and a build, on a slow disk. `handover_stored.rs`: what the first version wrote is still understood. `crates/lb-cli/tests/restart.rs`: the same through `lb`, with `lb attach`, `lb wait`, `lb plan`, `lb fleet` and `lb mcp` at work.

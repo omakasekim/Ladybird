@@ -655,6 +655,15 @@ impl Journal {
         let _ = rx.wait_for(|c| *c >= seq).await;
     }
 
+    /// The replies to connection `id` that wait for a commit. None of them is sent while `f` runs.
+    #[cfg(unix)]
+    pub(crate) fn held(&self, id: u64, f: impl FnOnce()) -> Vec<Arc<str>> {
+        let lanes = self.lanes.lock();
+        f();
+        let lane = lanes.get(&id).into_iter().flatten();
+        lane.map(|(_, m)| m.clone()).collect()
+    }
+
     /// Send a reply once change `seq` (0: none) is durable, in order with this connection's
     /// earlier held replies.
     pub fn reply(self: &Arc<Self>, conn: &Arc<ConnQueue>, seq: u64, msg: Arc<str>) {
@@ -803,7 +812,9 @@ pub async fn writer(srv: Arc<Server>) {
             return;
         }
         let s = srv.clone();
+        let pass = srv.gate.enter_unhurried("saving").await;
         let ok = tokio::task::spawn_blocking(move || {
+            let _pass = pass;
             let r = s.journal.commit(&s.model);
             let ok = r.is_ok();
             s.note_save(Saved::Layout, r);

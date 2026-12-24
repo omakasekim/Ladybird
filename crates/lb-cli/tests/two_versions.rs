@@ -101,6 +101,7 @@ impl Raw {
 /// Not asked: they stop the server, touch the clipboard or the screen, or run code from here.
 const LEFT_OUT: &[&str] = &[
     "server.stop",
+    "server.restart",
     "clipboard.set",
     "notify",
     "lua.exec",

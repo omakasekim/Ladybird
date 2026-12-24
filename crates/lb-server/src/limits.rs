@@ -51,6 +51,21 @@ pub fn explain_spawn(e: &anyhow::Error) -> String {
     format!("spawn failed: {e}")
 }
 
+#[cfg(target_os = "macos")]
+const SETTING: &str = "MallocSpaceEfficient";
+/// Set together with it, to tell the second start from a user's own choice.
+#[cfg(target_os = "macos")]
+const OURS: &str = "LADYBIRDD_MALLOC_SET";
+
+/// What a server has to be started with so that it need not start over (`use_lean_malloc`).
+#[cfg(target_os = "macos")]
+pub fn lean_malloc_set() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    if std::env::var_os(SETTING).is_some() {
+        return Vec::new();
+    }
+    [SETTING, OURS].map(|k| (k.into(), "1".into())).to_vec()
+}
+
 /// macOS: start over with malloc set to give free memory back. By default it keeps most of the
 /// pages of scrollback that was compressed or belonged to closed panes, for good. It reads its
 /// settings only when a program starts, and `malloc_zone_pressure_relief` does not return those
@@ -61,9 +76,6 @@ pub fn explain_spawn(e: &anyhow::Error) -> String {
 #[cfg(target_os = "macos")]
 pub fn use_lean_malloc() {
     use std::os::unix::process::CommandExt;
-    const SETTING: &str = "MallocSpaceEfficient";
-    /// Set together with it, to tell the second start from a user's own choice.
-    const OURS: &str = "LADYBIRDD_MALLOC_SET";
     if std::env::var_os(OURS).is_some() {
         // Programs in panes must not inherit it.
         // SAFETY: the process has one thread (see above), so nothing reads the environment now.
@@ -85,7 +97,7 @@ pub fn use_lean_malloc() {
         cmd.arg0(name);
     }
     // Only returns when it failed: the server then runs with the usual malloc.
-    let e = cmd.args(args).env(SETTING, "1").env(OURS, "1").exec();
+    let e = cmd.args(args).envs(lean_malloc_set()).exec();
     lb_common::errln!("ladybirdd: cannot restart with lean malloc: {e}");
 }
 

@@ -29,6 +29,8 @@ const MAX_CHANNELS: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Chan {
+    /// The `tcp.forward` that made it, until that has its answer.
+    asked: Option<u64>,
     /// To the task writing into the target socket. `None` after the client's EOF.
     tx: Option<mpsc::Sender<Vec<u8>>>,
     tasks: Vec<AbortHandle>,
@@ -49,7 +51,7 @@ fn allowed_host(h: &str) -> Option<&'static str> {
     }
 }
 
-fn eof_frame(channel: u32) -> Vec<u8> {
+pub(crate) fn eof_frame(channel: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(5);
     encode_data(KIND_TCP, channel, &[], &mut v);
     v
@@ -137,6 +139,7 @@ impl TcpMux {
             chans.insert(
                 channel,
                 Chan {
+                    asked: Some(id),
                     tx: Some(tx),
                     tasks: Vec::new(),
                     done: 0,
@@ -171,6 +174,9 @@ impl TcpMux {
                 };
             let _ = stream.set_nodelay(true);
             reply(&conn, id, Ok(json!({ "channel": channel })));
+            if let Some(c) = mux.chans.lock().get_mut(&channel) {
+                c.asked = None;
+            }
             let (rd, wr) = stream.into_split();
             mux.run(channel, rd, wr, rx).await;
         });
@@ -269,6 +275,14 @@ impl TcpMux {
                 t.abort();
             }
         }
+    }
+
+    /// All channels, and the requests for those that are not connected yet.
+    #[cfg(unix)]
+    pub(crate) fn open(&self) -> (Vec<u32>, Vec<u64>) {
+        let chans = self.chans.lock();
+        let asked = chans.values().filter_map(|c| c.asked).collect();
+        (chans.keys().copied().collect(), asked)
     }
 
     pub fn channels(&self) -> usize {

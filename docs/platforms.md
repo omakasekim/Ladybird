@@ -14,6 +14,10 @@ GitHub does all of this in the open: [Actions](https://github.com/omakasekim/Lad
 [packaging/README.md](../packaging/README.md#what-github-does). The same checks run on your own computer:
 `scripts/gate.sh`, `packaging/smoke.sh` and [`packaging/linux/live/run.sh`](#the-window-check).
 
+`lb server restart` puts a newer server in place without ending a program
+([how](sessions.md#updating-while-programs-run)) on macOS and Linux. On FreeBSD and Windows the server says that it
+cannot do it.
+
 **Nobody has tried yet**, or told us: Ladybird on a Linux desktop with a real graphics card, input methods under
 Wayland, others than ibus with Hangul under X11, more than one screen, and how it looks beside the frame that GNOME
 leaves to its programs. If you do, [say how it went](https://github.com/omakasekim/Ladybird/issues).

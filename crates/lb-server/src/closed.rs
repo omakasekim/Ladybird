@@ -6,7 +6,8 @@
 //! carries an `undo` id. `close.undo` puts them back: same pane numbers, processes, scrollback
 //! and splits. When the time is up the panes are closed for good, exactly like a plain close.
 //!
-//! Nothing here is persisted: after a server restart a closed pane is simply closed.
+//! Nothing here is persisted: after a server restart a closed pane is simply closed. Another server that
+//! goes on with the programs (`handover`) gets it, with the time that is left.
 
 use crate::layout;
 use crate::resume::Typed;
@@ -14,6 +15,7 @@ use crate::server::{ApiErr, ApiResult, Model, Server};
 use crate::workspace::PaneRestore;
 use lb_proto::model::{Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +34,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[(
 )];
 
 /// One pane taken out of the model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Kept {
     num: u32,
     pane: Pane,
@@ -41,12 +44,23 @@ struct Kept {
 }
 
 /// One close.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     id: u64,
     /// Index of the session, and the whole session as it was.
     at: usize,
     session: Session,
     panes: Vec<Kept>,
+    /// It is for good then.
+    #[serde(with = "lb_common::mono")]
+    end: Instant,
+}
+
+/// All of them, for another server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Closes {
+    list: Vec<Entry>,
+    last: u64,
 }
 
 #[derive(Default)]
@@ -72,14 +86,10 @@ pub fn undo_param(p: &Value) -> ApiResult<Option<Duration>> {
 /// the close method.
 pub fn close(srv: &Arc<Server>, nums: &[u32], undo: Option<Duration>) -> Value {
     if let Some(d) = undo
-        && let Some(id) = soft_close(srv, nums)
+        && let end = Instant::now() + d
+        && let Some(id) = soft_close(srv, nums, end)
     {
-        let s = srv.clone();
-        srv.rt.spawn(async move {
-            tokio::time::sleep(d).await;
-            // Closing deletes scrollback files.
-            let _ = tokio::task::spawn_blocking(move || expire(&s, id)).await;
-        });
+        expire_at(srv, id, end);
         return json!({ "undo": format!("c{id}"), "undo_s": d.as_secs_f64() });
     }
     for n in nums {
@@ -88,7 +98,21 @@ pub fn close(srv: &Arc<Server>, nums: &[u32], undo: Option<Duration>) -> Value {
     json!({})
 }
 
-fn soft_close(srv: &Arc<Server>, nums: &[u32]) -> Option<u64> {
+fn expire_at(srv: &Arc<Server>, id: u64, end: Instant) {
+    let s = srv.clone();
+    srv.rt.spawn(async move {
+        tokio::time::sleep_until(end.into()).await;
+        let pass = s.gate.enter("closing for good").await;
+        // Closing deletes scrollback files.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _pass = pass;
+            expire(&s, id);
+        })
+        .await;
+    });
+}
+
+fn soft_close(srv: &Arc<Server>, nums: &[u32], end: Instant) -> Option<u64> {
     let (id, oldest) = {
         let mut m = srv.model.lock();
         let first = nums.iter().find_map(|n| m.locate(&format!("p{n}")))?;
@@ -120,6 +144,7 @@ fn soft_close(srv: &Arc<Server>, nums: &[u32]) -> Option<u64> {
             at,
             session,
             panes,
+            end,
         });
         (id, (l.len() > MAX_KEPT).then(|| l.remove(0)))
     };
@@ -156,7 +181,26 @@ fn finish(srv: &Server, e: Entry) {
     }
 }
 
+/// Go on with what another server has closed: until the time is up, it can be undone.
+#[cfg(unix)]
+pub(crate) fn take_over(srv: &Arc<Server>, closes: Closes) {
+    let ends: Vec<(u64, Instant)> = closes.list.iter().map(|e| (e.id, e.end)).collect();
+    srv.closed.next.store(closes.last, Ordering::Relaxed);
+    *srv.closed.list.lock() = closes.list;
+    for (id, end) in ends {
+        expire_at(srv, id, end);
+    }
+}
+
 impl Closed {
+    #[cfg(unix)]
+    pub(crate) fn hand_over(&self) -> Closes {
+        Closes {
+            list: self.list.lock().clone(),
+            last: self.next.load(Ordering::Relaxed),
+        }
+    }
+
     /// Pane numbers currently kept (shutdown removes their files).
     pub fn numbers(&self) -> Vec<u32> {
         let l = self.list.lock();
@@ -477,6 +521,7 @@ mod tests {
             at,
             session,
             panes,
+            end: Instant::now(),
         }
     }
 

@@ -236,7 +236,8 @@ lines. Its pane is closed and the task runs again, up to `retries` times.
   gone, `cancel` closes them itself.
 - Exit codes: 0 succeeded, 1 failed, 130 cancelled, 75 interrupted (resume it).
 
-**Server restart.**
+**Server restart.** An update with `lb server restart` changes nothing for a plan: agents, commands and the runner go
+on. When the server has ended and starts again:
 - The runner notices a new server instance (`server.info` pid/started_at) and reconnects for up
   to 120 s.
 - Agent panes come back through their resume rule, keep their pane ids and are still watched. Resuming

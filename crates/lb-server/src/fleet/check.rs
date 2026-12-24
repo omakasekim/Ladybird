@@ -5,11 +5,13 @@
 //! before it is started again, and the recorded process group is only ever signalled while the
 //! lock proves it is still ours.
 
+use crate::handover::gate::{Gate, Pass};
 use crate::pty::signal_group;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -97,23 +99,74 @@ pub struct Run<'a> {
     pub timeout: Duration,
     /// Set from another thread to stop it.
     pub cancel: &'a AtomicBool,
+    /// Another server can take over while it runs, but not between its end and what is made of it.
+    pub gate: &'a Arc<Gate>,
+}
+
+/// The process of a check: started here, or by the server before this one.
+pub trait Process {
+    fn ended(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn kill(&mut self);
+}
+
+impl Process for Child {
+    fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.try_wait()
+    }
+    fn kill(&mut self) {
+        let _ = Child::kill(self);
+    }
+}
+
+/// A child that this program knows by its number only.
+#[cfg(unix)]
+pub struct Adopted(pub u32);
+
+#[cfg(unix)]
+impl Process for Adopted {
+    fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let pid = libc::pid_t::try_from(self.0).map_err(std::io::Error::other)?;
+        let mut status = 0;
+        // SAFETY: waitpid writes one int.
+        match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
+            0 => Ok(None),
+            r if r == pid => Ok(Some(ExitStatus::from_raw(status))),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+    fn kill(&mut self) {
+        signal_group(self.0, true);
+    }
 }
 
 /// How a check ended: outcome, exit code, reason.
 pub type Ended = (Outcome, Option<i32>, Option<String>);
 
 /// Run a check to its end. `started` gets its process group before the command begins; when it
-/// cannot be recorded the command never runs.
-pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
+/// cannot be recorded the command never runs. `pass` is given back while the command runs, and whoever
+/// records how it ended has one again until that is done.
+pub fn run(r: &Run<'_>, pass: Pass, started: impl FnOnce(u32) -> bool) -> (Ended, Pass) {
+    match begin(r, started) {
+        Ok(child) => {
+            let pgid = child.id();
+            drop(pass);
+            watch(r, child, pgid, Instant::now())
+        }
+        Err(e) => (e, pass),
+    }
+}
+
+fn begin(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Result<Child, Ended> {
     let failed =
         |what: &str, e: std::io::Error| (Outcome::Error, None, Some(format!("{what}: {e}")));
     let log = match open_log(r.log) {
         Ok(f) => f,
-        Err(e) => return failed("its log", e),
+        Err(e) => return Err(failed("its log", e)),
     };
     let (out, err) = match (log.try_clone(), log.try_clone()) {
         (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return failed("its log", e),
+        (Err(e), _) | (_, Err(e)) => return Err(failed("its log", e)),
     };
     let mut c = shell_command(r.shell, r.command);
     lb_common::worktree::clean_env(&mut c);
@@ -123,9 +176,9 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
         .stdin(Stdio::piped())
         .stdout(out)
         .stderr(err);
-    let mut child = match c.spawn() {
+    let mut child = match crate::handover::spawn(&mut c) {
         Ok(c) => c,
-        Err(e) => return failed(r.shell, e),
+        Err(e) => return Err(failed(r.shell, e)),
     };
     // From here only the check's own processes hold the lock.
     drop(c);
@@ -139,16 +192,20 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
         let _ = i.write_all(b"\n");
     }
     drop(child.stdin.take());
+    Ok(child)
+}
 
-    let t = Instant::now();
+/// Wait for the end of a check that began at `t`.
+pub fn watch(r: &Run<'_>, mut child: impl Process, pgid: u32, t: Instant) -> (Ended, Pass) {
     let mut nap = Duration::from_millis(10);
     let mut why: Option<Ended> = None;
     let mut killed: Option<Instant> = None;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {}
-            Err(_) => break None,
+    let (status, pass) = loop {
+        let pass = r.gate.enter_blocking("the end of a check");
+        match child.ended() {
+            Ok(Some(s)) => break (Some(s), pass),
+            Ok(None) => drop(pass),
+            Err(_) => break (None, pass),
         }
         if why.is_none() {
             why = if r.cancel.load(Ordering::SeqCst) {
@@ -169,12 +226,12 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
             if why.is_some() {
                 killed = Some(Instant::now());
                 if !signal_group(pgid, false) {
-                    let _ = child.kill();
+                    child.kill();
                 }
             }
         } else if killed.is_some_and(|k| k.elapsed() > GRACE) {
             signal_group(pgid, true);
-            let _ = child.kill();
+            child.kill();
         }
         std::thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(200));
@@ -182,9 +239,9 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
     // Anything it left running in the background goes with it.
     stop_orphan(r.log, Some(pgid));
     if let Some(w) = why {
-        return w;
+        return (w, pass);
     }
-    match status {
+    let ended = match status {
         Some(s) if s.success() => (Outcome::Passed, Some(0), None),
         Some(s) => {
             let reason = s.code().is_none().then(|| s.to_string());
@@ -195,7 +252,8 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
             None,
             Some("it could not be waited for".into()),
         ),
-    }
+    };
+    (ended, pass)
 }
 
 /// The shell first waits for one line on its input (see [`run`]), then runs the command with none.
@@ -331,7 +389,8 @@ mod tests {
 
     fn go(d: &Path, command: &str, timeout: Duration, cancel: &AtomicBool) -> (Ended, u32) {
         let mut pg = 0;
-        let r = run(
+        let gate = Arc::new(Gate::default());
+        let (r, _) = run(
             &Run {
                 command,
                 shell: "/bin/sh",
@@ -340,7 +399,9 @@ mod tests {
                 log: &d.join("log"),
                 timeout,
                 cancel,
+                gate: &gate,
             },
+            gate.join("a test"),
             |p| {
                 pg = p;
                 true
@@ -441,7 +502,8 @@ mod tests {
     #[test]
     fn a_check_that_could_not_be_recorded_never_runs() {
         let d = dir("gate");
-        let r = run(
+        let gate = Arc::new(Gate::default());
+        let (r, _) = run(
             &Run {
                 command: "touch ran",
                 shell: "/bin/sh",
@@ -450,11 +512,51 @@ mod tests {
                 log: &d.0.join("log"),
                 timeout: LONG,
                 cancel: &AtomicBool::new(false),
+                gate: &gate,
             },
+            gate.join("a test"),
             |_| false,
         );
         assert_eq!((r.0, r.1), (Outcome::Failed, Some(125)));
         assert!(!d.0.join("ran").exists());
+    }
+
+    /// Another server knows only its number, and gets everything that this one would have.
+    #[test]
+    fn a_check_goes_on_with_somebody_else() {
+        let d = dir("goes-on");
+        let gate = Arc::new(Gate::default());
+        let no = AtomicBool::new(false);
+        let log = d.0.join("log");
+        let run = |timeout| Run {
+            command: "sleep 0.4; echo done; exit 7",
+            shell: "/bin/sh",
+            cwd: &d.0,
+            env: &[],
+            log: &log,
+            timeout,
+            cancel: &no,
+            gate: &gate,
+        };
+        let r = run(LONG);
+        let child = begin(&r, |_| true).unwrap();
+        let pgid = child.id();
+        drop(child);
+        let t = Instant::now();
+        let (end, pass) = watch(&r, Adopted(pgid), pgid, t);
+        assert_eq!(end, (Outcome::Failed, Some(7), None));
+        assert_eq!(tail(&log), ["done"]);
+        // Nobody can take over between the end and what is made of it.
+        assert_eq!(gate.wait_empty(Instant::now()).unwrap_err().len(), 1);
+        drop(pass);
+        // The time before counts too.
+        let r = run(Duration::from_millis(300));
+        let child = begin(&r, |_| true).unwrap();
+        let pgid = child.id();
+        drop(child);
+        let t = Instant::now() - Duration::from_millis(250);
+        let (end, _) = watch(&r, Adopted(pgid), pgid, t);
+        assert_eq!(end.0, Outcome::TimedOut);
     }
 
     #[test]

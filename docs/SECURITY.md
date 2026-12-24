@@ -897,6 +897,34 @@ checks them and `lb doctor --fix` repairs them. Tests: `lb-server/tests/backups.
 or kept your own version, and could then remove its branch without `--force`. (Found in review, never released.)
 Now only what the commit really contains counts.
 
+## Review for v2.0
+
+### Replacing the server while programs run (`server.restart`)
+
+How it works: docs/ARCHITECTURE.md, "Replacing the server while programs run".
+
+- **Who may ask.** The owner: a program of the user on the Unix socket, or a client with the owner's token. Share
+  tokens are refused, whatever their role. Who may ask could always start any program (`run`), so this is no new
+  power. A script in `init.lua` cannot ask.
+- **Which file.** A whole path to a regular, executable file of the user or of root that is not writable by everybody. It has
+  to call itself `ladybirdd` and must not be older than the running one, because an older version may have holes that this one
+  closed. Right before it is executed, device, inode, size and time are compared with those of the file that was tried.
+  These checks are there for mistakes. They are no wall against somebody who already runs programs as the user.
+- **What goes over.** The document has everything that the server knows: the text of all terminals, what was typed and not
+  read yet, the token, and the key of the TLS certificate. It never has a file name (`memfd_create`; on macOS `shm_open` with mode 0600, unlinked
+  before anything is written into it), so nothing of it reaches a disk or a backup, and it is gone with the last program that holds it. The trial
+  gets a document of its own as its standard input.
+- **Descriptors.** Before the new program is executed, all descriptors are set to be closed, but for the terminals, the listening
+  sockets, the lock, clients on the Unix socket, the document and the guard's pipe. The new program marks these again
+  before it starts anything, so no program in a pane gets one. No other program is started in between.
+- **The guard** is a copy of the server's process with the same rights. It lives until the new program answers, for a tenth of a second as a
+  rule and for half a minute at most, reads nothing and opens nothing.
+- **The variable** `LADYBIRDD_HANDOVER` has three numbers and no secret, and is removed at once, so that panes do not
+  inherit it. Set by hand, it makes `ladybirdd` end with an error, unless one of its descriptors happens to be such a document.
+- **The token stays the same**, so that windows, browsers and scripts go on. To get a new one, stop the server and start it.
+
+Tests: `lb-server/tests/handover.rs`, `handover_state.rs`, and `share.rs` for guests.
+
 ## Dependencies
 - (v0.8) No new crates. `lb-remote` now names `pkcs8`, `aes`, `cbc`, `des` and `md5` itself, for key files.
 - (v0.5) `russh` 0.66 (with `ssh-key` 0.7, `rsa` 0.10, RustCrypto ciphers/curves) for the native

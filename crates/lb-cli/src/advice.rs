@@ -370,6 +370,25 @@ const RULES: &[Rule] = &[
         &["is not a sha256 file"],
         "download the release and its .sha256 file again",
     ),
+    // A new server in the place of the running one.
+    (
+        &["server is about to stop"],
+        "once it has, the installed version starts with the next command",
+    ),
+    (
+        &["is being replaced already"],
+        "that takes a few seconds; lb server status shows which version runs",
+    ),
+    (&["while it took over"], LOG),
+    (&["cannot take over: "], LOG),
+    (
+        &[" does not run: "],
+        if cfg!(target_os = "macos") {
+            "open the new Ladybird once and allow it to run, which macOS asks for a downloaded app, then try again"
+        } else {
+            "install Ladybird again, or name another one: lb server restart --program FILE"
+        },
+    ),
     // The way to a server.
     (
         &["LADYBIRD_NO_AUTOSTART"],
@@ -619,6 +638,11 @@ mod tests {
             ("conflict", "timeout", "--timeout"),
             ("conflict", "label a is taken", "lb label"),
             ("conflict", "pane process is not running", "lb restart"),
+            (
+                "conflict",
+                "ladybirdd 2.0.1 was tried and cannot take over: no answer after 60 s. Nothing has changed",
+                "server.log",
+            ),
             ("bad_request", "missing `cols`", "--help"),
             ("internal", "openpty: nope", "server.log"),
         ] {

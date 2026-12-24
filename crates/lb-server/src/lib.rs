@@ -11,6 +11,7 @@ pub mod conn;
 pub mod crash;
 pub mod fleet;
 pub mod git;
+pub mod handover;
 pub mod history;
 pub mod hosts;
 pub mod journal;
@@ -51,8 +52,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-#[cfg(unix)]
-use tokio::signal::unix::{SignalKind, signal};
 
 /// Log to stderr and to the rotating `logs/ladybirdd.log` (JSON lines, see logfile.rs).
 pub fn log(msg: &str) {
@@ -82,13 +81,32 @@ pub(crate) use lb_common::fs::make_private_dir;
 
 /// Build the runtime and run until stopped.
 pub fn run_blocking(opts: Options) -> anyhow::Result<()> {
+    block_on(run(opts))
+}
+
+/// The same, going on where another server has stopped ([`handover::adopt::incoming`]).
+#[cfg(unix)]
+pub fn go_on_blocking(opts: Options, from: handover::adopt::Incoming) -> anyhow::Result<()> {
+    block_on(async move {
+        // The log is good to have, but not worth more than the programs.
+        if let Err(e) = logfile::init(&opts.home) {
+            lb_common::errln!("ladybirdd: log file: {e}");
+        }
+        let parts = handover::adopt::take(&opts, from).await;
+        serve(parts.inspect_err(|e| log(&format!("cannot take over: {e:#}")))?).await
+    })
+}
+
+fn block_on(f: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
     limits::raise_open_files();
+    #[cfg(unix)]
+    handover::signals::block();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(1 << 20)
         .enable_all()
         .build()?;
-    rt.block_on(run(opts))
+    rt.block_on(f)
 }
 
 /// Lock the home. A server that was killed while it started a program leaves a copy of its lock in
@@ -103,7 +121,28 @@ async fn take_lock(lock: &std::fs::File) -> bool {
     false
 }
 
+/// A server that is ready to be asked.
+struct Parts {
+    srv: Arc<Server>,
+    /// Locked for as long as this server has the home.
+    lock: std::fs::File,
+    #[cfg(unix)]
+    unix: tokio::net::UnixListener,
+    #[cfg(windows)]
+    pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+    tcp: tokio::net::TcpListener,
+    tls: Option<Arc<tls::Tls>>,
+    listen: String,
+    /// Start the saved panes again. `None`: they are here.
+    restore: Option<bool>,
+}
+
 pub async fn run(opts: Options) -> anyhow::Result<()> {
+    serve(start(opts).await?).await
+}
+
+/// A server that nobody was before.
+async fn start(opts: Options) -> anyhow::Result<Parts> {
     let home = opts.home.clone();
     make_private_dir(&home).with_context(|| format!("cannot use {}", home.display()))?;
     if let Err(e) = logfile::init(&home) {
@@ -133,29 +172,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         log(&format!("shell integration files: {e}"));
     }
     server::spawn_lua(&srv);
-    {
-        let settings = srv.config.read().result.settings.clone();
-        let weak = Arc::downgrade(&srv);
-        let report = Box::new(move |ev| {
-            let Some(s) = weak.upgrade() else { return };
-            match ev {
-                history::Event::Written(r) => s.note_save(journal::Saved::History, r),
-                history::Event::Damaged(text) => s.tell("Command history was damaged", &text),
-            }
-        });
-        let h = history::History::open_with(&home, &settings, report);
-        let _ = srv.history.set(h);
-    }
+    open_history(&srv, &serde_json::Value::Null);
     watch::spawn(&srv);
-    {
-        let weak = Arc::downgrade(&srv);
-        let worker = git::GitWorker::spawn(Box::new(move |pane, info| {
-            if let Some(s) = weak.upgrade() {
-                s.on_git(&pane, info);
-            }
-        }));
-        let _ = srv.git.set(worker);
-    }
+    spawn_git(&srv);
 
     // Unix socket, created 0600.
     #[cfg(unix)]
@@ -191,61 +210,162 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        // What the next server gets.
+        let fds = handover::doc::Fds {
+            lock: lock.as_raw_fd(),
+            unix: unix.as_raw_fd(),
+            tcp: tcp.as_raw_fd(),
+        };
+        let _ = srv.own.set(handover::Own::new(fds, tls.clone()));
+        // A server that was killed in the middle of a change cannot delete it.
+        handover::program::forget_copy(&home);
+    }
+    Ok(Parts {
+        srv,
+        lock,
+        #[cfg(unix)]
+        unix,
+        #[cfg(windows)]
+        pipe,
+        tcp,
+        tls,
+        listen: opts.listen,
+        restore: Some(!opts.no_restore),
+    })
+}
 
-    let sf = ServerFile {
-        pid: std::process::id(),
-        port,
-        token: srv.token.clone(),
-        socket: srv.socket.to_string_lossy().into_owned(),
-        version: lb_proto::VERSION.into(),
-        tls: tls.is_some(),
-        fingerprint: tls.as_ref().map(|t| t.fingerprint.clone()),
-        listen: Some(opts.listen.clone()),
-    };
+/// Start the command history. `given`: what the server before this one had not saved.
+fn open_history(srv: &Arc<Server>, given: &serde_json::Value) {
+    let settings = srv.config.read().result.settings.clone();
+    let weak = Arc::downgrade(srv);
+    let report = Box::new(move |ev| {
+        let Some(s) = weak.upgrade() else { return };
+        match ev {
+            history::Event::Written(r) => s.note_save(journal::Saved::History, r),
+            history::Event::Damaged(text) => s.tell("Command history was damaged", &text),
+        }
+    });
+    let h = history::History::open_with(&srv.home, &settings, report);
+    #[cfg(unix)]
+    h.take_over(given);
+    #[cfg(not(unix))]
+    let _ = given;
+    let _ = srv.history.set(h);
+}
+
+fn spawn_git(srv: &Arc<Server>) {
+    let weak = Arc::downgrade(srv);
+    let worker = git::GitWorker::spawn(Box::new(move |pane, info| {
+        if let Some(s) = weak.upgrade() {
+            s.on_git(&pane, info);
+        }
+    }));
+    let _ = srv.git.set(worker);
+}
+
+/// Tell `lb` and the window where this server is.
+fn write_server_file(srv: &Arc<Server>, sf: &ServerFile) -> anyhow::Result<()> {
     // A full disk must not keep the user out of their sessions: `lb` and the GUI find the socket
     // by its default path too, so start anyway, say so, and write the file when there is room.
-    // The old file goes first: a dead server's pid, port and token must not stay behind.
-    {
-        let path = home.join("server.json");
+    // A dead server's pid, port and token must not stay behind. After a change of the program they are
+    // still right, and only the version is not.
+    let path = srv.home.join("server.json");
+    let data = serde_json::to_vec_pretty(sf)?;
+    let old = std::fs::read(&path).unwrap_or_default();
+    if old == data {
+        return Ok(());
+    }
+    let old: Option<ServerFile> = serde_json::from_slice(&old).ok();
+    if !old.is_some_and(|o| o.pid == sf.pid && o.token == sf.token) {
         let _ = std::fs::remove_file(&path);
-        let data = serde_json::to_vec_pretty(&sf)?;
-        let first = server::write_atomic(&path, &data, 0o600);
-        let failed = first.is_err();
-        srv.note_save(journal::Saved::ServerFile, first);
-        if failed {
-            let weak = Arc::downgrade(&srv);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(journal::RETRY).await;
-                    let Some(s) = weak
-                        .upgrade()
-                        .filter(|s| !s.shutting.load(Ordering::SeqCst))
-                    else {
-                        return;
-                    };
-                    let r = server::write_atomic(&path, &data, 0o600);
-                    let done = r.is_ok();
-                    s.note_save(journal::Saved::ServerFile, r);
-                    if done {
-                        return;
-                    }
+    }
+    let first = server::write_atomic(&path, &data, 0o600);
+    let failed = first.is_err();
+    srv.note_save(journal::Saved::ServerFile, first);
+    if failed {
+        let weak = Arc::downgrade(srv);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(journal::RETRY).await;
+                let Some(s) = weak
+                    .upgrade()
+                    .filter(|s| !s.shutting.load(Ordering::SeqCst))
+                else {
+                    return;
+                };
+                let _pass = s.gate.enter_unhurried("saving").await;
+                let r = server::write_atomic(&path, &data, 0o600);
+                let done = r.is_ok();
+                s.note_save(journal::Saved::ServerFile, r);
+                if done {
+                    return;
                 }
-            });
-        }
+            }
+        });
     }
+    Ok(())
+}
 
-    let found = backup::on_start(&home);
-    if let Some(text) = &found.notice {
-        log(text);
-        srv.tell("Another Ladybird version used this home", text);
-    }
-    if opts.no_restore {
-        journal::keep_old(&home);
-    } else {
-        let s = srv.clone();
-        tokio::task::spawn_blocking(move || s.restore(found.made.as_deref())).await?;
-    }
-    fleet::start(&srv);
+/// Serve clients until the server is to stop.
+async fn serve(parts: Parts) -> anyhow::Result<()> {
+    let Parts {
+        srv,
+        lock,
+        #[cfg(unix)]
+        unix,
+        #[cfg(windows)]
+        pipe,
+        tcp,
+        tls,
+        listen,
+        restore,
+    } = parts;
+    let home = srv.home.clone();
+    let port = tcp.local_addr()?.port();
+    let starting = srv.gate.join("starting");
+    write_server_file(
+        &srv,
+        &ServerFile {
+            pid: std::process::id(),
+            port,
+            token: srv.token.clone(),
+            socket: srv.socket.to_string_lossy().into_owned(),
+            version: lb_proto::VERSION.into(),
+            tls: tls.is_some(),
+            fingerprint: tls.as_ref().map(|t| t.fingerprint.clone()),
+            listen: Some(listen.clone()),
+        },
+    )?;
+
+    // Before anything is saved: another version may have written what is there.
+    let on_start = async {
+        let home = home.clone();
+        let found = tokio::task::spawn_blocking(move || backup::on_start(&home)).await;
+        let found = found.unwrap_or_default();
+        if let Some(text) = &found.notice {
+            log(text);
+            srv.tell("Another Ladybird version used this home", text);
+        }
+        found
+    };
+    let on_start = match restore {
+        // The panes are here already, and their clients too: later.
+        None => Some(on_start),
+        Some(again) => {
+            let found = on_start.await;
+            if again {
+                let s = srv.clone();
+                tokio::task::spawn_blocking(move || s.restore(found.made.as_deref())).await?;
+            } else {
+                journal::keep_old(&home);
+            }
+            fleet::start(&srv);
+            None
+        }
+    };
     // Before any client can connect: shares bound to panes or sessions that did not come back.
     let stale = srv.shares.drop_stale(&srv.model.lock());
     if !stale.is_empty() {
@@ -266,6 +386,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     ));
     tokio::spawn(net::tcp_accept(srv.clone(), tcp, tls));
     tokio::spawn(server::state_broadcaster(srv.clone()));
+    if let Some(f) = on_start {
+        f.await;
+    }
     tokio::spawn(server::persister(srv.clone()));
     tokio::spawn(server::scroll_flusher(srv.clone()));
     tokio::spawn(server::ticker(srv.clone()));
@@ -285,30 +408,24 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
                     s.uploads.kick.notified().await;
                 }
                 tokio::time::sleep(Duration::from_secs(600)).await;
+                let _pass = s.gate.enter_unhurried("deleting old uploads").await;
                 s.uploads.reap(Duration::from_secs(600));
             }
         });
     }
     log(&format!(
-        "listening on {} and {}:{port}",
+        "listening on {} and {listen}:{port}",
         srv.socket.display(),
-        opts.listen
     ));
+    drop(starting);
 
     #[cfg(unix)]
     {
-        let mut term = signal(SignalKind::terminate())?;
-        let mut int = signal(SignalKind::interrupt())?;
-        let mut hup = signal(SignalKind::hangup())?;
-        loop {
-            tokio::select! {
-                _ = srv.shutdown.notified() => break,
-                _ = term.recv() => srv.signal_ends_all(),
-                _ = int.recv() => srv.signal_ends_all(),
-                _ = hup.recv() => continue,
-            }
-            break;
-        }
+        let own = srv.own.get().context("the server does not know itself")?;
+        handover::signals::until_stopped(&srv, &own.ears).await?;
+        // Another server must not take over now, nor find this one half stopped.
+        let s = srv.clone();
+        tokio::task::spawn_blocking(move || handover::no_more(&s)).await?;
     }
     #[cfg(windows)]
     {

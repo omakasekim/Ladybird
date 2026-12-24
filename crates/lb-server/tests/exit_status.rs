@@ -42,3 +42,44 @@ fn a_late_status_never_replaces_the_exit() {
     }
     assert!(wrong.is_empty(), "{} of 320: {wrong:#?}", wrong.len());
 }
+
+/// Who asks for the exit code gets what a shell would say: 128 and the signal, if one ended the program.
+#[test]
+fn a_signal_is_in_the_exit_code() {
+    let home = Home::new("exitsig");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    for (sig, code) in [(1, 129), (2, 130), (9, 137), (15, 143)] {
+        let sh = format!("kill -{sig} $$; sleep 9");
+        let r = c.call("run", json!({ "command": ["sh", "-c", sh] }));
+        let w = c.call(
+            "wait",
+            json!({ "target": r["pane"]["id"], "timeout_s": 20 }),
+        );
+        assert_eq!(w["exit_code"], code, "signal {sig}: {w}");
+        assert_eq!(w["status"]["state"], "failed", "signal {sig}: {w}");
+    }
+    // A program that says so itself.
+    let r = c.call("run", json!({ "command": ["sh", "-c", "exit 129"] }));
+    let w = c.call(
+        "wait",
+        json!({ "target": r["pane"]["id"], "timeout_s": 20 }),
+    );
+    assert_eq!(w["exit_code"], 129, "{w}");
+}
+
+/// What a script starts can be asked to end like any other program. The server's own threads do not hear these signals
+/// (src/handover/signals.rs), and a program inherits that from the thread that starts it.
+#[test]
+fn programs_of_scripts_hear_signals() {
+    let home = Home::new("exitlua");
+    let srv = Server::start(&home);
+    let code = r#"
+        local ok, how, n = os.execute("kill -TERM $$; exit 3")
+        local p = io.popen("kill -TERM $$; echo went on")
+        local said, _, why = p:read("a"), p:close()
+        return table.concat({ tostring(ok), how, n, said, why }, " ")
+    "#;
+    let r = srv.client().call("lua.exec", json!({ "code": code }));
+    assert_eq!(r["result"], "nil signal 15  signal");
+}

@@ -49,6 +49,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use memchr::{memchr2, memmem};
+use serde::{Deserialize, Serialize};
 
 /// Maximum control section size (bytes between `\x1b_G` and `;`) before passing through.
 const MAX_CTRL_BYTES: usize = 1024;
@@ -279,7 +280,7 @@ pub fn check_path(path: &Path, medium: u8, rules: &FileRules) -> Result<PathBuf,
     Ok(canon)
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 enum State {
     #[default]
     Normal,
@@ -297,6 +298,11 @@ enum State {
     },
 }
 
+/// A command that a [`FileRewriter`] has not read to its end, with the bytes that it holds back until
+/// then: another one goes on from there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Unfinished(State);
+
 /// Streaming rewriter for PTY output. Keeps state across calls.
 #[derive(Default)]
 pub struct FileRewriter {
@@ -310,6 +316,16 @@ impl FileRewriter {
             rules,
             state: State::Normal,
         }
+    }
+
+    /// Where it is between two calls.
+    pub fn unfinished(&self) -> Unfinished {
+        Unfinished(self.state.clone())
+    }
+
+    /// Go on where another one was.
+    pub fn go_on(&mut self, from: Unfinished) {
+        self.state = from.0;
     }
 
     /// Rewritten output for `input` (borrowed when nothing changed). File reads run inline;
@@ -1274,6 +1290,30 @@ mod tests {
             i = end + 2;
         }
         out
+    }
+
+    /// The server is replaced after any byte (docs/ARCHITECTURE.md): what comes out is the same.
+    #[test]
+    fn another_rewriter_goes_on_after_any_byte() {
+        let dir = TestDir::in_temp("lbfiles-next");
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(file.to_str().unwrap());
+        let input = format!(
+            "text\x1b_Ga=T,t=f,f=100;{b64}\x1b\\more\x1b_X\x1b\\\x1b_Ga=q,i=1\x1b\\end\x1b[m"
+        );
+        let input = input.as_bytes();
+        let whole = FileRewriter::default().rewrite(input).into_owned();
+        assert!(whole.windows(3).any(|w| w == b"t=d"));
+        for cut in 0..=input.len() {
+            let mut a = FileRewriter::default();
+            let mut out = a.rewrite(&input[..cut]).into_owned();
+            let state = serde_json::to_string(&a.unfinished()).unwrap();
+            let mut b = FileRewriter::default();
+            b.go_on(serde_json::from_str(&state).unwrap());
+            out.extend_from_slice(&b.rewrite(&input[cut..]));
+            assert_eq!(out, whole, "cut at {cut}");
+        }
     }
 
     #[test]

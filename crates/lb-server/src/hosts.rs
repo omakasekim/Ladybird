@@ -12,6 +12,7 @@
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Longest path of an entry.
@@ -60,7 +61,8 @@ impl Hosts {
                     ));
                 }
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Not a directory: the home of a rehearsal (handover), where nothing can be.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(e) => crate::log(&format!("{FILE}: {e}; no proxy name is allowed")),
         }
         Hosts {

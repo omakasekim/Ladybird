@@ -7,8 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-/// What the server keeps from the loaded config.
-#[derive(Clone, Debug, Default)]
+/// What the server keeps from the loaded config. Serde: another server starts with it (`handover`), until it
+/// has loaded the files itself.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ConfigState {
     pub result: ConfigResult,
     pub resume_rules: Vec<(String, Vec<String>)>,
@@ -56,6 +58,11 @@ impl LuaHandle {
     }
     pub fn wants(&self, event: &str) -> bool {
         self.0.wants(event)
+    }
+    /// Nothing runs in it until the result is dropped (`lb_config::LuaHandle::pause`). Blocking.
+    #[cfg(unix)]
+    pub fn pause(&self, within: std::time::Duration) -> Option<lb_config::Paused> {
+        self.0.pause(within)
     }
     /// Blocking: call from a blocking context.
     pub fn reload(&self, _home: &Path) -> ConfigState {

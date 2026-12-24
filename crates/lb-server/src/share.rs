@@ -17,6 +17,7 @@
 
 use crate::api::respond;
 use crate::conn::ConnQueue;
+use crate::handover::gate::Pass;
 use crate::server::{ApiErr, ApiResult, Server};
 use crate::shareclock::{self, Mark, Reading};
 use base64::Engine;
@@ -143,11 +144,21 @@ struct ShareFile {
     shares: Vec<ShareRec>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Presence {
     name: Option<String>,
     focus: Option<String>,
     cursor: Option<[u16; 2]>,
+}
+
+/// What another server gets ([`Shares::hand_over`]). Connections by their number.
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+struct Given {
+    recs: Vec<ShareRec>,
+    presence: Vec<(u64, Presence)>,
+    taps: Vec<(u32, Vec<u64>)>,
+    carry: Vec<(u32, String)>,
 }
 
 pub struct Shares {
@@ -244,6 +255,48 @@ impl Shares {
         let f = ShareFile { version: 1, shares };
         let data = serde_json::to_vec_pretty(&f).map_err(std::io::Error::other)?;
         crate::server::write_atomic(&self.path, &data, 0o600)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn hand_over(&self) -> Value {
+        let taps = self.taps.lock();
+        let of =
+            |v: &Vec<Weak<ConnQueue>>| v.iter().filter_map(|c| Some(c.upgrade()?.id)).collect();
+        let presence = self.presence.lock();
+        let carry = self.carry.lock();
+        crate::handover::soft::give(&Given {
+            recs: self.recs.lock().clone(),
+            presence: presence.iter().map(|(c, p)| (*c, p.clone())).collect(),
+            taps: taps.iter().map(|(n, v)| (*n, of(v))).collect(),
+            carry: carry.iter().map(|(n, b)| (*n, B64.encode(b))).collect(),
+        })
+    }
+
+    /// `conns`: who is still connected.
+    #[cfg(unix)]
+    pub(crate) fn take_over(&self, given: &Value, conns: &[Arc<ConnQueue>]) {
+        let Some(given) = crate::handover::soft::take::<Given>("shares", given) else {
+            return;
+        };
+        let find = |id: u64| conns.iter().find(|c| c.id == id);
+        *self.recs.lock() = given.recs;
+        let there = given.presence.into_iter();
+        *self.presence.lock() = there.filter(|(c, _)| find(*c).is_some()).collect();
+        let taps = given.taps.into_iter().filter_map(|(pane, ids)| {
+            let v: Vec<_> = ids
+                .into_iter()
+                .filter_map(find)
+                .map(Arc::downgrade)
+                .collect();
+            (!v.is_empty()).then_some((pane, v))
+        });
+        let taps: HashMap<_, _> = taps.collect();
+        self.any_taps.store(!taps.is_empty(), Ordering::Relaxed);
+        *self.taps.lock() = taps;
+        let carry = given.carry.into_iter();
+        *self.carry.lock() = carry
+            .filter_map(|(n, b)| Some((n, B64.decode(b).ok()?)))
+            .collect();
     }
 
     /// Some share is still counting down.
@@ -522,7 +575,13 @@ fn scoped_method(method: &str) -> Option<&'static str> {
 }
 
 /// A request from a connection that authenticated with a share token.
-pub async fn handle_scoped(srv: &Arc<Server>, conn: &Arc<ConnQueue>, g: &Grant, bytes: &[u8]) {
+pub async fn handle_scoped(
+    srv: &Arc<Server>,
+    conn: &Arc<ConnQueue>,
+    g: &Grant,
+    bytes: &[u8],
+    pass: Pass,
+) {
     let mut req: Request = match serde_json::from_slice(bytes) {
         Ok(r) => r,
         Err(e) => {
@@ -613,7 +672,7 @@ pub async fn handle_scoped(srv: &Arc<Server>, conn: &Arc<ConnQueue>, g: &Grant, 
         respond(conn, id, r);
         return;
     }
-    crate::api::handle(srv, conn, req).await;
+    crate::api::handle(srv, conn, req, pass).await;
 }
 
 // ---------------------------------------------------------------- methods
@@ -967,6 +1026,7 @@ pub async fn presence_broadcaster(srv: Arc<Server>) {
             tokio::time::sleep(gap - last.elapsed()).await;
         }
         last = std::time::Instant::now();
+        let _pass = srv.gate.enter("telling who is here").await;
         let targets: Vec<Arc<ConnQueue>> = srv
             .conns
             .lock()
@@ -1043,6 +1103,7 @@ pub async fn reaper(srv: Arc<Server>) {
             continue;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let _pass = srv.gate.enter("closing what is no longer shared").await;
         let n = close_dead(&srv);
         if n > 0 {
             crate::log(&format!(
@@ -1100,7 +1161,15 @@ pub async fn keep_time(srv: Arc<Server>) {
         }
         tokio::time::sleep(Duration::from_secs(300)).await;
         let s = srv.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || s.shares.checkpoint()).await {
+        let pass = srv
+            .gate
+            .enter_unhurried("saving how long shares last")
+            .await;
+        let save = move || {
+            let _pass = pass;
+            s.shares.checkpoint();
+        };
+        if let Err(e) = tokio::task::spawn_blocking(save).await {
             crate::log(&format!("shares.json: {e}"));
         }
     }

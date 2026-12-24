@@ -6,7 +6,8 @@
 //! of its own, which look again under the lock whether their attempt still wants the result.
 
 use super::check::{self, Check, Outcome};
-use super::{Attempt, Fleet, Live, State, now_ms, seconds};
+use super::{Attempt, Checking, Fleet, Live, State, now_ms, seconds};
+use crate::handover::gate::Pass;
 use crate::server::Server;
 use lb_common::worktree::{self as wt, AddError, Worktree};
 use lb_proto::model::{Pane, StatusState};
@@ -105,7 +106,9 @@ pub fn ensure(srv: &Arc<Server>) {
                 if srv.shutting.load(Ordering::SeqCst) {
                     return;
                 }
+                let pass = srv.gate.enter_blocking("looking after the fleets");
                 let next = step(&srv);
+                drop(pass);
                 let mut poked = srv.fleets.poked.lock();
                 if !*poked {
                     match next {
@@ -130,8 +133,7 @@ enum Job {
         fleet: String,
         attempt: String,
         cancel: Arc<AtomicBool>,
-        /// Process group of a check from before a restart.
-        orphan: Option<u32>,
+        before: Before,
     },
     /// A check is running for an agent that worked on meanwhile: is it still the right one?
     Recheck(String, String),
@@ -141,8 +143,32 @@ enum Job {
     Head(String, String),
 }
 
+/// The check that the server before this one had started.
+enum Before {
+    /// There is nothing, or that server was killed: stop what is left (a process group), and start again.
+    Orphan(Option<u32>),
+    /// It has become this server, and the check runs on.
+    #[cfg(unix)]
+    Runs(Checking),
+}
+
+impl Job {
+    /// What to say while it has to be waited for.
+    fn what(&self) -> &'static str {
+        match self {
+            Job::Launch(..) => "starting an agent in a worktree of its own",
+            Job::Check { .. } => "starting a check",
+            Job::Recheck(..) | Job::Head(..) => "looking at a worktree",
+            Job::Kill(..) => "stopping an agent",
+        }
+    }
+}
+
+/// Run it in a thread of its own. Another server cannot take over before it is done, or, with a check, while
+/// its command does not run yet.
 fn spawn(srv: &Arc<Server>, job: Job) {
     let s = srv.clone();
+    let pass = srv.gate.join(job.what());
     let (fleet, attempt) = match &job {
         Job::Launch(f, a) | Job::Recheck(f, a) | Job::Kill(f, a, _) | Job::Head(f, a) => {
             (f.clone(), a.clone())
@@ -152,23 +178,29 @@ fn spawn(srv: &Arc<Server>, job: Job) {
     let r = std::thread::Builder::new()
         .name("fleet-job".into())
         .stack_size(512 << 10)
-        .spawn(move || match job {
-            Job::Launch(f, a) => launch(&s, &f, &a),
-            Job::Check {
-                fleet,
-                attempt,
-                cancel,
-                orphan,
-            } => run_check(&s, &fleet, &attempt, &cancel, orphan),
-            Job::Recheck(f, a) => recheck(&s, &f, &a),
-            Job::Kill(f, a, pane) => {
-                stop_pane(&s, pane);
-                if let Some(a) = s.fleets.map.lock().get_mut(&f).and_then(|f| f.attempt(&a)) {
-                    a.live.stopping = false;
+        .spawn(move || {
+            let _pass = match job {
+                Job::Check {
+                    fleet,
+                    attempt,
+                    cancel,
+                    before,
+                } => return run_check(&s, &fleet, &attempt, &cancel, before, pass),
+                _ => pass,
+            };
+            match job {
+                Job::Launch(f, a) => launch(&s, &f, &a),
+                Job::Check { .. } => {}
+                Job::Recheck(f, a) => recheck(&s, &f, &a),
+                Job::Kill(f, a, pane) => {
+                    stop_pane(&s, pane);
+                    if let Some(a) = s.fleets.map.lock().get_mut(&f).and_then(|f| f.attempt(&a)) {
+                        a.live.stopping = false;
+                    }
+                    s.fleets.poke();
                 }
-                s.fleets.poke();
+                Job::Head(f, a) => note_head(&s, &f, &a),
             }
-            Job::Head(f, a) => note_head(&s, &f, &a),
         });
     if let Err(e) = r {
         // Out of threads: say so instead of leaving it "starting" for ever.
@@ -378,17 +410,53 @@ fn begin_check(fleet: &str, a: &mut Attempt) -> Job {
         a.live.recheck = true;
         return Job::Recheck(fleet.into(), a.id.clone());
     }
+    let left = a.check.as_ref().filter(|c| c.state == Outcome::Running);
+    let before = Before::Orphan(left.and_then(|c| c.pgid));
+    check_job(fleet, a, before)
+}
+
+fn check_job(fleet: &str, a: &mut Attempt, before: Before) -> Job {
     let cancel = Arc::new(AtomicBool::new(false));
     a.live.cancel = Some(cancel.clone());
     Job::Check {
         fleet: fleet.into(),
         attempt: a.id.clone(),
         cancel,
-        orphan: a
-            .check
-            .as_ref()
-            .filter(|c| c.state == Outcome::Running)
-            .and_then(|c| c.pgid),
+        before,
+    }
+}
+
+/// Go on where another server stopped, which knew all that this one knows (`Fleets::take_over`). `same`: this
+/// is still its process.
+#[cfg(unix)]
+pub(super) fn go_on(srv: &Arc<Server>, same: bool) {
+    let mut jobs = Vec::new();
+    {
+        let mut map = srv.fleets.map.lock();
+        if map.values().all(Fleet::cleaned) {
+            return;
+        }
+        for f in map.values_mut() {
+            let id = f.id.clone();
+            for a in f.attempts.iter_mut() {
+                let Some(c) = a.live.checking.take() else {
+                    continue;
+                };
+                let before = match same {
+                    true => {
+                        a.live.checking = Some(c.clone());
+                        Before::Runs(c)
+                    }
+                    // It is nobody's child now, so nobody would hear how it ended.
+                    false => Before::Orphan(Some(c.pgid)),
+                };
+                jobs.push(check_job(&id, a, before));
+            }
+        }
+    }
+    ensure(srv);
+    for j in jobs {
+        spawn(srv, j);
     }
 }
 
@@ -642,17 +710,27 @@ fn run_check(
     fleet: &str,
     attempt: &str,
     cancel: &Arc<AtomicBool>,
-    orphan: Option<u32>,
+    before: Before,
+    mut pass: Pass,
 ) {
     let log = srv.fleets.log_path(fleet, attempt);
-    check::stop_orphan(&log, orphan);
+    let mut running = match before {
+        Before::Orphan(pgid) => {
+            check::stop_orphan(&log, pgid);
+            None
+        }
+        #[cfg(unix)]
+        Before::Runs(c) => Some(c),
+    };
     loop {
-        let result = check_now(srv, fleet, attempt, cancel, &log);
+        let result;
+        (result, pass) = check_now(srv, fleet, attempt, cancel, &log, running.take(), pass);
         let down = srv.shutting.load(Ordering::SeqCst);
         let again = srv.fleets.update(srv, fleet, |f| {
             let Some(a) = f.attempt(attempt) else {
                 return false;
             };
+            a.live.checking = None;
             if down {
                 // It stays "checking": the next server runs it again.
                 a.live.cancel = None;
@@ -701,14 +779,20 @@ fn recheck(srv: &Arc<Server>, fleet: &str, attempt: &str) {
     }
 }
 
+/// Check an attempt, or wait for the end of the check that is `running`.
 fn check_now(
     srv: &Arc<Server>,
     fleet: &str,
     attempt: &str,
     cancel: &AtomicBool,
     log: &Path,
-) -> Check {
-    let started_at = now_ms() / 1000;
+    running: Option<Checking>,
+    pass: Pass,
+) -> (Check, Pass) {
+    let started_at = match &running {
+        Some(c) => c.started_at,
+        None => now_ms() / 1000,
+    };
     let failed = |why: String| Check {
         state: Outcome::Error,
         exit_code: None,
@@ -720,73 +804,96 @@ fn check_now(
         tree: String::new(),
     };
     let Ok(f) = srv.fleets.get(fleet) else {
-        return failed("the fleet is gone".into());
+        return (failed("the fleet is gone".into()), pass);
     };
     let found = f.attempts.iter().find(|a| a.id == attempt);
     let Some((a, w, command)) =
         found.and_then(|a| Some((a, a.worktree.as_ref()?, f.check.as_deref()?)))
     else {
-        return failed("there is nothing to check".into());
+        return (failed("there is nothing to check".into()), pass);
     };
+    let shell = crate::pty::default_shell();
+    let run = check::Run {
+        command,
+        shell: &shell,
+        cwd: Path::new(&w.path),
+        env: &[
+            ("LB_FLEET", f.id.clone()),
+            ("LB_ATTEMPT", a.id.clone()),
+            ("LB_BASE", f.base.clone()),
+        ],
+        log,
+        timeout: Duration::from_secs_f64(f.check_timeout_s),
+        cancel,
+        gate: &srv.gate,
+    };
+    #[cfg(unix)]
+    if let Some(c) = running {
+        drop(pass);
+        let (ended, pass) = check::watch(&run, check::Adopted(c.pgid), c.pgid, c.begun);
+        return (Check::of(ended, &c, log), pass);
+    }
+    #[cfg(not(unix))]
+    drop(running);
     let tree = match wt::fingerprint(w) {
         Ok(t) => t,
-        Err(e) => return failed(e.0),
+        Err(e) => return (failed(e.0), pass),
     };
     if let Some(c) = &a.check
         && c.tree == tree
         && matches!(c.state, Outcome::Passed | Outcome::Failed)
     {
-        return c.clone();
+        return (c.clone(), pass);
     }
     if let Some(d) = log.parent()
         && let Err(e) = lb_common::fs::make_private_dir(d)
     {
-        return failed(format!("{}: {e}", d.display()));
+        return (failed(format!("{}: {e}", d.display())), pass);
     }
-    let begun = Instant::now();
-    let mut recorded = true;
-    let (state, exit_code, reason) = check::run(
-        &check::Run {
-            command,
-            shell: &crate::pty::default_shell(),
-            cwd: Path::new(&w.path),
-            env: &[
-                ("LB_FLEET", f.id.clone()),
-                ("LB_ATTEMPT", a.id.clone()),
-                ("LB_BASE", f.base.clone()),
-            ],
-            log,
-            timeout: Duration::from_secs_f64(f.check_timeout_s),
-            cancel,
-        },
-        |pgid| {
-            srv.fleets.update(srv, fleet, |f| {
-                if let Some(a) = f.attempt(attempt).filter(|a| a.state == State::Checking) {
-                    a.check = Some(Check {
-                        state: Outcome::Running,
-                        pgid: Some(pgid),
-                        reason: None,
-                        tree: tree.clone(),
-                        ..failed(String::new())
-                    });
-                }
-            });
-            recorded = !srv.fleets.unsaved.lock().contains(fleet);
-            recorded
-        },
-    );
-    if !recorded {
-        return failed("not started: the fleet cannot be saved".into());
-    }
-    Check {
-        state,
-        exit_code,
-        reason,
+    let mut now = Checking {
+        pgid: 0,
+        begun: Instant::now(),
         started_at,
-        secs: begun.elapsed().as_secs_f64(),
-        tail: check::tail(log),
-        pgid: None,
         tree,
+    };
+    let mut recorded = true;
+    let (ended, pass) = check::run(&run, pass, |pgid| {
+        now.pgid = pgid;
+        srv.fleets.update(srv, fleet, |f| {
+            let Some(a) = f.attempt(attempt) else { return };
+            a.live.checking = Some(now.clone());
+            if a.state == State::Checking {
+                a.check = Some(Check {
+                    state: Outcome::Running,
+                    pgid: Some(pgid),
+                    reason: None,
+                    tree: now.tree.clone(),
+                    ..failed(String::new())
+                });
+            }
+        });
+        recorded = !srv.fleets.unsaved.lock().contains(fleet);
+        recorded
+    });
+    if !recorded {
+        let why = "not started: the fleet cannot be saved";
+        return (failed(why.into()), pass);
+    }
+    (Check::of(ended, &now, log), pass)
+}
+
+impl Check {
+    fn of((state, exit_code, reason): check::Ended, c: &Checking, log: &Path) -> Check {
+        Check {
+            state,
+            exit_code,
+            reason,
+            started_at: c.started_at,
+            secs: c.begun.elapsed().as_secs_f64(),
+            tail: check::tail(log),
+            pgid: None,
+            tree: c.tree.clone(),
+        }
     }
 }
 

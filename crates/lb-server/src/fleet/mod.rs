@@ -143,23 +143,43 @@ struct Left {
     tip: Option<String>,
 }
 
-/// Not saved: what only this server process knows.
-#[derive(Clone, Default)]
+/// Not saved: what only this server process knows, and one that goes on from here ([`Fleets::hand_over`]).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Live {
     /// When the time limit is up.
+    #[serde(with = "lb_common::mono::opt")]
     deadline: Option<Instant>,
     /// When it last stopped working.
+    #[serde(with = "lb_common::mono::opt")]
     settled: Option<Instant>,
     /// The same moment as `since_ms`, on the clock nobody can set.
     since_up: Option<u64>,
     /// Its process is being stopped: its status means nothing now.
+    #[serde(skip)]
     stopping: bool,
     /// A thread is making its worktree and pane.
+    #[serde(skip)]
     launching: bool,
     /// Stops the running check. `Some` as long as its thread runs.
+    #[serde(skip)]
     cancel: Option<Arc<AtomicBool>>,
+    /// The process of that check, once it has one.
+    checking: Option<Checking>,
     /// The files may have changed since the running check began.
     recheck: bool,
+}
+
+/// A check while it runs.
+#[derive(Clone, Serialize, Deserialize)]
+struct Checking {
+    pgid: u32,
+    #[serde(with = "lb_common::mono")]
+    begun: Instant,
+    /// Unix seconds.
+    started_at: u64,
+    /// The worktree as it was then.
+    tree: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -371,6 +391,14 @@ fn first_line(s: &str, n: usize) -> String {
 
 // ------------------------------------------------------------------ store
 
+/// [`Fleets::hand_over`]: what is saved of each, and what is known of its attempts besides.
+#[cfg(unix)]
+#[derive(Serialize, Deserialize)]
+struct Given {
+    fleets: Vec<(Fleet, Vec<(String, Live)>)>,
+    unsaved: BTreeSet<String>,
+}
+
 pub struct Fleets {
     dir: PathBuf,
     map: Mutex<BTreeMap<String, Fleet>>,
@@ -418,6 +446,59 @@ impl Fleets {
             poked: Mutex::new(false),
             wake: Condvar::new(),
         }
+    }
+
+    /// Everything there is to know, for another server that goes on from here. Nothing is being started or
+    /// stopped now, and a check that runs goes on.
+    #[cfg(unix)]
+    pub(crate) fn hand_over(&self) -> Value {
+        let map = self.map.lock();
+        let attempts = |f: &Fleet| {
+            let known = f.attempts.iter().map(|a| (a.id.clone(), a.live.clone()));
+            known.collect::<Vec<_>>()
+        };
+        crate::handover::soft::give(&Given {
+            fleets: map.values().map(|f| (f.clone(), attempts(f))).collect(),
+            unsaved: self.unsaved.lock().clone(),
+        })
+    }
+
+    /// What another server knew. False: nothing of it can be used, and the files count (see [`start`]).
+    #[cfg(unix)]
+    pub(crate) fn take_over(&self, given: &Value) -> bool {
+        let Some(given) = crate::handover::soft::take::<Given>("fleets", given) else {
+            return false;
+        };
+        let mut map = self.map.lock();
+        map.clear();
+        for (mut f, mut live) in given.fleets {
+            for a in &mut f.attempts {
+                if let Some(i) = live.iter().position(|(id, _)| *id == a.id) {
+                    a.live = live.swap_remove(i).1;
+                }
+            }
+            map.insert(f.id.clone(), f);
+        }
+        if !given.unsaved.is_empty() {
+            *self.retry_at.lock() = Some(Instant::now() + RETRY);
+            *self.unsaved.lock() = given.unsaved;
+        }
+        true
+    }
+
+    /// The processes of the checks that run.
+    #[cfg(unix)]
+    pub(crate) fn running_checks(&self) -> Vec<u32> {
+        let map = self.map.lock();
+        let live = map.values().flat_map(|f| &f.attempts).map(|a| &a.live);
+        live.filter_map(|l| Some(l.checking.as_ref()?.pgid))
+            .collect()
+    }
+
+    /// Go on with what [`take_over`](Self::take_over) got.
+    #[cfg(unix)]
+    pub(crate) fn go_on(srv: &Arc<Server>, same_process: bool) {
+        sched::go_on(srv, same_process);
     }
 
     /// Something about a pane changed. Cheap, and safe to call with any lock held.

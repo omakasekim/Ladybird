@@ -188,7 +188,7 @@ fn query_root(root: &Path, timeout: Duration) -> (Option<GitInfo>, bool) {
     if repo_config_is_risky(root) {
         return (fallback_from_head(root), false);
     }
-    let mut child = match build_git_command(root).spawn() {
+    let mut child = match crate::handover::spawn(&mut build_git_command(root)) {
         Ok(child) => child,
         Err(_) => return (fallback_from_head(root), false),
     };

@@ -120,7 +120,10 @@ the check. Pane, output and worktree stay.
 
 ## Restarts
 
-Every change is on disk before it is answered. After a restart, a crash or `kill -9`:
+An update with `lb server restart` changes nothing for a fleet: agents and checks run on, with their time limits.
+
+Every change is on disk before it is answered. When the server was stopped, crashed or was killed, then at its next
+start:
 
 - queued attempts start, and one that was just starting goes on with the worktree it had;
 - a check that was running is stopped, if it survived the server, and runs again;

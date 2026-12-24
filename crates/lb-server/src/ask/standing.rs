@@ -37,7 +37,7 @@ const WORD: usize = 4;
 const REACTS: Duration = Duration::from_secs(2);
 
 /// The rows that say which question it is, and the screen they are on.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Text {
     /// As they are on the screen, but for what changes there by itself.
     pub rows: Vec<String>,
@@ -1295,7 +1295,7 @@ fn read(bytes: &[u8]) -> Since {
 }
 
 /// What a program printed: the newer part, and up to as much before it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Printed {
     new: Vec<u8>,
     before: Vec<u8>,
@@ -1412,7 +1412,7 @@ impl Run {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Question {
     /// As the last look read it, with the id that the first one gave it.
     ask: Ask,
@@ -1508,7 +1508,7 @@ impl Question {
 }
 
 /// A question that has its answer.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Used {
     /// As the last look read it. `printed`: since the last key.
     q: Question,
@@ -1517,6 +1517,7 @@ struct Used {
     /// The keys since then, as they came: nothing is made of them until somebody looks.
     typed: Vec<u8>,
     /// When the last of them came.
+    #[serde(with = "lb_common::mono")]
     last: Instant,
     /// It was drawn once more since the last key, and the same choice is marked as when it was new.
     again: bool,
@@ -1674,13 +1675,17 @@ pub(crate) enum Look {
 }
 
 /// The question of a pane (part of `Attn`, under the pane lock).
-#[derive(Debug)]
+///
+/// Serde: another server goes on with the pane (`handover`). What it cannot read, it looks for again.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Standing {
     /// The one that can be answered.
     now: Option<Question>,
     /// The one that was answered last, as long as nothing else is asked.
     used: Option<Used>,
     /// When the screen may have changed last; `None` once it was looked at.
+    #[serde(with = "lb_common::mono::opt")]
     stirred: Option<Instant>,
     /// So many bytes came out of the program since then, or since the last key if that is later.
     printed: usize,
@@ -1691,9 +1696,11 @@ pub struct Standing {
     /// So many bytes the echo of everything can have that was typed since the last look.
     echo: usize,
     /// The last key that came when the screen had changed since the last look. Nobody knows what for.
+    #[serde(with = "lb_common::mono::opt")]
     blind: Option<Instant>,
     /// The last look could not tell whether the same is asked again: one more is due then, also when nothing is
     /// printed until then.
+    #[serde(with = "lb_common::mono::opt")]
     later: Option<Instant>,
     /// Somebody was told that there is nothing to answer, because the screen was being drawn.
     missed: bool,

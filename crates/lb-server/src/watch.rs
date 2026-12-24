@@ -101,10 +101,7 @@ fn changed_since_loaded(home: &Path) -> bool {
 /// Reload the config (blocking Lua work off the runtime), store it, emit `config.changed`.
 /// Returns the load error, if any. Shared by `config.reload`, `config.set` and the watcher.
 pub async fn reload(srv: &Arc<Server>) -> Result<Option<String>, String> {
-    let Some(l) = srv.lua.get() else {
-        return Err("config host not running".into());
-    };
-    let l = l.clone();
+    let l = srv.scripts().await?.clone();
     let home = srv.home.clone();
     let cfg = tokio::task::spawn_blocking(move || l.reload(&home))
         .await
@@ -184,6 +181,7 @@ fn run(home: &Path, srv: &Weak<Server>, rt: &tokio::runtime::Handle) -> notify::
         }
         let s2 = s.clone();
         rt.spawn(async move {
+            let _pass = s2.gate.enter("reading the config").await;
             match reload(&s2).await {
                 Ok(Some(e)) => crate::log(&format!("config: {e}")),
                 Ok(None) => {}

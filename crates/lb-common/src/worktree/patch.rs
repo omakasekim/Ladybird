@@ -145,11 +145,8 @@ pub fn stream<S: AsRef<OsStr>>(
     ok: &[i32],
     out: &mut Collect,
 ) -> Result<()> {
-    let mut child = c
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = crate::child::spawn(&mut c)
         .map_err(|e| Error(format!("running git (is git installed?): {e}")))?;
     let err = child.stderr.take();
     let errs = std::thread::spawn(move || {

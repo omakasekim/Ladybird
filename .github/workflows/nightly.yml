@@ -4,7 +4,7 @@
 #
 # On a computer of your own:
 #   cargo run --release -p lb_fuzz --bin lbfuzz -- all --secs 60
-#   LB_OLD_BINS=DIR cargo test -p lb_cli --test two_versions -- --ignored real_
+#   LB_OLD_BINS=DIR cargo test -p lb_cli --test two_versions --test restart -- --ignored real_
 #   packaging/linux/live/run.sh                (needs Docker)
 #   scripts/check-systems.sh                   (needs zig)
 #   LB_CONFORMANCE_WRITE=1 cargo test -p lb_conformance
@@ -118,7 +118,7 @@ jobs:
             cp "$RUNNER_TEMP/old-target/debug/lb" "$RUNNER_TEMP/old-target/debug/ladybirdd" "$LB_OLD_BINS/${tag#v}/"
             "$LB_OLD_BINS/${tag#v}/lb" --version
           done
-      - run: cargo test --locked -p lb_cli --test two_versions -- --ignored real_
+      - run: cargo test --locked -p lb_cli --test two_versions --test restart -- --ignored real_
       - run: cargo test --locked -p lb_server --test upgrade -- --ignored real_
 
   window:

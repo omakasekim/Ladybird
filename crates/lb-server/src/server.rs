@@ -1,12 +1,13 @@
 //! The server: model, pane lifecycle, events, persistence and background tasks.
 
 use crate::conn::ConnQueue;
+use crate::handover::gate::{Gate, Tasks};
 use crate::layout;
 use crate::luahost::{self, ConfigState, Host, LuaHandle};
 use crate::pty::{self, PaneInner, PaneRt, Spawn};
 use crate::resume::{Go, Seen, Typed};
 use crate::term::{self, TermEvent};
-use crate::typed::{Ended, Going, NOTHING_THERE};
+use crate::typed::{Agents, Ended, Going, NOTHING_THERE};
 use crate::{git, procinfo, shellint, upload};
 use lb_proto::model::{Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab};
 use lb_proto::{ErrorCode, RpcError, StateSnapshot};
@@ -18,9 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, SetOnce, oneshot};
 
 pub const SCROLLBACK_FILE_CAP: usize = 4 << 20;
+
+/// Events kept for scripts that cannot run yet; the oldest go first.
+const MAX_UNHEARD: usize = 4096;
 
 pub use lb_common::time::now_s;
 
@@ -346,7 +350,8 @@ pub struct Server {
     ticker_until: AtomicU64,
     epoch: Instant,
     pub config: RwLock<ConfigState>,
-    pub lua: OnceLock<LuaHandle>,
+    /// The scripts of `init.lua` ([`Server::scripts`]).
+    pub lua: SetOnce<LuaHandle>,
     /// request id → (connection id, reply)
     pub ui_pending: Mutex<HashMap<String, (u64, oneshot::Sender<Value>)>>,
     next_ui: AtomicU64,
@@ -378,6 +383,18 @@ pub struct Server {
     clock_offset: Mutex<i128>,
     /// Notices raised while no client was listening (`tell`).
     notices: Mutex<Vec<(String, String)>>,
+    /// Whoever changes something is inside for as long as that takes, so that there is a moment when nobody
+    /// is, and another server can go on from here (handover/mod.rs).
+    pub gate: Arc<Gate>,
+    /// The tasks that read and write connections, or wait for new ones.
+    pub tasks: Arc<Tasks>,
+    /// `Some` while no script can run: the events that they get later.
+    unheard: Mutex<Option<Vec<(String, Value)>>>,
+    /// How this server came to go on for another one.
+    pub last_restart: OnceLock<lb_proto::Restarted>,
+    /// What only `run` has, for the server after this one.
+    #[cfg(unix)]
+    pub(crate) own: OnceLock<crate::handover::Own>,
 }
 
 impl Server {
@@ -460,7 +477,7 @@ impl Server {
             ticker_until: AtomicU64::new(NO_END),
             epoch: Instant::now(),
             config: RwLock::new(ConfigState::default()),
-            lua: OnceLock::new(),
+            lua: SetOnce::new(),
             ui_pending: Mutex::new(HashMap::new()),
             next_ui: AtomicU64::new(0),
             git: OnceLock::new(),
@@ -473,6 +490,83 @@ impl Server {
             closed: Default::default(),
             save: Default::default(),
             notices: Default::default(),
+            gate: Default::default(),
+            tasks: Default::default(),
+            unheard: Default::default(),
+            last_restart: OnceLock::new(),
+            #[cfg(unix)]
+            own: OnceLock::new(),
+        }
+    }
+
+    /// The server that goes on where the one that wrote `doc` has stopped. Panes, clients and what else needs
+    /// this one to exist come after (`handover::adopt`).
+    #[cfg(unix)]
+    pub(crate) fn go_on_from(
+        home: PathBuf,
+        doc: &crate::handover::doc::Doc,
+        rt: tokio::runtime::Handle,
+    ) -> Server {
+        let mut srv = Server::new(home, doc.token.clone(), rt);
+        srv.started_at = doc.started_at;
+        srv.started_up_ms = doc.started_up_ms;
+        srv.model = Mutex::new(doc.model.clone());
+        srv.next_conn = AtomicU64::new(doc.next_conn);
+        srv.next_ui = AtomicU64::new(doc.next_ui);
+        srv.notices = Mutex::new(doc.notices.clone());
+        srv.unheard = Mutex::new(Some(doc.events.clone()));
+        let agents = crate::handover::soft::take::<Agents>("agents", &doc.agents);
+        let agents = agents.unwrap_or_default();
+        srv.going_on = Mutex::new(agents.going_on);
+        srv.ended = Mutex::new(agents.ended);
+        let config = crate::handover::soft::take::<ConfigState>("config", &doc.config);
+        if let Some(cfg) = config {
+            lb_term::graphics::Budget::global()
+                .set_cap_setting(cfg.result.settings.get("graphics_max_mb"));
+            srv.attn.reload(&cfg.result.settings);
+            srv.config = RwLock::new(cfg);
+        }
+        srv
+    }
+
+    /// The parts of the document that only this file can see, for the server after this one.
+    #[cfg(unix)]
+    pub(crate) fn describe(&self, doc: &mut crate::handover::doc::Doc) {
+        doc.started_at = self.started_at;
+        doc.started_up_ms = self.started_up_ms;
+        doc.next_conn = self.next_conn.load(Ordering::Relaxed);
+        doc.next_ui = self.next_ui.load(Ordering::Relaxed);
+        doc.restarts = self.last_restart.get().map_or(0, |r| r.number);
+        doc.notices = self.notices.lock().clone();
+        doc.events = self.unheard.lock().clone().unwrap_or_default();
+        doc.agents = crate::handover::soft::give(&Agents {
+            going_on: self.going_on.lock().clone(),
+            ended: self.ended.lock().clone(),
+        });
+    }
+
+    /// The scripts, for somebody who has asked for one. After a change of the program (src/handover) they are
+    /// read while everything else goes on already: that is waited for.
+    pub async fn scripts(&self) -> Result<&LuaHandle, String> {
+        const LONG: Duration = Duration::from_secs(30);
+        let there = tokio::time::timeout(LONG, self.lua.wait()).await;
+        there.map_err(|_| "config host not running".to_string())
+    }
+
+    /// Scripts get no events from now on, because none of them can run.
+    #[cfg(unix)]
+    pub(crate) fn hold_events(&self) {
+        self.unheard.lock().get_or_insert_default();
+    }
+
+    /// They can again: here is what has happened meanwhile.
+    pub(crate) fn release_events(&self) {
+        let mut unheard = self.unheard.lock();
+        let held = unheard.take().unwrap_or_default();
+        if let Some(l) = self.lua.get() {
+            for (kind, data) in held.iter().filter(|(k, _)| l.wants(k)) {
+                l.emit(kind, data);
+            }
         }
     }
 
@@ -605,10 +699,23 @@ impl Server {
                 c.push_event(msg.clone(), kind == "state.changed");
             }
         }
-        if let Some(l) = self.lua.get()
-            && l.wants(kind)
-        {
-            l.emit(kind, &data);
+        // The lock keeps them in order.
+        let mut unheard = self.unheard.lock();
+        let l = self.lua.get();
+        match &mut *unheard {
+            // Without scripts so far, any of them may want it.
+            Some(list) if l.is_none_or(|l| l.wants(kind)) => {
+                if list.len() == MAX_UNHEARD {
+                    list.remove(0);
+                }
+                list.push((kind.to_string(), data));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(l) = l.filter(|l| l.wants(kind)) {
+                    l.emit(kind, &data);
+                }
+            }
         }
     }
 
@@ -680,14 +787,13 @@ impl Server {
             esc(body),
             esc(title)
         );
-        let child = std::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
+        let mut c = std::process::Command::new("/usr/bin/osascript");
+        c.arg("-e")
             .arg(script)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Ok(mut c) = child {
+            .stderr(std::process::Stdio::null());
+        if let Ok(mut c) = crate::handover::spawn(&mut c) {
             let _ = std::thread::Builder::new()
                 .stack_size(32 * 1024)
                 .spawn(move || c.wait());
@@ -994,8 +1100,10 @@ impl Server {
             return false;
         }
         let (srv, rt) = (self.clone(), rt.clone());
+        let pass = self.gate.join("a new conversation");
         // Not here: this is the thread that reads from all panes.
         self.rt.spawn_blocking(move || {
+            let _pass = pass;
             if srv.shutting.load(Ordering::SeqCst) {
                 return;
             }
@@ -1231,7 +1339,7 @@ impl Server {
         }
     }
 
-    fn git_refresh(&self, num: u32) {
+    pub(crate) fn git_refresh(&self, num: u32) {
         if let Some(g) = self.git.get() {
             let cwd = self
                 .model
@@ -1634,13 +1742,18 @@ impl Server {
     }
 
     /// Write scrollback snapshots of panes that changed (all panes when `all`). True when some
-    /// panes still need a flush: too soon for them, or the write failed.
+    /// panes still need a flush: too soon for them, the write failed, or another server is about to go on
+    /// from here and must not wait for all of them.
     pub fn flush_scrollback(&self, all: bool) -> bool {
         let dir = self.home.join("scrollback");
         let rts: Vec<Arc<PaneRt>> = self.panes.lock().values().cloned().collect();
         let mut deferred = false;
         let mut result: Option<std::io::Result<()>> = None;
         for rt in rts {
+            if !all && self.gate.is_wanted() {
+                deferred = true;
+                break;
+            }
             if !all && !rt.flush_due() {
                 deferred |= rt.dirty.load(Ordering::Relaxed);
                 continue;
@@ -2205,6 +2318,7 @@ pub async fn state_broadcaster(srv: Arc<Server>) {
             tokio::time::sleep(gap - last.elapsed()).await;
         }
         last = Instant::now();
+        let _pass = srv.gate.enter("telling what has changed").await;
         let any = srv
             .conns
             .lock()
@@ -2233,7 +2347,9 @@ pub async fn scroll_flusher(srv: Arc<Server>) {
             return;
         }
         let s = srv.clone();
+        let pass = srv.gate.enter_unhurried("saving scrollback").await;
         let deferred = tokio::task::spawn_blocking(move || {
+            let _pass = pass;
             let deferred = s.flush_scrollback(false);
             s.save_memory() || deferred
         })
@@ -2283,6 +2399,7 @@ fn look_at(
 pub async fn ticker(srv: Arc<Server>) {
     loop {
         srv.ticker_until.store(NO_END, Ordering::SeqCst);
+        let pass = srv.gate.enter("looking at the panes").await;
         srv.redate();
         // The wait has no end while every pane rests: a pane closed meanwhile must not be kept
         // here with its whole history, so both lists go before it.
@@ -2308,6 +2425,7 @@ pub async fn ticker(srv: Arc<Server>) {
             };
             by(tokio::task::spawn_blocking(look).await.ok().flatten());
         }
+        drop(pass);
         match next {
             Some(d) => {
                 let d = d.max(Instant::now() + TICK_GAP);

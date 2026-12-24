@@ -8,23 +8,36 @@ use crate::server::{Server, dim, is_error, lb_shell_join, prog_name};
 use crate::{procinfo, shellint};
 use lb_proto::model::Pane;
 use lb_term::Modes;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An agent that goes on with a conversation.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Going {
     /// It is typed as soon as its shell shows a prompt.
     Soon(Go, Typed),
     /// It was started then.
-    Since(Instant, Go),
+    Since(#[serde(with = "lb_common::mono")] Instant, Go),
 }
 
 /// An agent in a shell that has ended, with the command to go on that it had named.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Ended {
+    #[serde(with = "lb_common::mono")]
     at: Instant,
     typed: Typed,
     resume: Option<Vec<String>>,
+}
+
+/// What only the server knows of all these, for the one that goes on with the panes (`handover`).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agents {
+    pub going_on: HashMap<u32, Going>,
+    pub ended: HashMap<u32, Ended>,
 }
 
 /// An agent that ends with an error so soon after it was told to go on has found nothing there.
@@ -150,7 +163,15 @@ impl Server {
         }
         let (srv, rt) = (self.clone(), rt.clone());
         self.rt.spawn(async move {
-            let modes = takes_a_line(&rt).await;
+            let (modes, _pass) = loop {
+                let modes = takes_a_line(&rt).await;
+                if let Some(pass) = srv.gate.try_enter("typing an agent") {
+                    break (modes, pass);
+                }
+                // Another server is about to take over, and does this itself ([`Server::types_on`]). When it does
+                // not, somebody may have typed something meanwhile.
+                srv.gate.opened().await;
+            };
             if modes.is_none() {
                 srv.gives_up(&rt);
                 return;
@@ -186,10 +207,27 @@ impl Server {
         let srv = self.clone();
         self.rt.spawn(async move {
             tokio::time::sleep(LOOKS_FOR).await;
+            let _pass = srv.gate.enter("giving up an agent").await;
             for rt in panes {
                 srv.gives_up(&rt);
             }
         });
+    }
+
+    /// The server before this one was still to type agents into some of these shells.
+    #[cfg(unix)]
+    pub(crate) fn types_on(self: &Arc<Self>) {
+        let soon = |(n, g): (&u32, &Going)| matches!(g, Going::Soon(..)).then_some(*n);
+        let soon: Vec<u32> = self.going_on.lock().iter().filter_map(soon).collect();
+        let panes = soon.into_iter().filter_map(|n| self.pane_rt(n));
+        let panes: Vec<Arc<PaneRt>> = panes.collect();
+        for rt in &panes {
+            // Any other says so when it gets there.
+            if rt.inner.lock().term.at_prompt() {
+                self.types_agent(rt);
+            }
+        }
+        self.types_in_time(panes);
     }
 
     fn gives_up(&self, rt: &Arc<PaneRt>) {

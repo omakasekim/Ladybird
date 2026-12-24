@@ -450,6 +450,9 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
     refused when it sends an answer anyway; the fleets of the owner; margins, rectangles and protected
     cells drawn without a new attach and equal to `lb capture`; the client under `/ladybird`, through a
     proxy that takes the path off and one that leaves it on; a page that vanished.
+  - v2.0 (`e2e/change.mjs`, `LB_E2E_ONLY=change`): another server program takes over three times
+    (`lb server restart`), without and with `--tls`: the page is back by itself and does not ask for the token,
+    the program on it has gone on with no line missing, and what is typed then arrives.
 
 ## Limits
 

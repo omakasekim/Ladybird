@@ -1,6 +1,7 @@
 //! Request dispatch: every method of the contract.
 
-use crate::conn::{ConnQueue, Filter, Lines, Most, Packed};
+use crate::conn::{ConnQueue, Filter, Lines, Most, Open, Packed};
+use crate::handover::gate::Pass;
 use crate::layout::{self, Dir4};
 use crate::server::{ApiErr, ApiResult, Model, NewPane, Server, new_tab, now_s, split_dir};
 use crate::{procinfo, pty, upload};
@@ -21,6 +22,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "server.stop",
         "Save state and stop the server gracefully (panes are restored next start)",
         "{}",
+    ),
+    (
+        "server.restart",
+        "Let `program` (default: this server's own file) take over, without ending a single program; answers once it has (macOS, Linux)",
+        r#"{"program?":"path of a ladybirdd, not older than this one"}"#,
     ),
     ("state.get", "All sessions, tabs, layouts and panes", "{}"),
     (
@@ -482,8 +488,11 @@ fn focus_in_model(m: &mut Model, pane_id: &str) -> bool {
 }
 
 /// Handle one request from a connection; the response is queued on the connection.
-pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
+/// `pass`: this request is under way, until that is dropped. Another server takes over only when no such
+/// request is, or when it goes over too ([`Open`]).
+pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request, pass: Pass) {
     let id = req.id;
+    pass.name(&req.method);
     match req.method.as_str() {
         "pane.attach" | "pane.lines" => {
             // It waits for the parser, and a long history takes a while to write and to compress.
@@ -497,10 +506,20 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
                 respond(conn, id, Err(e));
             }
         }
-        "wait" | "action.run" | "lua.exec" => {
+        "wait" => match waiting(srv, &req.params) {
+            Ok(w) => wait_later(srv, conn, id, w),
+            Err(e) => respond(conn, id, Err(e)),
+        },
+        #[cfg(unix)]
+        "server.restart" => {
+            drop(pass);
+            crate::handover::request(srv, conn, id, &req.params);
+        }
+        "action.run" | "lua.exec" => {
             let srv = srv.clone();
             let conn = conn.clone();
             tokio::spawn(async move {
+                let _pass = pass;
                 let before = srv.journal.changes();
                 let r = call(&srv, Some(&conn), &req.method, req.params).await;
                 respond_durable(&srv, &conn, id, r, before, &req.method);
@@ -512,6 +531,19 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
             respond_durable(srv, conn, id, r, before, &req.method);
         }
     }
+}
+
+/// Answer a `wait` when it is over, without keeping the next requests waiting.
+pub(crate) fn wait_later(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, w: Waiting) {
+    conn.open.lock().insert(id, Open::Wait(w.clone()));
+    let (srv, conn) = (srv.clone(), conn.clone());
+    tokio::spawn(async move {
+        let r = waited(&srv, w).await;
+        // Not while another server takes over: it waits on, and answers.
+        let _pass = srv.gate.enter("the end of a wait").await;
+        conn.open.lock().remove(&id);
+        srv.journal.reply(&conn, 0, answer(id, r).into());
+    });
 }
 
 /// `pane.input` with `data_b64`, streamed (see net.rs fast path).
@@ -717,9 +749,8 @@ pub async fn call(
     p: Value,
 ) -> ApiResult<Value> {
     match method {
-        "api.list" | "server.info" | "server.stop" | "state.get" | "conn.binary" | "conn.flow" => {
-            server_call(srv, conn, method, p).await
-        }
+        "api.list" | "server.info" | "server.stop" | "server.restart" | "state.get"
+        | "conn.binary" | "conn.flow" => server_call(srv, conn, method, p).await,
         "session.create" | "session.rename" | "session.kill" | "tab.create" | "tab.rename"
         | "tab.close" | "tab.focus" | "tab.move" | "session.tree" | "session.export"
         | "session.import" => session_call(srv, conn, method, p).await,
@@ -785,11 +816,19 @@ async fn server_call(
             started_at: srv.started_at,
             uptime_s: srv.uptime_s(),
             save_error: srv.save.error(),
+            hands_over: crate::handover::POSSIBLE,
+            last_restart: srv.last_restart.get().cloned(),
         })),
         "server.stop" => {
             srv.shutdown.notify_one();
             Ok(json!({}))
         }
+        // `handle` does it. What comes here is a script, which would wait for itself, or another system.
+        "server.restart" => Err(ApiErr::bad(if crate::handover::POSSIBLE {
+            "a script cannot do this: run `lb server restart`"
+        } else {
+            "not on this system: stop the server, and the next `lb` starts the new one"
+        })),
         "state.get" => {
             srv.redate();
             let mut v = json!(srv.model.lock().snapshot());
@@ -1541,58 +1580,7 @@ async fn job_call(
             let pane = srv.start_pane(num, env, None)?;
             Ok(json!({ "pane": pane }))
         }
-        "wait" => {
-            let num = srv.resolve(s(&p, "target")?)?;
-            let rt = srv.terminal(num)?;
-            let timeout = p
-                .get("timeout_s")
-                .and_then(Value::as_f64)
-                .filter(|t| *t > 0.0);
-            let until = match os(&p, "until").as_deref() {
-                None | Some("done") => Until::Done,
-                Some("exit") => Until::Exit,
-                Some("idle") => Until::Idle,
-                Some("prompt") => Until::Prompt,
-                Some(_) => return Err(ApiErr::bad("`until` is done, exit, idle or prompt")),
-            };
-            let fresh = p.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-            let mut rx = rt.wait_tx.subscribe();
-            // `fresh` counts from the input just sent, else from now.
-            let now_ends = rx.borrow().ends;
-            let start_ends = if fresh {
-                rt.take_sent().unwrap_or(now_ends).min(now_ends)
-            } else {
-                now_ends
-            };
-            let fut = async {
-                loop {
-                    {
-                        let w = rx.borrow_and_update();
-                        if until.reached(&w, fresh.then_some(start_ends)) {
-                            return Some(w.clone());
-                        }
-                    }
-                    if rx.changed().await.is_err() {
-                        return None;
-                    }
-                }
-            };
-            let res = match timeout {
-                Some(t) => tokio::time::timeout(Duration::from_secs_f64(t.min(1e7)), fut)
-                    .await
-                    .map_err(|_| ApiErr::conflict("timeout"))?,
-                None => fut.await,
-            };
-            let w = res.ok_or_else(|| ApiErr::not_found("pane closed"))?;
-            let (status, attention) = {
-                let m = srv.model.lock();
-                match m.panes.get(&num) {
-                    Some(x) => (json!(x.status), json!(x.attention)),
-                    None => (json!({ "state": w.state }), json!({})),
-                }
-            };
-            Ok(json!({ "exit_code": w.exit_code, "status": status, "attention": attention }))
-        }
+        "wait" => waited(srv, waiting(srv, &p)?).await,
         "status.set" => {
             let num = srv.resolve(s(&p, "target")?)?;
             let state: StatusState =
@@ -1689,11 +1677,7 @@ async fn config_call(
             if !known {
                 return Err(ApiErr::not_found(format!("no action {name}")));
             }
-            let lua = srv
-                .lua
-                .get()
-                .ok_or_else(|| ApiErr::internal("config host not running"))?
-                .clone();
+            let lua = srv.scripts().await.map_err(ApiErr::internal)?;
             let (tx, rx) = std::sync::mpsc::channel();
             lua.run_action(
                 &name,
@@ -1710,11 +1694,7 @@ async fn config_call(
         }
         "lua.exec" => {
             let code = s(&p, "code")?.to_string();
-            let lua = srv
-                .lua
-                .get()
-                .ok_or_else(|| ApiErr::internal("config host not running"))?
-                .clone();
+            let lua = srv.scripts().await.map_err(ApiErr::internal)?;
             let (tx, rx) = std::sync::mpsc::channel();
             lua.exec(code, conn.map(|c| c.id), tx);
             let r = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3600)))
@@ -1934,7 +1914,8 @@ fn split_model(
 }
 
 /// `wait { until }` conditions (v0.6, docs/attention.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Until {
     /// Process exit, or status done / failed (the default).
     Done,
@@ -1943,6 +1924,79 @@ enum Until {
     Idle,
     /// Ready for input: a shell prompt, an agent or command asking (approval, input, bell).
     Prompt,
+}
+
+/// What a `wait` waits for, from the moment it was asked.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Waiting {
+    pane: u32,
+    until: Until,
+    /// `fresh`: only what comes after so many commands and programs have ended.
+    after: Option<u64>,
+    /// `timeout_s`.
+    #[serde(with = "lb_common::mono::opt")]
+    end: Option<Instant>,
+}
+
+fn waiting(srv: &Server, p: &Value) -> ApiResult<Waiting> {
+    let pane = srv.resolve(s(p, "target")?)?;
+    let rt = srv.terminal(pane)?;
+    let timeout = p
+        .get("timeout_s")
+        .and_then(Value::as_f64)
+        .filter(|t| *t > 0.0);
+    let until = match os(p, "until").as_deref() {
+        None | Some("done") => Until::Done,
+        Some("exit") => Until::Exit,
+        Some("idle") => Until::Idle,
+        Some("prompt") => Until::Prompt,
+        Some(_) => return Err(ApiErr::bad("`until` is done, exit, idle or prompt")),
+    };
+    let fresh = p.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+    let ends = rt.wait_tx.borrow().ends;
+    Ok(Waiting {
+        pane,
+        until,
+        // From the input just sent, else from now.
+        after: fresh.then(|| rt.take_sent().unwrap_or(ends).min(ends)),
+        end: timeout.map(|t| Instant::now() + Duration::from_secs_f64(t.min(1e7))),
+    })
+}
+
+async fn waited(srv: &Arc<Server>, w: Waiting) -> ApiResult<Value> {
+    let gone = || ApiErr::not_found("pane closed");
+    let mut rx = {
+        let rt = srv.pane_rt(w.pane).ok_or_else(gone)?;
+        rt.wait_tx.subscribe()
+    };
+    let over = async {
+        loop {
+            {
+                let now = rx.borrow_and_update();
+                if w.until.reached(&now, w.after) {
+                    return Some(now.clone());
+                }
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    };
+    let state = match w.end {
+        Some(end) => tokio::time::timeout_at(end.into(), over)
+            .await
+            .map_err(|_| ApiErr::conflict("timeout"))?,
+        None => over.await,
+    };
+    let state = state.ok_or_else(gone)?;
+    let (status, attention) = {
+        let m = srv.model.lock();
+        match m.panes.get(&w.pane) {
+            Some(x) => (json!(x.status), json!(x.attention)),
+            None => (json!({ "state": state.state }), json!({})),
+        }
+    };
+    Ok(json!({ "exit_code": state.exit_code, "status": status, "attention": attention }))
 }
 
 impl Until {

@@ -766,7 +766,8 @@ fn build_with_errors(
         loaded: Arc::new(AtomicBool::new(false)),
     });
     let mut errors = Vec::new();
-    if let Err(e) = install_api(&lua, &shared, home, platform) {
+    let ready = start_programs(&lua).and_then(|()| install_api(&lua, &shared, home, platform));
+    if let Err(e) = ready {
         errors.push(format!("internal: {}", format_error(&e)));
     }
     let mut init = None;
@@ -783,6 +784,21 @@ fn build_with_errors(
     let mut config = finish(&shared, platform);
     config.overrides = crate::overrides::keys(&crate::overrides::read(home));
     (State { lua, shared }, config, errors, init)
+}
+
+/// Programs that a script starts hear the signals that ask them to end, although the thread of the scripts may
+/// not (`lb_common::child`).
+fn start_programs(lua: &mlua::Lua) -> mlua::Result<()> {
+    for (lib, name) in [("os", "execute"), ("io", "popen")] {
+        let lib: Table = lua.globals().get(lib)?;
+        let start: mlua::Function = lib.get(name)?;
+        let f = lua.create_function(move |_, args: mlua::MultiValue| {
+            let _hears = lb_common::child::hears_signals();
+            start.call::<mlua::MultiValue>(args)
+        })?;
+        lib.set(name, f)?;
+    }
+    Ok(())
 }
 
 fn eval_config_file(
@@ -906,7 +922,14 @@ enum Cmd {
     Reload {
         reply: Sender<(Config, Option<String>)>,
     },
+    Pause {
+        here: Sender<()>,
+        go_on: Receiver<()>,
+    },
 }
+
+/// The Lua thread at rest, until this is dropped ([`LuaHandle::pause`]).
+pub struct Paused(#[expect(dead_code, reason = "the thread waits for its end")] Sender<()>);
 
 /// Handle to the Lua thread. Cheap to clone; every method is non-blocking except `reload`.
 #[derive(Clone)]
@@ -1000,6 +1023,11 @@ fn lua_thread(
                 }
                 set_handlers(&handlers, &b.config);
                 let _ = reply.send((b.config, b.error));
+            }
+            Cmd::Pause { here, go_on } => {
+                // Nobody waits for it any more: `go_on` has ended too.
+                let _ = here.send(());
+                let _ = go_on.recv();
             }
             Cmd::Action {
                 name,
@@ -1218,6 +1246,16 @@ impl LuaHandle {
             .lock()
             .map(|h| h.iter().any(|k| k == event || k == "*"))
             .unwrap_or(false)
+    }
+
+    /// Stop once everything asked for so far is done, and do nothing until the result is dropped, not
+    /// even timers. `None` when a script runs for longer than `within`, or waits for the user.
+    pub fn pause(&self, within: Duration) -> Option<Paused> {
+        let (here, stopped) = mpsc::channel();
+        let (keep, go_on) = mpsc::channel();
+        self.tx.send(Cmd::Pause { here, go_on }).ok()?;
+        stopped.recv_timeout(within).ok()?;
+        Some(Paused(keep))
     }
 
     /// Re-read init.lua (blocking, up to 10 s; call from a blocking context). On a load error the

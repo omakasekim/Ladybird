@@ -12,14 +12,18 @@
 //!   reports the exit.
 //!   The exit is reported after the PTY hit EOF, or 300 ms after the exit (grandchildren may
 //!   hold the slave open), like before.
+//! - Rest: before another program takes over ([`Hold`]) every loop stops between two turns and
+//!   says which programs it has. What they print then stays in the kernel.
+//! - A program that is not a child of this process ([`over::Process`]) has its waiter thread, which
+//!   asks the system in another way.
 //!
 //! The fd shares its open file description with portable-pty's master, which is only used for
 //! ioctls (resize, foreground pgrp), so making it non-blocking is safe.
 
-use super::PaneRt;
+use super::{PaneRt, over};
 use crate::server::Server;
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use polling::{Event, Events, PollMode, Poller};
 use portable_pty::Child;
 use std::collections::HashMap;
@@ -51,8 +55,83 @@ pub(super) enum Cmd {
     Resume(u64),
     /// Input was queued.
     Write(u64),
-    /// Exit status from a fallback waiter thread.
-    Exited(u64, i32),
+    /// A fallback waiter thread: the process can be reaped.
+    Ended(u64),
+    /// Stop once this turn is over.
+    Hold(Arc<Hold>),
+}
+
+/// A program as its loop knows it.
+pub(crate) struct Program {
+    pub rt: Arc<PaneRt>,
+    /// The generation of the pane that it is.
+    pub epoch: u64,
+    pub pid: Option<u32>,
+    /// It is a child of this process.
+    pub ours: bool,
+    /// Its terminal is read to the end.
+    pub eof: bool,
+    /// How it ended, if it has.
+    pub exit: Option<i32>,
+}
+
+#[derive(Default)]
+struct Held {
+    programs: Vec<Program>,
+    stopped: usize,
+    over: bool,
+}
+
+/// All loops at rest, until [`Hold::release`].
+#[derive(Default)]
+pub(crate) struct Hold {
+    st: Mutex<Held>,
+    cv: Condvar,
+}
+
+impl Hold {
+    /// Stop all loops there are; `None` if one of them does not by `until`.
+    pub fn new(until: Instant) -> Option<Arc<Hold>> {
+        let hold = Arc::new(Hold::default());
+        let loops: Vec<&'static Loop> = match IO.get() {
+            Some(Ok(io)) => io.shards.iter().filter_map(|s| s.get().copied()?).collect(),
+            _ => Vec::new(),
+        };
+        for lp in &loops {
+            lp.send(Cmd::Hold(hold.clone()));
+        }
+        let mut st = hold.st.lock();
+        while st.stopped < loops.len() {
+            if hold.cv.wait_until(&mut st, until).timed_out() && st.stopped < loops.len() {
+                drop(st);
+                hold.release();
+                return None;
+            }
+        }
+        drop(st);
+        Some(hold)
+    }
+
+    /// What the loops have. Only the first call gets it.
+    pub fn programs(&self) -> Vec<Program> {
+        std::mem::take(&mut self.st.lock().programs)
+    }
+
+    pub fn release(&self) {
+        self.st.lock().over = true;
+        self.cv.notify_all();
+    }
+
+    /// A loop is here, with these.
+    fn rest(&self, programs: Vec<Program>) {
+        let mut st = self.st.lock();
+        st.programs.extend(programs);
+        st.stopped += 1;
+        self.cv.notify_all();
+        while !st.over {
+            self.cv.wait(&mut st);
+        }
+    }
 }
 
 pub(super) struct Entry {
@@ -62,6 +141,7 @@ pub(super) struct Entry {
     pub token: u64,
     pub file: Option<File>,
     pub child: Option<Box<dyn Child + Send + Sync>>,
+    pid: Option<u32>,
     eof: bool,
     exit: Option<i32>,
     deadline: Option<Instant>,
@@ -86,6 +166,8 @@ pub(super) struct Entry {
     /// Linux: the child's pidfd while it is registered with the poller.
     #[cfg(target_os = "linux")]
     pidfd: Option<std::os::fd::OwnedFd>,
+    /// Set for a process that is not our child.
+    foreign: Option<over::Process>,
     done: bool,
 }
 
@@ -96,7 +178,7 @@ impl Entry {
         epoch: u64,
         token: u64,
         file: File,
-        child: Box<dyn Child + Send + Sync>,
+        child: Option<Box<dyn Child + Send + Sync>>,
     ) -> Entry {
         Entry {
             srv,
@@ -104,7 +186,8 @@ impl Entry {
             epoch,
             token,
             file: Some(file),
-            child: Some(child),
+            pid: child.as_ref().and_then(|c| c.process_id()),
+            child,
             eof: false,
             exit: None,
             deadline: None,
@@ -114,8 +197,31 @@ impl Entry {
             proc_watch: None,
             #[cfg(target_os = "linux")]
             pidfd: None,
+            foreign: None,
             done: false,
         }
+    }
+
+    /// The same for a program that another server has watched until now, and what that one has seen.
+    /// `foreign`: when it is not a child of this process.
+    pub fn adopted(
+        mut self,
+        eof: bool,
+        exit: Option<i32>,
+        foreign: Option<over::Process>,
+    ) -> Entry {
+        self.foreign = foreign;
+        self.eof = eof;
+        if eof {
+            self.file = None;
+        }
+        if exit.is_some() {
+            self.exit = exit;
+            self.child = None;
+            // As long as others have its terminal open there may be more output.
+            self.deadline = Some(Instant::now() + EOF_GRACE);
+        }
+        self
     }
 }
 
@@ -193,7 +299,9 @@ impl Io {
     pub fn send(&self, c: Cmd) {
         let t = match &c {
             Cmd::Add(e) => e.token,
-            Cmd::Close(t) | Cmd::Resume(t) | Cmd::Write(t) | Cmd::Exited(t, _) => *t,
+            Cmd::Close(t) | Cmd::Resume(t) | Cmd::Write(t) | Cmd::Ended(t) => *t,
+            // Goes to every loop, not to that of a program.
+            Cmd::Hold(_) => return,
         };
         let i = (t as usize) % self.shards.len();
         let lp = self.shards[i]
@@ -226,11 +334,7 @@ fn proc_key(token: u64) -> usize {
 }
 
 fn exit_code(s: portable_pty::ExitStatus) -> i32 {
-    if s.signal().is_some() && s.exit_code() == 1 {
-        129
-    } else {
-        s.exit_code() as i32
-    }
+    s.exit_code() as i32
 }
 
 fn run(io: &'static Loop) {
@@ -257,6 +361,7 @@ fn run(io: &'static Loop) {
         events.clear();
         let _ = io.poller.wait(&mut events, timeout);
         std::mem::swap(&mut cmds, &mut *io.cmds.lock());
+        let mut hold = None;
         for c in cmds.drain(..) {
             match c {
                 Cmd::Add(e) => {
@@ -286,11 +391,13 @@ fn run(io: &'static Loop) {
                         e.write(io);
                     }
                 }
-                Cmd::Exited(t, code) => {
+                Cmd::Ended(t) => {
                     if let Some(e) = entries.get_mut(&t) {
-                        e.exited(io, code);
+                        e.proc_event(io);
+                        e.reap_later();
                     }
                 }
+                Cmd::Hold(h) => hold = Some(h),
             }
         }
         for ev in events.iter() {
@@ -328,6 +435,9 @@ fn run(io: &'static Loop) {
             }
         }
         entries.retain(|_, e| !e.done);
+        if let Some(h) = hold {
+            h.rest(entries.values().map(|e| e.program()).collect());
+        }
     }
 }
 
@@ -347,9 +457,14 @@ fn add(io: &'static Loop, e: &mut Entry) {
             e.eof = true;
         }
     }
-    watch_exit(io, e);
+    if e.foreign.is_some() && e.child.is_some() {
+        waiter_thread(io, e);
+    } else if e.child.is_some() {
+        watch_exit(io, e);
+    }
     // Input queued before the loop saw the pane.
     e.write(io);
+    e.maybe_finish(io);
 }
 
 #[cfg(any(
@@ -445,21 +560,41 @@ fn watch_exit(io: &'static Loop, e: &mut Entry) {
     waiter_thread(io, e);
 }
 
-/// Fallback: block in `wait` on a tiny thread and post the status to the loop.
+/// Fallback: a tiny thread waits for the end and tells the loop, which reaps the process. (If the thread
+/// did, the exit code would be lost when another program takes over right after.)
 fn waiter_thread(io: &'static Loop, e: &mut Entry) {
-    let Some(mut child) = e.child.take() else {
-        return;
-    };
-    let token = e.token;
+    let (token, pid, foreign) = (e.token, e.pid, e.foreign.clone());
     let spawned = std::thread::Builder::new()
         .name(format!("lb-x-{}", e.rt.id))
         .stack_size(64 * 1024)
         .spawn(move || {
-            let code = child.wait().map(exit_code).unwrap_or(-1);
-            io.send(Cmd::Exited(token, code));
+            match foreign {
+                Some(p) => p.wait_foreign(),
+                None => wait_for_end(pid),
+            }
+            io.send(Cmd::Ended(token));
         });
     if spawned.is_err() {
         e.exited(io, -1);
+    }
+}
+
+/// Returns once process `pid` can be reaped, without doing it.
+fn wait_for_end(pid: Option<u32>) {
+    let Some(pid) = pid.filter(|p| *p > 0) else {
+        return;
+    };
+    loop {
+        // SAFETY: `info` is a plain C struct that waitid fills in; WNOWAIT leaves the process as it is.
+        let r = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let how = libc::WEXITED | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how)
+        };
+        let again = std::io::Error::last_os_error().kind() == ErrorKind::Interrupted;
+        if r == 0 || !again {
+            return;
+        }
     }
 }
 
@@ -473,6 +608,17 @@ fn close_fd(io: &'static Loop, e: &mut Entry) {
 }
 
 impl Entry {
+    fn program(&self) -> Program {
+        Program {
+            rt: self.rt.clone(),
+            epoch: self.epoch,
+            pid: self.pid,
+            ours: self.foreign.is_none(),
+            eof: self.eof || self.file.is_none(),
+            exit: self.exit,
+        }
+    }
+
     fn rearm(&self, io: &'static Loop) {
         if let Some(f) = &self.file {
             let key = fd_key(self.token);
@@ -620,7 +766,11 @@ impl Entry {
     /// `try_wait` can say "not yet" (about 1 in 100 on a busy Mac), and that event comes only once:
     /// keep asking. A pidfd is readable only when the process can be reaped, and is armed again.
     fn reap_later(&mut self) {
-        if self.exit.is_some() || self.child.is_none() || cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        let again = self.pidfd.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let again = false;
+        if self.exit.is_some() || self.child.is_none() || again {
             self.reap = None;
             return;
         }
@@ -675,7 +825,9 @@ impl Entry {
         let srv = self.srv.clone();
         let rt = self.rt.clone();
         let epoch = self.epoch;
+        let pass = srv.gate.join("the end of a program");
         let report = move || {
+            let _pass = pass;
             rt.drain(Duration::from_secs(5));
             srv.on_exit(&rt, epoch, code);
         };

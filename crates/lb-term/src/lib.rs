@@ -16,6 +16,7 @@
 //! terminal calls `set_replies(false)` (or ignores them), or the program sees every answer twice.
 
 pub mod bidi;
+mod carry;
 mod charset;
 mod cold;
 mod compact;
@@ -65,6 +66,7 @@ use vt::Processor;
 
 pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
+pub use carry::Carry;
 pub use exact::SnapshotReader;
 #[doc(hidden)]
 pub use exact::row_eq as same_cells;
@@ -434,7 +436,7 @@ impl Modes {
 }
 
 /// Colours used to answer OSC 10/11/12/4 queries (`ESC]11;?`), so programs pick the right theme.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct QueryColors {
     pub fg: [u8; 3],
     pub bg: [u8; 3],
@@ -1031,10 +1033,14 @@ impl Terminal {
         &self.title
     }
 
+    /// A shell with OSC 133 has begun to draw its prompt, and no command runs since then.
+    pub fn at_prompt(&self) -> bool {
+        self.shell.open.as_ref().is_some_and(|b| b.output_start < 0)
+    }
+
     /// A shell with OSC 133 has drawn its prompt and waits for a command line.
     pub fn at_command_line(&self) -> bool {
-        let waits = |b: &Block| b.output_start < 0;
-        self.shell.cmd_at.is_some() && self.shell.open.as_ref().is_some_and(waits)
+        self.shell.cmd_at.is_some() && self.at_prompt()
     }
 
     /// The same, and the cursor is still where the command line begins: nothing stands on it. Not true for a

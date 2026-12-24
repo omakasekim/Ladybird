@@ -88,7 +88,7 @@ impl Entry {
         epoch: u64,
         token: u64,
         file: Streams,
-        child: Box<dyn Child + Send + Sync>,
+        child: Option<Box<dyn Child + Send + Sync>>,
     ) -> Entry {
         Entry {
             srv,
@@ -96,7 +96,7 @@ impl Entry {
             epoch,
             token,
             streams: Some(file),
-            child: Some(child),
+            child,
             shared: Arc::new(Shared::default()),
             open: true,
             eof: false,

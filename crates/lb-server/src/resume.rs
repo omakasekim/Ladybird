@@ -1032,8 +1032,8 @@ fn list(panes: &[&Had]) -> String {
     }
 }
 
-/// What a pane runs next.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a pane runs next. Serde: for the server that goes on with the pane (`handover`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Go {
     pub command: Vec<String>,
     /// For the user, before the program starts. Empty: nothing to say.

@@ -287,8 +287,46 @@ impl Uploads {
         Ok(path)
     }
 
-    /// Remove partial uploads idle longer than `max_idle` (delete their files).
-    /// Called by the server occasionally.
+    /// The uploads that wait for more, for another server: id, file, bytes written.
+    #[cfg(unix)]
+    pub(crate) fn hand_over(&self) -> serde_json::Value {
+        let map = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = map.iter().map(|(id, o)| (id, &o.path, o.written));
+        crate::handover::soft::give(&open.collect::<Vec<_>>())
+    }
+
+    /// Go on with the uploads of another server. One whose file is not as that one left it is not
+    /// continued: the client then gets an error with its next part.
+    #[cfg(unix)]
+    pub(crate) fn take_over(&self, given: &serde_json::Value) {
+        let given: Vec<(String, PathBuf, u64)> =
+            crate::handover::soft::take("uploads", given).unwrap_or_default();
+        let mut map = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        for (id, path, written) in given {
+            let file = OpenOptions::new().append(true).open(&path);
+            let file = file.and_then(|f| Ok((f.metadata()?.len() == written).then_some(f)));
+            match file {
+                Ok(Some(file)) => {
+                    let last_used = Instant::now();
+                    map.insert(
+                        id,
+                        Open {
+                            file,
+                            path,
+                            written,
+                            last_used,
+                        },
+                    );
+                }
+                Ok(None) => crate::log(&format!("upload {}: changed", path.display())),
+                Err(e) => crate::log(&format!("upload {}: {e}", path.display())),
+            }
+        }
+        if !map.is_empty() {
+            self.kick.notify_one();
+        }
+    }
+
     /// Uploads still open (waiting for more chunks).
     pub fn open_count(&self) -> usize {
         self.open
@@ -297,6 +335,8 @@ impl Uploads {
             .len()
     }
 
+    /// Remove partial uploads idle longer than `max_idle` (delete their files).
+    /// Called by the server occasionally.
     pub fn reap(&self, max_idle: Duration) {
         let now = Instant::now();
         let expired: Vec<Open> = {

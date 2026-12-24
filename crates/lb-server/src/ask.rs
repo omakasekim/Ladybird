@@ -54,7 +54,7 @@ const DRAWN_AFTER: Duration = Duration::from_secs(1);
 /// How long an answer waits for output that is printed already, before it looks again.
 const BEHIND: Duration = Duration::from_millis(1);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Choice {
     /// What `attention.answer` takes, and what is typed: `1`, `y`, `yes`.
     pub key: String,
@@ -63,7 +63,7 @@ pub struct Choice {
     enter: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ask {
     pub id: String,
     /// The same for all questions with the same words, whichever choice is marked: what somebody has
@@ -83,7 +83,7 @@ pub struct Ask {
     pub cut: Option<Cut>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Cut {
     /// The text goes on above the top of the screen, and the question may begin there.
     Above,

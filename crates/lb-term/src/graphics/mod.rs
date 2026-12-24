@@ -697,6 +697,13 @@ impl Graphics {
         out
     }
 
+    /// The lines of the primary screen are counted from another number now, `by` higher.
+    pub(crate) fn shift_lines(&mut self, by: i64) {
+        for p in self.placements.iter_mut().filter(|p| !p.alt && !p.virtual_) {
+            p.line += by;
+        }
+    }
+
     /// Images with a kitty number, oldest first.
     pub(crate) fn numbers(&self) -> Vec<(u32, u32)> {
         let mut v: Vec<&Image> = self.images.values().filter(|i| i.number != 0).collect();

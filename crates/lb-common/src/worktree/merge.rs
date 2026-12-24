@@ -393,9 +393,7 @@ fn trial(dir: &Path, theirs: &str, base: Option<&str>) -> Result<Option<Trial>> 
     if let Some(b) = base {
         c.arg(format!("--merge-base={b}"));
     }
-    let out = c
-        .args(["HEAD", theirs])
-        .output()
+    let out = crate::child::output(c.args(["HEAD", theirs]))
         .map_err(|e| Error(format!("running git: {e}")))?;
     match out.status.code() {
         Some(0 | 1) => Ok(parse_trial(&out.stdout)),
@@ -552,13 +550,13 @@ fn partial_commit(
                 info.push(0);
             }
         }
-        let mut child = with_index()
-            .args(["update-index", "--replace", "-z", "--index-info"])
+        let mut c = with_index();
+        c.args(["update-index", "--replace", "-z", "--index-info"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| Error(format!("running git: {e}")))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            crate::child::spawn(&mut c).map_err(|e| Error(format!("running git: {e}")))?;
         let wrote = child
             .stdin
             .take()

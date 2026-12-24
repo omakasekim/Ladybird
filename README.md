@@ -95,7 +95,8 @@ lb attention                              # who needs you, and why
 lb attach tests                           # the pane in this terminal; ctrl+\ leaves it
 ```
 
-Close the window and open it again: everything is where it was, and went on meanwhile. To stop it all: `lb kill-server`.
+Close the window and open it again: everything is where it was, and went on meanwhile. When you have installed a newer
+version, `lb server restart` puts it in place, and your programs run on. To stop it all: `lb kill-server`.
 
 `lb --help` and `man lb` list the commands, `lb doctor` checks the installation. Coming from herdr?
 [Moving from herdr](docs/moving-from-herdr.md).
@@ -128,7 +129,7 @@ The interface speaks English and Korean.
 | [Commands](docs/cli.md) | Every `lb` command with its options |
 | [Configuration](docs/config.md) | Every setting, action and key; [recipes](docs/recipes.md) to copy |
 | [Attention](docs/attention.md) | How Ladybird finds out that a pane needs you |
-| [Sessions](docs/sessions.md) | What survives a restart, saved layouts, undoing a close |
+| [Sessions](docs/sessions.md) | Updating while programs run, what survives a restart, saved layouts, undoing a close |
 | [Agents](docs/mcp.md), [fleets](docs/fleet.md), [plans](docs/plans.md), [runbooks](docs/runbooks.md) | Agents that drive Ladybird, and work in parallel |
 | [SSH](docs/ssh.md), [browser](docs/web.md), [sharing](docs/sharing.md) | Other computers, phones, other people |
 | [Security](docs/SECURITY.md) | What is protected, how, and what is not |

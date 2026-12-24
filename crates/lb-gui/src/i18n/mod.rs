@@ -93,6 +93,7 @@ keys! {
     // Activity.
     Activity, MarkAllRead, NoActivity, AgoNow, AgoMinutes, AgoHours, AgoDays,
     NeedsYouSuffix, FailedSuffix, Disconnected, RequestFailed, ServerOlder, ServerOlderBody, ServerNewer, ServerNewerBody, UploadFailed,
+    ServerOlderGoesOn, ServerOlderThere,
     // Paste dialog.
     PasteTitle, PasteBody, Bytes, Cancel, Paste,
     // Search field.

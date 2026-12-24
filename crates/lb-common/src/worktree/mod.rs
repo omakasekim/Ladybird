@@ -181,11 +181,8 @@ pub fn read_command(dir: &Path) -> Command {
 
 /// Run a prepared git command: stdout on success, else `git ARGS: STDERR`.
 pub(crate) fn capture<S: AsRef<OsStr>>(mut c: Command, args: &[S]) -> Result<Vec<u8>> {
-    let out = c
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = crate::child::output(&mut c)
         .map_err(|e| Error(format!("running git (is git installed?): {e}")))?;
     if out.status.success() {
         return Ok(out.stdout);
@@ -235,12 +232,9 @@ pub(crate) fn git_read_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
-    read_command(dir)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut c = read_command(dir);
+    c.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    crate::child::status(&mut c).is_ok_and(|s| s.success())
 }
 
 /// A count printed by git; anything else is an error (never read a failure as zero).

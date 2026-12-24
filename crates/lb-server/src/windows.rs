@@ -48,11 +48,10 @@ pub async fn pipe_accept(srv: Arc<Server>, name: String, mut server: NamedPipeSe
             }
         };
         let connected = std::mem::replace(&mut server, next);
-        let srv = srv.clone();
-        tokio::spawn(async move {
-            let (rd, wr) = tokio::io::split(connected);
-            crate::net::stream_conn(srv, rd, wr).await;
-        });
+        let (rd, wr) = tokio::io::split(connected);
+        let conn = srv.new_conn();
+        let task = srv.tasks.join();
+        tokio::spawn(crate::net::stream_conn(srv.clone(), conn, task, rd, wr));
     }
 }
 

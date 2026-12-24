@@ -149,6 +149,69 @@ impl Server {
     }
 }
 
+/// Stops the server of a home, whatever process that is by now.
+#[cfg(unix)]
+pub struct Stray(PathBuf);
+
+#[cfg(unix)]
+impl Stray {
+    pub fn of(home: &Home) -> Stray {
+        Stray(home.dir.clone())
+    }
+
+    /// The process that the home names, if it is still a server of this home. A server that was killed leaves its
+    /// number behind, and somebody else's program may have that by now.
+    fn pid(&self) -> Option<libc::pid_t> {
+        let b = std::fs::read(self.0.join("server.json")).ok()?;
+        let v = serde_json::from_slice::<Value>(&b).ok()?;
+        let pid = libc::pid_t::try_from(v["pid"].as_u64()?).ok()?;
+        let dir = self.0.to_str()?.as_bytes();
+        let args = arguments(pid)?;
+        (pid > 1 && args.split(|b| *b == 0).any(|a| a == dir)).then_some(pid)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Stray {
+    fn drop(&mut self) {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let t = Instant::now();
+            let Some(pid) = self.pid() else { return };
+            // SAFETY: kill(2) takes no pointers. It was a server of this test's own home a moment ago.
+            unsafe { libc::kill(pid, signal) };
+            while self.pid().is_some() && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// What a process was started with, each part ending with NUL. `None` when it is gone.
+#[cfg(target_os = "macos")]
+fn arguments(pid: libc::pid_t) -> Option<Vec<u8>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // The most that a program can be started with.
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = buf.len();
+    let out = buf.as_mut_ptr().cast();
+    // SAFETY: `name` has three numbers, and the call writes at most `len` bytes to the buffer.
+    let r = unsafe { libc::sysctl(name.as_mut_ptr(), 3, out, &mut len, std::ptr::null_mut(), 0) };
+    buf.truncate(len);
+    (r == 0).then_some(buf)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn arguments(pid: libc::pid_t) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+/// Whether there is such a process, also one that has ended and that nobody has waited for.
+#[cfg(unix)]
+pub fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
 /// Threads and resident memory, asked of the system itself: `ps` is setuid on macOS and does not
 /// start inside a sandbox.
 #[cfg(target_os = "macos")]

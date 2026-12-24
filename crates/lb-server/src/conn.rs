@@ -19,7 +19,8 @@
 use bytes::Bytes;
 use lb_proto::frame::{FLOW_WINDOW_MAX, FLOW_WINDOW_MIN};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -34,6 +35,9 @@ pub const EVENT_LIMIT: usize = 16 << 20;
 /// Flow control: most output held per pane (beyond its window) before it resyncs instead. A
 /// client that takes less than this in a second is a slow one, and gets less.
 pub const HELD_LIMIT: usize = DATA_LIMIT;
+/// Pieces of held output that comes from the server before (`handover`): about what a read brings.
+#[cfg(unix)]
+const HELD_PIECE: usize = 16 << 10;
 /// The least a pane may have in flight, and may hold.
 const LEAST: usize = FLOW_WINDOW_MIN as usize;
 /// A client's speed is measured over at least this long.
@@ -446,7 +450,7 @@ impl Q {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Filter {
     /// None = every kind.
     pub kinds: Option<HashSet<String>>,
@@ -457,6 +461,29 @@ impl Filter {
     pub fn wants(&self, kind: &str) -> bool {
         self.kinds.as_ref().is_none_or(|k| k.contains(kind))
     }
+}
+
+/// What the two tasks of a connection had in their hands when they stopped, for another server to go on
+/// with (`handover`), or for them.
+#[derive(Default)]
+pub struct Parked {
+    /// Read, but not used: from the beginning of a frame.
+    pub unread: Vec<u8>,
+    /// Frames that are not written yet, in order. A part of the first one may be.
+    pub unsent: VecDeque<Bytes>,
+}
+
+/// A request that takes as long as it takes: others on this connection do not wait for it, and another
+/// server could take it over.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Open {
+    /// `wait`.
+    Wait(crate::api::Waiting),
+    /// `server.restart`: the next server answers it.
+    Restart,
+    /// `tcp.forward`, still connecting.
+    Connect,
 }
 
 pub struct ConnQueue {
@@ -482,6 +509,14 @@ pub struct ConnQueue {
     heard: Mutex<Option<Instant>>,
     /// Nothing for so long that it no longer counts as present (`share::page_beat`).
     pub away: AtomicBool,
+    /// Requests by their number.
+    pub open: Mutex<BTreeMap<u64, Open>>,
+    pub parked: Mutex<Parked>,
+    /// The descriptor of a client on the Unix socket, which another program can go on with.
+    #[cfg(unix)]
+    pub fd: std::sync::OnceLock<std::os::fd::RawFd>,
+    /// Its connections to this computer's own ports.
+    pub mux: std::sync::OnceLock<std::sync::Weak<crate::tcpfwd::TcpMux>>,
 }
 
 /// Snapshots for a pane that is behind start at least this long after one another: a client too
@@ -505,7 +540,79 @@ impl ConnQueue {
             via: std::sync::OnceLock::new(),
             heard: Mutex::new(None),
             away: AtomicBool::new(false),
+            open: Mutex::default(),
+            parked: Mutex::default(),
+            #[cfg(unix)]
+            fd: std::sync::OnceLock::new(),
+            mux: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The connection as `part` has it, which another server had until now.
+    #[cfg(unix)]
+    pub(crate) fn take_over(part: &crate::handover::doc::ConnPart, data: &[u8]) -> Arc<ConnQueue> {
+        let c = ConnQueue::new(part.id);
+        c.binary.store(part.binary, Ordering::Relaxed);
+        c.deflate.store(part.deflate, Ordering::Relaxed);
+        c.numbered.store(part.numbered, Ordering::Relaxed);
+        *c.filter.lock() = part.filter.clone();
+        *c.attached.lock() = part.attached.iter().copied().collect();
+        let now = Instant::now();
+        let mut q = c.q.lock();
+        q.flow = part.flow.as_ref().map(|f| Flow {
+            window: f.window,
+            lines: f.lines,
+            panes: HashMap::new(),
+        });
+        for p in part.flow.iter().flat_map(|f| &f.panes) {
+            let held = p.held.of(data);
+            let mut pf = PaneFlow::new(p.window, None);
+            pf.inflight = p.inflight;
+            pf.window = p.window;
+            pf.held_bytes = held.len();
+            // In pieces again: each goes as a whole, and there is seldom room for all of it.
+            let held = Bytes::copy_from_slice(held);
+            let pieces = (0..held.len()).step_by(HELD_PIECE);
+            pf.held
+                .extend(pieces.map(|i| held.slice(i..held.len().min(i + HELD_PIECE))));
+            if let Some(f) = q.flow.as_mut() {
+                f.panes.insert(p.pane, pf);
+            }
+        }
+        for &pane in &part.behind {
+            q.resync.entry(pane).or_default().behind = true;
+        }
+        for p in part.flow.iter().flat_map(|f| &f.panes) {
+            q.note(p.pane, now);
+        }
+        drop(q);
+        c
+    }
+
+    /// How much of each pane is on its way to this client, and which panes it needs a snapshot of.
+    #[cfg(unix)]
+    pub(crate) fn hand_over_flow(
+        &self,
+        blobs: &crate::handover::doc::Blobs,
+    ) -> (Option<crate::handover::doc::FlowPart>, Vec<u32>) {
+        use crate::handover::doc::{FlowPart, PaneFlowPart};
+        let q = self.q.lock();
+        let flow = q.flow.as_ref().map(|f| FlowPart {
+            window: f.window,
+            lines: f.lines,
+            panes: f
+                .panes
+                .iter()
+                .map(|(&pane, pf)| PaneFlowPart {
+                    pane,
+                    inflight: pf.inflight,
+                    window: pf.window,
+                    held: blobs.add(pf.held.iter().flat_map(|b| b.iter().copied()).collect()),
+                })
+                .collect(),
+        });
+        let behind = q.resync.iter().filter(|(_, r)| r.behind);
+        (flow, behind.map(|(&p, _)| p).collect())
     }
 
     pub fn is_closed(&self) -> bool {

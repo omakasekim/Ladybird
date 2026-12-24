@@ -80,6 +80,14 @@ pub const TABLE: &[(K, &str)] = &[
         ServerOlderBody,
         "This window is {0}. Some features will not work until the server restarts: lb kill-server, then open Ladybird again. Sessions, layouts and scrollback are kept; running programs are stopped.",
     ),
+    (
+        ServerOlderGoesOn,
+        "This window is {0}. Run lb server restart to bring the server up to date. Everything in it goes on running.",
+    ),
+    (
+        ServerOlderThere,
+        "This window is {0}. Install it there too, then run lb server restart there. Everything in it goes on running.",
+    ),
     (ServerNewer, "The server is a newer version ({0})"),
     (
         ServerNewerBody,

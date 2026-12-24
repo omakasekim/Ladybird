@@ -109,6 +109,31 @@ pub struct ServerInfo {
     /// Why the server cannot save right now (disk full, read-only home); absent when saving works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_error: Option<String>,
+    /// It knows `server.restart`: another version can go on in its place while programs run. Servers before
+    /// that leave it out, and so do those on systems that have no way for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hands_over: bool,
+    /// How the last `server.restart` ended, if there was one that got as far as the new program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restart: Option<Restarted>,
+}
+
+/// The answer to `server.restart`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Restarted {
+    /// Counts up, so that a client that has lost its connection knows whether this is about its own request.
+    pub number: u64,
+    /// The version that goes on.
+    pub version: String,
+    /// The version that has stopped.
+    pub before: String,
+    /// So many panes went on.
+    pub panes: usize,
+    /// How long nothing moved.
+    pub paused_ms: u64,
+    /// The new program ended while it took over, and the old one goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]

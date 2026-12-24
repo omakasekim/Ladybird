@@ -421,6 +421,44 @@ fn ui_input_and_action_timeout() {
 }
 
 #[test]
+fn nothing_runs_while_paused() {
+    let src = r#"
+        ladybird.every(0.05, function() ladybird.notify { title = "tick" } end)
+        ladybird.on("pane.exited", function() ladybird.notify { title = "exited" } end)
+        ladybird.action("long", "loop", function() while true do end end)
+    "#;
+    let h = home("paused", &[("init.lua", src)]);
+    let host = Arc::new(MockHost::default());
+    let (lua, _c, err) = Lua::spawn(&h, host.clone());
+    assert_eq!(err, None);
+    let titles = || {
+        let calls = host.calls.lock().unwrap();
+        let of = |c: &(Option<u64>, String, Value)| c.2["title"].as_str().map(String::from);
+        calls.iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let until = |what: &str| {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !titles().iter().any(|t| t == what) {
+            assert!(std::time::Instant::now() < end, "{what}: {:?}", titles());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until("tick");
+    let paused = lua.pause(Duration::from_secs(5)).unwrap();
+    let before = titles().len();
+    lua.emit("pane.exited", json!({ "pane": "p1" }));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(titles().len(), before);
+    drop(paused);
+    until("exited");
+    // A script that does not end is not waited for, and the pause is off then.
+    let (tx, rx) = mpsc::channel();
+    lua.run_action("long", Value::Null, Value::Null, None, tx);
+    assert!(lua.pause(Duration::from_millis(100)).is_none());
+    assert!(rx.try_recv().is_err(), "it still runs");
+}
+
+#[test]
 fn settings_lua_overrides_init_lua_and_maps_font_keys() {
     let h = home(
         "settings-override",

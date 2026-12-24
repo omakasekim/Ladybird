@@ -47,6 +47,10 @@ default = ["web"]
 # Serve the browser client (crates/lb-web/dist, embedded) at /app. docs/web.md
 web = []
 
+[target.'cfg(unix)'.dependencies]
+# Whether a signal to stop has come, for the moment in which another server takes over.
+signal-hook = { version = "0.4", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 

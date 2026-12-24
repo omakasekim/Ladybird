@@ -410,6 +410,40 @@ fn an_older_server_is_named_in_the_error() {
     );
 }
 
+/// A server from before `server.restart` is not asked for it. What it can do is said, with what that costs.
+#[test]
+fn a_server_that_cannot_be_replaced_is_told_apart() {
+    for info in [
+        json!({ "version": "1.0.0" }),
+        json!({ "version": lb_proto::VERSION, "hands_over": false }),
+    ] {
+        let m = start_with(info.clone());
+        let o = lb(&m.home, &["server", "restart"]);
+        assert_eq!(o.status.code(), Some(1));
+        let e = stderr(&o);
+        let version = info["version"].as_str().unwrap();
+        for want in [
+            version,
+            "lb kill-server",
+            "everything else that runs in a pane ends",
+        ] {
+            assert!(e.contains(want), "{want:?} missing in {e}");
+        }
+        let sent = m.log.lock().unwrap();
+        assert!(
+            !sent.iter().any(|r| r["method"] == "server.restart"),
+            "{sent:?}"
+        );
+    }
+    // One that can, and is older than this `lb`.
+    let m = start_with(json!({ "hands_over": true }));
+    let e = stderr(&lb(&m.home, &["call", "nope"]));
+    assert!(
+        e.contains("lb server restart") && !e.contains("kill-server"),
+        "{e}"
+    );
+}
+
 /// Stopping a server that cannot save would throw away changes it already accepted.
 #[test]
 fn a_server_that_cannot_save_is_not_stopped_without_force() {

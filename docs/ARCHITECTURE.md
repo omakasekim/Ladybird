@@ -182,7 +182,8 @@ Run / automation (what agents and scripts use)
 - `run { command: [..] | "shell string", label?, cwd?, session?, split?: direction|"tab", env?: {} }` → `{ pane }`.
   Without session/split: new tab in the active session. `split` splits the active pane of that session.
 - `wait { target, timeout_s? }` → `{ exit_code, status }`, resolves when the pane's process exits
-  (or status becomes done/failed). Timeout → error `conflict` "timeout".
+  (or status becomes done/failed). Timeout → error `conflict` "timeout". `exit_code` is the program's own, or 128 and
+  the number of the signal that ended it, or -1 when nobody could see how it ended.
 - `status.set { target, state, reason? }` (manual override, source "protocol").
 - `notify { target?, title, body }` → broadcast `notify` event (GUI shows a native notification).
 
@@ -331,6 +332,114 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
   `waiting` with the reason `which conversation?` (`lb_proto::model::WHICH`). An agent that ends with an error at
   once, before anybody typed, found nothing to go on with: it is started once more with a new conversation.
 - `ladybirdd --no-restore` starts empty. `lb kill-server` stops the server gracefully (state kept).
+
+## Replacing the server while programs run
+
+The server owns every terminal, so for a long time a new version could only take over after all
+programs had ended. `lb server restart` replaces it and ends none (`lb-server/src/handover/`, macOS and
+Linux). The rule behind every step: until the new program has shown that it can go on, the old one can
+go back to work as if nothing had happened, and from then on somebody always holds the terminals.
+
+### How
+
+The running process executes the new program in its own place (`execve`). The process id stays, so the
+programs stay its children and their exit codes arrive, and systemd, launchd or a container that
+started the server see no change. Terminals, listening sockets, the lock of the home and connections on
+the Unix socket stay open as inherited descriptors. What only memory knows goes over in a document.
+
+1. **Ask.** `server.restart { program? }`, for the owner only. `lb` names the `ladybirdd` beside it; without a
+   name it is the file that the server was started from. It has to be a program of the user or of root that
+   nobody else can write, and its version must not be older.
+2. **Rehearse.** The new program is run as a child (`--rehearse`), with a document of the state as it is now as its
+   standard input and nothing else: no lock, no socket, no file of the home. It builds every terminal
+   from it and asks itself for the state and for the text of every pane. The old server works on meanwhile. A
+   crash, a wrong answer or none within a minute ends it here.
+3. **Save.** State, scrollback and history, as at any other time, so that a power cut now costs no more than
+   usual. A full disk does not stop the change: everything goes over in memory.
+4. **Come to rest.** Requests that change something finish, and new ones wait in their socket. Scripts stop between
+   two events. The I/O threads stop: what programs print stays in the kernel's terminal buffer. What was read is
+   parsed to the end, and the tasks of all connections stop at a known byte. This has to be true at one moment,
+   within half a second. Otherwise everybody goes on, and the next attempt follows, for 20 seconds in all. A
+   request that takes longer than a quarter of a second is waited for before anybody is stopped, and so is what is
+   being saved. Nothing new is saved meanwhile, so a slow disk does not keep the change from finding its moment,
+   and nobody stands still because of it.
+5. **Guard.** The final document is written, and the server forks a guard: a copy of itself that holds the document and all
+   descriptors, and does nothing but wait at a pipe.
+6. **Execute.** The file is compared with the one that was rehearsed, and the process executes it.
+7. **Go on.** The new program takes the descriptors, builds the terminals, answers its own first questions over a
+   socket, sends the guard away, and only then reads and writes terminals and connections again. While they go on
+   already, it opens the command history and reads `init.lua`, like a reload: neither a slow disk nor a slow
+   script holds anybody up, commands that end meanwhile are recorded, and who asks for a script waits for it. (On a
+   full disk the history can be searched again once there is room.)
+
+A signal to stop that comes in the middle of this stays with the process, and stops whoever goes on. For that only one
+thread of the server hears these signals, and it stops listening right before step 6. What the server starts would
+inherit the deafness of the others, so it is started with `lb_common::child`, which gives it its hearing back.
+
+### The document
+
+It is in shared memory without a name (`memfd_create`, or `shm_open` and `shm_unlink` at once), so that neither
+a full disk nor another user has a part in it, and no text of a terminal is written anywhere. In front are a magic
+number and the number of the format, then JSON, then the snapshots of the terminals ("Snapshots" below) as they
+are. Times are written on the clock that counts since the computer started, which both programs read alike.
+
+A server reads the documents of all versions since the first that had one. New fields are additions with a default, and
+one of the first documents, with some of everything in it, is kept for the tests, so that no later version forgets this
+(`lb-server/tests/handover_stored.rs`). What is only convenient (what a pane is waiting for, how a client's link was)
+stands in parts of its own: a part that a later version no longer understands is dropped and found out anew, it does not
+stop the change. Terminals, descriptors, the model and what is typed or printed but not delivered must be understood.
+
+### What goes over
+
+- Panes with everything a snapshot holds, command blocks and line numbers, sizes, half-read escape sequences
+  and characters, titles, working directories, undoable closes with the rest of their time.
+- Typed text that the program has not read yet, and what clients have sent or were to be sent, to the byte.
+- Exit codes, also of programs that end during the change.
+- The agent in a pane, what the pane waits for, with the id of its question, timers of the status, `lb wait` and other
+  requests that take long.
+- Fleets with their running checks and time limits, plans (`lb plan` keeps its connection), shares, uploads in pieces,
+  commands that the history has not saved.
+- Windows on this computer, `lb attach`, MCP and everything else on the Unix socket: the same connection goes on.
+
+### What does not
+
+- Connections by WebSocket (browsers, `ws://`, `wss://`): the state of TLS cannot be handed to another program. They
+  end, and the clients connect again by themselves. Address, certificate, token and shares stay the same. Who asked
+  for the change over such a connection finds the answer in `server.info` (`last_restart`).
+- Forwarded TCP connections (`tcp.forward`) end. The client is told.
+- Lua state: `init.lua` is read again, as by a reload, and its timers start anew. A script that waits for an
+  answer (`ui.pick`) or works for long is not cut off: the change waits for it, and gives up after 20 seconds.
+- Windows (the system): a program cannot replace itself there. `lb server restart` says so.
+
+### When something fails
+
+| What | Then |
+|---|---|
+| The new program is refused, crashes or hangs in the rehearsal | The old server goes on. It never stopped. |
+| Something does not finish in time | The old server goes on, and says what was in the way. |
+| `execve` fails, or the file has changed since the rehearsal | The old server goes on. |
+| The process is killed while the guard is there | The guard executes the old program with the document: programs live on. |
+| The new program crashes before it has taken over, or says nothing for 30 seconds | The same; one that hangs is killed first. |
+| The file of the old program is not there any more, as after an update | The server has kept it open since it started. A copy is in the home for as long as the change takes (`.ladybirdd-before`). |
+| The process is killed before the guard is there, or once the new program has taken over | As any crash of a server ("Persistence and restore"). |
+
+A guard that takes over is no longer the parent of the programs. macOS still tells it their exit codes; on
+Linux a pane then says that the code is unknown. A check of a fleet that ran is started again.
+
+Tests put a fault into every one of these moments (`LADYBIRDD_FAULT`, debug builds only; `lb-server/tests/handover.rs`,
+`handover_state.rs`). `handover_load.rs` changes the server under a flood of output, an editor and a build, and on a disk that
+is slow or full on purpose.
+
+### Ways that were rejected
+
+- **A new process that gets the descriptors over a socket.** The programs would not be its children: no exit codes, and on
+  macOS nobody who could collect them. The process id would change, and a supervisor would end everything with the old one.
+- **A small keeper process that is the parent of all programs, for ever.** It makes updates easy, but every
+  program would start in another way than today, on every day and not only when there is an update.
+- **The document in a file.** It fails when the disk is full, and puts text from terminals where it does not belong.
+- **Stopping first and proving then.** A new program that hangs would stop every pane for as long.
+- **Only connecting again, for everybody.** A request that was under way when the connection broke may have been
+  carried out or not. Those who can keep their connection never have to know.
 
 ## Snapshots
 

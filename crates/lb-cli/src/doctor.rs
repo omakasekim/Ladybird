@@ -586,8 +586,18 @@ fn check_version(info: Option<&Value>) -> Check {
             Level::Warn,
             format!("lb {mine} but the running server is {r} (started before an upgrade)"),
         )
-        .fix("lb server stop (sessions are kept); the next lb command starts the new one"),
+        .fix(how_to_change(info, &r, mine)),
         (Some(_), _) => Check::new("version", Level::Ok, format!("lb and ladybirdd {mine}")),
+    }
+}
+
+/// From the server that runs, version `theirs`, to the installed one, version `mine`.
+fn how_to_change(info: Option<&Value>, theirs: &str, mine: &str) -> &'static str {
+    let numbers = lb_common::version::numbers;
+    match info {
+        Some(i) if numbers(theirs) < numbers(mine) => crate::restart::how_to_upgrade(i),
+        // Back to an older one, which never takes over from a newer one.
+        _ => "lb server stop (sessions are kept); the next lb command starts the installed one",
     }
 }
 
