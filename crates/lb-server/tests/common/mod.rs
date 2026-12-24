@@ -75,6 +75,9 @@ impl Server {
         cmd.args(["--home", home.dir.to_str().unwrap(), "--port", "0"])
             .args(extra)
             .env("HOME", home.dir.join("user"))
+            // The shells read the files of this home, wherever those of the user are.
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZDOTDIR")
             .env("SHELL", "/bin/zsh")
             .env("LADYBIRD_NO_OSASCRIPT", "1")
             .stdin(Stdio::null())

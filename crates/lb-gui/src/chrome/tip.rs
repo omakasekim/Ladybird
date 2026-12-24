@@ -240,11 +240,12 @@ mod tests {
         assert!(due.is_some_and(|s| s < 0.7), "{due:?}");
         let (p, _) = frame(&mut ch, &st, at(pos, 1.7));
         assert!(p.has_text("New tab"), "{:?}", p.texts());
-        assert!(
-            p.has_text("\u{2318}T") || p.has_text("Ctrl+"),
-            "{:?}",
-            p.texts()
-        );
+        let key = if cfg!(target_os = "macos") {
+            "\u{2318}T"
+        } else {
+            "Super+T"
+        };
+        assert!(p.has_text(key), "{:?}", p.texts());
         // Used: nothing more until the pointer has left.
         let click = Input {
             clicked: true,

@@ -92,6 +92,9 @@ impl Server {
             ])
             .env("LB_TEST_SERVE_HOME", &self.home)
             .env("HOME", &self.user)
+            // The shells read the files of this home, wherever those of the user are.
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZDOTDIR")
             .env("SHELL", "/bin/zsh")
             .env("LADYBIRD_NO_OSASCRIPT", "1")
             .env_remove("LADYBIRD_PANE")

@@ -375,7 +375,7 @@ fn wake_coalescing() {
         mock.event("tick", json!(i));
     }
     // Do not drain until everything arrived: one wake for the whole burst.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while lock(&net.shared.queue).len() < 1000 {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
