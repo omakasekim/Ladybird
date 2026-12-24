@@ -595,10 +595,14 @@ fn start_pane(
             a.began = true;
         }
     });
-    let res = srv
-        .rt
-        .block_on(crate::api::call(srv, None, "run", p))
-        .map_err(|e| e.message)?;
+    let res = srv.rt.block_on(async {
+        let res = crate::api::call(srv, None, "run", p).await;
+        // On disk before the fleet's file names it. After a `kill -9` between the two, the next
+        // server would look for a pane that nobody saved.
+        srv.journal.wait(srv.journal.changes()).await;
+        res
+    });
+    let res = res.map_err(|e| e.message)?;
     let pane = res
         .pointer("/pane/id")
         .and_then(Value::as_str)

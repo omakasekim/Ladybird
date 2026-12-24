@@ -594,6 +594,31 @@ fn an_agent_whose_pane_was_never_saved_starts_again() {
     assert_eq!(who, "again\nagain\n");
 }
 
+/// `kill -9` as soon as the fleet's file names the pane: the pane was saved before.
+#[test]
+fn a_pane_that_the_fleet_names_was_saved() {
+    let mut t = setup("fl-named");
+    t.job("all", "echo here > who\n");
+    for name in ["a", "b", "c"] {
+        t.run(&["-a", "claude", "--name", name, "go"]);
+        let file = t.srv.home.join(format!("fleets/{name}.json"));
+        let end = Instant::now() + Duration::from_secs(20);
+        let pane = loop {
+            let v = std::fs::read(&file).unwrap_or_default();
+            let v: Value = serde_json::from_slice(&v).unwrap_or_default();
+            if let Some(p) = v["attempts"][0]["pane"].as_str() {
+                break p.to_owned();
+            }
+            assert!(Instant::now() < end, "no pane yet: {v:#}");
+        };
+        t.srv.crash();
+        let panes = t.srv.call("state.get", json!({}));
+        assert!(panes["panes"][&pane].is_object(), "{name}: {pane} is gone");
+        let f = t.finished(name);
+        assert_eq!(at(&f, "claude-1")["pane"], pane.as_str(), "{f:#}");
+    }
+}
+
 #[test]
 fn conflicts_and_single_files() {
     let t = setup("fl-pick");
