@@ -34,6 +34,7 @@ Environment:
   LADYBIRD_HOME      data directory (server.json, socket, config)
   LADYBIRD_NO_SPAWN  never start ladybirdd; only connect to a running one
   LADYBIRD_TRACE     print frame / latency / startup timings to stderr
+  LADYBIRD_X11       1: use X11 where Wayland runs (Linux)
   LB_TIMING          print startup phase timings (`timing: <phase> <ms>`) to stderr
 ";
 
@@ -55,6 +56,8 @@ fn forget_malloc_setting() {
 fn main() {
     #[cfg(target_os = "macos")]
     forget_malloc_setting();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    app::linux::read_x11_wish();
     timing::init();
     let mut args = std::env::args().skip(1);
     if let Some(a) = args.next() {

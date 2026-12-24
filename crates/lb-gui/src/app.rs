@@ -36,7 +36,7 @@ use lb_proto::model::{Node, Tab};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
@@ -207,6 +207,8 @@ pub struct App {
     pub(crate) proxy: Proxy,
     pub(crate) t0: Instant,
     pub(crate) window: Option<Arc<Window>>,
+    /// Why there is no window: the program ends with it.
+    no_window: Option<anyhow::Error>,
     pub(crate) r: Option<Renderer>,
     pub(crate) db: Option<Arc<fontdb::Database>>,
     pub(crate) state: AppState,
@@ -216,10 +218,10 @@ pub struct App {
     pub(crate) panes: HashMap<PaneKey, PaneView>,
     pub(crate) attaching: HashSet<PaneKey>,
     pub(crate) calls: HashMap<u64, Pending>,
-    pub(crate) keys: Engine,
-    pub(crate) mods: ModifiersState,
     /// How often the focus was moved in this window.
     pub(crate) moves: u64,
+    pub(crate) keys: Engine,
+    pub(crate) mods: ModifiersState,
     /// Physical px.
     pub(crate) mouse: (f32, f32),
     pub(crate) ui_in: ui::Input,
@@ -385,7 +387,10 @@ pub fn run() -> anyhow::Result<()> {
     // window are created (render/prewarm.rs); `Renderer::new` joins it.
     crate::render::prewarm::start();
     let tr = std::env::var_os("LADYBIRD_STARTUP").is_some();
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let event_loop = linux::event_loop::<UserEvent>()?;
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let event_loop = winit::event_loop::EventLoop::<UserEvent>::with_user_event().build()?;
     if tr {
         eprintln!(
             "lb-trace eventloop {:.1} ms",
@@ -418,7 +423,7 @@ pub fn run() -> anyhow::Result<()> {
         );
     }
     event_loop.run_app(&mut app)?;
-    Ok(())
+    app.no_window.map_or(Ok(()), Err)
 }
 
 impl App {
@@ -436,6 +441,7 @@ impl App {
             proxy,
             t0,
             window: None,
+            no_window: None,
             r: None,
             db: None,
             state,
@@ -450,13 +456,13 @@ impl App {
             panes: HashMap::new(),
             attaching: HashSet::new(),
             calls: HashMap::new(),
+            moves: 0,
             keys,
             mods: ModifiersState::empty(),
             mouse: (0.0, 0.0),
             ui_in: ui::Input::default(),
             core_batch: Batch::default(),
             chrome_batch: Batch::default(),
-            moves: 0,
             over_batch: Batch::default(),
             layout: Layout::default(),
             layout_tab: None,
@@ -1480,7 +1486,15 @@ impl App {
             eprintln!("lb-trace fonts {:.1} ms", tf.elapsed().as_secs_f64() * 1e3);
         }
         let tg = Instant::now();
-        let mut r = Renderer::new(window.clone(), fonts)?;
+        let r = Renderer::new(window.clone(), fonts);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let r = r.map_err(|e| {
+            e.context(
+                "it needs a graphics driver for Vulkan or OpenGL; on Debian, Ubuntu and Fedora the \
+                 package mesa-vulkan-drivers has one for every computer",
+            )
+        });
+        let mut r = r?;
         r.set_scale_factor(self.state.scale);
         if tr {
             eprintln!("lb-trace gpu {:.1} ms", tg.elapsed().as_secs_f64() * 1e3);
@@ -1609,7 +1623,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_none()
             && let Err(e) = self.create_window(el)
         {
-            lb_common::errln!("ladybird: cannot open a window: {e:#}");
+            #[cfg(all(unix, not(target_os = "macos")))]
+            linux::again_under_x11(el);
+            self.no_window = Some(e.context("cannot open a window"));
             el.exit();
         }
     }
@@ -1779,6 +1795,11 @@ impl App {
                 self.focused_window = f;
                 if f {
                     self.read_system_a11y();
+                    // Somebody looks. X11 keeps the hint of `native_notify` until it is taken back.
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(w) = &self.window {
+                        w.request_user_attention(None);
+                    }
                 }
                 self.ack_focused();
                 self.blink_on = true;

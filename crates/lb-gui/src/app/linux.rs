@@ -6,8 +6,19 @@
 //! No dock badge: freedesktop has no portable badge API. Waiting panes raise the window's
 //! urgency hint instead (X11 `_NET_WM_STATE_DEMANDS_ATTENTION`, Wayland xdg-activation).
 
+use std::os::unix::process::CommandExt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use winit::error::EventLoopError;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::platform::wayland::ActiveEventLoopExtWayland;
+use winit::platform::x11::EventLoopBuilderExtX11;
+
+/// `LADYBIRD_X11=1`: X11, also where Wayland runs.
+const X11_VAR: &str = "LADYBIRD_X11";
+static X11: AtomicBool = AtomicBool::new(false);
 
 /// Wayland app id / X11 `WM_CLASS`; must equal the .desktop file's basename.
 pub const APP_ID: &str = "dev.ladybird.Ladybird";
@@ -67,6 +78,43 @@ pub fn notify(title: &str, body: &str) {
             }
         })
         .ok();
+}
+
+/// Reads [`X11_VAR`] and takes it out of the environment: the server that the window starts, and with
+/// it the programs in the panes, must not inherit it. Called first in `main`.
+pub fn read_x11_wish() {
+    if let Some(v) = std::env::var_os(X11_VAR) {
+        X11.store(!v.is_empty() && v != "0", Ordering::Relaxed);
+        // SAFETY: `main` has started no other thread: nothing reads the environment now.
+        unsafe { std::env::remove_var(X11_VAR) };
+    }
+}
+
+pub fn event_loop<T: 'static>() -> Result<EventLoop<T>, EventLoopError> {
+    let mut b = EventLoop::with_user_event();
+    if X11.load(Ordering::Relaxed) {
+        b.with_x11();
+    }
+    b.build()
+}
+
+/// The window found nothing to draw with. Under Wayland that is so without a Vulkan driver, because
+/// wgpu 31 takes none of the OpenGL configurations there (its issue 11459); under X11, which nearly
+/// every Wayland desktop has too, it does. So the program starts again there. Comes back when that
+/// is no way out.
+pub fn again_under_x11(el: &ActiveEventLoop) {
+    if !el.is_wayland() || std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    lb_common::errln!("ladybird: OpenGL needs X11 here; starting again under X11");
+    let e = std::process::Command::new(program)
+        .args(std::env::args_os().skip(1))
+        .env(X11_VAR, "1")
+        .exec();
+    lb_common::errln!("ladybird: could not start again: {e}");
 }
 
 /// Set the Wayland app id and X11 class so compositors match the .desktop file (icon, pinning).
