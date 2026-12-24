@@ -2128,14 +2128,14 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lb_ai"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "lb_cli"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "lb_common"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "lb_config"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "lb_common",
  "lb_proto",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "lb_conformance"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "lb_term",
  "libc",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "lb_fuzz"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "lb_common",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "lb_gui"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "lb_limits"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "lb_term",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "lb_proto"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "lb_remote"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "lb_server"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "lb_term"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "lb_web"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "lb_term",
  "memchr",

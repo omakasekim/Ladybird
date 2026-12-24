@@ -3,7 +3,7 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
-## Unreleased
+## 2.0.0 (2026-12-25)
 
 ### Updating while programs run
 - **`lb server restart` puts a new server in the place of the running one, and nothing in the panes ends** (macOS and Linux). After an
