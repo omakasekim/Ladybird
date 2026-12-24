@@ -88,6 +88,10 @@ const RULES: &[Rule] = &[
         "its program has not gone on yet; lb capture PANE shows what it does",
     ),
     (&["is drawing something just now"], "try again in a moment"),
+    (
+        &["is too low to show all of its question"],
+        "make the pane higher, or answer in it",
+    ),
     // Layouts, sessions as files, configuration.
     (&["no saved layout"], "lb layout ls lists them"),
     (&["no layout "], "lb layout ls lists them"),

@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 const MAX_BYTES: usize = 64 * 1024;
 /// So many free rows below the text, and it did not push anything off the top of the screen.
 const FREE_ROWS: usize = 4;
+/// So many rows above the screen are read, to know the first ones of a question that has no room on it when
+/// the program draws it again.
+const PAST: i64 = 200;
 /// So many rows with text between a rule or the top of a box and the menu, and they are what the
 /// question is about. Fewer are the question alone, below the end of a diff or a command.
 const ABOUT: usize = 3;
@@ -101,6 +104,16 @@ pub struct Screen {
     pub height: usize,
     /// There is text above the top, and the screen is full: something may have been pushed off.
     pub above: bool,
+    /// It is that full, whether anything is kept of what was pushed off or not.
+    pub full: bool,
+    /// The lines right above it with their numbers, at most [`PAST`] rows. What of the last one goes on below is only
+    /// in `rows`, which begins with that then.
+    pub past: Vec<(i64, String)>,
+    pub goes_on: bool,
+    /// There is even more above these.
+    pub more: bool,
+    /// It is the other one (`ESC [ ? 1049 h`), above which nothing is kept.
+    pub aside: bool,
     /// Which of `rows` the output of the running command begins with, if the shell says so (OSC 133)
     /// and it is on the screen.
     pub command: Option<usize>,
@@ -131,8 +144,23 @@ impl Screen {
         let last = last.map_or(top - 1, |(at, l)| at + broken(l) as i64);
         // Text that was erased below still counts as far as the cursor.
         let used = last.max(term.cursor_abs_line()) + 1 - top;
+        let full = used + FREE_ROWS as i64 > height as i64;
+        let (mut past, mut goes_on): (Vec<(i64, String)>, bool) = (Vec::new(), false);
+        if history > 0 {
+            let from = term.first_abs_line().max(top - PAST);
+            let next = term.for_each_line_abs(from, top - 1, |at, l| past.push((at, l.into())));
+            goes_on = next > top;
+            if let (true, Some((_, l)), Some(rest)) = (goes_on, past.last_mut(), rows.first()) {
+                l.truncate(l.strip_suffix(rest.as_str()).unwrap_or(l).len());
+            }
+        }
         Screen {
-            above: history > 0 && used + FREE_ROWS as i64 > height as i64,
+            above: history > 0 && full,
+            full,
+            past,
+            goes_on,
+            more: top - PAST > term.first_abs_line(),
+            aside: term.modes().alt_screen,
             command: term
                 .blocks_iter()
                 .next_back()
@@ -207,6 +235,9 @@ pub fn list_entry(inner: &mut PaneInner, row: &mut Value) {
         row["answered"] = json!(true);
     } else {
         row["drawing"] = json!(true);
+        if inner.attn.question.low() {
+            row["low"] = json!(true);
+        }
     }
 }
 
@@ -279,6 +310,7 @@ fn examine(screen: &Screen) -> (Ask, standing::Text) {
     let mut which = standing::Text {
         open: !matches!(start, Start::At(_)),
         cut: start == Start::Cut || start == Start::Unknown && screen.above,
+        filled: screen.full,
         size: (screen.cols, screen.height),
         drawn: (screen.cols, screen.height),
         digits: menu.is_some(),
@@ -299,6 +331,7 @@ fn examine(screen: &Screen) -> (Ask, standing::Text) {
         screen: rows.clone(),
         at: screen.at.clone(),
         end,
+        ends: screen.at.get(end).copied().zip(rows.get(end).cloned()),
         ..standing::Text::default()
     };
     for (i, row) in covered(rows, &text, &start, end) {
@@ -642,6 +675,8 @@ fn ready<'a>(inner: &'a mut PaneInner, num: u32, id: &str) -> ApiResult<&'a Ask>
         ApiErr::conflict(format!("p{num} has its answer already"))
     } else if question.id().is_some_and(|now| now != id) {
         ApiErr::conflict(format!("p{num} asks something else now"))
+    } else if question.low() {
+        ApiErr::conflict(format!("p{num} is too low to show all of its question"))
     } else if let Some(ask) = current(inner) {
         return Ok(ask);
     } else {

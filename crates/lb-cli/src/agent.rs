@@ -1099,6 +1099,8 @@ fn asked(row: &Value) -> Option<(String, Option<String>)> {
     let nothing = |why: &str| Some((String::new(), Some(why.to_string())));
     if row["answered"] == true {
         nothing("it has got an answer, and has not gone on yet")
+    } else if row["low"] == true {
+        nothing("its pane is too low to show all of the question; make it higher, or answer there")
     } else if row["drawing"] == true {
         nothing("the program is still drawing its question")
     } else {
@@ -1106,8 +1108,8 @@ fn asked(row: &Value) -> Option<(String, Option<String>)> {
     }
 }
 
-/// A program that is drawing its question has done so in a moment, unless something moves beside it. If
-/// somebody typed just before, the server gives it 2 s to go on.
+/// A program that is drawing its question has done so in a moment, unless something moves beside it or the pane is too
+/// low for it. If somebody typed just before, the server gives it 2 s to go on.
 const DRAWN_AFTER: Duration = Duration::from_secs(3);
 
 /// Collect waiting agent panes with their permission prompts (shared with `mcp.rs`).
@@ -1128,7 +1130,7 @@ pub(crate) fn pending(ctx: &Ctx) -> Result<Vec<Value>> {
             Err(e) => return Err(e),
         };
         let mut rows = asks["panes"].as_array().into_iter().flatten();
-        if !rows.any(|r| r["drawing"] == true) || Instant::now() >= until {
+        if !rows.any(|r| r["drawing"] == true && r["low"] != true) || Instant::now() >= until {
             break (st, asks);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1561,6 +1563,7 @@ mod tests {
         for (row, why) in [
             (json!({ "answered": true }), "has got an answer"),
             (json!({ "drawing": true }), "still drawing"),
+            (json!({ "drawing": true, "low": true }), "too low"),
         ] {
             let (text, missing) = asked(&row).unwrap();
             assert!(text.is_empty() && missing.unwrap().contains(why), "{row}");

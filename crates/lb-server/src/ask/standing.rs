@@ -15,7 +15,7 @@
 //! - Other rows: the next question. If somebody typed before the first look at it, what was printed
 //!   since tells whether the keys were for this one ([`Standing::on_type`]).
 
-use super::{Ask, Screen, examine};
+use super::{Ask, Cut, FREE_ROWS, Screen, examine};
 use lb_term::question::{self, MARKS, is_frame, line_asks, menu, pointer_list, unframed};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -55,6 +55,25 @@ pub(super) struct Text {
     pub open: bool,
     /// And there is text above the screen, where that could be.
     pub cut: bool,
+    /// The screen has no room left, so what is drawn there can go off its top.
+    pub filled: bool,
+    /// What stands right above these rows, and so many lines of that above the screen, as far as it is read
+    /// ([`Screen::past`]). The first row can be the rest of the last one.
+    pub past: Vec<(i64, String)>,
+    pub off: usize,
+    pub goes_on: bool,
+    /// There is more above that.
+    pub more: bool,
+    /// It is on the other screen ([`Screen::aside`]).
+    pub aside: bool,
+    /// Some of what was printed since the last look was for another size of the screen, which may have cut it off.
+    pub older: bool,
+    /// How the program has drawn it, in [`ink`], if not all of that was on the screen: then the rows alone do not say
+    /// which question it is.
+    pub drawing: Option<String>,
+    /// The [`ink`] of what the last look saw of it, if that was less than this. Empty: the screen has got another size
+    /// since.
+    pub part: Option<String>,
     /// So many of the last rows are the question for certain: the screen shows where it begins, or the program
     /// has drawn them in one piece. The rows above them matter only if they were printed since.
     /// 0: nobody knows, and all of them matter.
@@ -62,6 +81,11 @@ pub(super) struct Text {
     /// So much of the first one of these stands in front of the question, in bytes of its [`ink`]: the rest of a
     /// long line that the program has not erased.
     pub behind: usize,
+    /// The program has drawn those from the top of the screen on, so what was said before can be among them.
+    pub whole: bool,
+    /// The program had no room for all of it when it drew it the last time, and has left out what belongs to it or can
+    /// belong to it: nobody knows whether that is still the same.
+    pub short: bool,
     /// Columns and rows of the screen.
     pub size: (usize, usize),
     /// It had another size since: the rows can be broken in other places now, and are counted anew.
@@ -74,6 +98,9 @@ pub(super) struct Text {
     pub screen: Vec<String>,
     pub at: Vec<i64>,
     pub end: usize,
+    /// The last row of the question with its number, as the last look found it. `None`: another size has counted the
+    /// rows anew.
+    pub ends: Option<(i64, String)>,
 }
 
 impl Text {
@@ -82,9 +109,10 @@ impl Text {
         digest(&count.to_le_bytes(), self.rows.iter().map(String::as_str))
     }
 
-    /// The same for all questions with the same words, whichever choice is marked.
+    /// The same for all questions with the same words, whichever choice is marked. Words that nobody sees count as well.
     pub fn wording(&self) -> String {
-        digest(b"", self.rows.iter().map(|r| unmarked(r)))
+        let rows = self.rows.iter().map(|r| unmarked(r));
+        digest(b"", rows.chain(self.drawing.as_deref()))
     }
 
     /// Those of `rows`, which are its own, that are the question for certain, or near enough to be.
@@ -113,11 +141,42 @@ impl Text {
         })
     }
 
+    /// So much of its [`ink`] is there from a row on, and belongs to the question for certain.
+    fn len_from(&self, row: usize) -> usize {
+        self.full[row..].iter().map(|r| ink(r).len()).sum()
+    }
+
+    fn sure_len(&self) -> usize {
+        match self.sure {
+            0 => 0,
+            _ => (self.len_from(self.first())).saturating_sub(self.behind),
+        }
+    }
+
     /// Where `now` shows this question, if nobody has typed since the last look at it.
     fn stands_in(&self, now: &Text, since: &Since) -> Option<Place> {
-        // Asked once more below the first one it is another, and so it is with more above it than there was.
-        let drawn = self.replaced(since);
-        if self.is_above(now) || drawn.is_some_and(|d| d != Rewrapped::Same) {
+        // Asked once more below the first one it is another.
+        if self.is_above(now, since) {
+            return None;
+        }
+        // So it is if the program had left out something, has room now, and does not draw that. A higher screen can bring it
+        // back by itself.
+        let less = |p: Piece| p.len < self.needs(now, ink);
+        if self.short && !self.left_out(now, since) && now.piece(since).is_none_or(less) {
+            return None;
+        }
+        if let Some(drawn) = now.drawing(since) {
+            match self.knows(&drawn, now) {
+                // It is the same to the letter, and nobody has to find its first rows on the screen.
+                Some(Known::Above) => return self.is_marked_like(now).then_some(drawn.place),
+                // Another one can end in the same rows, so nothing of what nobody sees now may be new.
+                None if drawn.hidden => return None,
+                _ => {}
+            }
+        }
+        // And so it is with more above it than there was.
+        let drawn = self.replaced(now, since);
+        if drawn.is_some_and(|d| d != Rewrapped::Same) {
             return None;
         }
         let place = match (self.there(now), self.drawn_in(now, since)) {
@@ -128,14 +187,33 @@ impl Text {
             {
                 Some(there)
             }
+            // Or it is only the end of this one, which asks something else.
+            (None, Some(drawn)) if self.goes_on_above(now, drawn) => None,
             (there, drawn) => drawn.or(there),
         };
-        let place = place.filter(|p| !self.grown(now, *p, since));
+        let place = place.filter(|p| !self.grown(now, *p, since) && !self.is_less(now, since));
         let cut = Place {
             cut: true,
             ..Place::default()
         };
         place.or_else(|| self.cut_off(now, since).then_some(cut))
+    }
+
+    /// Whether `now` has something else above what was drawn there than what stood above these rows before, so that the
+    /// first ones of this question are missing in between. A narrower screen has broken what the program had drawn
+    /// before, and what it did not erase of that stands there as well.
+    fn goes_on_above(&self, now: &Text, drawn: Place) -> bool {
+        let inks = |rows: &[String]| -> Vec<String> { rows.iter().map(|r| ink(r)).collect() };
+        let rows = inks(&now.full[drawn.row..]).concat();
+        let rows = &rows[drawn.behind.min(rows.len())..];
+        let all = inks(&self.full).concat();
+        let Some(before) = all.strip_suffix(rows).filter(|b| !b.is_empty()) else {
+            return false;
+        };
+        let above = inks(&now.full[..drawn.row]);
+        let mut above = above.iter().rev().filter(|r| !r.is_empty());
+        let older = above.find(|r| !rows.contains(r.as_str()));
+        older.is_some_and(|r| !(before.ends_with(r.as_str()) || r.ends_with(before)))
     }
 
     /// Where its rows are in `now`, unchanged. They only ever move up, and what stands below them asks
@@ -189,7 +267,7 @@ impl Text {
             Rewrapped::Shorter { rows, inside } => {
                 let row = now.with_text(rows)?;
                 if !sure {
-                    return (!inside).then(|| place(row, 0, false));
+                    return (!inside || self.goes_on).then(|| place(row, 0, false));
                 }
                 // In front of it in the same row can only be what stood there before.
                 let known = self.behind > 0 && self.full[self.first()] == now.full[row];
@@ -202,15 +280,16 @@ impl Text {
 
     /// How this question compares to what the program has drawn after it has cleared the screen, if that ends in
     /// the same choices. A small screen has no room for all of it, so the difference cannot always be seen.
-    fn replaced(&self, since: &Since) -> Option<Rewrapped> {
-        let piece = self.piece(since).filter(|_| since.cleared)?;
+    fn replaced(&self, now: &Text, since: &Since) -> Option<Rewrapped> {
+        let end = self.drawn_last(since).filter(|_| since.cleared)?;
         let inks: Vec<String> = self.rows.iter().map(|r| ink(r)).collect();
         // Up to there digits and symbols do not count ([`super::covered`]).
         let loose = (0..inks.len()).rfind(|i| self.rows[*i] != self.full[*i]);
         let loose = loose.map_or(0, |i| inks[..=i].concat().len());
         let text = inks.concat();
-        let (mut rest, mut from) = (text.as_str(), piece.end);
-        while let Some(run) = since.runs[..from].last().filter(|_| !rest.is_empty()) {
+        let drawn = since.last_drawing(end);
+        let (mut rest, mut from) = (text.as_str(), drawn.len());
+        while let Some(run) = drawn[..from].last().filter(|_| !rest.is_empty()) {
             let alike = rest.strip_suffix(run.ink.as_str());
             let near = || rest.strip_suffix(letters(&run.ink).as_str());
             let Some(before) = alike.or_else(|| near().filter(|_| rest.len() <= loose)) else {
@@ -218,21 +297,165 @@ impl Text {
             };
             (rest, from) = (before, from - 1);
         }
-        let unsure = inks[..self.first()].concat().len();
         // What was said before the question can stand above it, where the screen shows where it begins, and
         // more of it where not all could be seen.
         let whole = self.open && (self.sure == self.rows.len() || !self.cut);
-        Some(if from > 0 && whole {
-            Rewrapped::Shorter {
-                rows: from,
-                inside: false,
+        if from > 0 {
+            return Some(match whole {
+                true => Rewrapped::Shorter {
+                    rows: from,
+                    inside: false,
+                },
+                false => Rewrapped::Same,
+            });
+        }
+        // Some of what belongs to it was not drawn. Where nobody knows what does, what was said above it may be gone
+        // now that the program draws it for another size. But it can only begin below an empty row.
+        let missing = match self.sure {
+            0 if self.drawn == now.size => !rest.is_empty(),
+            0 => {
+                let (mut upto, mut above) = (0, inks.iter());
+                let row = above.find(|r| {
+                    upto += r.len();
+                    upto >= rest.len()
+                });
+                let next = above.next();
+                !rest.is_empty()
+                    && (upto > rest.len() || row.is_some() && next.is_some_and(|r| !r.is_empty()))
             }
-        } else if from == 0 && self.sure > 0 && rest.len() > unsure {
-            // Some of what belongs to it was not drawn.
+            _ => rest.len() > inks[..self.first()].concat().len(),
+        };
+        Some(if missing && !self.crops(now, since) {
             Rewrapped::Differs
         } else {
             Rewrapped::Same
         })
+    }
+
+    /// Whether the program can have left out something in `now` because this size has no room for it. Then all of the screen
+    /// was drawn in one go, and none of it went off the top. That holds for one that puts each row in its place and for
+    /// one that prints them one below the other: both can drop the first ones. All of the other screen is its own.
+    fn crops(&self, now: &Text, since: &Since) -> bool {
+        let other = self.drawn != now.size;
+        if since.runs.is_empty() || !(other || self.part.is_some()) || now.has_gap() {
+            return false;
+        }
+        match now.piece(since) {
+            Some(piece) if now.loses(since, &piece) => false,
+            Some(_) if now.aside && other => true,
+            Some(piece) => now.fills(since, &piece),
+            None => now.aside && other,
+        }
+    }
+
+    /// Whether the program would have had room for more rows than it has drawn.
+    fn has_gap(&self) -> bool {
+        let empty: Vec<bool> = self.screen.iter().map(|r| r.trim().is_empty()).collect();
+        !self.filled || empty.windows(FREE_ROWS).any(|rows| rows.iter().all(|e| *e))
+    }
+
+    /// Whether all of the screen above this `piece` was drawn with it. What stands there from before was said before, or an
+    /// older drawing has left it there.
+    fn fills(&self, since: &Since, piece: &Piece) -> bool {
+        let drawn = since.last_drawing(piece.end);
+        let others = &drawn[..drawn.len().saturating_sub(piece.end - piece.from)];
+        let mut above = self.full[..piece.place.row].iter().rev().map(|r| ink(r));
+        let row = above.find(|r| !r.is_empty());
+        let along = |row| besides(others, &[row]).len() < others.len();
+        piece.place.behind == 0 && row.is_none_or(along)
+    }
+
+    /// So much of its end has to be the same in `now`: what belongs to it, or can belong to it. Where nothing shows how it
+    /// begins, those are the rows that are near enough. `part`: what counts of a row.
+    fn needs(&self, now: &Text, part: fn(&str) -> String) -> usize {
+        let len = |rows: &[String]| rows.iter().map(|r| part(r).len()).sum::<usize>();
+        let sure = len(&self.rows[self.first()..]);
+        if self.sure > 0 && !self.whole {
+            return sure.saturating_sub(self.behind);
+        }
+        let near = [&self.rows, &now.rows].map(|rows| match rows.len() >= self.own + NEAR {
+            true => len(last(rows, self.own + NEAR)),
+            false => usize::MAX,
+        });
+        near.into_iter().fold(sure, usize::min)
+    }
+
+    /// Whether `now` ends as this one, and something is missing there that has to be the same.
+    fn lacks(&self, now: &Text) -> bool {
+        let [old, new] = [self, now].map(|t| ink(&t.rows.concat()));
+        let alike = old.bytes().rev().zip(new.bytes().rev());
+        let alike = alike.take_while(|(a, b)| a == b).count();
+        // Very low screens do not even have room for the choices.
+        let own = ink(&last(&self.rows, self.own).concat());
+        alike >= own.len().min(new.len()).max(1) && alike < self.needs(now, ink)
+    }
+
+    /// Whether the program has drawn less than what belongs to it, or can, although it had room for that. Nobody knows then
+    /// whether that was only what had been said before.
+    fn is_less(&self, now: &Text, since: &Since) -> bool {
+        let less = |piece: Piece| {
+            now.fills(since, &piece) && !now.loses(since, &piece) && !self.crops(now, since)
+        };
+        self.lacks(now) && now.piece(since).is_some_and(less)
+    }
+
+    /// [`Text::short`] for what stands in `now`.
+    fn left_out(&self, now: &Text, since: &Since) -> bool {
+        self.is_missing(self.lacks(now), now, since)
+    }
+
+    /// Whether the program has left out what `now` `lacks`, or had done that before.
+    fn is_missing(&self, lacks: bool, now: &Text, since: &Since) -> bool {
+        if lacks && self.crops(now, since) {
+            return true;
+        }
+        // That stays so until the program draws it for another size, or with room to spare. On a screen that keeps them, a
+        // higher pane brings its rows back by itself, whatever is asked now.
+        let whole = |p: Piece| self.drawn != now.size || now.has_gap() && now.fills(since, &p);
+        self.short && (lacks || !now.aside) && !now.piece(since).is_some_and(whole)
+    }
+
+    /// Whether `now` shows nothing but the end of this one, between rows that stay above and below it, and the program has
+    /// left out the others: it can be the end of another one. `part`: what counts of a row.
+    fn only_end(&self, now: &Text, since: &Since, part: fn(&str) -> String) -> bool {
+        let rows = |t: &Text| -> Vec<String> {
+            let rows = t.rows.iter().map(|r| part(r));
+            rows.filter(|r| !r.is_empty()).collect()
+        };
+        let [old, new] = [self, now].map(rows);
+        let (all, need) = (old.concat(), self.needs(now, part));
+        let top = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        // On a low screen nothing may stand between it and those below, so that they look like a part of it.
+        let below = part(&self.screen.get(self.end + 1..).unwrap_or(&[]).concat());
+        let end = (0..=top).any(|n| {
+            let rest = new[n..].concat();
+            let rest = rest.strip_suffix(&below).unwrap_or(&rest);
+            rest.len() < need && all.ends_with(rest)
+        });
+        end && self.is_missing(true, now, since)
+    }
+
+    /// All that `now` shows of it is its end, and that can be the end of another one.
+    fn is_short(&mut self, now: &Text, since: &Since) {
+        if now.piece(since).is_some() {
+            self.drawn = now.size;
+        }
+        self.part = Some(ink(&now.rows.concat()));
+        (self.short, self.ends) = (true, now.ends.clone());
+    }
+
+    /// Whether something else was `printed` since the last look than what the screen has shown then and shows `now`.
+    fn is_between(&self, now: &Text, printed: &[u8]) -> bool {
+        let known = [&self.screen, &self.full, &now.screen].map(|rows| letters(&rows.concat()));
+        let mut printed = texts(printed).into_iter().map(|p| letters(&p));
+        printed.any(|p| p.len() >= WORD && !known.iter().any(|k| k.contains(&p)))
+    }
+
+    /// Whether it has more rows than there are in `now` down to where the question ends and in the empty ones below.
+    fn has_no_room(&self, now: &Text) -> bool {
+        let below = now.screen.get(now.end + 1..).unwrap_or(&[]);
+        let below = below.iter().filter(|r| !r.trim().is_empty()).count();
+        self.rows.len() - self.first() > now.size.1.saturating_sub(below)
     }
 
     /// Whether `now` shows what a smaller size has left of it: the other screen (`ESC [ ? 1049 h`) loses what does not
@@ -250,12 +473,19 @@ impl Text {
             return false;
         }
         // From the last row up each one has left something, until the screen ends.
-        let mut left = new.iter().rev().filter(|r| !r.is_empty()).peekable();
+        let left = new.iter().zip(&now.full).rev();
+        let mut left = left.filter(|(r, _)| !r.is_empty()).peekable();
         let mut some = left.peek().is_some();
-        for row in old.iter().rev().filter(|r| !r.is_empty()) {
+        let rows = old.iter().zip(&self.full).rev();
+        for (row, full) in rows.filter(|(r, _)| !r.is_empty()) {
             let mut rest = row.as_str();
-            some &= left.peek().is_none_or(|r| rest.contains(r.as_str()));
-            while let Some(i) = left.peek().and_then(|r| rest.rfind(r.as_str())) {
+            some &= left.peek().is_none_or(|(r, _)| rest.contains(r.as_str()));
+            while let Some((i, new)) = left
+                .peek()
+                .and_then(|(r, new)| Some((rest.rfind(r.as_str())?, new)))
+            {
+                // A mark can move by itself, and Enter takes what is marked.
+                some &= i > 0 || self.digits || mark_of(new) == mark_of(full);
                 rest = &rest[..i];
                 left.next();
             }
@@ -280,8 +510,6 @@ impl Text {
         (drawn.sure, drawn.behind) = (drawn.rows.len(), place.behind);
         match rewrapped(self, 0, &drawn) {
             Rewrapped::Same | Rewrapped::Longer => {}
-            // Only where not all of the last one could be seen.
-            Rewrapped::Shorter { .. } if self.cut && self.other_size(now) => {}
             Rewrapped::Shorter { .. } | Rewrapped::Differs => return None,
         }
         // The screen has no room for all that was drawn.
@@ -289,36 +517,196 @@ impl Text {
         Some(place)
     }
 
+    /// How the program has drawn this question since the last look, if it has.
+    fn drawing(&self, since: &Since) -> Option<Drawing> {
+        let piece = self.piece(since)?;
+        // Where the screen shows how it begins, what was printed before that does not matter.
+        let hidden = (self.open || self.older) && self.loses(since, &piece);
+        let place = Place {
+            cut: piece.place.cut || hidden,
+            ..piece.place
+        };
+        let drawn = since.last_drawing(piece.end).iter();
+        Some(Drawing {
+            place,
+            ink: drawn.map(|r| r.ink.as_str()).collect(),
+            all: since.all,
+            hidden,
+        })
+    }
+
+    /// Whether the same choices are marked, as far as both of them show it, or a digit chooses.
+    fn is_marked_like(&self, now: &Text) -> bool {
+        // So much of the text is there from each marked row on, wherever its rows are broken.
+        let marks = |t: &Text| -> Vec<(char, usize)> {
+            let mut len = 0;
+            let rows = t.full.iter().rev().filter_map(|r| {
+                len += ink(r).len();
+                Some((mark_of(r)?, len))
+            });
+            rows.collect()
+        };
+        let len = self.len_from(0).min(now.len_from(0));
+        let [old, new] = [self, now].map(|t| {
+            let mut marks = marks(t);
+            marks.retain(|(_, n)| *n <= len);
+            marks
+        });
+        self.digits || old == new
+    }
+
+    /// Whether some of what the program has drawn with this `piece` is not on the screen because that has no room for
+    /// it, or can be: it went off the top, or another size has cut it off.
+    fn loses(&self, since: &Since, piece: &Piece) -> bool {
+        let inks = |rows: &[String]| -> Vec<String> { rows.iter().map(|r| ink(r)).collect() };
+        // What is not in the piece can stand in other rows: those of a footer that was drawn first.
+        let above = self.of.get(piece.place.row).map_or(0, |r| *r);
+        let mut others = inks(&self.screen[..above]);
+        others.extend(inks(self.screen.get(self.end + 1..).unwrap_or(&[])));
+        if let Some(row) = self.screen.get(above).filter(|_| piece.place.behind > 0) {
+            others.push(ink(&row[..after(row, piece.place.behind)]));
+        }
+        let drawn = since.last_drawing(piece.end);
+        let missing = drawn.len().saturating_sub(piece.end - piece.from);
+        let gone = besides(&drawn[..missing], &others);
+        if self.older {
+            return !(since.all && gone.is_empty());
+        }
+        if !since.all && since.feeds {
+            return self.filled;
+        }
+        if self.off > 0 {
+            // It stands there, or begins there and goes on on the screen.
+            let past = self.past(self.off);
+            let all = format!("{past}{}", inks(&self.screen).concat());
+            let mut at = gone.iter().filter_map(|run| all.find(&run.ink));
+            return at.any(|i| i < past.len());
+        }
+        // Nothing is kept of what goes off. Then the first row is new, unless it stays where it is while the others
+        // go up below it. A program that puts each row in its place loses none.
+        let first = self.screen.iter().map(|r| ink(r)).find(|r| !r.is_empty());
+        let first = first.unwrap_or_default();
+        let new = |run: &Run| first.contains(&run.ink) || run.ink.contains(&first);
+        self.filled
+            && since.feeds
+            && !gone.is_empty()
+            && (since.region || since.runs.iter().any(new))
+    }
+
+    /// The [`ink`] of the first `n` lines that stand above.
+    fn past(&self, n: usize) -> String {
+        self.past[..n].iter().map(|(_, r)| ink(r)).collect()
+    }
+
+    /// Whether all of what is drawn in `now` was there before, to the letter: at the end of its rows or of what had
+    /// gone off above them, or drawn when the screen had no room for it. Nothing may be missing of what belongs to it
+    /// for certain, unless there is no room for that. What nobody has read further up can not be compared.
+    fn knows(&self, drawn: &Drawing, now: &Text) -> Option<Known> {
+        let whole = drawn.ink.len() >= self.sure_len();
+        if drawn.all && self.drawing.as_ref() == Some(&drawn.ink) {
+            return (whole || drawn.hidden || self.has_no_room(now)).then_some(Known::Above);
+        }
+        let rows: String = self.full.iter().map(|r| ink(r)).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        if rows.ends_with(&drawn.ink) {
+            return whole.then_some(Known::Rows);
+        }
+        let known = self.past(self.past.len()) + &rows;
+        let alike = known.bytes().rev().zip(drawn.ink.bytes().rev());
+        let alike = alike.take_while(|(a, b)| a == b).count();
+        let same = alike == drawn.ink.len() || self.more && alike == known.len();
+        // For another size a program breaks and cuts off in other places what was said before.
+        let near =
+            || self.open && self.drawn != now.size && self.near_len().is_some_and(|n| alike >= n);
+        (same || near()).then_some(Known::Above)
+    }
+
+    /// So many bytes of the [`ink`] at the end of all that is known are near enough to the choices to be the question,
+    /// where nothing says how it begins. `None`: that is all of it, and there may be more.
+    fn near_len(&self) -> Option<usize> {
+        let rows = self.past.iter().map(|(_, r)| r).chain(&self.full);
+        let mut len = 0;
+        let rows = rows.rev().map(|r| ink(r).len()).filter(|n| *n > 0);
+        let mut upto = rows.map(|n| {
+            len += n;
+            len
+        });
+        upto.nth(self.own + NEAR - 1)
+    }
+
+    /// Whether it is known how this one began, and what is drawn in `now` begins in another way where nobody sees it.
+    fn hides_another(&self, now: &Text, since: &Since) -> bool {
+        let known = self.drawing.is_some() || self.off > 0 || !self.filled;
+        let other = |d: Drawing| d.hidden && d.all && self.knows(&d, now).is_none();
+        known && now.drawing(since).is_some_and(other)
+    }
+
+    /// Nobody has seen this one before. If it was not drawn in full, that says which one it is. `count`: more was
+    /// printed than can be compared, so it is like no other.
+    fn is_new(&mut self, since: &Since, count: u64) {
+        let hidden = self.drawing(since).filter(|d| d.hidden);
+        self.drawing = hidden.map(|d| if d.all { d.ink } else { count.to_string() });
+    }
+
+    /// Its [`ink`], and how much of that belongs to the choices.
+    fn inked(&self) -> (String, usize) {
+        let text: String = self.full.iter().map(|r| ink(r)).collect();
+        let own = last(&self.full, self.own).iter().map(|r| ink(r).len());
+        (text, own.sum::<usize>().max(1))
+    }
+
+    /// What was printed in one go up to the end of `runs`: so much of the `text` is left above it, and that is the first
+    /// one that is all in it.
+    fn above(&self, text: &str, runs: &[Run]) -> (usize, usize) {
+        let (mut rest, mut from) = (text, runs.len());
+        while let Some(run) = runs[..from].last().filter(|_| !rest.is_empty()) {
+            if let Some(before) = rest.strip_suffix(run.ink.as_str()) {
+                (rest, from) = (before, from - 1);
+            } else {
+                if self.of.first() == Some(&0) && run.ink.ends_with(rest) {
+                    // The screen begins in the middle of it.
+                    rest = "";
+                }
+                break;
+            }
+        }
+        (rest.len(), from)
+    }
+
+    /// In front of which run the program was done with all of the choices the last time.
+    fn drawn_last(&self, since: &Since) -> Option<usize> {
+        let (text, own) = self.inked();
+        let drawn = |end: &usize| text.len() - self.above(&text, &since.runs[..*end]).0 >= own;
+        (1..=since.runs.len()).rev().find(drawn)
+    }
+
     /// The longest piece that the program has printed in one go and that goes from some place in these rows
     /// to their end, with all of the choices.
     fn piece(&self, since: &Since) -> Option<Piece> {
-        let inks: Vec<String> = self.full.iter().map(|r| ink(r)).collect();
-        let text = inks.concat();
-        let own = last(&inks, self.own).concat().len().max(1);
-        let mut best: Option<(usize, bool, usize)> = None;
+        let (text, own) = self.inked();
+        let mut best: Option<(usize, bool, usize, usize)> = None;
         for end in 1..=since.runs.len() {
-            let (mut rest, mut from) = (text.as_str(), end);
-            while let Some(run) = since.runs[..from].last().filter(|_| !rest.is_empty()) {
-                if let Some(before) = rest.strip_suffix(run.ink.as_str()) {
-                    (rest, from) = (before, from - 1);
-                } else {
-                    if self.of.first() == Some(&0) && run.ink.ends_with(rest) {
-                        // The screen begins in the middle of it.
-                        rest = "";
-                    }
-                    break;
-                }
-            }
+            let (above, from) = self.above(&text, &since.runs[..end]);
             // The last one, if there are several.
-            if text.len() - rest.len() >= own && best.is_none_or(|(b, ..)| rest.len() <= b) {
-                best = Some((rest.len(), rest.is_empty() && from > 0 && self.cut, end));
+            if text.len() - above >= own && best.is_none_or(|(b, ..)| above <= b) {
+                best = Some((above, above == 0 && from > 0 && self.cut, from, end));
             }
         }
-        let (above, cut, end) = best?;
+        let (mut above, mut cut, mut from, end) = best?;
+        // Drawn several times, only the last one is the question. The others can stand above it.
+        let drawn = since.last_drawing(end);
+        let len = drawn.iter().map(|r| r.ink.len()).sum();
+        if let Some(others) = text.len().checked_sub(len).filter(|n| *n >= above) {
+            (above, cut, from) = (others, false, end - drawn.len());
+        }
         let (mut row, mut behind) = (0, above);
-        while row < inks.len() && behind >= inks[row].len() {
-            behind -= inks[row].len();
-            row += 1;
+        while let Some(len) = self.full.get(row).map(|r| ink(r).len()) {
+            if behind < len {
+                break;
+            }
+            (row, behind) = (row + 1, behind - len);
         }
         let place = Place {
             row,
@@ -327,7 +715,12 @@ impl Text {
             cut,
         };
         let len = text.len() - above;
-        Some(Piece { place, len, end })
+        Some(Piece {
+            place,
+            len,
+            from,
+            end,
+        })
     }
 
     /// Whether the program has printed something since the last look that stands right above the question in
@@ -343,7 +736,7 @@ impl Text {
         let front = question[0][..start].to_string();
         question[0].drain(..start);
         let (old, below) = (inks(&self.screen), inks(&now.screen[now.end + 1..]));
-        let mut others = since.besides(&inks(&question));
+        let mut others = besides(&since.runs, &inks(&question));
         others.retain(|run| !below.iter().any(|r| r.contains(&run.ink)));
         let above = now.screen[row.saturating_sub(NEAR)..row].iter();
         above.chain([&front]).any(|r| {
@@ -363,36 +756,63 @@ impl Text {
     /// So many of the first rows are none of it.
     fn skip(&mut self, n: usize) {
         self.rows.drain(..n);
-        self.full.drain(..n);
-        self.of.drain(..n);
+        let rows = self.of.drain(..n).zip(self.full.drain(..n));
+        self.past.extend(rows.map(|(i, r)| (self.at[i], r)));
+        self.goes_on &= n == 0;
+    }
+
+    /// It is known where it begins, unless that is where the screen does: then it is only known that it is not further up.
+    fn begins_at(&mut self, place: Place) {
+        let sure = self.rows.len() - place.row;
+        if sure > self.sure {
+            (self.sure, self.behind) = (sure, place.behind);
+            self.whole = place.row == 0;
+        }
     }
 
     /// The question stands in `now`, at this place. Returns whether all that is known of it can be seen
     /// there: a small screen has no room for all of its rows.
     fn moves_to(&mut self, mut now: Text, place: Place, since: &Since) -> bool {
         let all = self.sure > 0 || since.cleared || self.drawn != now.size;
-        let drawn = now.piece(since).map_or(self.drawn, |_| now.size);
+        let drawing = now.drawing(since);
+        let drawn = drawing.as_ref().map_or(self.drawn, |_| now.size);
+        let (crops, short) = (self.crops(&now, since), self.left_out(&now, since));
         let len = |t: &Text| words(&t.rows.concat()).len();
-        if place.cut || !place.sure && (len(&now) < len(self) || now.cut && !self.cut) {
+        let shorter = len(&now) < len(self);
+        // Some of what belongs to it is not there. Or it can be missing, as it was the last time.
+        let part = match &drawing {
+            Some(d) => d.all && self.drawing.as_ref() == Some(&d.ink) || crops,
+            None => self.part.is_some(),
+        };
+        let there = now.len_from(place.row).saturating_sub(place.behind);
+        let less = short || self.sure_len() > there || shorter && part;
+        // How it is drawn then stays known, unless that is not all of it.
+        let part = drawing.filter(|d| d.all && !crops && (d.hidden || less));
+        let drawing = part.map(|d| d.ink).or_else(|| self.drawing.take());
+        if place.cut || less || !place.sure && (shorter || now.cut && !self.cut) {
             // What was drawn is perhaps more than what can be seen.
-            if let Some(Piece { place: p, .. }) = self.piece(since).filter(|_| all) {
+            if let Some(Piece { place: p, .. }) = self.piece(since).filter(|_| all && !crops) {
                 let sure = self.rows.len() - p.row - usize::from(p.behind > 0);
                 if sure > self.sure {
                     (self.sure, self.behind) = (sure, 0);
+                    self.whole = p.row == 0;
                 }
             }
-            self.drawn = drawn;
+            (self.drawn, self.drawing, self.ends) = (drawn, drawing, now.ends);
+            self.short = short;
+            let seen = &now.rows[place.row + usize::from(place.behind > 0)..];
+            self.part = Some(ink(&seen.concat()));
             return false;
         }
-        let sure = now.rows.len() - place.row;
-        if place.sure && sure > now.sure {
-            (now.sure, now.behind) = (sure, place.behind);
-        } else if !(place.sure || self.cut) {
+        if place.sure {
+            now.begins_at(place);
+            now.whole &= self.sure == 0 || self.whole;
+        } else if !self.cut {
             // All of it could be seen before, so the rows that are new above it are none of it.
             now.skip(place.row);
             now.cut = false;
         }
-        now.drawn = drawn;
+        (now.drawn, now.drawing, now.short) = (drawn, drawing, short);
         *self = now;
         true
     }
@@ -469,20 +889,26 @@ impl Text {
     }
 
     /// Whether this one still stands where it was, and `now` asks something further down.
-    fn is_above(&self, now: &Text) -> bool {
-        // Another size counts the rows anew. And what a program prints below may just be its work.
-        if self.other_size(now) || !now.asks_from(now.rows.len().saturating_sub(now.own)) {
+    fn is_above(&self, now: &Text, since: &Since) -> bool {
+        // What a program prints below may just be its work.
+        if !now.asks_from(now.rows.len().saturating_sub(now.own)) {
             return false;
         }
-        let (Some(at), Some(last)) = (self.at.get(self.end), self.screen.get(self.end)) else {
+        // It was printed once more, and the program did not go up for that.
+        if since.feeds && !(since.up || since.cleared) && now.piece(since).is_some() {
+            return true;
+        }
+        let Some((at, last)) = &self.ends else {
             return false;
         };
         let first = now.at.get((now.end + 1).saturating_sub(now.own));
         let there = now.at.iter().position(|a| a == at);
-        first > Some(at)
-            && there
-                .and_then(|i| now.screen.get(i))
-                .is_some_and(|r| unmarked(r).starts_with(unmarked(last)))
+        let there = there.and_then(|i| now.screen.get(i)).or_else(|| {
+            // Above a low screen. What was cleared is there as well, but the program has drawn it again.
+            let past = now.past.iter().filter(|_| !since.cleared);
+            past.rev().find(|(a, _)| a == at).map(|(_, r)| r)
+        });
+        first > Some(at) && there.is_some_and(|r| unmarked(r).starts_with(unmarked(last)))
     }
 
     /// Whether only the numbers in it are others: a time that runs down makes no other question of it,
@@ -553,8 +979,30 @@ struct Piece {
     place: Place,
     /// In bytes of its [`ink`].
     len: usize,
-    /// It ends in front of this one of [`Since::runs`].
+    /// The first one of [`Since::runs`] that is all in it, and the one in front of which it ends.
+    from: usize,
     end: usize,
+}
+
+/// How a program has drawn a question.
+#[derive(Clone, Debug)]
+struct Drawing {
+    place: Place,
+    /// What it has printed up to where the question ends ([`Since::last_drawing`]).
+    ink: String,
+    /// That is all of it, and not only what is kept.
+    all: bool,
+    /// Some of that is not on the screen, or may not be, and can belong to the question.
+    hidden: bool,
+}
+
+/// Where all of a drawing was before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    /// In the rows of the question.
+    Rows,
+    /// Its first rows were not on the screen.
+    Above,
 }
 
 /// How a text compares to another one, from the end up.
@@ -608,6 +1056,63 @@ fn rewrapped(a: &Text, from: usize, b: &Text) -> Rewrapped {
             _ => return Rewrapped::Differs,
         }
     }
+}
+
+/// So many of the last ones are all of it, if it is the same again and again, wherever its rows are broken. All of
+/// them, if it is not.
+fn period(runs: &[Run]) -> usize {
+    let first = runs.first().map_or("", |r| r.ink.as_str());
+    let begins = |r: &Run| r.ink.starts_with(first) || first.starts_with(&r.ink);
+    if !runs.iter().skip(1).any(begins) {
+        return runs.len();
+    }
+    let text: Vec<u8> = runs.iter().flat_map(|r| r.ink.bytes()).collect();
+    // So many bytes up to each one are also those that the text begins with.
+    let mut alike = vec![0; text.len()];
+    for i in 1..text.len() {
+        let mut n: usize = alike[i - 1];
+        while n > 0 && text[i] != text[n] {
+            n = alike[n - 1];
+        }
+        alike[i] = n + usize::from(text[i] == text[n]);
+    }
+    let len = text.len() - alike.last().copied().unwrap_or(0);
+    if text.len().checked_rem(len) != Some(0) {
+        return runs.len();
+    }
+    // The last one begins where a run does.
+    let mut upto = 0;
+    let mut last = runs.iter().rev().map(|r| {
+        upto += r.ink.len();
+        upto
+    });
+    last.position(|n| n == len).map_or(runs.len(), |n| n + 1)
+}
+
+/// Those of `runs` that do not make up one of these whole `rows`.
+fn besides<'a>(runs: &'a [Run], rows: &[String]) -> Vec<&'a Run> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < runs.len() {
+        // So many of them are this row.
+        let makes = |row: &String| {
+            let mut rest = row.as_str();
+            let used = runs[i..].iter().take_while(|run| {
+                let left = rest.strip_prefix(run.ink.as_str());
+                rest = left.unwrap_or(rest);
+                left.is_some()
+            });
+            let used = used.count();
+            if rest.is_empty() { used } else { 0 }
+        };
+        match rows.iter().map(makes).max().unwrap_or(0) {
+            0 => {
+                out.push(&runs[i]);
+                i += 1;
+            }
+            n => i += n,
+        }
+    }
+    out
 }
 
 fn last(rows: &[String], n: usize) -> &[String] {
@@ -695,6 +1200,14 @@ fn unmarked(row: &str) -> &str {
     if text.is_empty() { row } else { text }
 }
 
+/// The mark in front of a row.
+fn mark_of(row: &str) -> Option<char> {
+    let mut row = row
+        .chars()
+        .skip_while(|c| c.is_whitespace() || is_frame(*c));
+    row.next().filter(|c| MARKS.contains(c))
+}
+
 /// The row of a choice as it is while another one is marked.
 fn mark_off(row: &str) -> String {
     let rest = row.trim_start_matches(|c: char| c.is_whitespace() || is_frame(c));
@@ -707,32 +1220,61 @@ fn mark_off(row: &str) -> String {
 /// The words that `bytes` print, in pieces: between two of them is a control character or an escape
 /// sequence.
 fn pieces(bytes: &[u8]) -> Vec<String> {
-    let mut out: Vec<String> = runs(bytes).iter().map(|r| words(r)).collect();
+    let mut out: Vec<String> = texts(bytes).iter().map(|r| words(r)).collect();
     out.retain(|p| !p.is_empty());
     out
 }
 
 /// The text that `bytes` print, as it is between control characters and escape sequences.
-fn runs(bytes: &[u8]) -> Vec<String> {
+fn texts(bytes: &[u8]) -> Vec<String> {
+    read(bytes).runs.into_iter().map(|r| r.text).collect()
+}
+
+/// The same, and where it is put.
+fn read(bytes: &[u8]) -> Since {
     let text = String::from_utf8_lossy(bytes);
-    let mut out = vec![String::new()];
+    let mut out = Since {
+        all: true,
+        ..Since::default()
+    };
+    let (mut run, mut top) = (String::new(), false);
     // Letters of the line drawing set (`ESC ( 0`) are lines.
     let mut drawing = false;
-    let mut chars = text.chars();
+    let mut chars = text.chars().chain(['\0']);
     while let Some(c) = chars.next() {
         if !c.is_control() {
             if !(drawing && ('_'..='~').contains(&c)) {
-                out.last_mut().expect("never empty").push(c);
+                run.push(c);
             }
             continue;
         }
-        out.push(String::new());
+        if !run.is_empty() {
+            let text = std::mem::take(&mut run);
+            out.runs.push(Run::new(text, std::mem::take(&mut top)));
+        }
+        out.feeds |= matches!(c, '\n' | '\x0b' | '\x0c');
         if c != '\x1b' {
             continue;
         }
         match chars.next() {
             Some('[') => {
-                let _ = chars.find(|c| ('@'..='~').contains(c));
+                let mut args = String::new();
+                let end = chars.find(|c| {
+                    let end = ('@'..='~').contains(c);
+                    args.extend((!end).then_some(*c));
+                    end
+                });
+                let first = matches!(args.split(';').next(), Some("" | "0" | "1"));
+                match end {
+                    Some('H' | 'f' | 'd') => (top, out.up) = (top || first, true),
+                    Some('A' | 'F' | 'u') => out.up = true,
+                    // Another screen.
+                    Some('h' | 'l') => out.up |= args.contains("47") || args.contains("1049"),
+                    Some('r') if !args.starts_with('?') => {
+                        (out.up, out.region) = (true, out.region || !first);
+                    }
+                    _ => {}
+                }
             }
             // A title, a colour, a link: up to BEL or ESC \.
             Some(']' | 'P' | '_' | '^' | 'X') => {
@@ -744,10 +1286,11 @@ fn runs(bytes: &[u8]) -> Vec<String> {
             Some(' '..='/') => {
                 chars.next();
             }
+            Some('c') => (top, out.up) = (true, true),
+            Some('M' | '8') => out.up = true,
             _ => {}
         }
     }
-    out.retain(|p| !p.is_empty());
     out
 }
 
@@ -783,6 +1326,10 @@ impl Printed {
         [&self.before[..], &self.new].concat()
     }
 
+    fn all(&self) -> Since {
+        self.since(self.before.len() + self.new.len() + usize::from(self.more))
+    }
+
     /// The last `n` bytes.
     fn since(&self, n: usize) -> Since {
         let mut kept = self.kept();
@@ -796,14 +1343,17 @@ impl Printed {
             let from = bytes.iter().position(u8::is_ascii_control);
             bytes.drain(..from.unwrap_or(bytes.len()));
         }
-        let runs = runs(&bytes).into_iter().map(Run::new);
-        Since {
-            runs: runs
-                .filter(|r| !(r.ink.is_empty() || super::ticks(&r.text)))
-                .collect(),
-            cleared: clear.is_some(),
-            all: all || clear.is_some(),
-        }
+        let mut out = read(&bytes);
+        let mut top = false;
+        out.runs.retain_mut(|run| {
+            run.top |= std::mem::take(&mut top);
+            let kept = !(run.ink.is_empty() || super::ticks(&run.text));
+            top = run.top && !kept;
+            kept
+        });
+        out.cleared = clear.is_some();
+        out.all = all || out.cleared;
+        out
     }
 }
 
@@ -815,33 +1365,26 @@ struct Since {
     cleared: bool,
     /// Nothing is missing.
     all: bool,
+    /// The cursor went down, and up again or to some other place.
+    feeds: bool,
+    up: bool,
+    /// Only the rows below the first one go up when the cursor goes down behind the last one (`ESC [ 2 ; 24 r`).
+    region: bool,
 }
 
 impl Since {
-    /// Those texts that do not make up one of these whole rows.
-    fn besides(&self, rows: &[String]) -> Vec<&Run> {
-        let (mut out, mut i) = (Vec::new(), 0);
-        while i < self.runs.len() {
-            // So many of them are this row.
-            let makes = |row: &String| {
-                let mut rest = row.as_str();
-                let used = self.runs[i..].iter().take_while(|run| {
-                    let left = rest.strip_prefix(run.ink.as_str());
-                    rest = left.unwrap_or(rest);
-                    left.is_some()
-                });
-                let used = used.count();
-                if rest.is_empty() { used } else { 0 }
-            };
-            match rows.iter().map(makes).max().unwrap_or(0) {
-                0 => {
-                    out.push(&self.runs[i]);
-                    i += 1;
-                }
-                n => i += n,
-            }
-        }
-        out
+    /// What the program has drawn the last time, up to this run. It can have drawn the same several times, with other
+    /// rows below the question or without.
+    fn last_drawing(&self, end: usize) -> &[Run] {
+        let from = self.runs.len() - period(&self.runs);
+        let from = match (1..end).contains(&from) {
+            true => from,
+            false => end - period(&self.runs[..end]),
+        };
+        let drawn = &self.runs[from..end];
+        // A program that puts each row in its place goes to the first one before.
+        let top = drawn.iter().rposition(|r| r.top).filter(|_| !self.feeds);
+        &drawn[top.unwrap_or(0)..]
     }
 }
 
@@ -850,12 +1393,14 @@ impl Since {
 struct Run {
     text: String,
     ink: String,
+    /// The cursor went to the first row before it.
+    top: bool,
 }
 
 impl Run {
-    fn new(text: String) -> Run {
+    fn new(text: String, top: bool) -> Run {
         let ink = ink(&text);
-        Run { text, ink }
+        Run { text, ink, top }
     }
 
     /// Whether this row can have it or what is left of it. `ink` is that of the row.
@@ -879,7 +1424,12 @@ struct Question {
 }
 
 impl Question {
-    fn new(ask: Ask, text: Text) -> Question {
+    fn new(mut ask: Ask, text: Text) -> Question {
+        if text.drawing.is_some() {
+            // Others can have the same rows.
+            ask.wording = text.wording();
+            ask.cut.get_or_insert(Cut::Above);
+        }
         Question {
             ask,
             mark: text.mark.clone(),
@@ -891,7 +1441,31 @@ impl Question {
     /// Where `now` shows this question, if nobody has typed since the last look. The program has printed
     /// `new` bytes since.
     fn stands_in(&self, now: &Text, new: usize) -> Option<Place> {
-        self.text.stands_in(now, &self.printed.since(new))
+        let since = self.printed.since(new);
+        // Without a line feed none of it goes off the screen.
+        let seen = self.text.part.as_ref().filter(|_| !since.feeds);
+        if seen.is_some_and(|s| !ink(&now.rows.concat()).ends_with(s)) {
+            return None;
+        }
+        // Nobody can compare the rows that a program leaves out. So it is the same only if nothing else was there.
+        let low = !since.feeds && (seen.is_some() || self.text.has_no_room(now));
+        let less = low && now.piece(&since).is_some() || self.text.left_out(now, &since);
+        if less && self.is_between(now, new) {
+            return None;
+        }
+        self.text.stands_in(now, &since)
+    }
+
+    /// The same, and nothing in `now` is left out of it.
+    fn stands_whole_in(&self, now: &Text, new: usize) -> bool {
+        self.stands_in(now, new).is_some() && !self.text.left_out(now, &self.printed.since(new))
+    }
+
+    /// Whether the last `new` bytes say that something else was on the screen, or nobody can know.
+    fn is_between(&self, now: &Text, new: usize) -> bool {
+        let kept = self.printed.kept();
+        let printed = kept.len().checked_sub(new).map(|from| &kept[from..]);
+        printed.is_none_or(|p| self.text.is_between(now, p))
     }
 
     /// It stands there now, as `ask` and `text` say. The program has printed `new` bytes since the last look.
@@ -899,6 +1473,25 @@ impl Question {
         let since = self.printed.since(new);
         self.printed.clear();
         self.moves_to(ask, text, place, &since);
+    }
+
+    /// The one that is there now, if this one is not. The last `new` bytes were printed since the last look; `count` as for
+    /// [`Text::is_new`].
+    fn next(mut self, ask: Ask, mut now: Text, new: usize, count: u64) -> Question {
+        let since = self.printed.since(new);
+        if self.text.only_end(&now, &since, letters) {
+            // Only the rest can say which one it is.
+            self.text.is_short(&now, &since);
+            return self;
+        }
+        now.is_new(&since, count);
+        // The program has drawn all of it, after a clear or for another size.
+        let all = since.cleared || self.text.other_size(&now);
+        let all = all && now.drawing.is_none();
+        if let Some(p) = now.piece(&since).filter(|_| all) {
+            now.begins_at(p.place);
+        }
+        Question::new(ask, now)
     }
 
     fn moves_to(&mut self, ask: Ask, text: Text, place: Place, since: &Since) {
@@ -975,9 +1568,11 @@ impl Used {
         // Where nothing was printed nothing else can stand there, whatever another size has made of its rows and
         // of the mark.
         let same = new == 0 && self.again;
+        let known = || now.drawing(&since).and_then(|d| self.q.text.knows(&d, now));
         if !same
-            && (self.q.text.is_above(now)
-                || self.q.text.replaced(&since) == Some(Rewrapped::Differs)
+            && (self.q.text.is_above(now, &self.q.printed.all())
+                || known().is_none()
+                    && self.q.text.replaced(now, &since) == Some(Rewrapped::Differs)
                 || drawn && self.is_between(&printed, now))
         {
             self.again = false;
@@ -1002,9 +1597,17 @@ impl Used {
         if self.again { Left::Again } else { Left::There }
     }
 
-    /// What stands there now is nearly the same, and would be what is asked again.
-    fn becomes(&mut self, ask: Ask, text: Text) {
+    /// What stands there now is nearly the same, and would be what is asked again. `new` and `count` are those of
+    /// [`Used::remains`] and [`Text::is_new`].
+    fn becomes(&mut self, ask: Ask, mut text: Text, new: usize, count: u64) {
+        let since = self.q.printed.since(new);
+        if self.q.text.only_end(&text, &since, letters) {
+            self.q.text.is_short(&text, &since);
+            self.again = true;
+            return;
+        }
         let printed = std::mem::take(&mut self.q.printed);
+        text.is_new(&since, count);
         self.q = Question {
             printed,
             ..Question::new(ask, text)
@@ -1017,19 +1620,33 @@ impl Used {
         pieces(&self.typed).concat()
     }
 
-    /// The text that was printed since the last key, as [`runs`] has it.
+    /// The text that was printed since the last key, as [`texts`] has it.
     fn printed(&self) -> Vec<String> {
         let printed = self.q.printed.kept();
         // Not from the middle of a sequence.
         let from = printed.iter().position(u8::is_ascii_control);
         let from = from.filter(|_| self.q.printed.more).unwrap_or(0);
-        runs(&printed[from..])
+        texts(&printed[from..])
     }
 
     /// Whether something else was on the screen since the last key and is not there any more, going by what was
     /// `printed`. If the question was drawn once more as well, it is asked anew without a doubt: many programs
     /// draw it again when a key comes, for another choice is marked then, but nothing else.
     fn is_between(&self, printed: &[String], now: &Text) -> bool {
+        // What the screen has no room for can be the first rows of the question, and those nobody has seen if there
+        // never was any for them. So what belongs to the last drawing was not in between.
+        let drawing = self.q.printed.all();
+        let piece = now.piece(&drawing).filter(|p| now.loses(&drawing, p));
+        let above = piece.map_or(&[][..], |p| drawing.last_drawing(p.end));
+        let above: Vec<String> = above.iter().map(|r| letters(&r.text)).collect();
+        // What was said before was not either. Another size can cut its rows off in other places.
+        let past = self.q.text.past.iter().map(|(_, r)| r);
+        let past = past.chain(&self.q.text.screen).map(|r| letters(r));
+        let past: Vec<String> = past.filter(|r| r.len() >= WORD).collect();
+        let cut = |p: &String| {
+            let mut rows = above.iter().filter(|r| r.len() >= WORD).chain(&past);
+            rows.any(|r| r.starts_with(p.as_str()) || p.starts_with(r.as_str()))
+        };
         let screens = [&self.q.text, now].map(|t| letters(&t.screen.concat()));
         let known = [
             &self.known,
@@ -1037,10 +1654,9 @@ impl Used {
             &screens[1],
             &letters(&self.echo()),
         ];
-        printed
-            .iter()
-            .map(|p| letters(p))
-            .any(|p| p.len() >= WORD && !known.iter().any(|k| k.contains(&p)))
+        let new = |p: &String| !(known.iter().any(|k| k.contains(p)) || cut(p));
+        let mut printed = printed.iter().map(|p| letters(p));
+        printed.any(|p| p.len() >= WORD && new(&p))
     }
 }
 
@@ -1068,6 +1684,8 @@ pub struct Standing {
     stirred: Option<Instant>,
     /// So many bytes came out of the program since then, or since the last key if that is later.
     printed: usize,
+    /// The screen got another size since some of that was printed.
+    older: bool,
     /// Keys came that only move the mark.
     steered: bool,
     /// So many bytes the echo of everything can have that was typed since the last look.
@@ -1092,6 +1710,7 @@ impl Default for Standing {
             used: None,
             stirred: None,
             printed: 0,
+            older: false,
             steered: false,
             echo: 0,
             blind: None,
@@ -1125,6 +1744,11 @@ impl Standing {
         self.now.is_none() && self.used.as_ref().is_some_and(|u| !u.away)
     }
 
+    /// The pane is too low for the question that stands there, and the program has left out some of it.
+    pub fn low(&self) -> bool {
+        self.now.as_ref().is_some_and(|q| q.text.short)
+    }
+
     /// Whether the program has printed this line of the question once more since it got a key. If nothing stands
     /// behind it then, the program has taken that key and asks again.
     pub fn drawn_again(&self, line: &str) -> bool {
@@ -1149,6 +1773,23 @@ impl Standing {
         }
     }
 
+    /// The question on this screen, on which the last output still is.
+    fn examine(&self, screen: &Screen) -> (Ask, Text) {
+        let (ask, mut text) = examine(screen);
+        let above = text.of.first().map_or(0, |i| *i);
+        let rows = screen.at.iter().copied().zip(screen.rows.iter().cloned());
+        text.past = screen
+            .past
+            .iter()
+            .cloned()
+            .chain(rows.take(above))
+            .collect();
+        (text.off, text.more, text.aside) = (screen.past.len(), screen.more, screen.aside);
+        text.goes_on = above == 0 && screen.goes_on;
+        text.older = self.older;
+        (ask, text)
+    }
+
     /// The screen gets another size. `screen` is the last one, on which what was printed until now still is
     /// as it was printed: later its rows are broken in other places, or cut off, and older ones stand above
     /// them. So if the question only was drawn again, that is known from here on.
@@ -1156,7 +1797,7 @@ impl Standing {
         self.stirred = Some(now);
         let new = self.printed;
         if new > 0 && (self.now.is_some() || self.used.is_some()) {
-            let (ask, text) = examine(&screen());
+            let (ask, text) = self.examine(&screen());
             let stands = if let Some(q) = &mut self.now {
                 let place = q.stands_in(&text, new);
                 if let Some(place) = place {
@@ -1166,12 +1807,14 @@ impl Standing {
             } else if let Some(u) = &mut self.used {
                 let left = u.remains(&ask, &text, new);
                 if left == Left::Nearly {
-                    u.becomes(ask, text);
+                    self.ids += 1;
+                    u.becomes(ask, text, new, self.ids);
                 }
                 left != Left::Gone
             } else {
                 false
             };
+            self.older = !stands;
             if stands {
                 self.printed = 0;
             }
@@ -1179,7 +1822,8 @@ impl Standing {
         let standing = self.now.as_mut().map(|q| &mut q.text);
         let used = self.used.as_mut().map(|u| &mut u.q.text);
         if let Some(text) = standing.or(used) {
-            text.resized = true;
+            (text.resized, text.ends) = (true, None);
+            text.part = text.part.as_ref().map(|_| String::new());
         }
     }
 
@@ -1272,11 +1916,12 @@ impl Standing {
     }
 
     /// The question that can be answered now. While the screen is not settled, that is the last one as
-    /// long as it is there unchanged: a clock beside it does not take it away.
+    /// long as it is there unchanged: a clock beside it does not take it away. Not one of which the program has left out
+    /// some: the next one can differ only there, and nothing would say so.
     pub fn offered(&mut self, screen: impl FnOnce() -> Screen) -> Option<&Ask> {
-        let q = self.now.as_ref()?;
+        let q = self.now.as_ref().filter(|q| !q.text.short)?;
         let new = self.printed;
-        if self.steered || new > 0 && q.stands_in(&examine(&screen()).1, new).is_none() {
+        if self.steered || new > 0 && !q.stands_whole_in(&self.examine(&screen()).1, new) {
             self.missed = true;
             return None;
         }
@@ -1292,28 +1937,46 @@ impl Standing {
         let blind = self.blind.take();
         self.later = None;
         let missed = std::mem::take(&mut self.missed);
-        let (ask, text) = examine(screen);
+        let (ask, text) = self.examine(screen);
+        self.older = false;
         let (mut moved, mut again) = (None, None);
         if let Some(q) = &mut self.now {
             let place = q.stands_in(&text, printed);
             // Where nothing was printed, nothing else can be asked: another size broke its rows so
             // that they cannot be read any more.
             if place.is_some() || printed == 0 {
+                let low = q.text.short;
                 if let Some(place) = place {
                     q.looks(ask, text, place, printed);
                 }
-                return if steered || missed {
+                let now_low = q.text.short;
+                return if low != now_low || !now_low && (steered || missed) {
                     Look::Ready
                 } else {
                     Look::Same
                 };
             }
-            // Another choice is marked, which Enter would take, or a number in it has changed.
+            let since = q.printed.since(printed);
+            let another = q.text.is_above(&text, &since) || q.text.hides_another(&text, &since);
+            let end = !another && q.text.only_end(&text, &since, letters);
+            if end && !q.is_between(&text, printed) {
+                // There is no room for the rest, so it is compared when there is. What was offered until now is not any more.
+                if !(q.text.only_end(&text, &since, ink) && q.text.is_marked_like(&text)) {
+                    self.ids += 1;
+                    q.ask.id = q.text.id(self.ids);
+                }
+                let low = q.text.short;
+                q.text.is_short(&text, &since);
+                q.printed.clear();
+                return if low { Look::Same } else { Look::Ready };
+            }
+            // Another choice is marked, which Enter would take, or a number in it has changed. Or nobody knows
+            // whether what the screen has no room for is the same.
             let same = || match steered {
                 true => q.text.still(&text, ""),
                 false => q.text.reads_like(&text),
             };
-            if !q.text.is_above(&text) && same() {
+            if !another && same() {
                 moved = Some(std::mem::take(&mut q.mark));
             }
         } else {
@@ -1349,9 +2012,13 @@ impl Standing {
             (Some(u), _) | (None, Some(u)) => !u.away,
             (None, None) => self.now.is_some(),
         };
-        let mut next = again.map_or_else(|| Question::new(ask, text), |u| u.q);
-        self.used = None;
         self.ids += 1;
+        let last = self.now.take().or(self.used.take().map(|u| u.q));
+        let mut next = match (again, last) {
+            (Some(u), _) => u.q,
+            (None, Some(q)) => q.next(ask, text, printed, self.ids),
+            (None, None) => Question::new(ask, text),
+        };
         next.ask.id = next.text.id(self.ids);
         next.printed.clear();
         let known = moved.is_some();
@@ -1500,7 +2167,11 @@ mod tests {
                 p.resizes(size.0, size.1);
                 p.settles();
                 p.prints(&menu("make install", 1));
-                p.settles();
+                if p.settles() == Look::Same {
+                    // This pane is too low as well, and the first one can have been the same.
+                    assert_eq!((p.id(), size.1), (None, 5), "{clear:?} {size:?}");
+                    p.settles();
+                }
                 assert_ne!(p.id(), None, "{clear:?} {size:?}");
                 // The pane waits with nothing on its screen, and perhaps somebody types. What comes then is new,
                 // whether there was something above or not.
@@ -1626,6 +2297,297 @@ mod tests {
         assert!(p.id().is_some() && p.id() != id);
     }
 
+    /// A question with more rows than its pane: its first ones went off the screen when it was new, so nobody knows them.
+    fn tall(last: &str) -> String {
+        menu(&format!("make step1\r\n  make step2\r\n  {last}"), 1)
+    }
+
+    /// The low panes, on both screens.
+    fn low() -> impl Iterator<Item = (u16, bool)> {
+        [3, 4, 5, 8]
+            .into_iter()
+            .flat_map(|rows| [(rows, false), (rows, true)])
+    }
+
+    /// The pane, with a question that nobody has seen in full.
+    fn asking_low(q: &str, rows: u16, aside: bool) -> Pane {
+        let mut p = Pane::new(60, rows);
+        if aside {
+            p.prints("\x1b[?1049h");
+        }
+        p.prints(q);
+        assert_eq!(p.settles(), Look::First, "{rows} {aside}");
+        p
+    }
+
+    /// What nobody sees can be another question. So it is a new one, unless the program draws it as it did before.
+    #[test]
+    fn what_goes_off_a_low_pane_has_to_be_the_same_to_the_letter() {
+        let (q, other) = (tall("and then put everything in its place"), tall("and rm"));
+        for (rows, aside) in low() {
+            let what = format!("{rows} rows, {aside}");
+            let mut p = asking_low(&q, rows, aside);
+            let first = p.offered().unwrap();
+            p.prints(&q);
+            if aside {
+                // Nothing is kept of what goes off this screen, so nobody can know how it was drawn when it was new.
+                assert_eq!((p.id(), p.settles()), (None, Look::Ready), "{what}");
+                let second = p.offered().unwrap();
+                assert_ne!((&second.id, &second.wording), (&first.id, &first.wording));
+                assert_eq!(second.cut, Some(Cut::Above), "{what}");
+            }
+            // From now on that is known, whatever the size is, and however often it is drawn.
+            let standing = p.offered().unwrap();
+            for size in [rows, 24, 3, 9, 30, rows] {
+                for (again, slow) in [(&q, false), (&q.repeat(3), false), (&q, true)] {
+                    p.resizes(60, size);
+                    if slow {
+                        assert_eq!(p.settles(), Look::Same, "{what} {size}");
+                    }
+                    p.prints(again);
+                    assert_eq!(p.settles(), Look::Same, "{what} {size} {slow}");
+                    let now = p.offered().unwrap();
+                    assert_eq!(
+                        (&now.id, &now.wording),
+                        (&standing.id, &standing.wording),
+                        "{what} {size} {slow}"
+                    );
+                }
+            }
+            assert_eq!(p.q.followed(), 0);
+            // Another one that ends in the same rows.
+            p.prints(&other);
+            assert_eq!((p.id(), p.settles()), (None, Look::Next), "{what}");
+            let third = p.offered().unwrap();
+            assert_ne!(third.id, standing.id);
+            assert_ne!(third.wording, standing.wording);
+            assert_eq!(third.cut, Some(Cut::Above), "{what}");
+            // Once more the one before. Then both, one after the other: only the end of that is what stands there.
+            for next in [&q, &other, &format!("{other}{q}"), &other] {
+                let id = p.id();
+                p.prints(next);
+                assert_eq!(p.settles(), Look::Next, "{what}");
+                assert!(p.id().is_some() && p.id() != id, "{what}");
+            }
+            // The program goes up as far as it can and erases that, so nothing says where the drawing begins.
+            let plain = |q: &str| q.replace("\x1b[H\x1b[2J", "\x1b[H\x1b[J");
+            let mut p = asking_low(&plain(&q), rows, aside);
+            p.prints(&plain(&q));
+            p.settles();
+            let id = p.id();
+            for again in [&plain(&q), &plain(&q).repeat(4), &plain(&q)] {
+                p.prints(again);
+                assert_eq!((p.settles(), p.id()), (Look::Same, id.clone()), "{what}");
+            }
+            p.prints(&plain(&other));
+            assert_eq!(p.settles(), Look::Next, "{what}");
+            assert!(p.id().is_some() && p.id() != id, "{what}");
+        }
+        // It was there in full, and then the pane got lower. All that goes off its top is known.
+        for (rows, aside) in low() {
+            for once in [false, true] {
+                let what = format!("{rows} rows, {aside}, {once}");
+                let mut p = asking_low(&q, 24, aside);
+                let first = p.offered().unwrap();
+                p.resizes(60, rows);
+                for _ in 0..usize::from(once) * 3 {
+                    p.prints(&q);
+                    assert_eq!(p.settles(), Look::Same, "{what}");
+                }
+                let now = p.offered().unwrap();
+                assert_eq!((&now.id, &now.lines), (&first.id, &first.lines), "{what}");
+                p.prints(&other);
+                p.settles();
+                assert!(p.id().is_some() && p.id() != Some(first.id), "{what}");
+            }
+        }
+    }
+
+    /// A higher pane shows for the first time how the question begins. That can be how another one does.
+    #[test]
+    fn what_a_higher_pane_shows_has_to_be_the_same_as_well() {
+        let (q, other) = (tall("and then put everything in its place"), tall("and rm"));
+        for (rows, aside) in low() {
+            for looks in [false, true] {
+                // On the other screen nothing is kept of what nobody has seen.
+                for (next, same) in [(&q, !aside), (&other, false)] {
+                    let what = format!("{rows} rows, {aside}, {looks}, {same}");
+                    let mut p = asking_low(&q, rows, aside);
+                    let first = p.offered().unwrap();
+                    p.resizes(60, 24);
+                    if looks {
+                        assert_eq!((p.settles(), p.id()), (Look::Same, Some(first.id.clone())));
+                    }
+                    p.prints(next);
+                    assert_eq!(p.offered().is_some(), same, "{what}");
+                    assert_eq!(p.settles() == Look::Same, same, "{what}");
+                    let now = p.offered().unwrap();
+                    assert_eq!(now.id == first.id, same, "{what}");
+                    assert_eq!(now.wording == first.wording, same, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The first one has gone off the screen when the same is asked once more below it.
+    #[test]
+    fn asked_once_more_below_it_is_another_on_a_low_pane_as_well() {
+        let below = tall("and then put everything in its place").replace("\x1b[H\x1b[2J", "");
+        for (rows, aside) in low() {
+            // Somebody turns the phone in between.
+            for size in [rows, rows + 1] {
+                let what = format!("{rows} rows, {aside}, then {size}");
+                let mut p = asking_low(&below, rows, aside);
+                let first = p.id();
+                p.resizes(60, size);
+                p.prints(&below);
+                assert_eq!((p.id(), p.settles()), (None, Look::Next), "{what}");
+                let second = p.id();
+                assert!(second.is_some() && second != first, "{what}");
+                // After an answer there is nothing to wait for either.
+                assert!(p.types("1"));
+                p.resizes(60, rows);
+                p.prints(&format!("1\r\n{below}"));
+                assert_eq!(p.settles(), Look::Next, "{what}");
+                assert!(p.id().is_some() && p.id() != second, "{what}");
+            }
+            if aside {
+                continue;
+            }
+            // The program goes up in between, for a row that it takes back. The rows are counted, so the first one is
+            // still known to be where it was.
+            let mut p = asking_low(&below, rows, aside);
+            for again in [false, true] {
+                let id = p.id();
+                p.prints(&format!("Waiting\r\n\x1b[A\x1b[J{below}"));
+                assert_eq!((p.id(), p.settles()), (None, Look::Next), "{rows} {again}");
+                assert!(p.id().is_some() && p.id() != id, "{rows} {again}");
+            }
+        }
+    }
+
+    /// The same for more rows than can belong to a question where nothing says where it begins.
+    #[test]
+    fn the_first_rows_of_a_long_one_count_as_well() {
+        let long = |file: &str| menu(&format!("{file}{}", "\r\n+ one line".repeat(40)), 1);
+        let mut p = asking_low(&long("a.txt"), 24, false);
+        let first = p.id();
+        p.prints(&long("b.txt"));
+        p.settles();
+        let second = p.id();
+        assert!(second.is_some() && second != first);
+        p.prints(&long("b.txt"));
+        assert_eq!((p.settles(), p.id()), (Look::Same, second.clone()));
+        // After an answer it is asked at once, or later where it can be the same.
+        assert!(p.types("1"));
+        let key = p.now;
+        p.prints(&long("b.txt"));
+        assert_eq!((p.settles(), p.id()), (Look::Same, None));
+        assert_eq!((p.settles(), p.now), (Look::Next, key + REACTS));
+        // The program has cleared the screen after all the rest, so that does not matter.
+        let id = p.id();
+        let work = "a word\r\n".repeat(30_000);
+        p.prints(&format!("{work}{}", long("b.txt")));
+        assert_eq!((p.settles(), p.id()), (Look::Same, id));
+        // It has not, and more was printed than is kept: nobody knows what.
+        let last = long("b.txt").replace("\x1b[H\x1b[2J", "");
+        for _ in 0..2 {
+            let before = p.offered().unwrap();
+            p.prints(&format!("{work}{last}"));
+            p.settles();
+            let now = p.offered().unwrap();
+            assert_ne!((&now.id, &now.wording), (&before.id, &before.wording));
+            assert_ne!(now.wording, before.wording);
+        }
+    }
+
+    /// What the program prints for it above the screen is nothing that was there in between.
+    #[test]
+    fn answered_and_never_there_in_full_it_waits_like_any_other() {
+        let q = tall("and then put everything in its place");
+        for (rows, aside) in low() {
+            for again in [
+                q.clone(),
+                q.repeat(3),
+                q.replace("\x1b[H\x1b[2J", "\x1b[H\x1b[J"),
+            ] {
+                for size in [None, Some(24), Some(9), Some(3)] {
+                    for first in [false, true] {
+                        let what = format!("{rows} {aside} {size:?} {first} {again:?}");
+                        let mut p = asking_low(&q, rows, aside);
+                        let id = p.id();
+                        assert!(p.types("1"));
+                        let key = p.now;
+                        let mut size = size;
+                        if let Some(rows) = size.take_if(|_| first) {
+                            p.resizes(60, rows);
+                        }
+                        p.prints(&again);
+                        if let Some(rows) = size {
+                            p.resizes(60, rows);
+                        }
+                        // The program can have drawn it before it got to the answer: a second one could go to the
+                        // question after it.
+                        assert_eq!((p.settles(), p.id()), (Look::Same, None), "{what}");
+                        // It is asked again, by itself.
+                        assert_eq!((p.settles(), p.now), (Look::Next, key + REACTS), "{what}");
+                        assert!(p.id().is_some() && p.id() != id, "{what}");
+                        // And that one is a question like the first.
+                        let id = p.id();
+                        p.prints(&q);
+                        assert_eq!((p.settles(), p.id()), (Look::Same, id), "{what}");
+                    }
+                }
+            }
+            // The program has worked, and asks the same a second time.
+            for between in ["\x1b[H\x1b[2JWorking on it\r\n", "\x1b[H\x1b[2J완료"] {
+                let mut p = asking_low(&q, rows, aside);
+                assert!(p.types("1"));
+                let key = p.now;
+                p.prints(&format!("{between}{q}"));
+                let found = (p.settles(), p.now);
+                assert_eq!(found, (Look::Next, key + SETTLE), "{rows} {aside}");
+                assert!(p.id().is_some());
+            }
+            // Without a word in between, but later than the time that it has.
+            let mut p = asking_low(&q, rows, aside);
+            assert!(p.types("1"));
+            assert_eq!((p.settles(), p.id()), (Look::Same, None));
+            p.now += REACTS;
+            p.prints(&q);
+            assert_eq!(p.settles(), Look::Next, "{rows} {aside}");
+        }
+    }
+
+    /// The next one ends in the same rows, and has others above the screen.
+    #[test]
+    fn what_a_low_pane_does_not_show_is_asked_later_but_not_lost() {
+        let (q, other) = (tall("and then put everything in its place"), tall("and rm"));
+        for (rows, aside) in low() {
+            // Nobody has seen how the first one began, so it may be the same.
+            let mut p = asking_low(&q, rows, aside);
+            assert!(p.types("1"));
+            let key = p.now;
+            p.prints(&other);
+            let mut found = (p.settles(), p.now);
+            if rows < 8 {
+                assert_eq!((found.0, p.id()), (Look::Same, None), "{rows} {aside}");
+                found = (p.settles(), p.now);
+            }
+            let after = if rows < 8 { REACTS } else { SETTLE };
+            assert_eq!(found, (Look::Next, key + after), "{rows} {aside}");
+            // It was there in full before the pane got lower, so nobody has to wait.
+            let mut p = asking_low(&q, 24, aside);
+            p.resizes(60, rows);
+            p.settles();
+            assert!(p.types("1"));
+            let key = p.now;
+            p.prints(&other);
+            let found = (p.settles(), p.now);
+            assert_eq!(found, (Look::Next, key + SETTLE), "{rows} {aside}");
+        }
+    }
+
     /// The program clears the screen after the key, and needs more than the settle time for the rest.
     #[test]
     fn half_of_an_answered_one_is_not_a_new_beginning() {
@@ -1736,16 +2698,6 @@ mod tests {
 
     #[test]
     fn another_question_has_another_id() {
-        // A low pane shows only their ends, which are the same. What the program has drawn is not, so nobody has to
-        // wait until that is certain.
-        let mut p = Pane::new(60, 3);
-        p.prints(&menu("make", 1));
-        assert_eq!(p.settles(), Look::First);
-        assert!(p.types("1"));
-        let key = p.now;
-        p.prints(&menu("make install", 1));
-        assert_eq!((p.settles(), p.now), (Look::Next, key + SETTLE));
-        assert!(p.id().is_some());
         let mut p = Pane::asking(&menu("make", 1));
         let first = p.id();
         let wording = |p: &mut Pane| p.offered().map(|a| a.wording);
@@ -2006,6 +2958,16 @@ mod tests {
             let what: String = between.chars().take(20).collect();
             assert_eq!(p.settles(), Look::Next, "{what:?}");
             assert_ne!(p.id(), first);
+        }
+        // The program goes up by what it has printed, and erases that. All that it has drawn is on the screen.
+        let rows = q.strip_prefix("\x1b[H\x1b[2J").unwrap();
+        for before in ["", &"line\r\n".repeat(30)] {
+            let mut p = Pane::asking(&format!("{before}{rows}"));
+            assert!(p.types("1"));
+            let key = p.now;
+            p.prints(&format!("\x1b[7A\x1b[JSending it\r\n\x1b[1A\x1b[J{rows}"));
+            let found = (p.settles(), p.now);
+            assert_eq!(found, (Look::Next, key + SETTLE), "{before:?}");
         }
     }
 
@@ -2356,7 +3318,7 @@ mod tests {
         for end in ["a\x1b", "a\x1b[", "a\x1b[38;5", "a\x1b]0;tit", "a\x1b("] {
             assert_eq!(p(end), ["a"], "{end:?}");
         }
-        let shows = |printed: &str, row: &str| shows(&runs(printed.as_bytes()), &[row.into()]);
+        let shows = |printed: &str, row: &str| shows(&texts(printed.as_bytes()), &[row.into()]);
         assert!(shows("a\x1b[1Cb \x1b[1mc\x1b[0m\r\nd", "❯ a b c"));
         assert!(!shows("a b", "a b c") && !shows("\x1b]0;a b c\x07", "a b c"));
         // A prompt has no word, and nothing at all is never printed.
@@ -2425,14 +3387,26 @@ mod tests {
         Changing,
         /// The other screen, which has no scrollback.
         Aside,
+        /// There too, but each row is put in its place, below them one that counts on, and all of it twice in a row, also
+        /// for each new size. What the screen has no room for is left out: the first rows.
+        Placing,
+        /// The same on the normal screen, below what was said before: it goes up by as many rows as it has printed, and
+        /// prints them one below the other. As long as the size stays, only those that are different.
+        Dropping,
+        /// Everything is erased, also what is above the screen, and all that was said is printed again before the
+        /// question. One row of that is cut off where the screen ends.
+        Again,
     }
 
-    const DRAWS: [Draws; 5] = [
+    const DRAWS: [Draws; 8] = [
         Draws::Clearing,
         Draws::Erasing,
         Draws::Breaking,
         Draws::Changing,
         Draws::Aside,
+        Draws::Placing,
+        Draws::Dropping,
+        Draws::Again,
     ];
 
     /// Something that happens to a pane that asks.
@@ -2455,6 +3429,8 @@ mod tests {
     struct Asking {
         p: Pane,
         draws: Draws,
+        /// So much was said before.
+        talk: usize,
         /// The rows of its last drawing, and the size it was for.
         rows: Vec<String>,
         size: (u16, u16),
@@ -2464,6 +3440,17 @@ mod tests {
         answered: Option<Instant>,
         /// Its choices were printed once more since.
         again: bool,
+        /// Nobody can know how it begins: it can get another id when the program draws it again.
+        unknown: bool,
+        drawn: bool,
+        /// The first time it was drawn on a low pane. So many letters of it were on the screen when somebody looked, and
+        /// when the pane got another size.
+        low: bool,
+        shown: usize,
+        passed: usize,
+        /// The number in the last row.
+        count: usize,
+        marked: u32,
     }
 
     /// The question of the program, and others that are nearly the same.
@@ -2485,31 +3472,77 @@ mod tests {
     }
 
     impl Asking {
-        fn new(draws: Draws, talk: usize) -> Asking {
+        /// `low`: the pane has no room for the question when it is asked.
+        fn new(draws: Draws, talk: usize, low: bool) -> Asking {
             let mut a = Asking {
-                p: Pane::new(80, 24),
+                p: Pane::new(80, if low { 5 } else { 24 }),
                 draws,
+                talk,
                 rows: Vec::new(),
                 size: (0, 0),
                 id: None,
                 answered: None,
                 again: false,
+                unknown: false,
+                drawn: false,
+                low,
+                shown: 0,
+                passed: 0,
+                count: 0,
+                marked: 1,
             };
-            let said = "I will look at it and then decide what to do about the rest of it.\r\n\r\n";
-            a.p.prints(&said.repeat(talk));
-            if draws == Draws::Aside {
+            if draws != Draws::Again {
+                a.p.prints(&a.said());
+            }
+            if matches!(draws, Draws::Aside | Draws::Placing) {
                 a.p.prints("\x1b[?1049h");
             }
             a.asks(0, 1);
             a.p.settles();
-            a.id = a.p.id();
+            (a.id, a.drawn) = (a.p.id(), false);
+            // Nothing is kept there, or what was said before stands right above it, where another size cuts it off in another
+            // place.
+            let above = matches!(draws, Draws::Clearing | Draws::Changing | Draws::Again);
+            a.unknown = low && (draws == Draws::Aside || above && talk > 0);
+            a.shown = letters(&a.rows.concat()).len();
             assert!(a.id.is_some());
             a
         }
 
-        fn asks(&mut self, n: usize, marked: u32) {
+        /// What was said before the question.
+        fn said(&self) -> String {
+            let read = "Read(crates/lb-server/src/ask.rs, crates/lb-server/src/attention.rs, docs/attention.md)";
+            let cols = usize::from(self.p.term.cols());
+            let read = match read.len() > cols {
+                true => format!("{}…", &read[..cols - 1]),
+                false => read.to_string(),
+            };
+            let said = "I will look at it and then decide what to do about the rest of it.\r\n\r\n";
+            match self.talk {
+                0 => String::new(),
+                n => format!("{read}\r\n\r\n{}", said.repeat(n)),
+            }
+        }
+
+        /// The rows as the program prints them.
+        fn drawing(&self, n: usize, marked: u32) -> Vec<String> {
+            let mut rows = self.whole(n, marked);
+            if self.drops() {
+                let room = usize::from(self.p.term.rows()) - 1;
+                rows.drain(..rows.len().saturating_sub(room));
+            }
+            rows
+        }
+
+        /// Whether it leaves out the first rows where there is no room, and draws anew for each size.
+        fn drops(&self) -> bool {
+            matches!(self.draws, Draws::Placing | Draws::Dropping)
+        }
+
+        /// The same with those for which there is no room.
+        fn whole(&self, n: usize, marked: u32) -> Vec<String> {
             let size = (self.p.term.cols(), self.p.term.rows());
-            let itself = matches!(self.draws, Draws::Breaking | Draws::Changing);
+            let itself = self.drops() || matches!(self.draws, Draws::Breaking | Draws::Changing);
             let mut rows = Vec::new();
             for row in wording(n, marked) {
                 let mut rest = row.as_str();
@@ -2522,13 +3555,33 @@ mod tests {
                 }
                 rows.push(rest.to_string());
             }
+            rows
+        }
+
+        fn asks(&mut self, n: usize, marked: u32) {
+            let size = (self.p.term.cols(), self.p.term.rows());
+            let rows = self.drawing(n, marked);
             let (up, all) = (self.rows.len(), rows.join("\r\n"));
             let high = rows.len().max(up) >= usize::from(size.1);
             let text = match self.draws {
                 Draws::Clearing | Draws::Aside => format!("\x1b[H\x1b[2J{all}\r\n"),
+                Draws::Again => format!("\x1b[H\x1b[2J\x1b[3J{}{all}\r\n", self.said()),
+                Draws::Placing => {
+                    let clear = if self.size == size { "" } else { "\x1b[2J" };
+                    let mut out = clear.to_string();
+                    for _ in 0..2 {
+                        for (i, row) in rows.iter().enumerate() {
+                            out += &format!("\x1b[{};1H{row}\x1b[K", i + 1);
+                        }
+                        self.count += 1;
+                        out += "\x1b[J";
+                        out += &format!("\x1b[{};1H{} tokens used\x1b[K", size.1, self.count);
+                    }
+                    out
+                }
                 Draws::Changing if high => format!("\x1b[H\x1b[2J{all}\r\n"),
                 _ if up == 0 => format!("{all}\r\n"),
-                Draws::Changing if self.size == size => {
+                Draws::Changing | Draws::Dropping if self.size == size => {
                     let mut out = format!("\r\x1b[{up}A");
                     for (i, row) in rows.iter().enumerate() {
                         if self.rows.get(i) != Some(row) {
@@ -2541,22 +3594,70 @@ mod tests {
                 _ => format!("\r\x1b[{up}A\x1b[J{all}\r\n"),
             };
             self.again |= last(&rows, 2).iter().all(|r| text.contains(r));
-            (self.rows, self.size) = (rows, size);
+            self.drawn = true;
+            // Rows that nobody has seen so far can belong to another question.
+            self.unknown |= self.drops() && self.low && letters(&rows.concat()).len() > self.shown;
+            (self.rows, self.size, self.marked) = (rows, size, marked);
+            // Nothing says where the question begins below what was said before, so nobody knows whether the rows that come
+            // back by themselves on a higher screen are the ones that were left out.
+            self.unknown |= self.draws == Draws::Dropping && self.talk > 0 && self.leaves_out();
             self.p.prints(&text);
+        }
+
+        /// Whether the program leaves out some of what was there before, for want of room. Nobody can say then that it is
+        /// the same.
+        fn leaves_out(&self) -> bool {
+            self.drops() && letters(&self.rows.concat()).len() < self.shown
+        }
+
+        /// The id of the question, whether it is offered or not, if that is as it has to be.
+        fn stands(&mut self) -> Option<String> {
+            let id = self.p.q.id().map(String::from);
+            let good = match self.p.id() {
+                // What nobody has seen can have been read all the same.
+                None => self.leaves_out() || letters(&self.rows.concat()).len() < self.passed,
+                offered => offered == id && !self.leaves_out(),
+            };
+            id.filter(|_| good)
+        }
+
+        /// Somebody looks, or the pane gets another size, for which the last screen is read as well.
+        fn sees(&mut self) {
+            self.shown = self.shown.max(letters(&self.rows.concat()).len());
+        }
+
+        /// Whether somebody who looks finds the question that stood there before.
+        fn is_there(&mut self) -> bool {
+            let id = self.stands();
+            self.sees();
+            // The rows that another size cuts off come back without the program.
+            let drawn = std::mem::take(&mut self.drawn) || self.draws == Draws::Again;
+            if id != self.id && drawn && std::mem::take(&mut self.unknown) {
+                self.id = id.clone();
+            }
+            id.is_some() && id == self.id
         }
 
         /// What is wrong after this step.
         fn does(&mut self, step: Step) -> Option<String> {
             match step {
-                Step::Size(cols, rows) => self.p.resizes(cols, rows),
+                Step::Size(cols, rows) => {
+                    // If it can be another one, that is only known when somebody looks.
+                    if !self.unknown {
+                        self.sees();
+                    }
+                    self.passed = self.passed.max(letters(&self.rows.concat()).len());
+                    self.p.resizes(cols, rows);
+                    if self.drops() {
+                        self.asks(0, self.marked);
+                    }
+                }
                 Step::Draw(marked) => self.asks(0, marked),
                 Step::Other(n) => {
                     self.asks(n, 1);
-                    let broken = |r: &String| r.len().max(1).div_ceil(self.size.0.into());
-                    let rows: usize = self.rows.iter().map(broken).sum();
-                    let high = rows >= usize::from(self.size.1);
-                    if high && matches!(self.draws, Draws::Erasing | Draws::Breaking) {
-                        // Nobody can see the difference then, nor where the drawing began.
+                    let same = self.rows == self.drawing(0, 1);
+                    if same && !self.leaves_out() {
+                        // Nobody has ever seen what is different.
                         return None;
                     }
                     if self.answered.is_some() && n == 3 {
@@ -2571,17 +3672,27 @@ mod tests {
                         found = self.p.settles();
                     }
                     let new = self.p.id();
-                    let good = old.is_none() && new.is_some() && new != self.id;
+                    // What the program shows of it can be the end of the first one: then it is not offered either.
+                    let less = self.rows.len() < self.whole(n, 1).len();
+                    let good = old.is_none()
+                        && match new {
+                            None => less,
+                            Some(_) => !same && new != self.id,
+                        };
                     return (!good).then(|| format!("{found:?}, {old:?}, then {new:?}"));
                 }
-                // In the last row.
+                // In the last row, if the program does not count there itself.
+                Step::Clock(_) if self.draws == Draws::Placing => {}
                 Step::Clock(t) => {
                     let clock = format!("\x1b7\x1b[999;1H12:00:{t:02}\x1b8");
                     self.p.prints(&clock);
+                    // Without an empty row above it, it looks like a part of the question.
+                    self.unknown |= self.leaves_out();
                 }
                 Step::Steer => self.p.q.on_steer(self.p.now),
                 Step::Answer => {
                     self.p.settles();
+                    self.is_there();
                     if !self.p.types("1") {
                         return Some("nothing to answer".into());
                     }
@@ -2589,9 +3700,17 @@ mod tests {
                 }
                 Step::Look => {
                     let found = self.p.settles();
-                    let (id, due) = (self.p.id(), self.p.q.due(SETTLE));
+                    let (id, due) = (self.stands(), self.p.q.due(SETTLE));
+                    if self.answered.is_some() {
+                        self.sees();
+                    }
                     let good = match self.answered {
-                        None => matches!(found, Look::Same | Look::Ready) && id == self.id,
+                        None => {
+                            // Where it can be another one, it is offered like that.
+                            let other = id != self.id;
+                            let known = matches!(found, Look::Same | Look::Ready);
+                            self.is_there() && (known || other)
+                        }
                         // Drawn once more, it counts as asked again when the 2 s are over: not before, and not
                         // later, without another word from the program.
                         Some(key) if self.again && self.p.now >= key + REACTS => {
@@ -2612,8 +3731,8 @@ mod tests {
     }
 
     /// What goes wrong with these steps, and how the screen looks then.
-    fn goes_wrong(draws: Draws, talk: usize, steps: &[Step]) -> Option<String> {
-        let mut a = Asking::new(draws, talk);
+    fn goes_wrong(draws: Draws, talk: usize, low: bool, steps: &[Step]) -> Option<String> {
+        let mut a = Asking::new(draws, talk, low);
         steps.iter().find_map(|step| {
             let wrong = a.does(*step)?;
             let screen = Screen::of(&a.p.term, None).rows.join("\n");
@@ -2634,7 +3753,7 @@ mod tests {
 
     /// Many sequences of steps, always the same ones, for each kind of program. `last`: what comes at the
     /// end of each. What goes wrong is told with as few steps as it takes.
-    fn try_all(answers: bool, last: impl Fn(u64) -> Option<Step>) {
+    fn try_all(answers: bool, low: bool, last: impl Fn(u64) -> Option<Step>) {
         const SIZES: [(u16, u16); 8] = [
             (80, 24),
             (40, 30),
@@ -2674,21 +3793,21 @@ mod tests {
             steps.extend([Step::Look, Step::Look]);
             steps.extend(last(seed));
             let talk = if seed % 4 == 0 { 0 } else { 20 };
-            if goes_wrong(draws, talk, &steps).is_none() {
+            if goes_wrong(draws, talk, low, &steps).is_none() {
                 continue;
             }
             let mut i = 0;
             while i < steps.len() {
                 let mut fewer = steps.clone();
                 fewer.remove(i);
-                if goes_wrong(draws, talk, &fewer).is_some() {
+                if goes_wrong(draws, talk, low, &fewer).is_some() {
                     steps = fewer;
                 } else {
                     i += 1;
                 }
             }
-            let what = goes_wrong(draws, talk, &steps).unwrap();
-            wrong.push(format!("{draws:?}, {talk}: {steps:?}: {what}"));
+            let what = goes_wrong(draws, talk, low, &steps).unwrap();
+            wrong.push(format!("{draws:?}, {talk}, {low}: {steps:?}: {what}"));
         }
         wrong.sort_by_key(|w| (w.len(), w.clone()));
         wrong.dedup();
@@ -2707,29 +3826,39 @@ mod tests {
 
     #[test]
     fn drawn_again_at_any_size_it_is_the_same_question() {
-        try_all(false, |_| None);
+        try_all(false, false, |_| None);
+    }
+
+    #[test]
+    fn on_a_low_pane_as_well() {
+        try_all(false, true, |_| None);
+        try_all(true, true, |_| None);
     }
 
     #[test]
     fn at_any_size_it_is_answered_until_it_is_drawn_again() {
-        try_all(true, |_| None);
+        try_all(true, false, |_| None);
     }
 
     /// The other side of it.
     #[test]
     fn another_question_is_another_one_at_any_size() {
-        for answers in [false, true] {
-            try_all(answers, |seed| Some(Step::Other(1 + seed as usize % 5)));
+        for (answers, low) in [(false, false), (true, false), (false, true), (true, true)] {
+            try_all(answers, low, |seed| {
+                Some(Step::Other(1 + seed as usize % 5))
+            });
         }
     }
 
     /// Found among many more sequences than the tests above have time for.
     #[test]
     fn these_went_wrong_once() {
+        use Draws::{Aside, Breaking, Changing, Clearing, Erasing, Placing};
         use Step::{Answer, Clock, Draw, Look, Other, Size};
-        let steps: [(Draws, &[Step]); 5] = [
+        let high: &[(Draws, usize, &[Step])] = &[
             (
-                Draws::Clearing,
+                Clearing,
+                20,
                 &[
                     Size(100, 16),
                     Size(40, 30),
@@ -2741,7 +3870,8 @@ mod tests {
                 ],
             ),
             (
-                Draws::Clearing,
+                Clearing,
+                20,
                 &[
                     Size(100, 16),
                     Size(40, 30),
@@ -2752,7 +3882,8 @@ mod tests {
                 ],
             ),
             (
-                Draws::Clearing,
+                Clearing,
+                20,
                 &[
                     Size(100, 16),
                     Size(40, 30),
@@ -2762,13 +3893,653 @@ mod tests {
                     Look,
                 ],
             ),
-            (Draws::Changing, &[Size(80, 24), Other(1)]),
-            (Draws::Changing, &[Size(80, 24), Draw(2), Look]),
+            (Changing, 20, &[Size(80, 24), Other(1)]),
+            (Changing, 20, &[Size(80, 24), Draw(2), Look]),
+            // The program leaves out other rows than before, or brings back what it had left out.
+            (Placing, 0, &[Size(40, 8), Other(1)]),
+            (Placing, 0, &[Size(40, 8), Look, Other(1)]),
+            (Placing, 20, &[Size(40, 8), Look, Look, Size(100, 16), Look]),
+            // A row went off the top, and came back when the screen got higher.
+            (
+                Breaking,
+                0,
+                &[Size(40, 8), Draw(2), Size(30, 14), Look, Other(3)],
+            ),
+            (
+                Erasing,
+                0,
+                &[
+                    Size(40, 8),
+                    Draw(2),
+                    Size(120, 50),
+                    Size(30, 14),
+                    Look,
+                    Other(3),
+                ],
+            ),
         ];
-        for (draws, steps) in steps {
-            let wrong = goes_wrong(draws, 20, steps);
-            assert_eq!(wrong, None, "{draws:?}: {steps:?}");
+        let low: &[(Draws, usize, &[Step])] = &[
+            // Something of the talk, or of the question itself, stood above it when it was not known where it begins.
+            (
+                Erasing,
+                0,
+                &[Size(30, 14), Look, Size(40, 30), Look, Draw(1), Look],
+            ),
+            (
+                Erasing,
+                0,
+                &[
+                    Size(30, 14),
+                    Look,
+                    Size(120, 50),
+                    Look,
+                    Size(40, 8),
+                    Draw(2),
+                    Look,
+                ],
+            ),
+            (
+                Breaking,
+                0,
+                &[
+                    Size(40, 30),
+                    Look,
+                    Size(40, 8),
+                    Size(40, 30),
+                    Look,
+                    Draw(1),
+                    Look,
+                ],
+            ),
+            (
+                Erasing,
+                20,
+                &[Size(39, 24), Look, Size(40, 30), Clock(55), Look],
+            ),
+            (
+                Clearing,
+                20,
+                &[
+                    Size(120, 50),
+                    Look,
+                    Draw(1),
+                    Look,
+                    Size(30, 14),
+                    Size(40, 30),
+                    Look,
+                    Draw(1),
+                    Look,
+                ],
+            ),
+            // Drawn for two sizes before anybody looked.
+            (
+                Changing,
+                20,
+                &[
+                    Size(120, 50),
+                    Look,
+                    Size(40, 8),
+                    Draw(2),
+                    Size(80, 60),
+                    Draw(1),
+                    Look,
+                    Size(30, 14),
+                    Draw(2),
+                    Look,
+                ],
+            ),
+            (Aside, 20, &[Draw(1), Size(80, 60), Look, Draw(1), Look]),
+            (Aside, 0, &[Draw(2), Size(120, 50), Look, Draw(2), Look]),
+            (
+                Aside,
+                20,
+                &[Size(120, 50), Draw(1), Size(39, 24), Answer, Draw(1), Look],
+            ),
+            (Erasing, 0, &[Size(30, 14), Look, Draw(2), Look]),
+            (Erasing, 0, &[Size(39, 24), Draw(2), Look, Draw(1), Look]),
+            (Breaking, 0, &[Size(30, 14), Look, Draw(2), Look]),
+            (
+                Changing,
+                20,
+                &[
+                    Draw(1),
+                    Size(80, 60),
+                    Draw(1),
+                    Look,
+                    Size(39, 24),
+                    Draw(1),
+                    Look,
+                ],
+            ),
+            (Clearing, 20, &[Size(30, 14), Draw(1), Look]),
+        ];
+        for (steps, low) in [(high, false), (low, true)] {
+            for (draws, talk, steps) in steps {
+                let wrong = goes_wrong(*draws, *talk, low, steps);
+                assert_eq!(wrong, None, "{draws:?}, {talk}, {low}: {steps:?}");
+            }
         }
+    }
+
+    /// Where nobody knows how the question begins, the program can take it for less than it looked like.
+    #[test]
+    fn the_end_of_it_alone_is_another_question() {
+        let own = "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n";
+        let asked = || {
+            let mut p = Pane::new(80, 24);
+            p.prints(&format!(
+                "I will look at it.\r\n\r\nBash command\r\n\r\n  make\r\n\r\n{own}"
+            ));
+            assert_eq!(p.settles(), Look::First);
+            let id = p.id();
+            (p, id)
+        };
+        let (mut p, id) = asked();
+        p.prints(&format!("\x1b[H\x1b[2J{own}"));
+        assert_eq!(p.offered(), None);
+        assert_eq!(p.settles(), Look::Next);
+        assert!(p.id().is_some() && p.id() != id);
+        // For another size it does not print again what it had said before. Nobody knows whether that was part of it, so it is
+        // another one, once. Then it is known where it begins.
+        for low in [false, true] {
+            let (mut p, first) = asked();
+            let all = format!("\x1b[H\x1b[2JBash command\r\n\r\n  make\r\n\r\n{own}");
+            p.resizes(100, 30);
+            p.prints(&all);
+            assert_eq!(p.settles(), Look::Next);
+            let id = p.id();
+            assert!(id.is_some() && id != first);
+            p.resizes(90, 28);
+            p.prints(&all);
+            assert_eq!((p.settles(), p.id()), (Look::Same, id.clone()));
+            if low {
+                // There is no room for the rest, so nobody can know.
+                p.resizes(80, 5);
+                p.prints(&format!("\x1b[H\x1b[2J{own}"));
+                assert_eq!((p.settles(), p.offered()), (Look::Ready, None));
+                assert!(p.q.low());
+            }
+            p.resizes(80, 24);
+            p.prints(&format!("\x1b[H\x1b[2J{own}"));
+            assert_eq!(p.settles(), Look::Next, "{low}");
+            assert!(p.id().is_some() && p.id() != id);
+        }
+    }
+
+    /// How a program draws its question where it leaves out the rows for which its pane has no room.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves {
+        /// Each row is put in its place on the other screen.
+        Placed,
+        /// There too, below two rows that are always there.
+        Titled,
+        /// There too, one row below the other.
+        Fed,
+        /// The same on the normal screen, and all of that is its own.
+        Printed,
+        /// At the end of the normal screen, below what was said before.
+        Below,
+    }
+
+    const LEAVES: [Leaves; 5] = [
+        Leaves::Placed,
+        Leaves::Titled,
+        Leaves::Fed,
+        Leaves::Printed,
+        Leaves::Below,
+    ];
+
+    const COMMAND: [&str; 3] = ["Bash command", "", "  make"];
+
+    /// The question about this command as the program draws it for the size that the pane has.
+    fn leaving(p: &Pane, how: Leaves, about: &[&str], own: &[&str]) -> String {
+        let height = usize::from(p.term.rows());
+        let title = if how == Leaves::Titled { 2 } else { 0 };
+        let mut rows: Vec<&str> = [about, &["", "Do you want to proceed?"], own].concat();
+        rows.drain(..rows.len().saturating_sub(height - 1 - title));
+        let first = match how {
+            Leaves::Below => height - rows.len(),
+            _ => 1 + title,
+        };
+        let line = |(i, row): (usize, &&str)| match how {
+            Leaves::Fed | Leaves::Printed => format!("{row}\x1b[K\r\n"),
+            _ => format!("\x1b[{};1H{row}\x1b[K", first + i),
+        };
+        let rows: String = rows.iter().enumerate().map(line).collect();
+        match how {
+            Leaves::Printed => format!("\x1b[H\x1b[J{rows}\x1b[{height};1H1 token"),
+            Leaves::Below => {
+                // It erases all of its last drawing.
+                let top = height.saturating_sub(COMMAND.len() + 2 + own.len()).max(1);
+                format!("\x1b[{top};1H\x1b[J{rows}\x1b[{height};1H1 token")
+            }
+            Leaves::Titled => {
+                format!(
+                    "\x1b[2J\x1b[1;1HAll that was said\x1b[2;1HIn 3 files{rows}\x1b[{height};1H1 token"
+                )
+            }
+            _ => format!("\x1b[2J\x1b[H{rows}\x1b[{height};1H1 token"),
+        }
+    }
+
+    fn asking_there(how: Leaves, own: &[&str]) -> (Pane, Ask) {
+        let mut p = Pane::new(80, 24);
+        match how {
+            Leaves::Below | Leaves::Printed => {
+                p.prints(&"It was said before.\r\n".repeat(40));
+            }
+            _ => p.prints("\x1b[?1049h"),
+        }
+        p.prints(&leaving(&p, how, &COMMAND, own));
+        assert_eq!(p.settles(), Look::First, "{how:?}");
+        let ask = p.offered().unwrap();
+        for rows in [22, 24] {
+            // Then it is known how it begins, also below what was said before.
+            p.resizes(80, rows);
+            p.prints(&leaving(&p, how, &COMMAND, own));
+            assert_eq!(
+                (p.settles(), p.id()),
+                (Look::Same, Some(ask.id.clone())),
+                "{how:?}"
+            );
+        }
+        (p, ask)
+    }
+
+    /// Nothing says that the next question is another one if the program leaves out where it is. So there is none to
+    /// answer until there is room for it.
+    #[test]
+    fn what_a_program_leaves_out_is_not_offered() {
+        let own = ["❯ 1. Yes", "  2. No"];
+        for how in LEAVES {
+            for rows in [2, 3, 4, 5, 7] {
+                if how == Leaves::Titled && rows < 4 {
+                    continue; // There is no room for any of it.
+                }
+                // The program takes the first one back in between, and asks something else. Or it does not.
+                for (other, says) in [
+                    (false, ""),
+                    (true, ""),
+                    (false, "Running make"),
+                    (true, "Running make"),
+                ] {
+                    let what = format!("{how:?} {rows} {other} {says:?}");
+                    let (mut p, first) = asking_there(how, &own);
+                    p.resizes(80, rows);
+                    // The program has not drawn anything since, so it is the same.
+                    assert_eq!(
+                        (p.settles(), p.id()),
+                        (Look::Same, Some(first.id.clone())),
+                        "{what}"
+                    );
+                    p.prints(&leaving(&p, how, &COMMAND, &own));
+                    assert_eq!(p.offered(), None, "{what}");
+                    assert_eq!(
+                        p.settles(),
+                        Look::Ready,
+                        "{what}: whoever has it on is told"
+                    );
+                    assert!(p.offered().is_none() && p.q.low() && p.q.stands(), "{what}");
+                    for _ in 0..2 {
+                        p.prints(&leaving(&p, how, &COMMAND, &own));
+                        assert_eq!((p.settles(), p.offered()), (Look::Same, None), "{what}");
+                    }
+                    if !says.is_empty() {
+                        p.prints(&format!("\x1b[2J\x1b[H{says}"));
+                    }
+                    let command = if other {
+                        ["Bash command", "", "  rm"]
+                    } else {
+                        COMMAND
+                    };
+                    p.prints(&leaving(&p, how, &command, &own));
+                    p.settles();
+                    if other && (rows == 7 && how != Leaves::Titled) {
+                        // There is room for the row that is different, so it is another one, as far as the pane shows it.
+                        let now = p.offered().unwrap_or_else(|| panic!("{what}"));
+                        assert_ne!(now.id, first.id, "{what}: {now:?}");
+                        assert!(now.lines.join("\n").contains(command[2]), "{what}: {now:?}");
+                        continue;
+                    }
+                    assert!(p.offered().is_none() && p.q.low(), "{what}");
+                    // Somebody makes the pane higher.
+                    p.resizes(80, 24);
+                    p.settles();
+                    assert_eq!(p.offered(), None, "{what}: what comes back there is old");
+                    p.prints(&leaving(&p, how, &command, &own));
+                    assert_ne!(
+                        p.settles(),
+                        Look::Same,
+                        "{what}: whoever waits for it is told"
+                    );
+                    let now = p.offered().unwrap_or_else(|| panic!("{what}"));
+                    assert!(now.lines.join("\n").contains(command[2]), "{what}: {now:?}");
+                    let same = !other && says.is_empty();
+                    assert_eq!(now.id == first.id, same, "{what}");
+                    assert!(!p.q.low() && now.choices.len() == 2, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Nor is it where nothing shows how the question begins. What is missing can be what was said before, or its first rows.
+    #[test]
+    fn what_can_be_left_out_is_not_offered() {
+        let own = ["❯ 1. Yes", "  2. No"];
+        for how in [Leaves::Printed, Leaves::Below] {
+            for rows in [4, 5] {
+                let what = format!("{how:?} {rows}");
+                let mut p = Pane::new(80, 24);
+                p.prints(&"It was said before.\r\n".repeat(40));
+                p.prints(&leaving(&p, how, &COMMAND, &own));
+                assert_eq!(p.settles(), Look::First, "{what}");
+                let first = p.id();
+                p.resizes(80, rows);
+                let other = ["Bash command", "", "  rm"];
+                for about in [COMMAND, other] {
+                    p.prints(&leaving(&p, how, &about, &own));
+                    p.settles();
+                    assert!(p.offered().is_none() && p.q.low(), "{what}");
+                }
+                p.resizes(80, 24);
+                p.settles();
+                assert_eq!(p.offered(), None, "{what}");
+                p.prints(&leaving(&p, how, &other, &own));
+                p.settles();
+                let now = p.offered().unwrap_or_else(|| panic!("{what}"));
+                assert!(Some(&now.id) != first.as_ref(), "{what}");
+                assert!(now.lines.join("\n").contains("rm"), "{what}: {now:?}");
+            }
+        }
+    }
+
+    /// What was said before comes back by itself on a higher pane, with rows of the question. If nobody has seen how that
+    /// begins, nobody can say which of them the program has drawn, so it comes back with another id. Its words are the same.
+    #[test]
+    fn what_comes_back_by_itself_was_not_drawn() {
+        let own = ["❯ 1. Yes", "  2. No"];
+        let mut p = Pane::new(80, 24);
+        p.prints(&"It was said before.\r\n".repeat(40));
+        p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+        assert_eq!(p.settles(), Look::First);
+        let first = p.offered().unwrap();
+        p.resizes(80, 5);
+        p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+        assert_eq!((p.settles(), p.offered()), (Look::Ready, None));
+        p.resizes(80, 24);
+        assert_eq!((p.settles(), p.offered()), (Look::Same, None));
+        p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+        assert_ne!(p.settles(), Look::Same);
+        let now = p.offered().unwrap();
+        assert_ne!(now.id, first.id);
+        assert_eq!((now.wording, now.lines), (first.wording, first.lines));
+        // From then on it is known.
+        p.resizes(80, 5);
+        p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+        assert_eq!((p.settles(), p.offered()), (Look::Ready, None));
+        p.resizes(80, 24);
+        p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+        assert_eq!((p.settles(), p.id()), (Look::Ready, Some(now.id)));
+    }
+
+    /// What was left of it on a low pane is another question where there is room.
+    #[test]
+    fn what_was_left_of_it_is_not_how_it_is_drawn() {
+        let own = ["❯ 1. Yes", "  2. No"];
+        for how in LEAVES {
+            for seen in [false, true] {
+                let what = format!("{how:?} {seen}");
+                let (mut p, first) = asking_there(how, &own);
+                p.resizes(80, 5);
+                p.prints(&leaving(&p, how, &COMMAND, &own));
+                assert_eq!((p.settles(), p.offered()), (Look::Ready, None), "{what}");
+                p.resizes(80, 24);
+                if seen {
+                    p.prints(&leaving(&p, how, &COMMAND, &own));
+                    assert_eq!(p.settles(), Look::Ready, "{what}");
+                    assert_eq!(p.id().as_ref(), Some(&first.id), "{what}");
+                }
+                let last = p.id();
+                p.prints(&leaving(&p, how, &[], &own));
+                p.settles();
+                let now = p.offered().unwrap_or_else(|| panic!("{what}"));
+                assert!(now.id != first.id && Some(now.id) != last, "{what}");
+            }
+        }
+    }
+
+    /// The same after a key at the pane, and while the mark moves in a menu where Enter takes what is marked.
+    #[test]
+    fn nor_is_the_next_one_after_a_key() {
+        let (one, two) = (["❯ Yes", "  No"], ["  Yes", "❯ No"]);
+        for how in LEAVES {
+            let (mut p, first) = asking_there(how, &one);
+            p.resizes(80, 5);
+            p.prints(&leaving(&p, how, &COMMAND, &one));
+            assert_eq!((p.settles(), p.offered()), (Look::Ready, None), "{how:?}");
+            for own in [two, one, two] {
+                p.q.on_steer(p.now);
+                p.prints(&leaving(&p, how, &COMMAND, &own));
+                assert_eq!((p.settles(), p.offered()), (Look::Same, None), "{how:?}");
+            }
+            assert!(p.types("\r"), "{how:?}: a key is for what stands there");
+            assert!(p.q.answered());
+            // It asks again, and nobody knows what.
+            p.prints(&leaving(&p, how, &["Bash command", "", "  rm"], &one));
+            for _ in 0..3 {
+                p.settles();
+                assert_eq!(p.offered(), None, "{how:?}");
+            }
+            assert!(
+                p.q.low(),
+                "{how:?}: 2 s after the key it is a question like any other"
+            );
+            p.resizes(80, 24);
+            p.prints(&leaving(&p, how, &["Bash command", "", "  rm"], &one));
+            p.settles();
+            let now = p.offered().unwrap();
+            assert!(
+                now.id != first.id && now.lines.join("\n").contains("rm"),
+                "{how:?}: {now:?}"
+            );
+        }
+    }
+
+    /// What is far above it is not part of a question, nor is what the program has not drawn itself.
+    #[test]
+    fn a_question_that_a_lower_pane_shows_is_offered() {
+        let own = ["❯ 1. Yes", "  2. No"];
+        let long: Vec<String> = (0..40)
+            .map(|i| format!("It was said before: {i}."))
+            .collect();
+        let talk: Vec<&str> = long.iter().map(String::as_str).chain(COMMAND).collect();
+        let mut p = Pane::new(80, 40);
+        p.prints("\x1b[?1049h");
+        p.prints(&leaving(&p, Leaves::Placed, &talk, &own));
+        assert_eq!(p.settles(), Look::First);
+        let id = p.id();
+        for rows in [30, 22, 18, 22, 40] {
+            p.resizes(80, rows);
+            for _ in 0..2 {
+                p.prints(&leaving(&p, Leaves::Placed, &talk, &own));
+                assert_eq!((p.settles(), p.id()), (Look::Same, id.clone()), "{rows}");
+            }
+        }
+        // All that this one draws is there.
+        let (mut p, first) = asking_there(Leaves::Below, &own);
+        for rows in [16, 12, 9, 24] {
+            p.resizes(80, rows);
+            for _ in 0..2 {
+                p.prints(&leaving(&p, Leaves::Below, &COMMAND, &own));
+                assert_eq!(
+                    (p.settles(), p.id()),
+                    (Look::Same, Some(first.id.clone())),
+                    "{rows}"
+                );
+            }
+        }
+        // It would have had room for more, so what it shows is all of it, and another one.
+        for how in [Leaves::Placed, Leaves::Titled, Leaves::Fed] {
+            let (mut p, first) = asking_there(how, &own);
+            p.resizes(80, 14);
+            p.prints(&leaving(&p, how, &[], &own));
+            p.settles();
+            assert!(p.id().is_some() && p.id() != Some(first.id), "{how:?}");
+        }
+    }
+
+    /// The program goes up and draws again for another size, and asks something else in the same moment: what is only the end of
+    /// the last question. What was said before stands right above that then, and not what was asked.
+    #[test]
+    fn the_end_of_it_below_what_was_said_is_another_question() {
+        let own = "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n";
+        let q = format!(
+            "Bash command\r\n\r\n  make step1 and then put everything in its place\r\n\r\n{own}"
+        );
+        for (cols, rows) in [(80, 20), (80, 40), (120, 24), (40, 24), (30, 20)] {
+            for (next, same) in [(q.as_str(), true), (own, false)] {
+                let what = format!("{cols}x{rows} {same}");
+                let mut p = Pane::new(80, 24);
+                p.prints(&format!("{}\r\n{q}", "It was said before.\r\n".repeat(40)));
+                assert_eq!(p.settles(), Look::First);
+                let first = p.id();
+                p.resizes(cols, rows);
+                // It goes up as many rows as it has printed, and a narrower pane has more of them.
+                p.prints(&format!("\x1b[7A\x1b[J{next}"));
+                let found = p.settles();
+                assert!(p.id().is_some(), "{what}");
+                assert_eq!(p.id() == first, same, "{what}: {found:?}");
+            }
+        }
+    }
+
+    /// A pane that has just as many rows as the question. What was said before has gone off then, and nobody knows whether
+    /// something of the question has. With room to spare it comes back, as another one. Then it is known how it begins, and
+    /// a low pane takes nothing from it.
+    #[test]
+    fn a_pane_that_is_just_high_enough_loses_nothing() {
+        let rows = [
+            "Bash command",
+            "",
+            "  make",
+            "",
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No",
+        ];
+        let q = rows.join("\r\n") + "\r\n";
+        for clear in ["\x1b[7A\x1b[J", "\x1b[H\x1b[2J"] {
+            let mut p = Pane::new(80, 24);
+            p.prints(&format!("{}\r\n{q}", "It was said before.\r\n".repeat(40)));
+            assert_eq!(p.settles(), Look::First);
+            let first = p.id();
+            p.resizes(80, 8);
+            p.prints(&format!("{clear}{q}"));
+            assert_eq!((p.settles(), p.offered()), (Look::Ready, None), "{clear:?}");
+            p.resizes(80, 24);
+            p.prints(&format!("{clear}{q}"));
+            assert_ne!(p.settles(), Look::Same, "{clear:?}");
+            let second = p.id();
+            assert!(second.is_some() && second != first, "{clear:?}");
+            for size in [8, 24, 9, 8] {
+                p.resizes(80, size);
+                p.prints(&format!("{clear}{q}"));
+                assert_eq!(
+                    (p.settles(), p.id()),
+                    (Look::Same, second.clone()),
+                    "{clear:?} {size}"
+                );
+            }
+        }
+    }
+
+    /// A smaller size cuts off what stands on the other screen, and the program moves nothing but the mark.
+    #[test]
+    fn a_mark_that_moves_alone_is_seen_where_rows_are_cut_off() {
+        for (yes, no) in [("Yes", "No"), ("1. Yes", "2. No")] {
+            for moves in [false, true] {
+                let mut p = Pane::new(80, 24);
+                p.prints(&format!(
+                    "\x1b[?1049h\x1b[2J\x1b[HBash command\r\n\r\n  make\r\n\r\nDo you want to proceed?\r\n❯ {yes}\r\n  {no}\r\n"
+                ));
+                assert_eq!(p.settles(), Look::First);
+                let first = p.offered().unwrap();
+                p.resizes(80, 6);
+                if moves {
+                    p.prints("\x1b[4;1H \x1b[5;1H❯\x1b[6;1H");
+                }
+                p.settles();
+                let (now, digits) = (p.offered().unwrap(), yes.starts_with('1'));
+                assert_eq!(
+                    now.id != first.id,
+                    moves && !digits,
+                    "{yes} {moves}: {now:?}"
+                );
+                let marked = now.lines.iter().find(|l| l.contains('❯')).unwrap();
+                assert!(
+                    digits || marked.contains(if moves { no } else { yes }),
+                    "{now:?}"
+                );
+            }
+        }
+    }
+
+    /// Enter takes what is marked, also where the pane is too low to show what the question is about.
+    #[test]
+    fn a_mark_that_moves_on_a_low_pane_is_another_id() {
+        let list = |marked| {
+            let own = choices(["Yes", "No"], marked, false);
+            own.replace("Do you", "Bash command\r\n\r\n  make\r\n\r\nDo you")
+        };
+        for (rows, aside) in low() {
+            let mut p = asking_low(&list(1), rows, aside);
+            // Now it is known how it is drawn.
+            p.prints(&list(1));
+            p.settles();
+            for marked in [2, 1, 2] {
+                let before = p.offered().unwrap();
+                p.q.on_steer(p.now);
+                p.prints(&list(marked));
+                assert_eq!(p.offered(), None, "{rows} {aside}");
+                p.settles();
+                let now = p.offered().unwrap();
+                assert_ne!(now.id, before.id, "{rows} {aside} {marked}");
+                let row = now.lines.iter().find(|l| l.contains('❯')).unwrap();
+                assert!(row.contains(["Yes", "No"][marked - 1]), "{now:?}");
+            }
+        }
+    }
+
+    /// A program in a program: the outer one keeps its first row, and all others go up below that (`ESC [ 2 ; 5 r`).
+    /// Nothing is kept of what goes off there either.
+    #[test]
+    fn a_question_can_go_off_below_a_row_that_stays() {
+        let inner = |command: &str| {
+            let rows = ["Bash command", "", command, "  and then test", ""];
+            let own = ["Do you want to proceed?", "❯ 1. Yes", "  2. No"];
+            let rows = rows.iter().chain(&own);
+            let rows: String = rows.map(|r| format!("\x1b[5;1H\n{r}")).collect();
+            format!("\x1b[2;5r{rows}\x1b[r\x1b[5;9H")
+        };
+        let mut p = Pane::new(60, 5);
+        p.prints("\x1b[?1049h\x1b[H\x1b[2J0:make  1:sh*  12:00");
+        p.prints(&inner("  make"));
+        assert_eq!(p.settles(), Look::First);
+        let rows = Screen::of(&p.term, None).rows;
+        assert!(rows[0].starts_with("0:make") && rows[1].is_empty());
+        // Nobody has seen how it begins. From then on it is known.
+        p.prints(&inner("  make"));
+        p.settles();
+        let id = p.id();
+        assert!(id.is_some());
+        for _ in 0..3 {
+            p.prints(&inner("  make"));
+            assert_eq!((p.settles(), p.id()), (Look::Same, id.clone()));
+        }
+        p.prints(&inner("  make install"));
+        assert_eq!(p.offered(), None);
+        p.settles();
+        assert!(p.id().is_some() && p.id() != id);
     }
 
     /// Whatever a program prints, on a screen of any size, whenever somebody looks, types or answers.

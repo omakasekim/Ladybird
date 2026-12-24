@@ -184,6 +184,20 @@ case $1 in
     menu() { printf '\\033[2J\\033[Hgit push\\n\\nDo you want to proceed?\\n%s 1. Yes\\n%s 2. No\\n' "$1" "$2"; }
     menu '\u276f' ' '; dd bs=3 count=1 >/dev/null 2>&1
     menu ' ' '\u276f'; echo "marks[$(dd bs=1 count=1 2>/dev/null)]" >> '${got}' ;;
+  low)
+    stty -icanon -echo min 1; printf '\\033[?1049h'
+    (while :; do
+      h=$(stty size </dev/tty); h=\${h% *}
+      if [ "$h" != "$was" ]; then
+        was=$h; set -- 'npm publish' '' 'Do you want to proceed?' '\u276f 1. Yes' '  2. No'
+        while [ $# -ge "$h" ]; do shift; done
+        n=0; out='\\033[2J'
+        for row; do n=$((n + 1)); out="$out\\033[$n;1H$row"; done
+        printf "$out\\033[$h;1Hready"
+      fi
+      sleep 0.05
+    done) &
+    echo "low[$(dd bs=1 count=1 2>/dev/null)]" >> '${got}'; kill $! ;;
 esac
 printf '\\033[2J\\033[Hdone\\033]7711;status=working\\a'; sleep 600
 `);
@@ -249,9 +263,27 @@ printf '\\033[2J\\033[Hdone\\033]7711;status=working\\a'; sleep 600
       await sleep(600);
       await pg.keyboard.press('Enter');
       ok('stays: and the button works', await until(() => heard().endsWith('marks[2]'), 4000) !== null, heard());
+      lb('close', 'marks');
+      // A full-screen program leaves out what its pane has no room for, and nobody can tell whether it asks the same then.
+      const low = (await runs('low')).pane.id;
+      ok('stays: a question that fills its pane', await shows('low', 'npm publish') !== null);
+      const whole = await idOf('low');
+      await pg.evaluate(() => { window.__was = window.__card('low'); });
+      const note = () => pg.evaluate(() => {
+        const c = window.__card('low');
+        return JSON.stringify({ card: c === window.__was, note: /too low to show all of the question/.test(c?.querySelector('p.dim:not([hidden])')?.textContent || ''),
+          open: [...(c?.querySelectorAll('.choices button') || [])].map((b) => !b.disabled) });
+      });
+      await api('pane.resize', { target: low, cols: 80, rows: 4 });
+      ok('stays: a pane that is too low for it says so, and the buttons are off', await until(async () => await note() === '{"card":true,"note":true,"open":[false,false]}', 8000) !== null && !(await idOf('low')), await note());
+      await api('pane.resize', { target: low, cols: 80, rows: 24 });
+      ok('stays: with room again it is the same question', await until(async () => await note() === '{"card":true,"note":false,"open":[true,true]}', 8000) !== null && await idOf('low') === whole, await note());
+      await sleep(600);
+      await pg.evaluate(() => window.__card('low').querySelector('.choices button:nth-child(2)').click());
+      ok('stays: and has its answer', await until(() => heard().endsWith('low[2]'), 4000) !== null, heard());
       await clean('stays', pg);
       await pg.close();
-      lb('close', 'marks');
+      lb('close', 'low');
     });
 
     // ---- nobody approves what they were not shown ---------------------------------------------

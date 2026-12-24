@@ -755,6 +755,112 @@ fn the_same_question_in_the_same_place_is_offered_again_by_itself() {
     });
 }
 
+/// The pane is too low for the question: what it is about has gone off the top, and all that can be seen of the
+/// next one is the same. The program takes the first one back without a key, and asks the next. A tap that was meant
+/// for the first one does not answer it.
+#[test]
+fn on_a_low_pane_the_next_question_has_another_id() {
+    std::thread::scope(|s| {
+        for (name, screen) in [("asklow1", ""), ("asklow2", "\\033[?1049h")] {
+            s.spawn(move || {
+                let script = format!(
+                    "stty -icanon -echo min 1; until [ -e \"$LOG.0\" ]; do sleep 0.02; done; printf '{screen}'; \
+                     for i in 1 2 2; do printf '\\033[H\\033[2JBash command\\n\\n  make step%s\\n\\n' $i; {MENU}; \
+                     n=$((n + 1)); echo \"$n asks $i\" >>\"$LOG\"; [ $n = 3 ] || until [ -e \"$LOG.$n\" ]; do sleep 0.02; done; \
+                     done; {KEY}; sleep 60"
+                );
+                let mut d = Desk::new(name, &script);
+                let go = |d: &Desk, n: usize| {
+                    std::fs::write(d.log.with_extension(n.to_string()), "").unwrap();
+                };
+                d.resize(60, 5);
+                go(&d, 0);
+                let first = d.asked();
+                assert!(!first.to_string().contains("step1"), "{name}: {first}");
+                go(&d, 1);
+                d.wrote(2);
+                // From the moment that the server has it on, nobody is offered the first one.
+                d.until(&format!("{name}: it is still offered"), |r| {
+                    r["ask"]["id"] != first["id"]
+                });
+                let r = d.answer(&first, "1");
+                assert_eq!(r["error"]["code"], "conflict", "{name}: {r}");
+                let second = d.asked();
+                assert_ne!(second["id"], first["id"], "{name}");
+                assert_ne!(second["wording"], first["wording"], "{name}");
+                assert_eq!(second["lines"], first["lines"], "{name}");
+                assert_eq!(second["cut"], "above", "{name}: {second}");
+                // Drawn once more it is the same, though not all of it can be seen.
+                go(&d, 2);
+                d.wrote(3);
+                std::thread::sleep(Duration::from_millis(1000));
+                assert_eq!(d.asked()["id"], second["id"], "{name}");
+                let r = d.answer(&first, "1");
+                assert_eq!(r["error"]["code"], "conflict", "{name}: {r}");
+                assert!(d.answer(&second, "2")["error"].is_null(), "{name}");
+                assert_eq!(d.wrote(4)[3], "2 2", "{name}");
+            });
+        }
+    });
+}
+
+/// A full-screen program leaves out what its pane has no room for. So there is nothing to answer until there is room again,
+/// and then it is the same question, or another one that was asked meanwhile without a word.
+#[test]
+fn a_question_that_its_pane_is_too_low_for_is_not_offered() {
+    // It looks at its size by itself, and draws again when that is another one or when it asks something else.
+    let script = "stty -icanon -echo min 1; printf '\\033[?1049h'; \
+         (while :; do h=$(stty size </dev/tty); h=${h% *}; i=1; [ ! -e \"$LOG.next\" ] || i=2; \
+           if [ \"$h $i\" != \"$was\" ]; then was=\"$h $i\"; \
+             set -- 'Bash command' '' \"  make step$i\" '' 'Do you want to proceed?' '❯ 1. Yes' '  2. No'; \
+             while [ $# -ge \"$h\" ]; do shift; done; n=0; out='\\033[2J'; \
+             for row; do n=$((n + 1)); out=\"$out\\033[$n;1H$row\"; done; \
+             printf \"$out\\033[$h;1Hstep $i\"; echo \"drawn $h $i\" >>\"$LOG\"; fi; sleep 0.05; done) & \
+         k=$(dd bs=1 count=1 2>/dev/null); kill $!; echo \"got $k\" >>\"$LOG\"; sleep 60";
+    std::thread::scope(|s| {
+        for (name, other) in [("askroom1", false), ("askroom2", true)] {
+            s.spawn(move || {
+                let mut d = Desk::new(name, script);
+                let mut told = d.news();
+                let first = d.asked();
+                while told(name).is_null() {}
+                d.resize(80, 5);
+                let low = |r: &Value| r["low"] == true;
+                let r = d.until(&format!("{name}: it is still offered"), low);
+                assert_eq!((&r["drawing"], r.get("ask")), (&json!(true), None), "{r}");
+                assert_eq!(r["attention"]["need"], "approval", "{name}: it still waits");
+                // Whoever has it on hears of it.
+                told("nothing to answer now");
+                if other {
+                    std::fs::write(d.log.with_extension("next"), "").unwrap();
+                    while !d.wrote(3)[2].ends_with(" 2") {}
+                }
+                // For as long as the pane is that low.
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(1500) {
+                    let r = d.answer(&first, "1");
+                    assert_eq!(r["error"]["code"], "conflict", "{name}: {r}");
+                    let r = d.row();
+                    assert!(r["ask"].is_null() && r["low"] == true, "{name}: {r}");
+                }
+                d.resize(80, 24);
+                told("there is room again");
+                let now = d.asked();
+                let step = if other { "make step2" } else { "make step1" };
+                assert!(now["lines"].to_string().contains(step), "{name}: {now}");
+                assert_eq!(now["id"] != first["id"], other, "{name}: {now}");
+                if other {
+                    let r = d.answer(&first, "1");
+                    assert_eq!(r["error"]["code"], "conflict", "{name}: {r}");
+                }
+                assert!(d.answer(&now, "2")["error"].is_null(), "{name}");
+                let got = d.wrote(if other { 5 } else { 4 });
+                assert_eq!(got.last().unwrap(), "got 2", "{name}: {got:?}");
+            });
+        }
+    });
+}
+
 /// A pane that waits has a question to answer, has its answer, or is still drawing: the list says which,
 /// and an event tells of each change.
 #[test]

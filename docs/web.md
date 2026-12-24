@@ -98,7 +98,9 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
   each pane, what it asks, and buttons for the choices it offers, or a field for a line of text
   (docs/attention.md, "Answering"). The card has the whole screen of the pane, the question in view and
   the rest above it. When the question may begin above the screen, a warning at the buttons says so and
-  leads to the pane. An empty answer is not sent; **Press Enter** is a button of its own. An answer goes to the question you saw or nowhere: if the pane has
+  leads to the pane. While a pane is too low for its question and the program leaves out a part of it, the
+  card says so and its buttons are off. An empty answer is not sent; **Press Enter** is a button of its own.
+  An answer goes to the question you saw or nowhere: if the pane has
   moved on, the page says so. Taps within half a second of a change in the list are not sent, because
   they were meant for what was there before; the page says that too. A card stays, with what you have typed, the
   cursor and the focus, as long as its pane asks the same: other text on that screen, another size of the pane,

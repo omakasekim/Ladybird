@@ -248,7 +248,7 @@ Added in v0.6
   since, unread, bell, finished? }` (additive, omitted when empty). `attention.list { agents?, needs? }` →
   `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd,
   session, tab }] }`;
-  a pane that asks something has `ask { id, wording, lines, begins?, choices, text, enter, secret, cut? }` once its screen has settled (until then `drawing: true`, and `answered: true` after an answer), and `attention.answer { target, ask,
+  a pane that asks something has `ask { id, wording, lines, begins?, choices, text, enter, secret, cut? }` once its screen has settled (until then `drawing: true`, with `low: true` while the pane is too low for all of it, and `answered: true` after an answer), and `attention.answer { target, ask,
   choice | text | enter }` (v0.9) types the answer if it still asks the same.
   `attention.ack { target }` clears unread/bell/finished. `wait` gains `until: "done"|"exit"|"idle"|"prompt"` and
   `fresh` (only a command that ends after the call counts) and its result gains `attention`. New event

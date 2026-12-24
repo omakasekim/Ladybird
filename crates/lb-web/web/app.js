@@ -89,6 +89,7 @@ const KO = {
   'Not sent: {0} does not ask that just now.': '보내지 않았습니다. {0}의 질문이 바뀌었거나 끝났거나, 화면이 바뀌는 중입니다.', 'Not sent: {0}': '보내지 않았습니다: {0}',
   'Not sent: this has just changed. Press again if you mean it.': '보내지 않았습니다. 방금 내용이 바뀌었습니다. 맞으면 다시 누르세요.',
   'It waits, but its screen is still changing.': '답을 기다리지만 화면이 아직 바뀌고 있습니다.',
+  'Its pane is too low to show all of the question. Make it higher, or answer there.': '패널이 낮아서 질문이 다 보이지 않습니다. 패널을 높이거나 패널에서 답하세요.',
   'It has its answer. If it goes on waiting, answer in the pane.': '답을 받았습니다. 계속 기다리면 패널에서 답하세요.',
   'Yes': '예', 'No': '아니요', 'Press Enter': 'Enter 누르기', 'Type an answer first.': '먼저 답을 입력하세요.',
   'Go to the start of the text': '글의 처음으로', 'Open the pane': '패널 열기',
@@ -2096,6 +2097,7 @@ const CUT = {
   size: 'Not all of it is here: the text is too long.',
 };
 const ANSWERED = 'It has its answer. If it goes on waiting, answer in the pane.';
+const LOW = 'Its pane is too low to show all of the question. Make it higher, or answer there.';
 
 // The card of a pane that waits. `show` brings a newer row of the list into it, without touching what
 // somebody typed, and says whether anything in it moved.
@@ -2118,14 +2120,13 @@ function askCard(r) {
   if (!ask) {
     c.show = (r) => {
       age.textContent = ago(r.elapsed_s);
-      const text = tr(r.answered ? ANSWERED : r.drawing ? 'It waits, but its screen is still changing.' : 'It rang the bell.');
+      const text = tr(r.answered ? ANSWERED : r.low ? LOW : r.drawing ? 'It waits, but its screen is still changing.' : 'It rang the bell.');
       if (state.textContent === text) return false;
       state.textContent = text;
       return true;
     };
     return c;
   }
-  state.textContent = tr(ANSWERED);
   state.hidden = true;
   const q = el('pre');
   // Scrolls by keyboard too.
@@ -2157,7 +2158,7 @@ function askCard(r) {
   c.show = (r) => {
     age.textContent = ago(r.elapsed_s);
     // Nobody knows yet what comes of it.
-    if (!r.ask && !r.answered) return false;
+    if (!r.ask && !r.answered && !r.low) return false;
     let moved = false;
     if (r.ask) {
       moved = showQuestion(li, r.ask.lines.join('\n'));
@@ -2176,8 +2177,9 @@ function askCard(r) {
     c.open = !!r.ask;
     enable();
     // Most programs go on at once: nothing has to be said about an answer from here until they do not.
-    const told = !!r.answered && !(c.sent && performance.now() - c.sent < 2000);
-    if (state.hidden === told) { state.hidden = !told; moved = true; }
+    const late = !(c.sent && performance.now() - c.sent < 2000);
+    const told = r.low ? tr(LOW) : r.answered && late ? tr(ANSWERED) : '';
+    if (state.textContent !== told) { state.textContent = told; state.hidden = !told; moved = true; }
     return moved;
   };
   if (S.role === 'viewer') { li.append(el('p', 'dim', tr('View only: this link cannot answer.'))); return c; }

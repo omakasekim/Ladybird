@@ -615,6 +615,11 @@ impl PaneRt {
     /// After a queue overflow: queue a fresh snapshot for `conn`, atomically with new output.
     /// This takes a while: not for a runtime worker.
     pub fn resync(&self, conn: &Arc<ConnQueue>) {
+        self.resync_while(conn, || ());
+    }
+
+    /// `made` runs once the snapshot is made, before anything is queued.
+    fn resync_while(&self, conn: &Arc<ConnQueue>, made: impl FnOnce()) {
         let plan = conn.plan(self.num);
         if plan.slow() {
             // Output that is not parsed yet would go out as it is, up to 4 MiB of it.
@@ -622,6 +627,7 @@ impl PaneRt {
         }
         let mut inner = self.inner.lock();
         let (snapshot, had) = self.packed(&mut inner, conn, &plan);
+        made();
         let f = self.feed.lock();
         if !f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) || !conn.is_behind(self.num) {
             // Detached, or attached again, which gave it a snapshot.
@@ -1604,32 +1610,34 @@ mod tests {
         assert!(matches!(items.pop_front(), Some(Out::Data(1, b)) if b == "0\r\n"));
         assert!(items.is_empty());
 
-        // Counting up, while the client falls behind again and again, until some of it has come while a
-        // snapshot was made. How soon that is depends on what else the computer has to do.
-        let late = Arc::new(AtomicBool::new(false));
-        let count = std::thread::spawn({
-            let (rt, late) = (rt.clone(), late.clone());
+        // Counting up, while the client falls behind again and again. One number comes while each snapshot is made,
+        // and the others whenever the computer gets to them.
+        let count = Arc::new(Mutex::new(0));
+        let more = {
+            let (rt, count) = (rt.clone(), count.clone());
             move || {
-                let (t, mut n) = (Instant::now(), 0);
-                let more = |n| n < 60_000 || !late.load(Ordering::Relaxed);
-                while more(n) && t.elapsed() < Duration::from_secs(60) {
-                    n += 1;
-                    rt.push_output(Bytes::from(format!("{n}\r\n")), None);
-                }
-                n
+                let mut n = count.lock();
+                *n += 1;
+                rt.push_output(Bytes::from(format!("{n}\r\n")), None);
             }
+        };
+        let others = std::thread::spawn({
+            let more = more.clone();
+            move || (0..60_000).for_each(|_| more())
         });
         let mut shown = Terminal::new(80, 24, SCROLLBACK_LINES);
         shown.feed(b"0\r\n");
         let mut lines = Vec::<usize>::new();
         let mut last = false;
         while !last {
-            last = count.is_finished();
+            last = others.is_finished();
             let too_much = Bytes::from(vec![0; crate::conn::DATA_LIMIT + 1]);
             conn.push_data(1, &too_much);
             assert!(conn.is_behind(1));
-            rt.resync(&conn);
+            rt.resync_while(&conn, &more);
             conn.take(&mut items);
+            assert!(matches!(items.front(), Some(Out::Snapshot(1, _))));
+            assert!(items.len() > 1, "what came while it was made is lost");
             for o in items.drain(..) {
                 match o {
                     Out::Snapshot(1, s) => {
@@ -1637,7 +1645,6 @@ mod tests {
                         shown.feed_snapshot(&s);
                     }
                     Out::Data(1, b) => {
-                        late.store(true, Ordering::Relaxed);
                         shown.feed(&b);
                     }
                     _ => panic!("only output and snapshots"),
@@ -1647,8 +1654,7 @@ mod tests {
             lines = text.lines().map(|l| l.parse().unwrap()).collect();
             assert!(lines.windows(2).all(|w| w[1] == w[0] + 1), "{text}");
         }
-        assert_eq!(lines.last(), Some(&count.join().unwrap()));
-        let late = late.load(Ordering::Relaxed);
-        assert!(late, "nothing came while a snapshot was made");
+        others.join().unwrap();
+        assert_eq!(lines.last(), Some(&*count.lock()));
     }
 }

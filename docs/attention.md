@@ -181,7 +181,21 @@ What stands above a question can change by itself. A higher pane brings back wha
 drawings of the same question, and a narrower one breaks its rows, so that a program that draws again leaves some of the
 old ones behind. So where nothing on the screen says where the question begins, it is taken from what the program prints when
 it draws all of it again: after it has cleared the screen, or for another size. From then on, what stands above
-that counts only if it was printed since the last look: then the question has got longer, and is another one.
+that counts only if it was printed since the last look: then the question has got longer, and is another one. So is one
+that is drawn with less than what stood there, for nobody knows whether only what was said before it is missing.
+
+A pane can be too low for the whole question. Its first rows go off the top then, and another question can end in the very
+same rows. So what the program draws there is compared with how it was drawn before, and with up to 200 rows above the
+screen. If it is the same to the letter, it is the same question. If it is not, or if nobody can know, it is another
+one, with an `id` and a `wording` of its own and `cut: "above"`, and an answer to the last one is refused.
+
+Many programs do not print the rows for which they have no room, so nothing says whether these are still the same. When
+the pane gets too low for the question that stands there, the question is not offered until there is room again: the row in
+the list has `"low": true`, and an answer is refused with `conflict`. What comes back then is compared with what stood there
+before. It has the same `id` if it is the same, and another one if the program has gone on to its next question meanwhile.
+Where nothing on the screen says where the question begins, that concerns the rows down from 14 above the choices, and
+not what was said further up. Then a question that just fills its pane is not offered either, for the rows that are missing
+above it could belong to it.
 
 An answer uses the question up, and so does any key that somebody types at the pane. What still stands there after
 that is not offered again until the program asks anew: in other words, in the same words further down, or in the
@@ -204,6 +218,8 @@ While a pane waits and there is nothing to answer, its row says why, in the plac
 - `"answered": true`: the question has its answer, and the program has not gone on yet or still has its 2 s.
 - `"drawing": true`: the screen has not settled yet. Or the program still has its 2 s, and the key came before anybody
   had seen the question, or the question was gone in the meantime.
+- `"drawing": true` with `"low": true`: the pane is too low for its question, and the program leaves out some of it. Make the
+  pane higher, or answer there.
 
 The event `pane.attention` comes when a question can be answered and when it has its answer, also when `attention`
 itself stays as it was. It does not come each time a screen begins to change.
@@ -211,8 +227,16 @@ itself stays as it was. It does not come each time a screen begins to change.
 Arrow keys and the wheel at the pane answer nothing: they move the mark, and the digits of a menu choose the same as
 before. Focus reports, mouse movements and what a terminal answers by itself are no keys.
 
-In two cases the same question gets another `id`, and goes on waiting since the same time: in a menu without numbers another
-row is marked, so Enter would take something else; or a number in the question has changed, which can be what matters.
+In four cases the same question gets another `id`, and goes on waiting since the same time:
+
+- In a menu without numbers another row is marked, so Enter would take something else.
+- A number in the question has changed, which can be what matters.
+- It has more rows than its pane, and nobody can know whether what the program draws is what stood there before. That is so
+  on the other screen of a terminal, which full-screen programs use, for nothing is kept there of what goes off the top. It
+  happens once, for from then on it is known how it is drawn.
+- Its pane was too low for it and has room again, but nothing had shown where it begins, for example because what was said
+  before stands right above it. A higher pane brings such rows back by itself, whatever is asked now. The `wording` stays, so
+  the page keeps the card.
 
 Limits:
 
@@ -225,9 +249,20 @@ Limits:
 - A question with a number that changes every second has another `id` every second. The pane is the better place for it too.
 - A key that was typed before its question was even printed does not count when the screen had been quiet until then: that
   question is offered although it has its answer.
-- A question that is only the end of the last one counts as that one, as long as nothing has shown where it began.
-- Where the pane is too low for the whole question, and the program does not clear the screen before it draws, a difference above
-  the top is not seen. Its `cut` says that something is missing.
+- When the pane has just got another size and nothing had shown where the question begins, a program may leave out or break
+  in other places what it had said before. So what is different more than 14 rows above the choices does not count then.
+- A program that asks on a pane which is already too low for that, and prints only the rows for which it has room, does not say
+  that others are missing. The question is offered with what the pane shows. The next one keeps the `id` if these rows are the
+  same and the program has gone on to it without a word in between and without a key.
+  The same goes for one that leaves out rows of its question while four empty ones or more are together on its screen, for
+  that looks as if there was room.
+- A program can take its question back by itself, without any key, and put another one in its place. If it does that in the
+  moment in which an answer is on its way, the key is already past the server's last look, and the new question gets it.
+  Nobody can call it back. The agents that Ladybird knows wait for a key before they ask the next thing.
+- A program that prints all of its conversation again for each size of its pane can get another `id` for the same question when
+  the size changes, if the pane was too low for the question when it was first seen.
+- A question that has no room in its pane has another `id` each time that it is drawn if the program prints more than 64 KiB
+  for that without clearing the screen.
 
 ### Is that all of the question?
 
@@ -284,7 +319,7 @@ settled (350 ms of quiet), never per byte.
 
 | Method | Result |
 |---|---|
-| `attention.list { agents?, needs? }` | `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd, session, tab, ask? \| answered? \| drawing? }] }`. With `agents`, only agent panes. With `needs`, only panes with a badge (an idle `prompt` does not count) |
+| `attention.list { agents?, needs? }` | `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd, session, tab, ask? \| answered? \| drawing?, low? }] }`. With `agents`, only agent panes. With `needs`, only panes with a badge (an idle `prompt` does not count) |
 | `attention.answer { target, ask, choice \| text \| enter }` | `{ pane }`. See "Answering" |
 | `attention.ack { target }` | `{}`. Clears unread, bell and finished |
 | `wait { target, until?, fresh?, timeout_s? }` | `{ exit_code, status, attention }`. `until`: `done` (default: exit, or done/failed), `exit`, `idle` (not working), `prompt` (approval, input, bell or a shell prompt). With `fresh`, only a command end or exit after the last `pane.input` to the pane (within a minute, used once) or after the call counts |
