@@ -1,0 +1,196 @@
+# A tag vX.Y.Z becomes the packages of a release: the Mac app and both Linux archives are built, and each is
+# installed and used in a new home. What comes out, with checksums, the text from CHANGELOG.md and the Homebrew
+# files, is the artifact `release-X.Y.Z` of the run. Nothing is published here, and this workflow has no right
+# to: packaging/publish.sh does that, for whoever makes the release and under their name.
+#
+# Started by hand ("Run workflow") it is a rehearsal: everything the same, without a tag.
+#
+# Nothing here uses a cache: what is released is made from the tag, Cargo.lock and the compiler alone.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  text:
+    name: Version and text
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag, Cargo.toml and CHANGELOG.md agree
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=v$version; fi
+          packaging/release-text.py "$tag" >text.md
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          cat text.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-text
+          path: text.md
+          retention-days: 7
+
+  # GitHub has few of these computers. If none comes free within 15 minutes the job is cancelled:
+  # `gh run rerun ID --failed` goes on from there, and packaging/publish.sh does that by itself.
+  mac:
+    name: macOS arm64
+    needs: text
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.text.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Without the crates: this is also the first build on a new computer, as README describes it.
+      - uses: ./.github/actions/setup
+        with:
+          crates: "false"
+      - name: Build
+        run: scripts/bundle-macos.sh
+      # The version it is built with decides how macOS 26 and later draw the frame and buttons of its window.
+      - name: It is for macOS 13 and newer, and built with 26 or newer
+        run: |
+          for program in dist/Ladybird.app/Contents/MacOS/*; do
+            build=$(vtool -show-build "$program")
+            needs=$(awk '$1 == "minos" { print $2 }' <<<"$build")
+            sdk=$(awk '$1 == "sdk" { print $2 }' <<<"$build")
+            echo "$(basename "$program"): for macOS $needs, built with $sdk"
+            [ "${needs%%.*}" -le 13 ] && [ "${sdk%%.*}" -ge 26 ]
+          done
+      - name: Pack
+        run: |
+          zip=Ladybird-$VERSION-macos-arm64.zip
+          ditto -c -k --sequesterRsrc --keepParent dist/Ladybird.app "dist/$zip"
+          python3 -I scripts/gate-scan.py names "dist/$zip"
+      - name: Unpack and use it in a new home
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked"
+          ditto -x -k "dist/Ladybird-$VERSION-macos-arm64.zip" "$RUNNER_TEMP/unpacked"
+          app=$RUNNER_TEMP/unpacked/Ladybird.app
+          codesign --verify --deep --strict "$app"
+          PATH="$app/Contents/MacOS:$PATH" packaging/smoke.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-mac
+          path: dist/Ladybird-*-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: text
+    strategy:
+      fail-fast: false
+      matrix:
+        # The images have glibc 2.28, the oldest version README promises, and a current compiler for the C
+        # parts. They are pinned like the actions; the checksum of a newer one is what
+        #   docker pull IMAGE:latest && docker inspect --format '{{index .RepoDigests 0}}' IMAGE:latest
+        # prints on a computer of that kind.
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.text.outputs.version }}
+      BUILD_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          crates: "false"
+      - name: Build with glibc 2.28
+        run: |
+          docker pull -q "$BUILD_IMAGE"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME -e GLIBC=2.28 -e CARGO_BUILD_JOBS="$(nproc)" \
+            -v "$PWD:$PWD" -w "$PWD" -v "$HOME/.cargo:$HOME/.cargo" -v "$HOME/.rustup:$HOME/.rustup" \
+            "$BUILD_IMAGE" bash -c 'PATH="$HOME/.cargo/bin:$PATH" packaging/linux/make-tarball.sh'
+          python3 -I scripts/gate-scan.py names "dist/ladybird-$VERSION-$ARCH-linux.tar.gz"
+      # Debian 10 has glibc 2.28 itself; the other one is new.
+      - name: Install and use it in new homes
+        run: |
+          for image in debian:10-slim fedora:43; do
+            echo "--- $image"
+            docker pull -q "$image"
+            packaging/linux/smoke-container.sh --image "$image" --tarball "dist/ladybird-$VERSION-$ARCH-linux.tar.gz"
+          done
+      - name: The window opens
+        run: packaging/linux/live/run.sh smoke --skip-build
+      - name: Keep what the window showed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: window-${{ matrix.arch }}
+          path: .scratch/linux-live/smoke/
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-linux-${{ matrix.arch }}
+          path: dist/ladybird-*-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  together:
+    name: All together
+    needs: [text, mac, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.text.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums and Homebrew files
+        run: |
+          cd dist
+          sha256sum "Ladybird-$VERSION-macos-arm64.zip" "ladybird-$VERSION-aarch64-linux.tar.gz" \
+            "ladybird-$VERSION-x86_64-linux.tar.gz" >SHA256SUMS
+          cat SHA256SUMS
+          # update.sh takes the list of man pages from the app.
+          unzip -q "Ladybird-$VERSION-macos-arm64.zip"
+          DIST=$PWD ../packaging/homebrew/update.sh "$VERSION"
+          rm -r Ladybird.app
+          cp ../packaging/homebrew/Casks/ladybird-terminal.rb ../packaging/homebrew/Formula/ladybird-cli.rb .
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ needs.text.outputs.version }}
+          path: dist
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

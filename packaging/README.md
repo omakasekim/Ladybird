@@ -1,6 +1,35 @@
-# macOS Packaging
+# Packages, checks and releases
 
-Scripts and templates for bundling and installing Ladybird on macOS.
+What makes the packages, what checks them, and how a release comes about. The Linux archives and the window in a
+container are described in [docs/platforms.md](../docs/platforms.md), the Homebrew files in [homebrew/](homebrew/README.md).
+
+## What GitHub does
+
+| `.github/workflows/` | When | What |
+|---|---|---|
+| `ci.yml` | a push to `main`, a pull request | the parts of `scripts/gate.sh`: format and scans, clippy and all tests on macOS and on Linux x86_64 and arm64, the browser tests |
+| `release.yml` | a tag `v1.2.3` | makes `Ladybird.app` and both Linux archives, installs and uses each in a new home, keeps them for `publish.sh` |
+| `released.yml` | a release is published | downloads it on three systems that have never seen Ladybird, and uses it |
+| `nightly.yml` | every night | fuzz targets, programs of older versions with those of today, the real window on Linux, the table of docs/conformance.md |
+
+`.github/actions/setup` has what they share: the version of Rust that releases are built with, the crates, and the shells,
+fonts and SSH server of the tests. A push to a branch `ci/...` runs `ci.yml` as well.
+
+### A release
+
+1. The version in `Cargo.toml`, the head `## 1.2.3 (2027-01-31)` in CHANGELOG.md, and `scripts/gate.sh` without a fault.
+2. A tag `v1.2.3` on `main`, pushed.
+3. `packaging/publish.sh v1.2.3`
+
+GitHub compares tag, version and changelog, builds, and tries the packages: the app on macOS, the archives in the oldest
+Linux they are for and in a new one, and the window on a virtual screen. It has no right to publish anything.
+`publish.sh` waits for it, about a quarter of an hour. Then it makes the release with the login of `gh`: first a draft
+with the packages, `SHA256SUMS`, the Homebrew files and the changelog's section as its text; it compares the checksums of
+what has arrived, and only then is the release public. If something goes wrong before that, nothing is.
+
+- **A rehearsal** does the same without a tag: `gh workflow run release.yml --ref BRANCH`, then
+  `packaging/publish.sh --rehearse ID` with the number of that run. Its draft is deleted again.
+- GitHub has few Macs. A job that gets none ends with "The job was not acquired by Runner"; `publish.sh` starts it again.
 
 ## `packaging/Info.plist.in`
 
@@ -42,14 +71,15 @@ Everything that has to be right before a release, in one run: format, stubs and 
 last tag, home paths and computer names in the sources and programs, files among the sources that git ignores (they would
 be missing from the release), notices, the web client that is built in, clippy, all tests, the speed limits and the
 browser suite. With `--packages` it also makes `Ladybird.app` and both Linux archives and uses each in a throwaway home.
-It stops at the first failure and says why. `--only` and `--skip` choose parts, `--help` lists them. It commits, installs
-and opens nothing.
+It stops at the first failure and says why; with `--keep-going` all tests run before that. `--only` and `--skip` choose
+parts, `--help` lists them. It commits, installs and opens nothing.
 
 - Everything is built anew in `target/gate`: 7 GB, with `--packages` up to 11. That folder and the one for temporary files
   in `/tmp` are deleted at the end, also when the gate fails or is stopped; after a `kill -9` the next run does it. What
   stays is the logs in `.scratch/gate/`, and the packages in `.scratch/gate/dist` (or `--out DIR`) once all of them are good.
 - A test that skips itself has failed, but for three reasons: fish or a programming font with ligatures is not installed,
-  or sshd would write into the real `~/.ssh`. The summary names those tests, the log says why.
+  or sshd would write into the real `~/.ssh`. On Linux also when a test needs the fonts or the stored pictures of macOS.
+  The summary names those tests, the log says why.
 - One test draws with the fonts of a Linux desktop. The gate copies them into `.scratch/bidi/dejavu`, once, out of the
   image that `packaging/linux/live/run.sh` makes; without the image that test skips itself, and the gate fails.
 - Tests cannot reach the real `~/.ladybird`: they run in a sandbox. What sshd starts and the browser suite are outside of

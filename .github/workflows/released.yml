@@ -1,0 +1,60 @@
+# The way of somebody who has read README: when a release is published, computers that have never seen Ladybird
+# download it from its page, compare the checksum, install it and use it.
+#
+# By hand, for any version: gh workflow run released.yml -f version=1.2.3
+name: Released
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: A version that is published, such as 1.2.3
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  download:
+    name: Downloaded, ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS 15, os: macos-15, file: macos-arm64.zip }
+          - { name: Ubuntu 22.04 x86_64, os: ubuntu-22.04, file: x86_64-linux.tar.gz }
+          - { name: Ubuntu 22.04 arm64, os: ubuntu-22.04-arm, file: aarch64-linux.tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.release.tag_name || format('v{0}', inputs.version) }}
+      FILE: ${{ matrix.file }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download, compare the checksum, install, use
+        run: |
+          version=${TAG#v}
+          mkdir "$RUNNER_TEMP/new" && cd "$RUNNER_TEMP/new"
+          if [ "$RUNNER_OS" = macOS ]; then name=Ladybird-$version-$FILE; else name=ladybird-$version-$FILE; fi
+          for file in "$name" SHA256SUMS; do
+            curl -fsSL --retry 3 -O "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$file"
+          done
+          shasum -a 256 -c SHA256SUMS --ignore-missing
+          if [ "$RUNNER_OS" = macOS ]; then
+            unzip -q "$name"
+            codesign --verify --deep --strict Ladybird.app
+            PATH="$PWD/Ladybird.app/Contents/MacOS:$PATH"
+          else
+            tar -xzf "$name"
+            "./${name%.tar.gz}/install.sh"
+            PATH="$HOME/.local/bin:$PATH"
+          fi
+          "$GITHUB_WORKSPACE/packaging/smoke.sh" "$version"

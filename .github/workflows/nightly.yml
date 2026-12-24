@@ -1,0 +1,162 @@
+# What takes too long for every push: the fuzz targets with inputs of this night, programs of older versions
+# with those of today, the real window on a virtual screen, and the table of docs/conformance.md.
+#
+# On a computer of your own:
+#   cargo run --release -p lb_fuzz --bin lbfuzz -- all --secs 60
+#   LB_OLD_BINS=DIR cargo test -p lb_cli --test two_versions -- --ignored real_
+#   packaging/linux/live/run.sh                (needs Docker)
+#   LB_CONFORMANCE_WRITE=1 cargo test -p lb_conformance
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds for each fuzz target
+        default: "240"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      EACH: ${{ inputs.seconds || '240' }}
+      # Arithmetic that a release would let wrap is a finding here.
+      CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: cargo build --release --locked -p lb_fuzz
+      - name: Every target, as many at once as there are processors
+        run: |
+          seed=$(date -u +%Y%m%d)
+          fuzz=target/release/lbfuzz
+          "$fuzz" --help | awk 'NR > 1 { print $1 }' >targets
+          echo "$(wc -l <targets) targets, $EACH seconds each, --seed $seed"
+          code=0
+          xargs -P "$(nproc)" -I{} "$fuzz" {} --secs "$EACH" --seed "$seed" <targets || code=$?
+          # A computer that stood still for a moment makes any input look slow: those get a second chance.
+          for file in fuzz/corpus/*/slow-*; do
+            [ -e "$file" ] || continue
+            SECONDS=0
+            "$fuzz" "$(basename "$(dirname "$file")")" --replay "$file" || code=1
+            if [ "$SECONDS" -lt 2 ]; then rm "$file"; else code=1; fi
+          done
+          git status --short fuzz/corpus
+          exit "$code"
+      - name: Plans
+        run: LB_FUZZ_SECS="$EACH" cargo test --release --locked -p lb_cli --bin lb plan_fuzz_long -- --ignored --nocapture
+      - name: Answers that arrive damaged
+        run: LB_FUZZ_SEEDS=40 cargo test --release --locked -p lb_cli --test two_versions damaged_answers
+      - name: Keep what was found
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings
+          path: |
+            fuzz/corpus/*/crash-*
+            fuzz/corpus/*/slow-*
+          if-no-files-found: ignore
+          retention-days: 30
+
+  older:
+    name: With programs of older versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LB_OLD_BINS: ${{ github.workspace }}/.scratch/old
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          tests: "true"
+      - name: Which versions
+        id: which
+        run: |
+          # The oldest one with a stored home (crates/lb-server/tests/fixtures), and the last two.
+          versions=$({ echo v0.7.1; git tag --list 'v*' --sort=-v:refname | head -2; } | sort -uV | tr '\n' ' ')
+          echo "$versions"
+          echo "versions=$versions" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: .scratch/old
+          key: old-programs-${{ steps.which.outputs.versions }}
+      - name: Build them
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          VERSIONS: ${{ steps.which.outputs.versions }}
+        run: |
+          for tag in $VERSIONS; do
+            git worktree add -q "$RUNNER_TEMP/$tag" "$tag"
+            (cd "$RUNNER_TEMP/$tag" && CARGO_TARGET_DIR=$RUNNER_TEMP/old-target cargo build --locked -p lb_server -p lb_cli)
+            mkdir -p "$LB_OLD_BINS/${tag#v}"
+            cp "$RUNNER_TEMP/old-target/debug/lb" "$RUNNER_TEMP/old-target/debug/ladybirdd" "$LB_OLD_BINS/${tag#v}/"
+            "$LB_OLD_BINS/${tag#v}/lb" --version
+          done
+      - run: cargo test --locked -p lb_cli --test two_versions -- --ignored real_
+      - run: cargo test --locked -p lb_server --test upgrade -- --ignored real_
+
+  window:
+    name: The window, ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: cargo build --release --locked --target "$TARGET" -p lb_gui -p lb_server -p lb_cli
+      - name: Drive it with keys and mouse
+        run: packaging/linux/live/run.sh all --skip-build --target "$TARGET"
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: window-${{ matrix.arch }}
+          path: .scratch/linux-live/all/
+          if-no-files-found: error
+          retention-days: 14
+
+  conformance:
+    name: Terminal conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: LB_CONFORMANCE_WRITE=1 cargo test --locked -p lb_conformance
+      - name: The table in docs/conformance.md is the one of this run
+        run: git diff --exit-code docs/conformance.md

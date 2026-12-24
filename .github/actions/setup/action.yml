@@ -1,0 +1,84 @@
+name: Set up
+description: The compiler that releases are built with, the crates of Cargo.lock, and what the tests start or draw with
+
+inputs:
+  rust:
+    description: Version of Rust. This is the only place that names it.
+    default: "1.100.1"
+  crates:
+    description: '"true" downloads every crate of Cargo.lock first, also those of other systems: scripts/gate.sh works offline'
+    default: "true"
+  tests:
+    description: '"true" also installs the shells, the SSH server, the fonts and the software renderer that tests use'
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # rustup is on every computer of GitHub.
+    - name: Rust
+      shell: bash
+      env:
+        RUST: ${{ inputs.rust }}
+      run: |
+        rustup toolchain install "$RUST" --profile minimal --component clippy,rustfmt --no-self-update
+        rustup default "$RUST"
+        rustc -vV
+
+    # Only what was downloaded. Everything is compiled anew: scripts/gate.sh wants it that way.
+    - name: Downloaded crates
+      if: inputs.crates == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: crates-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: crates-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Crates
+      if: inputs.crates == 'true'
+      shell: bash
+      run: cargo fetch --locked --quiet
+
+    - name: Shells, SSH server, fonts and renderer
+      if: inputs.tests == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends \
+          zsh fish openssh-server mesa-vulkan-drivers \
+          fonts-dejavu-core fonts-firacode fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core
+        # On GitHub's computers everybody may write to /usr/share. zsh asks about that before its first
+        # prompt, in every shell a test starts.
+        open=$(zsh -fc 'autoload -Uz compaudit && compaudit' 2>/dev/null || true)
+        if [ -n "$open" ]; then
+          echo "closed for others than root:" $open
+          sudo chmod go-w $open
+        fi
+        zsh -fc 'autoload -Uz compaudit && compaudit'
+
+    # Two tests draw with fonts that a computer has only by chance: those of a Linux desktop (on a Mac from
+    # their own release), and Inter, which one test looks for in the sources of a crate.
+    - name: Fonts of the tests
+      if: inputs.tests == 'true'
+      shell: bash
+      env:
+        ARCHIVE: https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
+        CRATE: https://static.crates.io/crates/cosmic-text/cosmic-text-0.19.0.crate
+        CRATE_SHA256: be17b688510d934ce13f48a2beba700e11583e281e0fda99c22bb256a14eda73
+      run: |
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/inter.crate" "$CRATE"
+        echo "$CRATE_SHA256  $RUNNER_TEMP/inter.crate" | shasum -a 256 -c -
+        mkdir -p ~/.cargo/registry/src/fonts
+        tar -xzf "$RUNNER_TEMP/inter.crate" -C ~/.cargo/registry/src/fonts cosmic-text-0.19.0/fonts/InterVariable.ttf
+        to=.scratch/bidi/dejavu
+        mkdir -p "$to"
+        if [ "$RUNNER_OS" = Linux ]; then
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$to/"
+        else
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dejavu.tar.bz2" "$ARCHIVE"
+          tar -xjf "$RUNNER_TEMP/dejavu.tar.bz2" -C "$to" --strip-components 2 \
+            dejavu-fonts-ttf-2.37/ttf/DejaVuSansMono.ttf dejavu-fonts-ttf-2.37/ttf/DejaVuSans.ttf
+        fi
+        ls -l "$to"

@@ -1,7 +1,8 @@
-# Homebrew (local only)
+# Homebrew
 
-A cask for `Ladybird.app` and a formula for the CLI and server, written against the GitHub release
-URL pattern. They are not published and there is no tap.
+A cask for `Ladybird.app` and a formula for the CLI and server. They download from the releases on GitHub. There is no
+tap yet, so `brew install` does not find them by name. Each release has both files, filled in for its version; those in
+this folder can be of an older one.
 
 | File | Installs | From |
 |---|---|---|
@@ -12,6 +13,8 @@ The tokens are `ladybird-terminal` and `ladybird-cli` because the Ladybird web b
 use a plain `ladybird` token. The two conflict with each other: install one.
 
 ## Refreshing for a release
+
+The release workflow does this, and `packaging/publish.sh` puts both files here (packaging/README.md). By hand:
 
 ```sh
 scripts/bundle-macos.sh                      # dist/Ladybird.app, with man pages and completions
@@ -25,5 +28,4 @@ keeps its placeholder sha256, and the script names it.
 ## Checks
 
 `brew style Formula/ladybird-cli.rb Casks/ladybird-terminal.rb` passes. The formula and cask have
-not been installed or audited: `brew audit` needs a tap. The repository is private, so Homebrew
-cannot download the release assets without a token.
+not been installed or audited: `brew audit` needs a tap.
