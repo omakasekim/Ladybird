@@ -12,6 +12,8 @@ use lb_remote::url::WsUrl;
 use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Args)]
 pub struct ConnectArgs {
@@ -144,13 +146,13 @@ pub fn connect_remote(ctx: &Ctx, target: &str) -> Result<Conn> {
         Transport::Ssh { ssh: spec, .. } if spec.native => crate::ssh::connect_native(spec, target),
         Transport::Ssh { socket, ssh: spec } => {
             let sock_path = Path::new(socket);
-            if let Ok(conn) = Conn::unix(sock_path) {
+            if let Ok(conn) = Conn::tunnel(sock_path) {
                 return Ok(conn);
             }
             let interactive = std::io::stdin().is_terminal();
             ssh::establish(spec, sock_path, interactive)
                 .with_context(|| format!("re-establishing SSH connection to {target}"))?;
-            Conn::unix(sock_path).with_context(|| {
+            Conn::tunnel(sock_path).with_context(|| {
                 format!(
                     "connecting to forwarded socket {} for server {target}",
                     sock_path.display()
@@ -172,6 +174,52 @@ pub fn connect_remote(ctx: &Ctx, target: &str) -> Result<Conn> {
             )
         }
     }
+}
+
+/// How long `lb attach` waits for a server that is gone.
+const PATIENCE: Duration = Duration::from_secs(600);
+/// The time between two tries, at first and at most.
+const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(15));
+
+/// The way back to `target` for a command that is still at it when the connection breaks. None for a
+/// tunnel of OpenSSH's: that may need somebody to answer its questions.
+pub fn way_back(ctx: &Ctx, target: &str) -> Option<crate::attach::Back> {
+    let mut may_pass: fn(&anyhow::Error) -> bool = nobody_answered;
+    if !target.contains("://") {
+        let reg = Registry::load(&ctx.home().ok()?).ok()?;
+        match &reg.get(target)?.transport {
+            Transport::Ssh { ssh, .. } if ssh.native => {
+                may_pass = |e| !lb_remote::native::is_final(e);
+            }
+            Transport::Ssh { .. } => return None,
+            Transport::Ws { .. } => {}
+        }
+    }
+    let (ctx, server) = (ctx.clone(), target.to_owned());
+    Some(crate::attach::Back {
+        connect: Arc::new(move || {
+            let until = Instant::now() + PATIENCE;
+            let mut wait = RETRY.0;
+            loop {
+                match connect_remote(&ctx, &server) {
+                    Err(e) if may_pass(&e) && Instant::now() < until => {
+                        std::thread::sleep(wait);
+                        wait = (wait * 2).min(RETRY.1);
+                    }
+                    r => return r,
+                }
+            }
+        }),
+        name: target.to_owned(),
+        command: format!("lb --server {target} attach"),
+    })
+}
+
+/// Whether trying a WebSocket again may help. A server that says no (another certificate, a wrong
+/// token) says so the next time as well.
+fn nobody_answered(e: &anyhow::Error) -> bool {
+    let io = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>());
+    io.is_some_and(|e| e.kind() != std::io::ErrorKind::InvalidData)
 }
 
 fn session_count(conn: &mut Conn) -> Result<usize> {
@@ -538,6 +586,37 @@ pub fn known(ctx: &Ctx, cmd: Option<KnownCmd>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn only_a_server_that_does_not_answer_is_tried_again() {
+        let home = lb_common::testdir::TestDir::new("again");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let fails = || {
+            Conn::websocket(&url, Some("token"), &home, None)
+                .map(drop)
+                .unwrap_err()
+        };
+        let no = std::thread::spawn(move || {
+            // A tunnel to a server that is not there.
+            drop(listener.accept().unwrap());
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]);
+            s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            // Reads until the other end is gone, and then nobody listens any more.
+            let _ = s.read(&mut [0; 4096]);
+        });
+        let e = fails();
+        assert!(nobody_answered(&e), "{e:#}");
+        let e = fails();
+        assert!(!nobody_answered(&e), "{e:#}");
+        no.join().unwrap();
+        let e = fails();
+        assert!(nobody_answered(&e), "{e:#}");
+    }
 
     #[test]
     fn clipboard_policy_defaults_to_receive_and_is_kept_on_reconnect() {

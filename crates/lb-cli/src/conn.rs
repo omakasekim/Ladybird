@@ -6,15 +6,16 @@ use lb_proto::frame::{FRAME_BINARY, FRAME_JSON, decode_frame, encode_frame};
 use lb_remote::pin;
 use lb_remote::url::WsUrl;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]
 type LocalStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 type LocalStream = std::fs::File;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
+use tungstenite::error::ProtocolError;
 use tungstenite::{Message, WebSocket};
 
 /// Underlying byte stream for WebSocket connections (plain TCP or pinned TLS).
@@ -24,10 +25,10 @@ pub enum NetStream {
 }
 
 impl NetStream {
-    pub fn set_read_timeout(&mut self, d: Option<Duration>) -> std::io::Result<()> {
+    fn socket(&self) -> &TcpStream {
         match self {
-            NetStream::Plain(s) => s.set_read_timeout(d),
-            NetStream::Tls(s) => s.sock.set_read_timeout(d),
+            NetStream::Plain(s) => s,
+            NetStream::Tls(s) => &s.sock,
         }
     }
 }
@@ -64,6 +65,20 @@ pub enum Incoming {
     Binary(Vec<u8>),
 }
 
+/// A message to the server that nobody waits for ([`Conn::push`]).
+pub enum Frame {
+    Json(Value),
+    Binary(Vec<u8>),
+}
+
+/// What [`Conn::next`] finds.
+pub enum Next {
+    Message(Incoming),
+    Nothing,
+    /// The server closed the connection.
+    Closed,
+}
+
 /// Error returned by the server for a request.
 #[derive(Debug)]
 pub struct ServerError {
@@ -77,6 +92,17 @@ impl std::fmt::Display for ServerError {
     }
 }
 impl std::error::Error for ServerError {}
+
+impl ServerError {
+    /// From the `error` of an answer.
+    pub fn from_json(e: &Value) -> ServerError {
+        let text = |k: &str, or: &str| e.get(k).and_then(Value::as_str).unwrap_or(or).to_string();
+        ServerError {
+            code: text("code", "internal"),
+            message: text("message", ""),
+        }
+    }
+}
 
 /// Buffered reader for J/B frames on a byte stream.
 pub struct FrameReader {
@@ -152,6 +178,10 @@ pub struct Conn {
     next_id: u64,
     /// Messages that arrived while waiting for a response (events, binary).
     pending: std::collections::VecDeque<Incoming>,
+    /// Frames for a Unix socket that did not take them yet ([`Conn::flush`]).
+    unsent: Vec<u8>,
+    /// The server is on another computer, or behind a tunnel to one.
+    pub far: bool,
 }
 
 impl Conn {
@@ -163,19 +193,25 @@ impl Conn {
             .read(true)
             .write(true)
             .open(path)?;
-        Ok(Conn::from_transport(Transport::Unix {
-            stream,
-            reader: FrameReader::new(),
-        }))
+        Ok(Conn::from_transport(
+            Transport::Unix {
+                stream,
+                reader: FrameReader::new(),
+            },
+            false,
+        ))
+    }
+
+    /// The same for a socket that is a tunnel to another computer.
+    pub fn tunnel(path: &Path) -> std::io::Result<Conn> {
+        Conn::unix(path).map(|c| Conn { far: true, ..c })
     }
 
     /// A connected Unix stream (`lb ssh`: one end of a socketpair pumped over an SSH channel).
     #[cfg(unix)]
     pub fn from_unix_stream(stream: std::os::unix::net::UnixStream) -> Conn {
-        Conn::from_transport(Transport::Unix {
-            stream,
-            reader: FrameReader::new(),
-        })
+        let reader = FrameReader::new();
+        Conn::from_transport(Transport::Unix { stream, reader }, true)
     }
 
     /// Connect to a `ws://` or `wss://` endpoint (path `/ws` added when missing).
@@ -217,6 +253,7 @@ impl Conn {
             let v = lb_remote::url::bearer(t)?;
             req.headers_mut().insert("authorization", v.parse()?);
         }
+        let asked = Instant::now();
         let (ws, _resp) = tungstenite::client(req, stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
                 if r.status() == 401 =>
@@ -228,16 +265,31 @@ impl Conn {
             {
                 anyhow!("the server refused a token over plain ws:// (it has TLS on): use wss://")
             }
+            // Nobody has answered: a tunnel takes a connection before it knows whether there is
+            // anybody at its other end. Later there may be (`connect::way_back`).
+            tungstenite::HandshakeError::Failure(
+                e @ (tungstenite::Error::Io(_)
+                | tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete)),
+            ) => {
+                let text = format!("websocket handshake failed: {e}");
+                std::io::Error::new(ErrorKind::ConnectionAborted, text).into()
+            }
             other => anyhow!("websocket handshake failed: {other}"),
         })?;
-        Ok(Conn::from_transport(Transport::Ws(Box::new(ws))))
+        // An address of this computer may be the end of a tunnel (`ssh -L`): it takes longer then.
+        let peer = ws.get_ref().socket().peer_addr();
+        let here = peer.is_ok_and(|a| a.ip().is_loopback());
+        let far = !here || asked.elapsed() > AT_ONCE;
+        Ok(Conn::from_transport(Transport::Ws(Box::new(ws)), far))
     }
 
-    fn from_transport(transport: Transport) -> Conn {
+    fn from_transport(transport: Transport, far: bool) -> Conn {
         Conn {
             transport,
             next_id: 1,
             pending: Default::default(),
+            unsent: Vec::new(),
+            far,
         }
     }
 
@@ -259,18 +311,6 @@ impl Conn {
                 let text = String::from_utf8(bytes)?;
                 ws.send(Message::text(text)).map_err(lost)?;
             }
-        }
-        Ok(())
-    }
-
-    pub fn send_binary(&mut self, payload: &[u8]) -> Result<()> {
-        match &mut self.transport {
-            Transport::Unix { stream, .. } => {
-                let mut out = Vec::with_capacity(payload.len() + 5);
-                encode_frame(FRAME_BINARY, payload, &mut out);
-                stream.write_all(&out).map_err(lost)?;
-            }
-            Transport::Ws(ws) => ws.send(Message::binary(payload.to_vec())).map_err(lost)?,
         }
         Ok(())
     }
@@ -357,19 +397,7 @@ impl Conn {
                 && v.get("id").and_then(Value::as_u64) == Some(id)
             {
                 if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                    return Err(ServerError {
-                        code: err
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("internal")
-                            .to_string(),
-                        message: err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                    }
-                    .into());
+                    return Err(ServerError::from_json(err).into());
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -377,21 +405,131 @@ impl Conn {
         }
     }
 
-    /// Set a read timeout (WebSocket attach polls; Unix uses threads instead).
+    /// [`recv`](Self::recv) gives up after this time. A named pipe (Windows) knows no such thing and
+    /// goes on waiting.
     pub fn set_read_timeout(&mut self, d: Option<Duration>) -> std::io::Result<()> {
         match &mut self.transport {
             #[cfg(unix)]
             Transport::Unix { stream, .. } => stream.set_read_timeout(d),
             #[cfg(windows)]
             Transport::Unix { .. } => {
-                // Windows named pipes opened via std::fs::File do not support read timeouts;
-                // `lb attach` reconnects over WebSocket on Windows.
                 let _ = d;
                 Ok(())
             }
-            Transport::Ws(ws) => ws.get_mut().set_read_timeout(d),
+            Transport::Ws(ws) => ws.get_ref().socket().set_read_timeout(d),
         }
     }
+
+    /// From now on [`push`](Self::push), [`flush`](Self::flush) and [`next`](Self::next) do what goes
+    /// without waiting, for a thread that both reads and writes.
+    #[cfg(unix)]
+    pub fn do_not_wait(&mut self) -> std::io::Result<()> {
+        match &mut self.transport {
+            Transport::Unix { stream, .. } => stream.set_nonblocking(true),
+            Transport::Ws(ws) => ws.get_ref().socket().set_nonblocking(true),
+        }
+    }
+
+    /// Without `poll(2)` reading waits for a few milliseconds instead. Not for a named pipe, which
+    /// is a file here and has no such thing.
+    #[cfg(windows)]
+    pub fn do_not_wait(&mut self) -> std::io::Result<()> {
+        match &mut self.transport {
+            Transport::Unix { .. } => Err(std::io::ErrorKind::Unsupported.into()),
+            Transport::Ws(ws) => {
+                let socket = ws.get_ref().socket();
+                socket.set_read_timeout(Some(Duration::from_millis(8)))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        match &self.transport {
+            Transport::Unix { stream, .. } => stream.as_fd(),
+            Transport::Ws(ws) => ws.get_ref().socket().as_fd(),
+        }
+    }
+
+    /// Put a frame behind those that are still to be sent.
+    pub fn push(&mut self, frame: Frame) -> Result<()> {
+        match &mut self.transport {
+            Transport::Unix { .. } => match frame {
+                Frame::Json(v) => {
+                    encode_frame(FRAME_JSON, &serde_json::to_vec(&v)?, &mut self.unsent)
+                }
+                Frame::Binary(b) => encode_frame(FRAME_BINARY, &b, &mut self.unsent),
+            },
+            Transport::Ws(ws) => {
+                let message = match frame {
+                    Frame::Json(v) => Message::text(v.to_string()),
+                    Frame::Binary(b) => Message::binary(b),
+                };
+                // What the socket does not take, it keeps.
+                match ws.write(message) {
+                    Err(e) if !blocked_ws(&e) => return Err(lost(e)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Send what there is to send. False when the socket does not take all of it yet.
+    pub fn flush(&mut self) -> Result<bool> {
+        match &mut self.transport {
+            Transport::Unix { stream, .. } => {
+                let mut sent = 0;
+                while sent < self.unsent.len() {
+                    match stream.write(&self.unsent[sent..]) {
+                        Ok(0) => return Err(lost("it takes nothing any more")),
+                        Ok(n) => sent += n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) if blocked(&e) => break,
+                        Err(e) => return Err(lost(e)),
+                    }
+                }
+                self.unsent.drain(..sent);
+                Ok(self.unsent.is_empty())
+            }
+            Transport::Ws(ws) => match ws.flush() {
+                Ok(()) => Ok(true),
+                Err(e) if blocked_ws(&e) => Ok(false),
+                Err(e) => Err(lost(e)),
+            },
+        }
+    }
+
+    /// The next message that is here.
+    pub fn next(&mut self) -> Result<Next> {
+        match self.recv() {
+            Ok(Some(m)) => Ok(Next::Message(m)),
+            Ok(None) => Ok(Next::Closed),
+            Err(e) => {
+                let nothing = match e.downcast_ref::<tungstenite::Error>() {
+                    Some(ws) => blocked_ws(ws),
+                    None => e.downcast_ref().is_some_and(blocked),
+                };
+                if nothing { Ok(Next::Nothing) } else { Err(e) }
+            }
+        }
+    }
+
+    /// The client goes. A WebSocket says so.
+    pub fn goodbye(&mut self) {
+        if let Transport::Ws(ws) = &mut self.transport {
+            let _ = ws.close(None);
+        }
+    }
+}
+
+fn blocked(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+fn blocked_ws(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(e) if blocked(e))
 }
 
 /// A failed write to the server. Text only: an `io::Error` in the chain with `BrokenPipe` means
@@ -401,6 +539,8 @@ fn lost(e: impl std::fmt::Display) -> anyhow::Error {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// An answer of this computer does not take longer.
+const AT_ONCE: Duration = Duration::from_millis(10);
 
 /// TCP connect with a timeout per resolved address.
 fn tcp_connect(hostport: &str) -> Result<TcpStream> {

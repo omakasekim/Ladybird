@@ -13,6 +13,9 @@
 //! Children get HOME, SHELL and LADYBIRD_NO_OSASCRIPT=1 (never a notification on screen).
 #![allow(dead_code)]
 
+#[cfg(unix)]
+pub mod tty;
+
 use lb_common::testdir;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -46,11 +49,19 @@ pub struct Server {
     pub home: PathBuf,
     /// $HOME of panes; also holds `bin/` with fake agents.
     pub user: PathBuf,
+    /// A folder with `lb` and `ladybirdd` of another version, to compare with. None: what was built
+    /// with the test.
+    pub bins: Option<PathBuf>,
 }
 
 impl Server {
     pub fn start(name: &str) -> Server {
+        Server::of(name, None)
+    }
+
+    pub fn of(name: &str, bins: Option<PathBuf>) -> Server {
         let mut s = Server::prepare(name);
+        s.bins = bins;
         s.spawn();
         s
     }
@@ -72,6 +83,7 @@ impl Server {
             child: None,
             home,
             user,
+            bins: None,
         }
     }
 
@@ -82,14 +94,25 @@ impl Server {
     /// With more in its environment.
     pub fn spawn_with(&mut self, env: &[(&str, &str)]) {
         let _ = std::fs::remove_file(self.home.join("server.json"));
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "__serve",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+        let mut server = match &self.bins {
+            Some(bins) => {
+                let mut c = Command::new(bins.join("ladybirdd"));
+                c.arg("--home").arg(&self.home).args(["--port", "0"]);
+                c
+            }
+            None => {
+                let mut c = Command::new(std::env::current_exe().unwrap());
+                c.args([
+                    "--exact",
+                    "__serve",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ]);
+                c
+            }
+        };
+        let child = server
             .env("LB_TEST_SERVE_HOME", &self.home)
             .env("HOME", &self.user)
             // The shells read the files of this home, wherever those of the user are.
@@ -155,7 +178,10 @@ impl Server {
 
     /// An `lb` command against this server (no LADYBIRD_PANE unless given via `lb_env`).
     pub fn lb_cmd(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_lb"));
+        let mut c = match &self.bins {
+            Some(bins) => Command::new(bins.join("lb")),
+            None => Command::new(env!("CARGO_BIN_EXE_lb")),
+        };
         c.arg("--home")
             .arg(&self.home)
             .env("LADYBIRD_NO_OSASCRIPT", "1")
@@ -164,6 +190,8 @@ impl Server {
             .env_remove("LADYBIRD_SERVER")
             .env_remove("LADYBIRD_TOKEN")
             .env_remove("LADYBIRD_HOME")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
             .current_dir(&self.user);
         c
     }

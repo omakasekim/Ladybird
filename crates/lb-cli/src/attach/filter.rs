@@ -86,6 +86,13 @@ impl Filter {
         }
     }
 
+    /// Whether what has come out so far ends with something whole, so that a sequence of our own can
+    /// follow it.
+    pub fn whole(&self) -> bool {
+        let string = matches!(self.state, State::StrPass | State::StrPassEsc);
+        !string && (self.utf8_left == 0 || self.held_c2)
+    }
+
     /// What comes next does not continue what came before.
     pub fn restart(&mut self) {
         *self = Filter {

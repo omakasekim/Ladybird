@@ -30,8 +30,9 @@ use lb_remote::registry::{Registry, ServerEntry, Transport, valid_name};
 use lb_remote::ssh::SshSpec;
 use lb_remote::ssh_config::{ForwardSpec, SshConfig};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[derive(Args)]
 pub struct SshArgs {
@@ -127,8 +128,12 @@ pub fn interactive() -> bool {
     tty().is_some()
 }
 
-/// Ask on the terminal; `None` without one.
+/// Ask on the terminal; `None` without one, and while a pane has it.
 fn ask(question: &str, hide: bool) -> Option<String> {
+    if crate::attach::active() {
+        // Every key is for the pane.
+        return None;
+    }
     let mut t = tty()?;
     t.write_all(question.as_bytes()).ok()?;
     t.flush().ok()?;
@@ -158,26 +163,27 @@ fn ask(question: &str, hide: bool) -> Option<String> {
     Some(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// [`options`] for an interactive `lb ssh`: agent forwarding as asked, and progress lines on
-/// stderr (reconnects, forwards that failed).
+/// [`options`] for an interactive `lb ssh`: agent forwarding as asked, and progress lines
+/// (reconnects, forwards that failed) on stderr, or on the last line while a pane has the terminal.
 fn session_options(no_agent: bool, forward_agent: bool, label: &str) -> ConnectOptions {
     let mut o = options(no_agent);
     o.forward_agent = forward_agent;
     let label = label.to_string();
-    o.events = Some(Arc::new(move |e| match e {
-        DomainEvent::Reconnecting { attempt, delay, .. } => eprint!(
-            "\r\n[{label}: reconnecting in {:.1} s (attempt {attempt})]\r\n",
-            delay.as_secs_f32()
-        ),
-        DomainEvent::Connected { connects } if connects > 1 => {
-            eprint!("\r\n[{label}: reconnected]\r\n")
-        }
-        DomainEvent::Connected { .. } => {}
-        DomainEvent::ForwardFailed { forward, error } => {
-            eprint!("\r\n[{label}: {forward}: {error}]\r\n")
-        }
-        DomainEvent::ForwardRestored { forward } => {
-            eprint!("\r\n[{label}: {forward}: works again]\r\n")
+    o.events = Some(Arc::new(move |e| {
+        let text = match e {
+            DomainEvent::Reconnecting { attempt, delay, .. } => format!(
+                "{label}: reconnecting in {:.1} s (attempt {attempt})",
+                delay.as_secs_f32()
+            ),
+            DomainEvent::Connected { connects } if connects > 1 => format!("{label}: reconnected"),
+            DomainEvent::Connected { .. } => return,
+            DomainEvent::ForwardFailed { forward, error } => format!("{label}: {forward}: {error}"),
+            DomainEvent::ForwardRestored { forward } => {
+                format!("{label}: {forward}: works again")
+            }
+        };
+        if !crate::attach::notice(&text) {
+            eprint!("\r\n[{text}]\r\n");
         }
     }));
     o
@@ -612,15 +618,13 @@ pub fn run(ctx: &Ctx, a: SshArgs) -> Result<i32> {
         return Ok(0);
     }
     let patience = std::time::Duration::from_secs(a.reconnect_for);
-    attach_with_reconnect(
-        &domain,
-        conn,
-        &pane,
-        ctx.home_flag(),
-        a.raw,
-        &name,
-        patience,
-    )
+    // The pane lives on the server, so nothing of it is lost when the connection breaks.
+    let back = crate::attach::Back {
+        connect: Arc::new(move || reconnect(&domain, patience)),
+        command: format!("lb ssh {name} --attach"),
+        name,
+    };
+    crate::attach::run(conn, &pane, ctx.home_flag(), a.raw, Some(back))
 }
 
 /// Reconnect for up to `patience` (the Domain backs off inside each try; between tries we wait
@@ -635,38 +639,6 @@ pub fn reconnect(domain: &Domain, patience: std::time::Duration) -> Result<Conn>
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_secs(2)),
         }
-    }
-}
-
-/// Attach; when the connection drops, reconnect (with backoff, for up to `patience`) and attach
-/// the same pane: it lives on the remote server, so nothing is lost meanwhile.
-fn attach_with_reconnect(
-    domain: &Domain,
-    mut conn: Conn,
-    pane: &str,
-    home_flag: Option<&std::path::Path>,
-    raw: bool,
-    name: &str,
-    patience: std::time::Duration,
-) -> Result<i32> {
-    loop {
-        let (id, end) = crate::attach::session(conn, pane, home_flag, raw)?;
-        if !matches!(end, crate::attach::End::Closed) {
-            return Ok(crate::attach::report(&id, end));
-        }
-        eprintln!("[connection to {name} lost; reconnecting…]");
-        conn = match reconnect(domain, patience) {
-            Ok(c) => {
-                eprintln!("[reconnected to {name}; attaching {id} again]");
-                c
-            }
-            Err(e) => {
-                eprintln!(
-                    "[could not reconnect: {e:#}; the pane keeps running: lb ssh {name} --attach {id}]"
-                );
-                return Ok(1);
-            }
-        };
     }
 }
 
@@ -805,10 +777,18 @@ fn plain(_domain: &Domain, _label: &str) -> Result<i32> {
 
 /// Used by `connect_remote`: open a native entry (prompting only on a terminal).
 pub fn connect_native(spec: &SshSpec, name: &str) -> Result<Conn> {
-    // The session must outlive the returned Conn (its channel is pumped by the runtime): keep
-    // the Domain for the rest of this short-lived process.
-    let d: &'static Domain = Box::leak(Box::new(
-        domain_for(spec).with_context(|| format!("server {name}"))?,
-    ));
-    open_conn(d).with_context(|| format!("connecting to {name} over ssh"))
+    // The session must outlive the returned Conn (its channel is pumped by the runtime): the Domain
+    // stays for the rest of this short-lived process, and knows the way when it is needed again.
+    static DOMAINS: Mutex<BTreeMap<String, Arc<Domain>>> = Mutex::new(BTreeMap::new());
+    let mut domains = DOMAINS.lock().unwrap_or_else(PoisonError::into_inner);
+    let domain = match domains.get(name) {
+        Some(d) => d.clone(),
+        None => {
+            let d = Arc::new(domain_for(spec).with_context(|| format!("server {name}"))?);
+            domains.insert(name.to_owned(), d.clone());
+            d
+        }
+    };
+    drop(domains);
+    open_conn(&domain).with_context(|| format!("connecting to {name} over ssh"))
 }

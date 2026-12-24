@@ -527,6 +527,7 @@ fn main() {
     std::process::exit(code);
 }
 
+#[derive(Clone)]
 pub(crate) struct Ctx {
     g: Global,
 }
@@ -814,7 +815,8 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Attach { target, raw } => {
             let target = target_or_env(target)?;
             let c = ctx.connect()?;
-            attach::run(c, &target, ctx.home_flag(), raw)
+            let back = ctx.remote().and_then(|s| connect::way_back(ctx, &s));
+            attach::run(c, &target, ctx.home_flag(), raw, back)
         }
         Cmd::New { name, cwd, command } => new_session(ctx, name, cwd, &command),
         Cmd::Split {

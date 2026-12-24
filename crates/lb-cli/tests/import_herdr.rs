@@ -123,6 +123,7 @@ impl Stage {
                 child: None,
                 home,
                 user,
+                bins: None,
             },
         };
         s.srv.script("herdr", HERDR);

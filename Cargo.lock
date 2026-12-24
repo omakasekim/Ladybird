@@ -2151,6 +2151,7 @@ dependencies = [
  "lb_server",
  "lb_term",
  "libc",
+ "miniz_oxide 0.8.9",
  "pollster",
  "regex",
  "rustix 1.1.7",

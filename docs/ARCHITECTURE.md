@@ -80,7 +80,7 @@ Two kinds of frames share one connection:
   - (v1.0) `conn.flow {"window": n, "lines": m}`: resync snapshots with at most `m` lines of history, and
     with fewer on a slow link, so that one takes about half a second. When older lines were left out, the
     snapshot ends in `OSC 7711 ; has=<letters> ST` with an `h` among the letters; `pane.attach` gets them.
-    The page asks for 5,000 lines, `lb attach` and `lb ssh` for none: their terminal has its own history.
+    The page asks for 5,000 lines, `lb attach` on the server's computer for none: its terminal has its own history.
   - (v1.0) A snapshot is made on a thread of its own. Neither the I/O loop nor a runtime thread waits for it:
     output that comes meanwhile is sent right after it (`PaneRt::packed`, `FeedQ::send_rest`).
 - Compressed snapshots (optional, additive, v0.8): after `conn.binary {"deflate": true}` snapshots from 4 KiB
@@ -104,6 +104,10 @@ Two kinds of frames share one connection:
     are no such lines any more, or they are wrapped at another width (`cols`).
   - Numbers stay with their lines while the pane keeps its width. A client must not rely on them across a resize or a
     restart: the checksums decide. After a resize `pane.lines` with `lines: 0` tells the new number of a place, without a frame.
+  - `lb attach` and `lb ssh` use them for a server on another computer and for a terminal that is far away
+    (`crates/lb-cli/src/attach.rs`). The terminal gets the screen, then the history that comes in a moment and the screen once more below
+    it. As long as there is a way back after a break, the pane is also kept in a terminal of `lb`'s own, which knows what to say in `held`.
+    Output counts as shown (acks) when the terminal has answered a question behind it: bytes written to an `ssh` are far from shown.
   - A first snapshot has at most 4 MiB of history, whatever was asked for. For clients without numbered lines it is what fits in a
     frame (`MAX_FRAME`, 16 MiB), if need be without its images. Any other answer that would be larger is an error.
 

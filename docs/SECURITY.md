@@ -278,6 +278,10 @@ Open items from that review, all **fixed in v0.3.0**:
     that do not wrap, the cursor's shape and all character sets. The same comes before a snapshot that
     replaces the screen (docs/ARCHITECTURE.md, flow control).
   - `lb attach --raw` keeps the old unfiltered passthrough.
+  - One question is `lb attach`'s own: in an `ssh` it asks the terminal `CSI 5 n`, to learn how far it is with the output
+    (docs/ssh.md, "Slow connections"). Between two sequences of the pane, never within one. Of what is typed it takes out as many
+    answers (`CSI 0 n`) as it has asked for and no more, so the pane gets none, and anything else that looks like one still goes to it.
+    Before it ends it waits up to 3 s for the answers that are missing: the shell behind it would take them for keys.
   - Tests: `attach::filter::tests::*` (lb-cli). `dangerous_sequences_are_dropped` runs 45
     sequences, each split at every byte and fed byte by byte. `rendering_passes_through`,
     `file_links_become_link_close`, `kitty_images_are_quiet_and_direct_only`,

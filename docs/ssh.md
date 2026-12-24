@@ -23,9 +23,13 @@ servers, the `Host` entries of `~/.ssh/config`, and **Other host…**.
 `~/.local/bin` and the other usual places) and starts it if it isn't running. It then opens a
 `direct-streamlocal` channel to the server's socket. Panes live on the host: if the connection
 drops, `lb ssh` reconnects with backoff (0.25 s doubling to 8 s per try) for up to
-`--reconnect-for` seconds (default 600) and attaches the same pane again, printing
-`[host: reconnecting in 2.0 s (attempt 3)]` while it waits. A changed host key or a refused
-login ends it at once. If it gives up, the pane keeps running: `lb ssh HOST --attach PANE`.
+`--reconnect-for` seconds (default 600) and attaches the same pane again. Meanwhile the pane stays on the
+screen, and the last line says what is going on: `host: reconnecting in 2.0 s (attempt 3)`. What you type then goes
+nowhere, except ctrl+c, which ends the waiting. A changed host key or a refused login ends it at once. If it
+gives up, the pane keeps running: `lb ssh HOST --attach PANE`. If the program in the pane has ended meanwhile, you see
+its last words, and `lb ssh` ends as well.
+`lb --server NAME attach PANE` comes back in the same way, for ten minutes, unless the server was connected with
+`--openssh`.
 The GUI reconnects by itself, keeps the tab, and attaches its panes again.
 
 If the host has no `ladybirdd`, `lb ssh` offers to upload this version's Linux tarball and
@@ -121,6 +125,16 @@ readable, and afterwards only the lines that are new are sent, even if the serve
 you are reading further up, the text stays where it is.
 
 All this needs the same or a later version on the other computer. An older one still sends whole scrollbacks.
+
+**In another terminal** (`lb ssh`, `lb --server NAME attach`) the screen comes first as well, and right behind it as much
+of the history as arrives in half a second or so. A terminal cannot put lines above those it has, so older ones do not come
+later: `lb capture --scrollback` has them, and the window. After a broken connection only the lines that are
+new are sent, and they continue the ones in your scrollback. Of many thousands it is the last ones.
+
+**`lb attach` on the other side of an `ssh`** does the same for a terminal that is far away. An `ssh` connection holds megabytes on
+the way, and a prompt after ctrl+c would come behind all of them. So `lb attach` asks your terminal now and then how far it is
+(`CSI 5 n`; the answer is `CSI 0 n`), and lets the server send no more than about a second ahead. It does so when `SSH_CONNECTION` or
+`SSH_TTY` is set, but not with `--raw`. A terminal that does not answer within 3 seconds is not asked again.
 
 **Predictive echo.** On a slow connection the GUI shows what you type at once, fainter and
 underlined, until the server's own output confirms or replaces it. It is only drawn over the pane:
