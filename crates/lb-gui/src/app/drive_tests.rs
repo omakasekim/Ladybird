@@ -532,13 +532,16 @@ fn closes_are_undone_before_their_answers() {
     ] {
         d.app.run_action(action, args);
     }
-    d.until("both tabs again", move |a| {
-        let under_way = |p: &Pending| matches!(p, Pending::Close { .. } | Pending::Undo(_));
-        let panes = &a.state.servers[LOCAL].panes;
-        !a.calls.values().any(under_way)
-            && panes.contains_key(&second.pane)
-            && panes.contains_key(&third.pane)
+    let asked = |p: &&Pending| matches!(p, Pending::Close { undo: true, .. });
+    assert_eq!(d.app.calls.values().filter(asked).count(), 2);
+    d.until("all answers", |a| {
+        let open = |p: &Pending| matches!(p, Pending::Close { .. } | Pending::Undo(_));
+        !a.calls.values().any(open)
     });
+    // The state that says so can come after the answers.
+    d.rest(300);
+    let panes = &d.local().panes;
+    assert!(panes.contains_key(&second.pane) && panes.contains_key(&third.pane));
     assert_eq!(d.complaints(), [""; 0]);
 }
 
