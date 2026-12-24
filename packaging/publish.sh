@@ -48,24 +48,37 @@ if [ -n "$tag" ]; then
 fi
 url=$(gh run view "$run" --json url --jq .url)
 echo "waiting for $url"
-again=0
+# GitHub gives a job its Mac within seconds, or none at all: a quarter of an hour later the job is dropped, while one
+# that is asked for again may get a Mac at once. So a run in which nothing happens for a minute is started again; what
+# has succeeded in it stays.
+again=0 idle=0
 while :; do
-    state=$(gh run view "$run" --json status,conclusion --jq '.status + " " + .conclusion')
+    state=$(gh run view "$run" --json status,conclusion,jobs --jq '
+        if .conclusion == "success" then "done"
+        elif any(.jobs[]; .status == "completed" and .conclusion != "success" and (.steps | length) > 0) then "failed"
+        elif .status == "completed" then "dropped"
+        elif any(.jobs[]; .status == "in_progress") then "works"
+        else "idle" end') || state=unknown
     case "$state" in
-        "completed success") break ;;
-        completed*)
-            # A job that found no free computer at GitHub ends without a single step.
-            begun=$(gh run view "$run" --json jobs \
-                --jq '[.jobs[] | select(.conclusion != "success" and (.steps | length) > 0)] | length')
-            [ "$begun" = 0 ] && [ "$again" -lt 8 ] || die "the run has failed: $url"
-            again=$((again + 1))
+        done) break ;;
+        failed) die "the run has failed: $url" ;;
+        dropped)
+            [ "$again" -lt 40 ] || die "GitHub has no computer for a job: $url"
+            again=$((again + 1)) idle=0
             echo "GitHub had no computer free for a job: once more ($again)"
             # `again.yml` may have been quicker.
             gh run rerun "$run" --failed || true
-            sleep 20
             ;;
-        *) sleep 20 ;;
+        idle)
+            idle=$((idle + 1))
+            if [ "$idle" = 4 ]; then
+                idle=0
+                gh run cancel "$run" || true
+            fi
+            ;;
+        works) idle=0 ;;
     esac
+    sleep 20
 done
 
 # ---- the packages

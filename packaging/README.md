@@ -30,8 +30,8 @@ what has arrived, and only then is the release public. If something goes wrong b
 
 - **A rehearsal** does the same without a tag: `gh workflow run release.yml --ref BRANCH`, then
   `packaging/publish.sh --rehearse ID` with the number of that run. Its draft is deleted again.
-- A job for which GitHub has no Mac ends with "The job was not acquired by Runner". It is started again by itself, and
-  `publish.sh` waits for it.
+- A job for which GitHub has no Mac waits for a quarter of an hour and ends with "The job was not acquired by Runner".
+  `publish.sh` asks for another one after a minute; elsewhere `again.yml` does so when the job has ended.
 
 ## `packaging/Info.plist.in`
 
