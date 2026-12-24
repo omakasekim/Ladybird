@@ -591,6 +591,11 @@ sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
     input wheel -5
     shot scrolled
     key ctrl+shift+k
+    # A program that reads the mouse hears of each step three times, once for a line.
+    line 'clear; printf "\e[?1000h\e[?1006hlistening "; read -rs -t 5 -d Z m; printf "\e[?1000l"; echo "$(grep -o "<64;" <<<"$m" | wc -l) steps"'
+    says '^listening'
+    input wheel -2
+    check wheel says '^listening 6 steps'
 
     # Twice the density, then one and a half: fewer columns, and sharp letters.
     cols=$(lb call state.get | python3 -c 'import json,sys; print(json.load(sys.stdin)["panes"]["p1"]["cols"])')

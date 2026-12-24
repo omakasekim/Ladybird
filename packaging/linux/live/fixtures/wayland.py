@@ -165,8 +165,11 @@ class Devices:
 
     def wheel(self, steps):
         for _ in range(abs(steps)):
-            # 15 is what a step of a wheel is worth, as a fixed-point number with 8 bits behind the point.
-            self.send(self.pointer, 3, struct.pack("=IIi", self.now(), 0, (15 if steps > 0 else -15) << 8))
+            # A wheel (0), and a whole step of it. 15 is what a step is worth to programs that count in pixels, as a
+            # fixed-point number with 8 bits behind the point.
+            down = 1 if steps > 0 else -1
+            self.send(self.pointer, 5, struct.pack("=I", 0))
+            self.send(self.pointer, 7, struct.pack("=IIii", self.now(), 0, down * 15 << 8, down))
             self.send(self.pointer, 4)
             time.sleep(0.02)
 
