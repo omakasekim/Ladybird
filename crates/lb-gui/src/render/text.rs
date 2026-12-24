@@ -1052,8 +1052,11 @@ impl Fonts {
             .build();
         shaper.add_str(&text);
         let mut shaped: Vec<swash::shape::cluster::Glyph> = Vec::new();
+        // Behind some ligatures of Apple's fonts (1️⃣ with its U+FE0F) swash leaves a number that no glyph
+        // has. Nothing can be drawn for it, and its picture would be looked up at random offsets.
+        let count = font.glyph_metrics(&[]).glyph_count();
         shaper.shape_with(|gc| {
-            shaped.extend_from_slice(gc.glyphs);
+            shaped.extend(gc.glyphs.iter().filter(|g| g.id < count));
         });
         if shaped.is_empty() || shaped.iter().any(|g| g.id == 0) {
             return None;
@@ -1061,8 +1064,9 @@ impl Fonts {
         if shaped.len() == 1 {
             return self.raster_cell(face, shaped[0].id, style, cells, grid);
         }
-        // Marks the font has no anchors for come out as characters of their own, a cell to the
-        // right. They are put over (or under) the base below.
+        // Marks the font has no anchors for come out behind the base. Many fonts draw them to the left of
+        // where they stand; those that are drawn a cell to the right, as characters of their own with a width
+        // (Menlo) or without one (DejaVu Sans Mono), are put over (or under) the base below.
         let mut loose = vec![None; shaped.len()];
         for (g, (l, &z)) in shaped
             .iter_mut()
@@ -1071,7 +1075,7 @@ impl Fonts {
             .zip(loose.iter_mut().rev().zip(zerowidth.iter().rev()))
         {
             let class = z.combining_class();
-            if class != 0 && g.advance > cell.w * 0.25 && g.x == 0.0 {
+            if class != 0 && g.x == 0.0 {
                 *l = Some(class);
                 g.advance = 0.0;
             }
@@ -1142,7 +1146,9 @@ impl Fonts {
                 color: is_color,
                 data,
             };
-            if let Some(class) = loose {
+            if let Some(class) = loose
+                && 2 * p.left + p.width as i32 > 0
+            {
                 attach(&mut piece, &pieces, class);
             }
             pieces.push(piece);
@@ -2121,11 +2127,19 @@ mod tests {
         assert!(subs(&mut f, "a -> b => c <-> d").is_empty());
     }
 
-    /// A mark the font cannot attach (Menlo has no anchor for a second one) goes over its base,
-    /// not into the next cell.
+    /// A mark the font cannot attach (Menlo and DejaVu Sans Mono have no anchor for a second one) goes over
+    /// its base, not into the next cell. The fonts of a Linux desktop are where bidi_tests looks for them.
     #[test]
     fn unattached_marks_stay_on_their_base() {
-        let mut f = Fonts::new("Menlo", 28.0, None);
+        marks_stay_on_their_base(Fonts::new("Menlo", 28.0, None));
+        let linux = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch/bidi/dejavu/DejaVuSansMono.ttf");
+        if let Some(f) = with_mono(&linux) {
+            marks_stay_on_their_base(f);
+        }
+    }
+
+    fn marks_stay_on_their_base(mut f: Fonts) {
         let grid = f.grid();
         let plain = f.raster_cluster('a', &['\u{323}'], REGULAR, 1, &grid);
         let both = f.raster_cluster('\u{1EA1}', &['\u{308}'], REGULAR, 1, &grid);
@@ -2553,5 +2567,12 @@ mod tests {
             .expect("keycap 1 raster");
         assert!(keycap.color);
         assert!(keycap.w > 0 && keycap.h > 0);
+        // The selector adds nothing to it.
+        let plain = fonts
+            .raster_cluster('1', &['\u{20e3}'], REGULAR, 2, &fonts.grid())
+            .expect("keycap 1 without a selector");
+        assert_eq!((keycap.left, keycap.top), (plain.left, plain.top));
+        assert_eq!((keycap.w, keycap.h), (plain.w, plain.h));
+        assert!(keycap.data == plain.data);
     }
 }
