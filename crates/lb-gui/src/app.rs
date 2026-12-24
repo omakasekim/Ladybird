@@ -12,6 +12,7 @@ mod drive;
 mod events;
 pub(crate) mod find_all;
 pub(crate) mod fleet;
+mod hand;
 mod ime;
 mod keyboard;
 mod layouts;
@@ -25,6 +26,7 @@ pub(crate) mod parse;
 mod runbook;
 mod sched;
 mod start;
+mod typing;
 #[cfg(windows)]
 pub mod windows;
 
@@ -36,7 +38,7 @@ use std::time::{Duration, Instant};
 use lb_proto::model::{Node, Tab};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
@@ -232,6 +234,8 @@ pub struct App {
     /// Physical px.
     pub(crate) mouse: (f32, f32),
     pub(crate) ui_in: ui::Input,
+    /// Keys and text that came too late for `ui_in` (app/typing.rs).
+    pub(crate) ui_later: std::collections::VecDeque<typing::Burst>,
     pub(crate) core_batch: Batch,
     pub(crate) chrome_batch: Batch,
     pub(crate) over_batch: Batch,
@@ -252,6 +256,22 @@ pub struct App {
     pub(crate) copy: Option<CopyState>,
     /// Replays the key winit drops after a Hangul commit (app/ime.rs).
     pub(crate) ime_fix: ime::CommitKey,
+    /// Where a syllable is being composed (app/typing.rs).
+    pub(crate) composing: Option<ime::Composing>,
+    /// The syllable that was finished here, until something else is composed or committed.
+    pub(crate) ended: Option<String>,
+    /// What the window was told about the keyboard.
+    pub(crate) gate: ime::Gate,
+    /// The input method cannot be switched off for a moment: X11 (app/hand.rs).
+    pub(crate) method_stays: bool,
+    /// What it has in hand then.
+    pub(crate) hand: hand::Hand,
+    /// How often the input method was told to forget what it composes (there is no window in tests).
+    #[cfg(test)]
+    pub(crate) ime_resets: u32,
+    /// Whether a Korean input source is selected.
+    #[cfg(test)]
+    pub(crate) test_korean: Option<bool>,
     /// System appearance (dark?) for `follow_system_appearance`; None until known.
     pub(crate) system_dark: Option<bool>,
     /// What gui-theme.json holds (app/start.rs).
@@ -469,6 +489,7 @@ impl App {
             mods: ModifiersState::empty(),
             mouse: (0.0, 0.0),
             ui_in: ui::Input::default(),
+            ui_later: Default::default(),
             core_batch: Batch::default(),
             chrome_batch: Batch::default(),
             over_batch: Batch::default(),
@@ -496,6 +517,18 @@ impl App {
             clip_policy: HashMap::new(),
             home,
             ime_fix: ime::CommitKey::default(),
+            composing: None,
+            ended: None,
+            gate: ime::Gate {
+                method: true,
+                meta: false,
+            },
+            method_stays: false,
+            hand: hand::Hand::default(),
+            #[cfg(test)]
+            ime_resets: 0,
+            #[cfg(test)]
+            test_korean: None,
             system_dark: None,
             look: None,
             resize_streak: None,
@@ -994,12 +1027,10 @@ impl App {
             .unwrap_or(0);
         self.ui_in.time = self.t0.elapsed().as_secs_f64();
         self.ui_in.mouse = (self.mouse.0 / self.scale(), self.mouse.1 / self.scale());
-        self.ui_in.mods = ui::Mods {
-            shift: self.mods.shift_key(),
-            ctrl: self.mods.control_key(),
-            alt: self.mods.alt_key(),
-            cmd: self.mods.super_key(),
-        };
+        // A key has those of its press.
+        if self.ui_in.keys.is_empty() {
+            self.ui_in.mods = self.ui_mods();
+        }
         self.sync_layout();
         let st = self.view_style();
         let ligatures = self
@@ -1267,8 +1298,7 @@ impl App {
         self.ui_in.right_clicked = false;
         self.ui_in.scroll = 0.0;
         self.ui_in.scroll_x = 0.0;
-        self.ui_in.keys.clear();
-        self.ui_in.text.clear();
+        let more = self.ui_next();
         // A RedrawIn alone schedules a later frame; only real intents redraw at once (otherwise
         // a 10 fps status animation turned into continuous 60 fps frames).
         let had = acted || intents.iter().any(|i| !matches!(i, Intent::RedrawIn(_)));
@@ -1276,7 +1306,7 @@ impl App {
             self.intent(i);
         }
         self.review_requests();
-        if had {
+        if had || more {
             self.redraw();
         }
         if held || gliding {
@@ -1295,6 +1325,8 @@ impl App {
             self.say(s);
         }
         self.a11y_frame();
+        // The frame can have closed what was typed into.
+        self.settle_typing();
     }
 
     /// Where the input method shows its candidates: at the caret of the field being typed in,
@@ -1449,7 +1481,9 @@ impl App {
     }
 
     fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        self.sched().next_deadline(now, &self.sched_inputs())
+        let timers = self.sched().next_deadline(now, &self.sched_inputs());
+        // Nobody may go on with a sequence: the next key is text again when its time is over.
+        [timers, self.keys.deadline()].into_iter().flatten().min()
     }
 
     fn cursor_blinks(&self) -> bool {
@@ -1498,7 +1532,6 @@ impl App {
                 self.t0.elapsed().as_secs_f64() * 1e3
             );
         }
-        window.set_ime_allowed(true);
         self.state.scale = window.scale_factor() as f32;
         let px = self.font_px();
         let tf = Instant::now();
@@ -1537,12 +1570,19 @@ impl App {
         self.system_dark = window.theme().map(|t| t == winit::window::Theme::Dark);
         self.first_look();
         self.window = Some(window);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::x11::ActiveEventLoopExtX11;
+            self.method_stays = el.is_x11();
+        }
+        self.tell_window();
         self.read_system_a11y();
         self.apply_locale();
         #[cfg(target_os = "macos")]
         {
             self.install_menu();
             if let Some(w) = &self.window {
+                macos::watch_keys(w);
                 macos::place_traffic_lights(w, TITLEBAR_H, 14.0);
             }
         }
@@ -1660,6 +1700,15 @@ impl ApplicationHandler<UserEvent> for App {
         self.on_window_event(event);
     }
 
+    /// Under X11 only the keyboard itself tells which keys the input method takes.
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::Key(key) = event
+            && key.state == ElementState::Pressed
+        {
+            self.went_down(key.physical_key);
+        }
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.pumped = false;
         self.collect_parsed();
@@ -1697,6 +1746,8 @@ impl App {
         if wake.should_redraw() {
             self.redraw();
         }
+        // A sequence that nobody went on with is over.
+        self.settle_typing();
     }
 
     /// The frame that was asked for, or a time for it: not more of them than the display shows, and
@@ -1776,6 +1827,7 @@ impl App {
                 self.redraw();
             }
         }
+        self.settle_typing();
     }
 
     fn on_window_event(&mut self, event: WindowEvent) {
@@ -1817,11 +1869,19 @@ impl App {
                 self.focused_window = f;
                 if f {
                     self.read_system_a11y();
+                    // It has put away what it was composing when the window lost the focus.
+                    self.hand = hand::Hand::default();
                     // Somebody looks. X11 keeps the hint of `native_notify` until it is taken back.
                     #[cfg(not(target_os = "macos"))]
                     if let Some(w) = &self.window {
                         w.request_user_attention(None);
                     }
+                } else if self.composing.is_some() {
+                    // As in every other window: the syllable stays here.
+                    self.end_composition();
+                } else if cfg!(target_os = "macos") {
+                    // The input method was faster. winit would keep what it has marked.
+                    self.forget_composition();
                 }
                 self.ack_focused();
                 self.blink_on = true;
@@ -1868,17 +1928,11 @@ impl App {
             }
             _ => {}
         }
+        self.settle_typing();
     }
 }
 
 impl App {
-    fn ime(&mut self, ime: Ime) {
-        let mut fix = std::mem::take(&mut self.ime_fix);
-        ime::route(ime, &mut fix, &mut ImeTarget(self));
-        self.ime_fix = fix;
-        self.redraw();
-    }
-
     /// Setting `predictive_echo` (term/predict.rs).
     fn predict_mode(&self) -> crate::term::predict::Mode {
         crate::term::predict::Mode::from_setting(
@@ -1892,8 +1946,17 @@ impl App {
 
     /// Typed text (IME commit) to the focused pane.
     pub(crate) fn send_text(&mut self, text: &str) {
-        let Some(k) = self.focused_key() else { return };
-        if let Some(v) = self.panes.get_mut(&k) {
+        if let Some(k) = self.focused_key() {
+            self.send_text_to(&k, text);
+        }
+    }
+
+    /// Typed text to a pane.
+    pub(crate) fn send_text_to(&mut self, k: &PaneKey, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(v) = self.panes.get_mut(k) {
             let now = Instant::now();
             {
                 let mut t = v.term.lock();
@@ -1903,7 +1966,7 @@ impl App {
             }
             let num = v.num;
             self.net.input(&k.0, num, text.as_bytes());
-            self.note_key_sent(&k, now);
+            self.note_key_sent(k, now);
             self.trace.key_at.get_or_insert(now);
         }
     }
@@ -1988,38 +2051,4 @@ fn font_names(db: &fontdb::Database) -> Vec<crate::model::FontName> {
         .collect();
     v.sort_by_key(|f| (!f.mono, f.name.to_lowercase()));
     v
-}
-
-/// The app as the destination of IME output (see app/ime.rs).
-struct ImeTarget<'a>(&'a mut App);
-
-impl ime::ImeSink for ImeTarget<'_> {
-    fn chrome_has_keyboard(&self) -> bool {
-        self.0.chrome.wants_keyboard(&self.0.state)
-    }
-    fn set_ui_preedit(&mut self, text: String) {
-        self.0.ui_in.preedit = text;
-    }
-    fn set_pane_preedit(&mut self, text: String) {
-        if let Some(k) = self.0.focused_key()
-            && let Some(v) = self.0.panes.get_mut(&k)
-        {
-            v.preedit = text;
-        }
-    }
-    fn clear_all_preedit(&mut self) {
-        self.0.ui_in.preedit.clear();
-        for v in self.0.panes.values_mut() {
-            v.preedit.clear();
-        }
-    }
-    fn commit_to_ui(&mut self, text: &str) {
-        self.0.ui_in.text.push_str(text);
-    }
-    fn commit_to_pane(&mut self, text: &str) {
-        // Copy mode / quick select: never type into the shell.
-        if !self.0.mode_text(text) {
-            self.0.send_text(text);
-        }
-    }
 }

@@ -89,7 +89,6 @@ pub struct Input {
     pub alt: bool,
 }
 
-#[cfg(test)]
 impl Input {
     pub fn key(key: Key) -> Input {
         Input {
@@ -101,6 +100,10 @@ impl Input {
     pub fn ch(c: char) -> Input {
         Input::key(Key::Char(c))
     }
+}
+
+#[cfg(test)]
+impl Input {
     pub fn ctrl(c: char) -> Input {
         Input {
             key: Key::Char(c),
@@ -196,6 +199,8 @@ enum Cmd {
 pub struct Prompt {
     pub forward: bool,
     pub text: String,
+    /// What an input method is composing, shown after the text.
+    pub preedit: String,
 }
 
 /// A transient message in the pill ("Pattern not found").
@@ -890,6 +895,11 @@ impl CopyMode {
         Outcome::Redraw
     }
 
+    /// The next key is text: a part of the search, or the character that `f` looks for.
+    pub fn takes_text(&self) -> bool {
+        self.prompt.is_some() || matches!(self.pending, Pending::Find(_))
+    }
+
     /// Text typed into the prompt from an input method (Hangul): appended as is.
     pub fn prompt_text(&mut self, s: &str) -> bool {
         let Some(p) = self.prompt.as_mut() else {
@@ -1065,6 +1075,7 @@ impl CopyMode {
                 self.prompt = Some(Prompt {
                     forward,
                     text: String::new(),
+                    preedit: String::new(),
                 });
                 return Outcome::Redraw;
             }
@@ -1270,6 +1281,7 @@ impl CopyMode {
             pill.push_str("  ");
             pill.push(if p.forward { '/' } else { '?' });
             pill.push_str(&p.text);
+            pill.push_str(&p.preedit);
             pill.push('▏');
         } else if let Some(n) = &self.note {
             pill.push_str(" · ");

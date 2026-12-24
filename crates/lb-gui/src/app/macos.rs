@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,16 +18,18 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSRequestUserAttentionType,
-    NSTextInputContext, NSView, NSWindowButton,
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSRequestUserAttentionType, NSTextInputContext, NSView, NSWindowButton,
 };
-use objc2_foundation::{NSBundle, NSError, NSPoint, NSRect, NSString};
+use objc2_foundation::{NSBundle, NSError, NSNotFound, NSPoint, NSRange, NSRect, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
     UNUserNotificationCenter,
 };
+
+use super::ime::{self, MacKey};
 
 const MAX_NOTIFICATION_CHARS: usize = 200;
 const NOTIFY_MIN_GAP: Duration = Duration::from_secs(2);
@@ -514,18 +517,88 @@ pub fn app_active(mtm: MainThreadMarker) -> bool {
 
 // ----- keyboard input source -----
 
+/// The selected keyboard input source, as `com.apple.keylayout.ABC`.
+fn input_source(mtm: MainThreadMarker) -> Option<String> {
+    let id = NSTextInputContext::currentInputContext(mtm)?.selectedKeyboardInputSource()?;
+    Some(id.to_string())
+}
+
 /// Is the selected keyboard input source a Korean (Hangul) input method? Used by the IME
 /// router to recover the commit key (space, enter) that winit drops after a Hangul commit.
 pub fn korean_input_source(mtm: MainThreadMarker) -> bool {
-    NSTextInputContext::currentInputContext(mtm)
-        .and_then(|c| c.selectedKeyboardInputSource())
-        .is_some_and(|id| is_korean_source_id(&id.to_string()))
+    input_source(mtm).is_some_and(|id| is_korean_source_id(&id))
 }
 
 /// `com.apple.inputmethod.Korean.2SetKorean`, third-party Hangul engines (Gureum etc.).
 pub fn is_korean_source_id(id: &str) -> bool {
     let l = id.to_ascii_lowercase();
     l.contains("korean") || l.contains("hangul") || l.contains("gureum")
+}
+
+// ----- the key that ends a Hangul syllable (app/ime.rs) -----
+
+/// Looks at every key before the window gets it. One that ends the Hangul syllable being composed ends it
+/// here, and then arrives like any other key.
+pub fn watch_keys(window: &winit::window::Window) {
+    let Some(view) = ns_view(window).map(Message::retain) else {
+        return;
+    };
+    let watch = RcBlock::new(move |ev: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit lends the handler a live event for the time of the call.
+        key_down(&view, unsafe { ev.as_ref() });
+        ev.as_ptr()
+    });
+    // SAFETY: the block returns the event it was called with, which is a valid pointer.
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &watch)
+    };
+    // It stays for as long as the app runs.
+    std::mem::forget(monitor);
+}
+
+fn key_down(view: &NSView, ev: &NSEvent) {
+    if ime::watch(|w| w.idle()) {
+        return;
+    }
+    let Some(source) = input_source(view.mtm()).filter(|id| is_korean_source_id(id)) else {
+        return;
+    };
+    let held = ev.modifierFlags();
+    let chars = ev.characters().map(|s| s.to_string());
+    let key = MacKey {
+        code: ev.keyCode(),
+        chars: chars.as_deref().unwrap_or_default(),
+        ctrl: held.contains(NSEventModifierFlags::Control),
+        alt: held.contains(NSEventModifierFlags::Option),
+        cmd: held.contains(NSEventModifierFlags::Command),
+    };
+    if let Some(syllable) = ime::watch(|w| w.key_down(&source, &key)) {
+        finish_syllable(view, &syllable);
+    }
+}
+
+/// Types the syllable as the input method would, and has the input method forget it.
+fn finish_syllable(view: &NSView, text: &str) {
+    let at = NSRange::new(NSNotFound as usize, 0);
+    ime::watch(|w| w.ending = true);
+    // SAFETY: winit's view is an NSTextInputClient, and an NSString is one of the two types that
+    // `insertText:replacementRange:` takes.
+    let _: () =
+        unsafe { msg_send![view, insertText: &*NSString::from_str(text), replacementRange: at] };
+    ime::watch(|w| w.ending = false);
+    unmark(view);
+}
+
+/// The input method forgets what it is composing.
+pub fn unmark_text(window: &winit::window::Window) {
+    if let Some(view) = ns_view(window) {
+        unmark(view);
+    }
+}
+
+fn unmark(view: &NSView) {
+    // SAFETY: winit's view is an NSTextInputClient; the method takes and returns nothing.
+    let _: () = unsafe { msg_send![view, unmarkText] };
 }
 
 // ----- notifications -----
@@ -650,24 +723,24 @@ impl RateLimit {
     }
 }
 
+/// The view winit draws into and gets its keys from.
+fn ns_view(window: &winit::window::Window) -> Option<&NSView> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: `ns_view` is the live NSView winit created for this window and owns for the window's
+    // lifetime, which the borrow does not outlive. winit only hands out AppKit handles on the main thread.
+    Some(unsafe { h.ns_view.cast::<NSView>().as_ref() })
+}
+
 // ----- traffic lights -----
 
 /// Centre the traffic lights vertically on a custom title bar of `bar_h` logical points and
 /// inset them `x` points from the left. AppKit re-lays them out on resize and full screen, so
 /// call this after every resize.
 pub fn place_traffic_lights(window: &winit::window::Window, bar_h: f64, x: f64) {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(h) = window.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::AppKit(h) = h.as_raw() else {
-        return;
-    };
-    // SAFETY: `ns_view` is the live NSView winit created for this window and owns for the
-    // window's lifetime; the borrow does not outlive this call, which runs on the main thread
-    // (winit only hands out AppKit handles there).
-    let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
-    let Some(ns_window) = view.window() else {
+    let Some(ns_window) = ns_view(window).and_then(|v| v.window()) else {
         return;
     };
     let kinds = [

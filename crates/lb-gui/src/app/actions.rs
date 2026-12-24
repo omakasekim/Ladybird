@@ -6,7 +6,7 @@ use std::time::Instant;
 use lb_proto::model::Direction;
 use lb_term::input::{KeyAction, KeyEvent as TKeyEvent};
 use serde_json::{Value, json};
-use winit::event::KeyEvent;
+use winit::event::{ElementState, KeyEvent};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::events::Target;
@@ -18,7 +18,7 @@ use crate::model::{
     ContextPick, ContextWhat, Focus, Intent, Overlay, PasteConfirm, SearchView, UiRequest,
 };
 use crate::term::SearchState;
-use crate::term::open;
+use crate::term::{keys, open};
 
 const PASTE_CHUNK: usize = 256 * 1024;
 
@@ -30,18 +30,41 @@ use lb_term::search::escape as regex_escape;
 impl App {
     pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
         let base = ev.key_without_modifiers();
-        let press = crate::term::keys::translate(ev, &base, None, self.mods);
-        self.key_event(press, &ev.logical_key, ev.physical_key, ev.text.as_deref());
+        let pressed = ev.state == ElementState::Pressed;
+        if self.method_stays && pressed && !super::ime::is_modifier(&ev.logical_key) {
+            self.passed_on(ev.physical_key);
+        }
+        self.key_event(keys::raw(ev, &base, self.mods));
     }
 
     /// The rest of a key event: everything but what only winit can make.
-    pub(crate) fn key_event(
-        &mut self,
-        mut press: crate::term::keys::Press,
-        logical: &winit::keyboard::Key,
-        physical: winit::keyboard::PhysicalKey,
-        text: Option<&str>,
-    ) {
+    pub(crate) fn key_event(&mut self, raw: keys::Raw) {
+        self.key_pressed(raw);
+        self.settle_typing();
+    }
+
+    fn key_pressed(&mut self, mut raw: keys::Raw) {
+        // A Hangul commit can swallow the press of the key that ended it (app/ime.rs):
+        // replay its release as the press.
+        let down = raw.action != KeyAction::Release;
+        let mut fix = std::mem::take(&mut self.ime_fix);
+        let replay = fix.on_key(raw.physical, raw.logical, down, &|| self.korean());
+        self.ime_fix = fix;
+        let released_with = raw.mods;
+        if let Some(held) = replay {
+            raw.action = KeyAction::Press;
+            raw.mods = held;
+        }
+        let logical = raw.logical;
+        let mut press = keys::press(&raw);
+        if let Some(held) = replay {
+            // The release tells what the key gives with the modifiers of that moment.
+            press.text = if held == released_with {
+                super::ime::replay_text(logical)
+            } else {
+                press.letter.map(String::from)
+            };
+        }
         // Setting `option_as_alt = false` (macOS): Option types the layout's characters.
         if cfg!(target_os = "macos")
             && press.mods.alt
@@ -61,43 +84,33 @@ impl App {
         self.last_input = now;
         self.blink_on = true;
         self.blink_at = now;
-        // A Hangul commit can swallow the press of the key that ended it (app/ime.rs):
-        // replay its release as the press.
-        let replayed = self.ime_fix.on_key(
-            physical,
-            logical,
-            press.action != KeyAction::Release,
-            &korean_input_source,
-        );
-        let replay_text = if replayed {
-            press.action = KeyAction::Press;
-            super::ime::replay_text(logical)
-        } else {
-            None
-        };
-        let ev_text: Option<&str> = text.or(replay_text.as_deref());
         let pressed = press.action != KeyAction::Release;
         // Hint mode eats letters; copy mode every key but cmd chords (app/keyboard.rs).
         if pressed && self.hints.is_some() {
             self.hint_key(&press);
             return;
         }
-        if pressed && self.copy.is_some() && self.copy_key(&press) {
+        let chrome_kb = self.chrome.wants_keyboard(&self.state);
+        if pressed && !chrome_kb && self.copy.is_some() && self.copy_key(&press) {
             return;
         }
-        let chrome_kb = self.chrome.wants_keyboard(&self.state);
         if pressed && let Some(chord) = &press.chord {
             let mode = self.state.mode.clone();
             let has_mod = chord.cmd || chord.ctrl || chord.alt;
-            // While typing into the chrome, only modified chords are shortcuts.
-            if !chrome_kb || has_mod || chord.key == "escape" && mode.is_some() {
+            // While typing into the chrome, only modified chords are shortcuts, and what belongs to a
+            // sequence that began with one.
+            if !chrome_kb
+                || has_mod
+                || self.keys.pending()
+                || chord.key == "escape" && mode.is_some()
+            {
                 match self.keys.key(chord, &press.alts, mode.as_deref(), now) {
                     Outcome::Action(name, args) => {
                         if chrome_kb && (name == "paste" || name == "copy") {
                             if name == "paste"
                                 && let Some(t) = self.get_clipboard()
                             {
-                                self.ui_in.text.push_str(&t);
+                                self.ui_text(&t);
                             }
                             self.redraw();
                             return;
@@ -114,14 +127,18 @@ impl App {
         if chrome_kb {
             if pressed {
                 if let Some(k) = press.ui.clone() {
-                    self.ui_in.keys.push(k);
+                    self.ui_key(k);
                 }
-                if !self.mods.super_key()
-                    && !self.mods.control_key()
-                    && let Some(t) = ev_text
+                if press.mods.super_ || press.mods.ctrl {
+                    // A chord is no text.
+                } else if self.chrome.takes_letters(&self.state) {
+                    if let Some(c) = press.letter {
+                        self.ui_text(c.encode_utf8(&mut [0; 4]));
+                    }
+                } else if let Some(t) = &press.text
                     && !t.chars().any(|c| c.is_control())
                 {
-                    self.ui_in.text.push_str(t);
+                    self.ui_text(t);
                 }
                 self.redraw();
             }
@@ -137,16 +154,17 @@ impl App {
         }
         let modes = v.term.lock().modes();
         // Unbound cmd chords stay out of the terminal unless the app asked for all keys.
-        if self.mods.super_key() && modes.kitty_flags == 0 {
+        if press.mods.super_ && modes.kitty_flags == 0 {
             return;
         }
         let Some(key) = press.key else { return };
-        let text = ev_text;
+        // What the layout of a Mac composes with alt ("∫" for alt+b) is not typed where alt is Alt.
+        let composed = cfg!(target_os = "macos") && press.mods.alt;
         let tev = TKeyEvent {
             key,
             mods: press.mods,
             action: press.action,
-            text,
+            text: press.text.as_deref().filter(|_| !composed),
             shifted: press.shifted,
             base_layout: press.base,
         };
@@ -1407,7 +1425,7 @@ impl App {
             if name == "paste"
                 && let Some(t) = self.get_clipboard()
             {
-                self.ui_in.text.push_str(&t);
+                self.ui_text(&t);
             }
             self.redraw();
             return;
@@ -1417,18 +1435,6 @@ impl App {
         #[cfg(not(target_os = "macos"))]
         let args = Value::Null;
         self.run_action(name, args);
-    }
-}
-
-/// Is a Korean input method selected? (Only macOS needs the Hangul commit-key replay.)
-fn korean_input_source() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        objc2::MainThreadMarker::new().is_some_and(super::macos::korean_input_source)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
     }
 }
 

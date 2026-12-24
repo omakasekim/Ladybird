@@ -15,8 +15,8 @@ GitHub does all of this in the open: [Actions](https://github.com/omakasekim/Lad
 `scripts/gate.sh`, `packaging/smoke.sh` and [`packaging/linux/live/run.sh`](#the-window-check).
 
 **Nobody has tried yet**, or told us: Ladybird on a Linux desktop with a real graphics card, input methods under
-Wayland, more than one screen, and how it looks beside the frame that GNOME leaves to its programs. If you do,
-[say how it went](https://github.com/omakasekim/Ladybird/issues).
+Wayland, others than ibus with Hangul under X11, more than one screen, and how it looks beside the frame that GNOME
+leaves to its programs. If you do, [say how it went](https://github.com/omakasekim/Ladybird/issues).
 
 ## Linux
 
@@ -34,6 +34,11 @@ Wayland, more than one screen, and how it looks beside the frame that GNOME leav
   Noto Sans Symbols 2. Without a font for Korean, Chinese or Japanese their characters are missing:
   `fonts-noto-cjk` has them.
 - **Clipboard:** X11, and Wayland's data-control protocol.
+- **Input methods:** XIM under X11, and Wayland's text-input protocol. Where letters are commands (the second key of a
+  sequence, copy mode, labels, key modes) the input method is switched off under Wayland. Under X11 that is not possible
+  for a moment only, so it stays on, and Ladybird takes the letters from what it shows. This is made for Hangul. With other
+  input methods, and with those that do not show each letter at once, a command can come late: switch to Latin letters
+  before copy mode then.
 - **Notifications** go to the desktop over D-Bus, if you have switched them on (`notifications = true`). A window that is not
   in front also asks for attention then. `LADYBIRD_NO_NOTIFY=1` silences both.
 - **No badge** with the number of waiting panes: desktops have no common way to show one.
@@ -72,7 +77,7 @@ script fail. Building the image needs the network, the run has none.
 | `chrome` | Splits, tabs, sidebar, palette, settings, history, copy mode and quick select; waiting agents, a second person in the session, a broken `init.lua`. |
 | `korean` | Sidebar, palette and settings in Korean. |
 | `clipboard` | From another program into the pane, and a selection to another program. |
-| `ime` | Hangul through ibus: the syllable in the cell while it is composed, and Return, which keeps it. |
+| `ime` | Hangul through ibus: the syllable in the cell while it is composed, and Return, which keeps it. Key sequences, copy mode and labels with Hangul switched on, a click into the other pane in the middle of a syllable, and Backspace after it. |
 | `images` | Moving images of the kitty protocol and a GIF, and an image that belongs to another one. |
 | `bidi` | Hebrew and Arabic, a paragraph from right to left. |
 | `faults` | The server is killed under the open window, and everything comes back. The disk is full: it says so, refuses to stop, and nothing is lost. |

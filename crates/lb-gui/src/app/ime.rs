@@ -1,17 +1,152 @@
-//! IME routing: winit `Ime` events to the preedit (drawn at the caret, never sent) and the
-//! committed text (sent once), plus the recovery of the key that ends a Hangul composition.
+//! Input methods: winit's `Ime` events to the preedit (drawn at the caret, never sent) and the
+//! committed text (sent once), and what becomes of the key that ends a Hangul syllable.
 //!
-//! winit 0.30 on macOS drops that key: when a key both commits the marked text and should act
-//! itself (space, Enter, Escape, punctuation, arrows after `한`), the Korean input method calls
-//! `insertText:` for the syllable and then `insertText:`/`doCommandBySelector:` for the key, and
-//! winit swallows the second half (its state is `Committed`), so no `KeyboardInput` press
-//! arrives. Only the key's release does. [`CommitKey`] notices "a release, right after a
-//! commit, of a key that was never pressed since" and asks the caller to replay it as a press.
-//! It only does so while a Korean input source is selected: for Japanese and Chinese input
-//! methods the confirming key is consumed on purpose.
+//! In winit 0.30 on macOS that key is a problem. Space, Enter, Escape, an arrow or ctrl+b after `한`
+//! commits the syllable and should act itself. The input method calls `insertText:` for the syllable,
+//! AppKit then `insertText:` or `doCommandBySelector:` for the key, and winit keeps the second one to
+//! itself (Enter), or hands it over as more committed text (space). Two things take care of it:
+//!
+//! - [`Watch`] knows beforehand that a key ends the syllable. app/macos.rs asks it before the window sees
+//!   the key, and finishes the syllable itself. The key then arrives like any other, at once and with
+//!   its modifiers. This is for Korean input sources only: Japanese and Chinese input methods need the
+//!   same keys to pick and confirm.
+//! - Where it cannot know (an input method of somebody else), [`CommitKey`] notices "a release, right
+//!   after a commit, of a key that was never pressed since" and has it replayed as a press, unless its
+//!   text was committed.
+//!
+//! Where keys are commands the input method is switched off (app/typing.rs). Under X11 that does not work:
+//! see app/hand.rs.
+
+use std::cell::RefCell;
 
 use winit::event::Ime;
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+
+use super::PaneKey;
+
+/// Where the text that is being composed is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Composing {
+    Pane(PaneKey),
+    /// The search prompt of copy mode in that pane.
+    Prompt(PaneKey),
+    /// A text field of the window.
+    Chrome,
+}
+
+/// What the window is told about the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gate {
+    /// Keys go through the input method. Not where they are commands: there the letter on the key counts.
+    pub method: bool,
+    /// macOS: Option is Alt, not a way to other characters.
+    pub meta: bool,
+}
+
+/// What a key is to a Hangul input method while a syllable is being composed.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// A part of the syllable, or not to be known: the input method decides.
+    Method,
+    /// It ends the syllable, and is a key of its own after that.
+    Ends,
+    /// It opens the list of Hanja for the syllable. Until that is done all keys are for the list.
+    Hanja,
+}
+
+/// A key as AppKit reports it (a virtual key code, and the characters it gives with the modifiers held).
+#[cfg(any(target_os = "macos", test))]
+pub struct MacKey<'a> {
+    pub code: u16,
+    pub chars: &'a str,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub cmd: bool,
+}
+
+/// What `k` does to the syllable that the Korean input source `source` is composing.
+#[cfg(any(target_os = "macos", test))]
+pub fn fate(source: &str, k: &MacKey) -> Fate {
+    const RETURN: u16 = 36;
+    const TAB: u16 = 48;
+    const SPACE: u16 = 49;
+    const DELETE: u16 = 51;
+    const ESCAPE: u16 = 53;
+    const KEYPAD_ENTER: u16 = 76;
+    let enter = matches!(k.code, RETURN | KEYPAD_ENTER);
+    if k.ctrl || k.cmd {
+        return Fate::Ends;
+    }
+    if k.alt {
+        return if enter { Fate::Hanja } else { Fate::Ends };
+    }
+    // Takes the last letter of the syllable away.
+    if k.code == DELETE {
+        return Fate::Method;
+    }
+    let c = k.chars.chars().next();
+    // Arrows, Page Up, F5: AppKit has characters of its own for them.
+    let function = c.is_some_and(|c| ('\u{f700}'..='\u{f8ff}').contains(&c));
+    if enter || function || matches!(k.code, TAB | SPACE | ESCAPE) {
+        return Fate::Ends;
+    }
+    // Digits and marks are Hangul in other layouts than this one.
+    let two_set = source == "com.apple.inputmethod.Korean.2SetKorean";
+    if two_set && c.is_some_and(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c == '₩') {
+        return Fate::Ends;
+    }
+    Fate::Method
+}
+
+/// What has to be known of a syllable before the window sees the next key.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// The syllable as it is shown.
+    syllable: String,
+    /// The list of Hanja is open for it, and the keys are for the list.
+    hanja: bool,
+    /// It is being typed by our own hand: the key that ended it is still to come.
+    pub ending: bool,
+}
+
+impl Watch {
+    /// What is being composed. Empty: nothing.
+    pub fn composing(&mut self, text: &str) {
+        self.syllable.clear();
+        self.syllable.push_str(text);
+        self.hanja &= !text.is_empty();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Watch {
+    /// Nothing is being composed that a key could end.
+    pub fn idle(&self) -> bool {
+        self.syllable.is_empty() || self.hanja
+    }
+
+    /// The syllable that this key ends.
+    pub fn key_down(&mut self, source: &str, k: &MacKey) -> Option<String> {
+        if self.idle() {
+            return None;
+        }
+        match fate(source, k) {
+            Fate::Ends => return Some(self.syllable.clone()),
+            Fate::Hanja => self.hanja = true,
+            Fate::Method => {}
+        }
+        None
+    }
+}
+
+/// The [`Watch`] of this thread's window. The keys are looked at from outside of the app.
+pub fn watch<T>(f: impl FnOnce(&mut Watch) -> T) -> T {
+    thread_local! {
+        static WATCH: RefCell<Watch> = RefCell::default();
+    }
+    WATCH.with_borrow_mut(f)
+}
 
 /// Where IME output goes. The app implements this over its panes and the chrome input.
 pub trait ImeSink {
@@ -27,8 +162,8 @@ pub trait ImeSink {
     fn commit_to_pane(&mut self, text: &str);
 }
 
-/// Route one winit IME event.
-pub fn route(ime: Ime, fix: &mut CommitKey, sink: &mut dyn ImeSink) {
+/// Route one winit IME event. `held`: the modifiers.
+pub fn route(ime: Ime, held: ModifiersState, fix: &mut CommitKey, sink: &mut dyn ImeSink) {
     let ui = sink.chrome_has_keyboard();
     match ime {
         Ime::Preedit(text, _) => {
@@ -48,7 +183,7 @@ pub fn route(ime: Ime, fix: &mut CommitKey, sink: &mut dyn ImeSink) {
             if text.is_empty() {
                 return;
             }
-            fix.on_commit();
+            fix.on_commit(&text, held);
             if ui {
                 sink.commit_to_ui(&text);
             } else {
@@ -67,13 +202,19 @@ pub fn route(ime: Ime, fix: &mut CommitKey, sink: &mut dyn ImeSink) {
 #[derive(Debug, Default)]
 pub struct CommitKey {
     armed: bool,
+    /// The last character committed: when it is the key's own, the key has done its work.
+    last: Option<char>,
+    /// The modifiers of the swallowed press. They can be gone when the key is released.
+    held: ModifiersState,
     /// Keys pressed since the last commit (a handful at most).
     pressed: Vec<PhysicalKey>,
 }
 
 impl CommitKey {
-    pub fn on_commit(&mut self) {
+    pub fn on_commit(&mut self, text: &str, held: ModifiersState) {
         self.armed = true;
+        self.last = text.chars().last();
+        self.held = held;
         self.pressed.clear();
     }
 
@@ -90,7 +231,7 @@ impl CommitKey {
         self.pressed.clear();
     }
 
-    /// Feed every keyboard event. Returns true when this release should be replayed as a
+    /// Feed every keyboard event. When this release should be replayed as a press: the modifiers of that
     /// press. `korean` is asked lazily, only when a replay is possible.
     pub fn on_key(
         &mut self,
@@ -98,26 +239,31 @@ impl CommitKey {
         logical: &Key,
         pressed: bool,
         korean: &dyn Fn() -> bool,
-    ) -> bool {
+    ) -> Option<ModifiersState> {
         if !self.armed {
-            return false;
+            return None;
         }
         if pressed {
             if !self.pressed.contains(&physical) && self.pressed.len() < 16 {
                 self.pressed.push(physical);
             }
-            return false;
+            return None;
         }
         if is_modifier(logical) || self.pressed.contains(&physical) {
-            return false;
+            return None;
         }
         self.armed = false;
         self.pressed.clear();
-        korean()
+        let own = match logical {
+            Key::Named(NamedKey::Enter) => matches!(self.last, Some('\r' | '\n')),
+            Key::Named(NamedKey::Tab) => self.last == Some('\t'),
+            k => replay_text(k).is_some_and(|t| t.chars().last() == self.last),
+        };
+        (!own && korean()).then_some(self.held)
     }
 }
 
-fn is_modifier(k: &Key) -> bool {
+pub fn is_modifier(k: &Key) -> bool {
     matches!(
         k,
         Key::Named(
@@ -225,7 +371,7 @@ mod tests {
             let replay = self
                 .fix
                 .on_key(PhysicalKey::Code(code), &logical, pressed, &|| korean);
-            if !pressed && !replay {
+            if !pressed && replay.is_none() {
                 return;
             }
             if self.ui {
@@ -255,28 +401,18 @@ mod tests {
 
         fn run(&mut self, script: &[Ev]) {
             for e in script.iter().cloned() {
-                match e {
-                    Ev::Pre(t) => {
-                        let mut fix = std::mem::take(&mut self.fix);
-                        route(
-                            Ime::Preedit(t.into(), Some((t.len(), t.len()))),
-                            &mut fix,
-                            self,
-                        );
-                        self.fix = fix;
+                let ime = match e {
+                    Ev::Pre(t) => Ime::Preedit(t.into(), Some((t.len(), t.len()))),
+                    Ev::Commit(t) => Ime::Commit(t.into()),
+                    Ev::Disabled => Ime::Disabled,
+                    Ev::Key(c, l, p) => {
+                        self.key(c, l, p);
+                        continue;
                     }
-                    Ev::Commit(t) => {
-                        let mut fix = std::mem::take(&mut self.fix);
-                        route(Ime::Commit(t.into()), &mut fix, self);
-                        self.fix = fix;
-                    }
-                    Ev::Disabled => {
-                        let mut fix = std::mem::take(&mut self.fix);
-                        route(Ime::Disabled, &mut fix, self);
-                        self.fix = fix;
-                    }
-                    Ev::Key(c, l, p) => self.key(c, l, p),
-                }
+                };
+                let mut fix = std::mem::take(&mut self.fix);
+                route(ime, ModifiersState::empty(), &mut fix, self);
+                self.fix = fix;
             }
         }
     }
@@ -445,6 +581,49 @@ mod tests {
         assert_eq!(h.pty, "한글\r".as_bytes());
     }
 
+    /// The input method can insert the key's own text as well. winit hands that over as committed text,
+    /// because the syllable still counts as marked until the key is done.
+    #[test]
+    fn a_committed_space_is_not_doubled() {
+        for (code, key, text) in [
+            (KeyCode::Space, named(NamedKey::Space), " "),
+            (KeyCode::Period, ch("."), "."),
+        ] {
+            let mut h = harness();
+            h.run(&hangul_then(vec![
+                Ev::Pre(""),
+                Ev::Commit("글"),
+                Ev::Pre(""),
+                Ev::Commit(text),
+                Ev::Key(code, key.clone(), false),
+                // The next one is a key like any other.
+                Ev::Key(code, key.clone(), true),
+                Ev::Key(code, key, false),
+            ]));
+            let sent = String::from_utf8(h.pty).unwrap();
+            assert_eq!(sent, format!("한글{text}{text}"));
+        }
+        // Both at once.
+        let mut h = harness();
+        h.run(&[
+            jamo("한"),
+            Ev::Pre(""),
+            Ev::Commit("한 "),
+            Ev::Key(KeyCode::Space, named(NamedKey::Space), false),
+        ]);
+        assert_eq!(String::from_utf8(h.pty).unwrap(), "한 ");
+    }
+
+    #[test]
+    fn a_replayed_key_has_the_modifiers_of_its_press() {
+        let mut fix = CommitKey::default();
+        let one = PhysicalKey::Code(KeyCode::Digit1);
+        fix.on_commit("한", ModifiersState::SHIFT);
+        // Shift is up already when the key comes up.
+        let held = fix.on_key(one, &ch("1"), false, &|| true);
+        assert_eq!(held, Some(ModifiersState::SHIFT));
+    }
+
     #[test]
     fn modifier_release_after_commit_is_ignored() {
         let mut h = harness();
@@ -524,6 +703,79 @@ mod tests {
         ]);
         assert!(h.pane_preedit.is_empty());
         assert!(h.pty.is_empty());
+    }
+
+    const TWO_SET: &str = "com.apple.inputmethod.Korean.2SetKorean";
+
+    fn mac(code: u16, chars: &str) -> MacKey<'_> {
+        MacKey {
+            code,
+            chars,
+            ctrl: false,
+            alt: false,
+            cmd: false,
+        }
+    }
+
+    #[test]
+    fn what_ends_a_syllable() {
+        use Fate::*;
+        for (code, chars, want) in [
+            (36, "\r", Ends),
+            (76, "\u{3}", Ends),
+            (48, "\t", Ends),
+            (49, " ", Ends),
+            (53, "\u{1b}", Ends),
+            (123, "\u{f702}", Ends),
+            (117, "\u{f728}", Ends),
+            (51, "\u{7f}", Method),
+            (15, "ㄱ", Method),
+            // A letter where the layout is said to have Hangul: the input method knows better.
+            (15, "r", Method),
+            (18, "1", Ends),
+            (47, ".", Ends),
+            (50, "₩", Ends),
+            (23, "", Method),
+        ] {
+            assert_eq!(fate(TWO_SET, &mac(code, chars)), want, "{chars:?}");
+        }
+        // Other layouts have letters on the digits, and other input methods layouts of their own.
+        for source in [
+            "com.apple.inputmethod.Korean.3SetKorean",
+            "org.youknowone.inputmethod.Gureum.han2",
+        ] {
+            assert_eq!(fate(source, &mac(18, "1")), Method, "{source}");
+            assert_eq!(fate(source, &mac(18, "ᇂ")), Method, "{source}");
+            assert_eq!(fate(source, &mac(36, "\r")), Ends, "{source}");
+        }
+        let with = |set: fn(&mut MacKey), code, chars| {
+            let mut k = mac(code, chars);
+            set(&mut k);
+            fate(TWO_SET, &k)
+        };
+        assert_eq!(with(|k| k.ctrl = true, 11, "\u{2}"), Ends);
+        assert_eq!(with(|k| k.cmd = true, 2, "d"), Ends);
+        assert_eq!(with(|k| k.alt = true, 11, "b"), Ends);
+        assert_eq!(with(|k| k.alt = true, 36, "\r"), Hanja);
+    }
+
+    #[test]
+    fn the_list_of_hanja_keeps_its_keys() {
+        let mut w = Watch::default();
+        let (enter, down) = (mac(36, "\r"), mac(125, "\u{f701}"));
+        assert_eq!(w.key_down(TWO_SET, &enter), None, "nothing is composed");
+        w.composing("한");
+        assert_eq!(w.key_down(TWO_SET, &enter).as_deref(), Some("한"));
+        let hanja = MacKey { alt: true, ..enter };
+        assert_eq!(w.key_down(TWO_SET, &hanja), None);
+        for k in [&down, &mac(36, "\r")] {
+            assert_eq!(w.key_down(TWO_SET, k), None);
+            w.composing("漢");
+        }
+        // Chosen: the next syllable is one like any other.
+        w.composing("");
+        w.composing("글");
+        assert_eq!(w.key_down(TWO_SET, &down).as_deref(), Some("글"));
     }
 
     #[test]

@@ -340,6 +340,11 @@ pub fn clean_message(s: &str) -> String {
 }
 
 impl ReviewView {
+    /// Letters are commands: everywhere but in the message.
+    pub fn takes_letters(&self) -> bool {
+        self.mode != Mode::Compose
+    }
+
     pub fn set_runner(&mut self, runner: Runner, waker: Waker) {
         self.runner = Some(runner);
         self.waker = Some(waker);

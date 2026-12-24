@@ -1,7 +1,9 @@
 //! Keybinding engine: chords ("cmd+shift+d"), sequences ("ctrl+a d"), key modes. Built-in
 //! defaults apply until the server's `config.get` arrives.
 
+pub mod hangul;
 pub mod hints;
+pub mod layout;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -28,6 +30,14 @@ impl Chord {
             shift: false,
             key: key.to_string(),
         }
+    }
+
+    /// A modifier or a lock by itself. Its press is reported like that of every other key.
+    pub fn is_modifier(&self) -> bool {
+        matches!(
+            self.key.as_str(),
+            "shift" | "control" | "alt" | "super" | "capslock" | "numlock" | "scrolllock"
+        )
     }
 }
 
@@ -273,6 +283,7 @@ impl Engine {
         }
         self.keymap = map;
         self.pending.clear();
+        self.pending_at = None;
     }
 
     /// The merged keymap (defaults + config), as protocol bindings, for the chrome.
@@ -296,6 +307,24 @@ impl Engine {
             .map(|b| b.seq.as_slice())
     }
 
+    /// A sequence has begun, and the next key belongs to it.
+    pub fn pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// When a sequence that has begun is given up. [`Engine::expire`] does it.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending_at.map(|t| t + self.timeout)
+    }
+
+    /// Gives up a sequence whose next key did not come in time.
+    pub fn expire(&mut self, now: Instant) {
+        if self.deadline().is_some_and(|t| now >= t) {
+            self.pending.clear();
+            self.pending_at = None;
+        }
+    }
+
     /// Feed one key press. `alts` are other spellings of the same press (e.g. the shifted
     /// character with shift removed) tried after `chord`.
     pub fn key(
@@ -305,11 +334,14 @@ impl Engine {
         mode: Option<&str>,
         now: Instant,
     ) -> Outcome {
-        if let Some(t) = self.pending_at
-            && now.duration_since(t) > self.timeout
-        {
-            self.pending.clear();
-            self.pending_at = None;
+        self.expire(now);
+        // Shift on the way to `%` is not the next key of a sequence, nor is ctrl pressed again.
+        if chord.is_modifier() && mode.is_none() {
+            return if self.pending() {
+                Outcome::Pending
+            } else {
+                Outcome::None
+            };
         }
         if let Some(m) = mode {
             let list = self.modes.get(m);
@@ -519,6 +551,52 @@ mod tests {
         assert_eq!(e.key(&ch("ctrl+a"), &[], None, t), Outcome::Pending);
         let later = t + Duration::from_secs(3);
         assert_eq!(e.key(&ch("r"), &[], None, later), Outcome::None);
+        // Without a key it is over at its deadline, too.
+        assert_eq!(e.key(&ch("ctrl+a"), &[], None, t), Outcome::Pending);
+        let end = e.deadline().unwrap();
+        e.expire(end - Duration::from_millis(1));
+        assert!(e.pending());
+        e.expire(end);
+        assert!(!e.pending() && e.deadline().is_none());
+    }
+
+    #[test]
+    fn a_modifier_alone_is_no_key_of_a_sequence() {
+        let mut e = Engine::default();
+        let bind = |keys: &str, action: &str| Binding {
+            keys: keys.into(),
+            action: action.into(),
+            args: Value::Null,
+        };
+        e.load(Some(&ConfigResult {
+            keymap: vec![bind("ctrl+b %", "split.right"), bind("ctrl+b ctrl+b", "x")],
+            ..Default::default()
+        }));
+        let t = Instant::now();
+        let alone = |k: &str, with: &str| Chord {
+            key: k.into(),
+            ..ch(&format!("{with}a"))
+        };
+        for (second, held, want) in [
+            ("%", alone("shift", "shift+"), "split.right"),
+            ("ctrl+b", alone("control", "ctrl+"), "x"),
+        ] {
+            assert_eq!(
+                e.key(&alone("control", ""), &[], None, t),
+                Outcome::None,
+                "a program that asked for all keys gets it"
+            );
+            assert_eq!(e.key(&ch("ctrl+b"), &[], None, t), Outcome::Pending);
+            assert_eq!(e.key(&held, &[], None, t), Outcome::Pending);
+            assert_eq!(
+                e.key(&alone("capslock", ""), &[], None, t),
+                Outcome::Pending
+            );
+            assert_eq!(
+                e.key(&ch(second), &[], None, t),
+                Outcome::Action(want.into(), Value::Null)
+            );
+        }
     }
 
     #[test]

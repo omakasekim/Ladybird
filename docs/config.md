@@ -100,6 +100,14 @@ All functions live on the global `ladybird` table:
 
 A command typed with a leading space is never recorded.
 
+## Keys
+
+A chord is its modifiers and a key, joined with `+`: `cmd+shift+d`. The modifiers are `cmd ctrl alt shift`. The key is a letter, a digit, a symbol as it is typed (`%`, `"`, `?`), `plus`, `enter tab space backspace escape delete insert home end pageup pagedown up down left right` or `f1` to `f24`.
+
+Several chords with spaces between them are a sequence. For `ctrl+b %` press ctrl+b, let go, and press `%` within 1.5 seconds. A second key that is not bound does nothing.
+
+The letter printed on the key counts, whatever is selected: `ctrl+c` is the same key with a Hangul, Cyrillic or Greek layout. The second key of a sequence and the letters of copy mode, of labels and of key modes are commands with an input method too. A syllable that is being composed is finished first, and typed where it is shown.
+
 ## Built-in actions
 
 | Action | Description |

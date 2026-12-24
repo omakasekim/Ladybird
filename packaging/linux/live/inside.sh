@@ -292,7 +292,7 @@ sc_ime() {
     ibus-daemon --xim --daemonize --replace >/tmp/ibus.log 2>&1
     sleep 2
     ibus engine hangul >>/tmp/ibus.log 2>&1
-    INIT_LUA=$SEQUENCE start_gui || return 1
+    INIT_LUA="$SEQUENCE ladybird.bind('ctrl+b n', 'split.right')" start_gui || return 1
     focus
     typ 'echo '
     xdotool key Hangul 2>>/tmp/ibus.log || key shift+space
@@ -308,8 +308,8 @@ sc_ime() {
     cp /tmp/ibus.log "$out/ibus.log"
     lb capture p1 >"$out/ime-capture.txt" 2>/dev/null
     check hangul_typed grep -q '^안녕하세요' "$out/ime-capture.txt"
-    # Where letters are commands no input method is asked: Latin letters count although Hangul is on. Afterwards it is
-    # there again, still in Hangul. A letter or Escape that went to the shell would spoil the line.
+    # Where letters are commands, Latin letters count although Hangul is on. Afterwards it is there again, still in
+    # Hangul. A letter or Escape that went to the shell would spoil the line.
     after() { # after NAME WANT KEYS...
         local name=$1 want=$2; shift 2
         xdotool key Hangul; sleep 0.3
@@ -325,6 +325,46 @@ sc_ime() {
     after hangul_after_copy_mode 안녕 ctrl+shift+x k k Escape
     after hangul_after_labels 안녕 ctrl+shift+space Escape
     lb capture p1 >>"$out/ime-capture.txt" 2>/dev/null
+
+    # Hangul stays on from here on. n is ㅜ to the input method, which puts it together with the next letter.
+    hangul() { xdotool type --delay "${IME_DELAY:-120}" "$1"; sleep 0.3; }
+    key ctrl+b; sleep 0.3; key n
+    check hangul_sequence_splits wait_for 10 sh -c "lb capture p2 | grep -q '\\$'"
+    sleep 1
+    hangul 'gksrmf'         # 한글
+    shot hangul-after-a-vowel
+    key Return
+    check hangul_after_a_vowel wait_for 5 sh -c "lb capture p2 | grep -q '\\$ 한글\$'"
+
+    # Copy mode: letters are commands, and what it looks for is text.
+    key ctrl+shift+x; sleep 0.5
+    hangul 'gg'
+    key slash; sleep 0.3
+    hangul 'gksrmf'
+    shot hangul-in-copy-mode
+    key Return; sleep 0.5
+    hangul 'vey'
+    sleep 0.5
+    timeout 5 xclip -selection clipboard -o >"$out/ime-copied.txt" 2>/dev/null
+    check hangul_in_copy_mode grep -qx 한글 "$out/ime-copied.txt"
+
+    # The other pane gets the keyboard while 값 is being composed. Back again: what the input method takes
+    # back of 닭 then is as many characters here, the last letter as well.
+    hangul 'rkskekfkrkqt'   # 가나다라값
+    xdotool mousemove 300 500 click 1; sleep 0.5
+    hangul 'ekfr'           # 닭
+    shot hangul-other-pane
+    lb capture p2 >"$out/ime-capture-2.txt" 2>/dev/null
+    check hangul_stays grep -q '\$ 가나다라값$' "$out/ime-capture-2.txt"
+    xdotool mousemove 900 500 click 1; sleep 0.5
+    key BackSpace BackSpace BackSpace BackSpace; sleep 0.3
+    hangul 'sk'             # 나
+    shot hangul-backspace
+    key Return; sleep 0.8
+    lb capture p1 >"$out/ime-capture-1.txt" 2>/dev/null
+    lb capture p2 >"$out/ime-capture-2.txt" 2>/dev/null
+    check hangul_other_pane grep -q '\$ 닭$' "$out/ime-capture-1.txt"
+    check hangul_backspace grep -q '\$ 가나$' "$out/ime-capture-2.txt"
     stop_gui
     # The engine stays in Hangul mode: without this every later scenario types Hangul.
     ibus exit >>/tmp/ibus.log 2>&1

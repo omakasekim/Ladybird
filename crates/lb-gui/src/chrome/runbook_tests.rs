@@ -196,6 +196,20 @@ fn enter_goes_nowhere_without_focus_or_before_the_run_starts() {
     assert!(!c.runbook.focused(), "the terminal has the keyboard now");
 }
 
+/// The panel's letters do not go through an input method; what is typed into a field over it does.
+#[test]
+fn letters_are_commands_in_the_panel() {
+    let dir = tmp("letters");
+    let mut st = fixture();
+    let mut c = chrome_with(&dir, true);
+    assert!(c.wants_keyboard(&st) && c.takes_letters(&st));
+    st.overlays.palette = true;
+    assert!(c.wants_keyboard(&st) && !c.takes_letters(&st));
+    st.overlays.palette = false;
+    frame(&mut c, &st, &keys(&[Key::Escape]));
+    assert!(!c.takes_letters(&st), "closed");
+}
+
 #[test]
 fn escape_closes_and_gives_the_space_back() {
     let dir = tmp("esc");

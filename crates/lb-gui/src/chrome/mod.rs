@@ -276,6 +276,19 @@ impl Chrome {
             || (state.search.is_some() && self.search.focused())
     }
 
+    /// Of what [`Self::wants_keyboard`] covers: letters are commands there (`j` in the review, `s` in a
+    /// runbook), not text.
+    pub fn takes_letters(&self, state: &AppState) -> bool {
+        match self.modal(state) {
+            Some(m) => m == Modal::Review && self.review.takes_letters(),
+            None => {
+                self.runbook.focused()
+                    && !self.tabbar.editing()
+                    && !(state.search.is_some() && self.search.focused())
+            }
+        }
+    }
+
     /// Empty tab-bar space where the core may start a native window drag (and zoom on
     /// double-click).
     pub fn is_window_drag_region(&self, pos: (f32, f32), state: &AppState) -> bool {

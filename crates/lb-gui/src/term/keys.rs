@@ -2,26 +2,47 @@
 
 use lb_term::input::{Key as TKey, KeyAction, Mods as TMods};
 use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-use crate::input::Chord;
+use crate::input::{Chord, layout};
 
 /// What one key press looks like to the rest of the GUI.
 pub struct Press {
+    /// Written with the Latin letter on the key, whatever script is selected (input/layout.rs).
     pub chord: Option<Chord>,
     /// Alternate spellings (e.g. the produced symbol without shift).
     pub alts: Vec<Chord>,
+    /// For the program in the pane: the layout's own character, with ctrl, alt or cmd the Latin one.
     pub key: Option<TKey>,
     pub mods: TMods,
     pub action: KeyAction,
     /// Text the key produces (with all modifiers applied by the layout).
-    #[allow(dead_code)] // kept for kitty's associated-text mode
     pub text: Option<String>,
-    /// Unshifted base character of the key (for chords and kitty).
+    /// The Latin character of the key without shift (for chords, and kitty's base layout key).
     pub base: Option<char>,
+    /// The key's character with shift, while shift is held.
     pub shifted: Option<char>,
+    /// The Latin character it types, shift applied: for where letters are commands.
+    pub letter: Option<char>,
     /// The ui::Key for the chrome.
     pub ui: Option<crate::ui::Key>,
+}
+
+/// A key event as the window system reports it.
+pub struct Raw<'a> {
+    pub action: KeyAction,
+    /// The key with shift and alt applied by the layout.
+    pub logical: &'a Key,
+    /// Where it is on the keyboard.
+    pub physical: PhysicalKey,
+    pub location: KeyLocation,
+    /// The key without any modifier.
+    pub base: &'a Key,
+    pub text: Option<&'a str>,
+    /// What it gives with every modifier that is held.
+    pub all: Option<&'a str>,
+    pub mods: ModifiersState,
 }
 
 fn named(n: &NamedKey, loc: KeyLocation) -> Option<(TKey, &'static str)> {
@@ -114,41 +135,57 @@ pub fn mods_of(m: ModifiersState) -> TMods {
     }
 }
 
-/// Translate a winit key event. `base` is the key without modifiers (platform supplement).
-pub fn translate(
-    ev: &KeyEvent,
-    base_key: &Key,
-    text_all: Option<&str>,
-    m: ModifiersState,
-) -> Press {
-    let action = match (ev.state, ev.repeat) {
-        (ElementState::Released, _) => KeyAction::Release,
-        (ElementState::Pressed, true) => KeyAction::Repeat,
-        (ElementState::Pressed, false) => KeyAction::Press,
-    };
-    let text = text_all.or(ev.text.as_deref());
-    press(action, &ev.logical_key, ev.location, base_key, text, m)
+/// The parts of a winit key event. `base` is its `key_without_modifiers()`.
+pub fn raw<'a>(ev: &'a KeyEvent, base: &'a Key, mods: ModifiersState) -> Raw<'a> {
+    Raw {
+        action: match (ev.state, ev.repeat) {
+            (ElementState::Released, _) => KeyAction::Release,
+            (ElementState::Pressed, true) => KeyAction::Repeat,
+            (ElementState::Pressed, false) => KeyAction::Press,
+        },
+        logical: &ev.logical_key,
+        physical: ev.physical_key,
+        location: ev.location,
+        base,
+        text: ev.text.as_deref(),
+        all: ev.text_with_all_modifiers(),
+        mods,
+    }
 }
 
-/// The same from its parts (a winit event cannot be made by hand).
-pub fn press(
-    action: KeyAction,
-    logical_key: &Key,
-    location: KeyLocation,
-    base_key: &Key,
-    text: Option<&str>,
-    m: ModifiersState,
-) -> Press {
-    let mods = mods_of(m);
+/// What the key gives with shift, which is held. With alt a layout can have composed something else, which
+/// says nothing about shift, and a dead key says nothing at all.
+fn with_shift(c: char, raw: &Raw) -> char {
+    match produced(raw.logical) {
+        Some(p) if p != c && !layout::foreign(p) && !raw.mods.alt_key() => p,
+        _ if c.is_alphabetic() => c.to_uppercase().next().unwrap_or(c),
+        _ => layout::us(raw.physical)
+            .filter(|(l, _)| *l == c)
+            .map_or(c, |(_, up)| up),
+    }
+}
+
+/// The character of a key that has one.
+fn produced(k: &Key) -> Option<char> {
+    match k {
+        Key::Character(s) => s.chars().next(),
+        _ => None,
+    }
+}
+
+/// Translate a key event. It comes in parts because a winit event cannot be made by hand.
+pub fn press(raw: &Raw) -> Press {
+    let m = raw.mods;
     let mut p = Press {
         chord: None,
         alts: Vec::new(),
         key: None,
-        mods,
-        action,
-        text: text.map(str::to_string),
+        mods: mods_of(m),
+        action: raw.action,
+        text: raw.text.map(str::to_string),
         base: None,
         shifted: None,
+        letter: None,
         ui: None,
     };
     let chord = |key: &str| Chord {
@@ -158,48 +195,86 @@ pub fn press(
         shift: m.shift_key(),
         key: key.to_string(),
     };
-    match base_key {
+    let c = match raw.base {
         Key::Named(n) => {
-            if let Some((k, name)) = named(n, location) {
+            if let Some((k, name)) = named(n, raw.location) {
                 p.key = Some(k);
                 p.ui = ui_key(&k);
                 p.chord = Some(chord(name));
+                p.letter = (*n == NamedKey::Space).then_some(' ');
             }
+            return p;
         }
-        Key::Character(s) => {
-            let mut chars = s.chars();
-            let c = chars.next().map(|c| c.to_lowercase().next().unwrap_or(c));
-            if let Some(c) = c {
-                if location == KeyLocation::Numpad && (c.is_ascii_digit() || ".+-*/=,".contains(c))
-                {
-                    p.key = Some(TKey::Keypad(c));
-                } else {
-                    p.key = Some(TKey::Char(c));
-                }
-                p.base = Some(c);
-                p.chord = Some(chord(&c.to_string()));
-                // What the key produces with shift (logical key), for "cmd++" style bindings.
-                if let Key::Character(l) = logical_key
-                    && let Some(lc) = l.chars().next()
-                    && lc != c
-                {
-                    if m.shift_key() {
-                        p.shifted = Some(lc);
-                    }
-                    if !lc.is_alphabetic() {
-                        let mut alt = chord(&lc.to_string());
-                        alt.shift = false;
-                        p.alts.push(alt);
-                    }
-                }
-                p.ui = if m.super_key() || m.control_key() {
-                    Some(crate::ui::Key::Char(c))
-                } else {
-                    None
-                };
-            }
+        Key::Character(s) => s.chars().next(),
+        // An accent waits for its letter. As a part of a chord it is a key like any other.
+        Key::Dead(c) => *c,
+        Key::Unidentified(_) => None,
+    };
+    let Some(c) = c.map(|c| c.to_lowercase().next().unwrap_or(c)) else {
+        return p;
+    };
+    let made = produced(raw.logical);
+    let latin = layout::latin(c, raw.physical, raw.all, m);
+    let base = latin.map_or(c, |(l, _)| l);
+    let upper = match latin {
+        Some((_, up)) => up,
+        None if m.shift_key() => with_shift(c, raw),
+        None => c,
+    };
+    // Layouts have no ctrl+ㅊ: with a modifier they give the Latin letter themselves.
+    let modified = m.control_key() || m.alt_key() || m.super_key();
+    let to_program = if modified { base } else { c };
+    if !matches!(raw.base, Key::Dead(_)) {
+        let numpad = raw.location == KeyLocation::Numpad;
+        p.key = Some(if numpad && (c.is_ascii_digit() || ".+-*/=,".contains(c)) {
+            TKey::Keypad(c)
+        } else {
+            TKey::Char(to_program)
+        });
+    }
+    p.base = Some(base);
+    p.chord = Some(chord(&base.to_string()));
+    // A symbol with AltGr is what the layout makes, and no modifier is held.
+    let symbol = made.filter(|x| x.is_ascii_punctuation() && !modified && latin.is_none());
+    p.letter = Some(if m.shift_key() {
+        upper
+    } else {
+        symbol.unwrap_or(base)
+    });
+    if m.shift_key() {
+        let up = if modified || latin.is_none() {
+            Some(upper)
+        } else {
+            made
+        };
+        p.shifted = up.filter(|up| *up != to_program);
+        // The symbol it makes, for "cmd++" style bindings.
+        if upper != base && !upper.is_alphabetic() {
+            p.alts.push(Chord {
+                shift: false,
+                ..chord(&upper.to_string())
+            });
         }
-        _ => {}
+    }
+    // The same with AltGr, or with alt on a Mac: on a German keyboard `[` is alt+5.
+    if let Some(made) = made.filter(|x| *x != c && *x != upper)
+        && made.is_ascii_graphic()
+        && !made.is_ascii_alphabetic()
+    {
+        let symbol = Chord {
+            shift: false,
+            ..chord(&made.to_string())
+        };
+        if m.alt_key() {
+            p.alts.push(Chord {
+                alt: false,
+                ..symbol.clone()
+            });
+        }
+        p.alts.push(symbol);
+    }
+    if m.super_key() || m.control_key() {
+        p.ui = Some(crate::ui::Key::Char(base));
     }
     p
 }
@@ -207,6 +282,34 @@ pub fn press(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::keyboard::KeyCode;
+
+    const SHIFT: ModifiersState = ModifiersState::SHIFT;
+    const CTRL: ModifiersState = ModifiersState::CONTROL;
+    const ALT: ModifiersState = ModifiersState::ALT;
+    const CMD: ModifiersState = ModifiersState::SUPER;
+
+    /// A key of a layout: where it is, what it gives alone, and with the modifiers.
+    fn at(code: KeyCode, base: &str, made: &str, m: ModifiersState) -> Press {
+        press(&Raw {
+            action: KeyAction::Press,
+            logical: &Key::Character(made.into()),
+            physical: PhysicalKey::Code(code),
+            location: KeyLocation::Standard,
+            base: &Key::Character(base.into()),
+            text: Some(made),
+            all: None,
+            mods: m,
+        })
+    }
+
+    fn chords(p: &Press) -> Vec<String> {
+        let first = p.chord.iter();
+        first
+            .chain(&p.alts)
+            .map(crate::input::chord_string)
+            .collect()
+    }
 
     #[test]
     fn named_keys() {
@@ -229,5 +332,106 @@ mod tests {
     fn mods() {
         let m = mods_of(ModifiersState::SHIFT | ModifiersState::SUPER);
         assert!(m.shift && m.super_ && !m.ctrl);
+    }
+
+    #[test]
+    fn chords_have_the_latin_letter() {
+        let none = ModifiersState::empty();
+        for (code, base, made, m, want, letter) in [
+            (KeyCode::KeyC, "ㅊ", "ㅊ", none, "c", 'c'),
+            (KeyCode::KeyC, "ㅊ", "ㅊ", CMD | SHIFT, "shift+cmd+c", 'C'),
+            (KeyCode::KeyR, "ㄱ", "ㄲ", SHIFT, "shift+r", 'R'),
+            (KeyCode::KeyC, "с", "с", CTRL, "ctrl+c", 'c'),
+            (KeyCode::KeyC, "c", "c", CTRL, "ctrl+c", 'c'),
+            (KeyCode::KeyC, "c", "C", SHIFT, "shift+c", 'C'),
+            (KeyCode::Semicolon, "ö", "ö", CTRL, "ctrl+ö", 'ö'),
+        ] {
+            let p = at(code, base, made, m);
+            assert_eq!(chords(&p)[0], want, "{made}");
+            assert_eq!(p.letter, Some(letter), "{made}");
+        }
+    }
+
+    #[test]
+    fn a_program_gets_what_the_layout_types_and_latin_chords() {
+        let p = at(KeyCode::KeyC, "ㅊ", "ㅊ", ModifiersState::empty());
+        // Typed: the letter of the layout. kitty's base layout key says where it is.
+        assert_eq!((p.key, p.base), (Some(TKey::Char('ㅊ')), Some('c')));
+        let p = at(KeyCode::KeyR, "ㄱ", "ㄲ", SHIFT);
+        assert_eq!((p.key, p.shifted), (Some(TKey::Char('ㄱ')), Some('ㄲ')));
+        for m in [CTRL, ALT, CMD] {
+            let p = at(KeyCode::KeyC, "ㅊ", "ㅊ", m);
+            assert_eq!((p.key, p.shifted), (Some(TKey::Char('c')), None));
+            let p = at(KeyCode::KeyC, "ㅊ", "ㅊ", m | SHIFT);
+            assert_eq!((p.key, p.shifted), (Some(TKey::Char('c')), Some('C')));
+        }
+    }
+
+    #[test]
+    fn a_symbol_can_be_written_in_two_ways() {
+        // US, 3-set Hangul (jamo on the digits), German with shift, alt and AltGr, a dead key.
+        for (code, base, made, m, want) in [
+            (KeyCode::Digit5, "5", "%", SHIFT, vec!["shift+5", "%"]),
+            (KeyCode::Digit5, "ᆯ", "ᆮ", SHIFT, vec!["shift+5", "%"]),
+            (KeyCode::Digit2, "2", "\"", SHIFT, vec!["shift+2", "\""]),
+            (KeyCode::Digit5, "5", "[", ALT, vec!["alt+5", "[", "alt+["]),
+            (
+                KeyCode::Digit7,
+                "7",
+                "\\",
+                ALT | SHIFT,
+                vec!["alt+shift+7", "alt+&", "\\", "alt+\\"],
+            ),
+            (
+                KeyCode::Digit8,
+                "8",
+                "[",
+                ModifiersState::empty(),
+                vec!["8", "["],
+            ),
+            (KeyCode::KeyB, "b", "∫", ALT, vec!["alt+b"]),
+            (
+                KeyCode::Equal,
+                "=",
+                "+",
+                CMD | SHIFT,
+                vec!["shift+cmd+=", "cmd++"],
+            ),
+        ] {
+            assert_eq!(chords(&at(code, base, made, m)), want, "{made}");
+        }
+        let quote = |base: &Key| {
+            chords(&press(&Raw {
+                action: KeyAction::Press,
+                logical: &Key::Dead(Some('\'')),
+                physical: PhysicalKey::Code(KeyCode::Quote),
+                location: KeyLocation::Standard,
+                base,
+                text: None,
+                all: None,
+                mods: SHIFT,
+            }))
+        };
+        assert_eq!(quote(&Key::Character("'".into())), ["shift+'", "\""]);
+        assert_eq!(quote(&Key::Dead(Some('\''))), ["shift+'", "\""]);
+    }
+
+    #[test]
+    fn altgr_types_symbols() {
+        // German: `[` is AltGr+8, and winit reports no modifier for it.
+        let p = at(KeyCode::Digit8, "8", "[", ModifiersState::empty());
+        assert_eq!(p.letter, Some('['));
+        // Caps lock is not shift: `j` goes on moving down.
+        let p = at(KeyCode::KeyJ, "j", "J", ModifiersState::empty());
+        assert_eq!(p.letter, Some('j'));
+    }
+
+    #[test]
+    fn alt_does_not_hide_what_shift_makes() {
+        // macOS composes with alt: "≥" for alt+shift+period, "ı" for alt+shift+b.
+        let p = at(KeyCode::Period, ".", "˘", ALT | SHIFT);
+        assert_eq!((p.letter, p.shifted), (Some('>'), Some('>')));
+        let p = at(KeyCode::KeyB, "b", "ı", ALT | SHIFT);
+        assert_eq!((p.letter, p.shifted), (Some('B'), Some('B')));
     }
 }

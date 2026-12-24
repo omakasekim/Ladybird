@@ -61,11 +61,11 @@ lb.resume_rule("claude", { "claude", "--continue" })
 Keys are written as modifiers joined with `+`, then the key. The modifiers are `cmd ctrl alt shift`, and they accept these aliases: `super command`, `control`, `option opt meta`. A sequence is several chords separated by spaces, such as `"ctrl+a r"`.
 
 The key names are:
-- letters, digits and punctuation;
+- letters, digits and punctuation, symbols as they are typed (`%`, `"`, `?`);
 - `enter tab space backspace escape delete insert home end pageup pagedown up down left right`;
 - `f1`–`f24` and `plus`.
 
-Keys are case-insensitive and stored in normal form, for example `cmd+shift+d`.
+Keys are case-insensitive and stored in normal form, for example `cmd+shift+d`. Letters are the Latin ones printed on the keys, whatever layout or input method is selected.
 
 ## Defaults
 

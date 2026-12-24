@@ -21,6 +21,8 @@ use winit::event::{DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, T
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey};
 
 use super::*;
+use crate::input::layout::us_shift;
+use crate::term::keys;
 
 /// Long enough for a loaded machine; a condition that holds ends the wait at once.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -291,19 +293,7 @@ impl Drive {
     /// name the Mac's keys; on another system it is the key that does the same there.
     pub fn key(&mut self, chord: &str) {
         let chord = key_on(lb_config::Platform::current(), chord);
-        let mut m = ModifiersState::empty();
-        let mut rest = chord.as_str();
-        for (name, bit) in [
-            ("cmd+", ModifiersState::SUPER),
-            ("ctrl+", ModifiersState::CONTROL),
-            ("alt+", ModifiersState::ALT),
-            ("shift+", ModifiersState::SHIFT),
-        ] {
-            if let Some(r) = rest.strip_prefix(name) {
-                m |= bit;
-                rest = r;
-            }
-        }
+        let (m, rest) = parts(&chord);
         let named = match rest {
             "enter" => Some(NamedKey::Enter),
             "escape" => Some(NamedKey::Escape),
@@ -329,7 +319,7 @@ impl Drive {
             }
             None => {
                 let c = rest.chars().next().expect("a key");
-                let l = if m.shift_key() { shifted(c) } else { c };
+                let l = if m.shift_key() { us_shift(c) } else { c };
                 let key = |c: char| Key::Character(c.to_string().into());
                 (key(c), key(l), Some(l.to_string()))
             }
@@ -338,10 +328,17 @@ impl Drive {
         for action in [KeyAction::Press, KeyAction::Release] {
             let t = (action == KeyAction::Press).then_some(text.as_deref());
             let t = t.flatten();
-            let at = KeyLocation::Standard;
-            let press = crate::term::keys::press(action, &logical, at, &base, t, m);
             let physical = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
-            self.app.key_event(press, &logical, physical, t);
+            self.app.key_event(keys::Raw {
+                action,
+                logical: &logical,
+                physical,
+                location: KeyLocation::Standard,
+                base: &base,
+                text: t,
+                all: t,
+                mods: m,
+            });
             // Drawn while the modifiers are still down, as a hand does it.
             self.turn();
         }
@@ -505,6 +502,24 @@ pub(crate) fn pane_text(a: &App) -> String {
         .unwrap_or_default()
 }
 
+/// The modifiers of a chord, and its key.
+fn parts(chord: &str) -> (ModifiersState, &str) {
+    let mut m = ModifiersState::empty();
+    let mut rest = chord;
+    for (name, bit) in [
+        ("cmd+", ModifiersState::SUPER),
+        ("ctrl+", ModifiersState::CONTROL),
+        ("alt+", ModifiersState::ALT),
+        ("shift+", ModifiersState::SHIFT),
+    ] {
+        if let Some(r) = rest.strip_prefix(name) {
+            m |= bit;
+            rest = r;
+        }
+    }
+    (m, rest)
+}
+
 /// What a key of the Mac is on `system`: the default key of the same action. One that belongs to no
 /// action stays what it is.
 fn key_on(system: lb_config::Platform, chord: &str) -> String {
@@ -585,15 +600,6 @@ impl Direct {
     }
 }
 
-fn shifted(c: char) -> char {
-    const FROM: &str = "`1234567890-=[]\\;',./";
-    const TO: &str = "~!@#$%^&*()_+{}|:\"<>?";
-    match FROM.find(c) {
-        Some(i) => TO.as_bytes()[i] as char,
-        None => c.to_ascii_uppercase(),
-    }
-}
-
 fn start(home: &Path) -> Daemon {
     let _ = std::fs::remove_file(home.join("server.json"));
     let child = Command::new(std::env::current_exe().unwrap())
@@ -619,8 +625,17 @@ fn start(home: &Path) -> Daemon {
     d
 }
 
+#[path = "drive_hands.rs"]
+mod hands;
+#[cfg(target_os = "macos")]
+#[path = "drive_mac.rs"]
+mod mac;
 #[path = "drive_tests.rs"]
 mod tests;
+#[path = "typing_tests.rs"]
+mod typing_tests;
+#[path = "drive_x11.rs"]
+mod x11;
 
 #[path = "far_tests.rs"]
 mod far_tests;

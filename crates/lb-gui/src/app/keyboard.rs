@@ -8,6 +8,7 @@ use super::events::Target;
 use super::{App, PaneKey};
 use crate::i18n::{self, K};
 use crate::input::hints::{HintInput, HintResult};
+use crate::input::layout;
 use crate::render::painter::UiPainter;
 use crate::term::copymode::{self, CopyMode, Input, Key, KeySet, Outcome};
 use crate::term::hints::{self, Found, Open};
@@ -36,7 +37,10 @@ pub(crate) struct Hints {
 
 /// Copy-mode key from a translated winit press. `None`: not for copy mode (modifier keys,
 /// cmd chords, which keep working: cmd+c copies the selection).
-pub(crate) fn copy_input(press: &crate::term::keys::Press) -> Option<Input> {
+///
+/// A letter is a command, whatever script is selected. `text`: here it is text (a search, the
+/// character `f` looks for).
+pub(crate) fn copy_input(press: &crate::term::keys::Press, text: bool) -> Option<Input> {
     let chord = press.chord.as_ref()?;
     if chord.cmd {
         return None;
@@ -56,17 +60,16 @@ pub(crate) fn copy_input(press: &crate::term::keys::Press) -> Option<Input> {
         "end" => Key::End,
         "space" => Key::Char(' '),
         k if k.chars().count() == 1 => {
-            let base = press.base.or_else(|| k.chars().next())?;
-            let base = latin(base);
-            let c = if chord.shift {
-                press
-                    .shifted
-                    .map(latin)
-                    .unwrap_or_else(|| base.to_ascii_uppercase())
-            } else {
-                base
-            };
-            Key::Char(c)
+            // `[` is alt+5 on the German keyboard of a Mac.
+            let symbol = press.alts.iter().find(|a| chord.alt && !a.alt && !a.shift);
+            if let Some(c) = symbol.and_then(|s| s.key.chars().next()) {
+                return Some(Input::ch(c));
+            }
+            // A single jamo is never what is looked for: a syllable comes from the input method.
+            let typed = press.text.as_deref().and_then(|t| t.chars().next());
+            let typed = typed.filter(|c| text && !c.is_control() && !layout::hangul(*c));
+            let typed = typed.filter(|_| !chord.ctrl && !chord.alt);
+            Key::Char(typed.or(press.letter)?)
         }
         _ => return None,
     };
@@ -77,66 +80,28 @@ pub(crate) fn copy_input(press: &crate::term::keys::Press) -> Option<Input> {
     })
 }
 
-/// A Hangul 2-set jamo typed with the Korean input source → the Latin key under it, so
-/// `j`/`k` and hint labels work without switching layouts.
-pub(crate) fn latin(c: char) -> char {
-    const MAP: [(char, char); 33] = [
-        ('ㅂ', 'q'),
-        ('ㅈ', 'w'),
-        ('ㄷ', 'e'),
-        ('ㄱ', 'r'),
-        ('ㅅ', 't'),
-        ('ㅛ', 'y'),
-        ('ㅕ', 'u'),
-        ('ㅑ', 'i'),
-        ('ㅐ', 'o'),
-        ('ㅔ', 'p'),
-        ('ㅁ', 'a'),
-        ('ㄴ', 's'),
-        ('ㅇ', 'd'),
-        ('ㄹ', 'f'),
-        ('ㅎ', 'g'),
-        ('ㅗ', 'h'),
-        ('ㅓ', 'j'),
-        ('ㅏ', 'k'),
-        ('ㅣ', 'l'),
-        ('ㅋ', 'z'),
-        ('ㅌ', 'x'),
-        ('ㅊ', 'c'),
-        ('ㅍ', 'v'),
-        ('ㅠ', 'b'),
-        ('ㅜ', 'n'),
-        ('ㅡ', 'm'),
-        ('ㅃ', 'Q'),
-        ('ㅉ', 'W'),
-        ('ㄸ', 'E'),
-        ('ㄲ', 'R'),
-        ('ㅆ', 'T'),
-        ('ㅒ', 'O'),
-        ('ㅖ', 'P'),
-    ];
-    MAP.iter().find(|(h, _)| *h == c).map_or(c, |(_, l)| *l)
-}
-
 impl App {
     /// Read out by a screen reader at the next frame.
     pub(crate) fn say(&mut self, msg: String) {
         self.a11y.builder.announcer.say(msg, Instant::now());
     }
 
-    /// Letters go to copy mode / quick select, not to the input method.
-    fn ime_for_modes(&self) {
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(self.copy.is_none() && self.hints.is_none());
-        }
-    }
-
     // ----- copy mode -----
+
+    /// Copy mode, if it is in the pane that has the keyboard.
+    pub(crate) fn copy_here(&self) -> Option<&CopyState> {
+        let focused = self.focused_key();
+        self.copy
+            .as_ref()
+            .filter(|c| Some(&c.key) == focused.as_ref())
+    }
 
     pub(crate) fn open_copy_mode(&mut self) {
         if self.copy.is_some() {
             return;
         }
+        // What is being composed belongs to the shell.
+        self.end_composition();
         let Some(k) = self.focused_key() else { return };
         let Some(v) = self.panes.get_mut(&k) else {
             return;
@@ -148,7 +113,6 @@ impl App {
                 .and_then(|c| c.settings.get("copy_mode_keys"))
                 .and_then(|v| v.as_str()),
         );
-        v.preedit.clear();
         let cm = {
             let mut t = v.term.lock();
             let mut cm = CopyMode::new(&mut t, keys);
@@ -158,7 +122,6 @@ impl App {
         v.invalidate();
         self.copy = Some(CopyState { key: k, cm });
         self.hints = None;
-        self.ime_for_modes();
         self.say(
             i18n::t(match keys {
                 KeySet::Vi => K::AxAnnCopyMode,
@@ -178,7 +141,6 @@ impl App {
             c.cm.leave(&mut v.term.lock());
             v.invalidate();
         }
-        self.ime_for_modes();
         self.say(i18n::t(K::AxAnnCopyModeOff).to_owned());
         self.redraw();
     }
@@ -190,7 +152,7 @@ impl App {
             self.close_copy_mode();
             return false;
         }
-        let Some(inp) = copy_input(press) else {
+        let Some(inp) = copy_input(press, c.cm.takes_text()) else {
             // Modifier keys alone are swallowed; cmd chords run as usual.
             return press
                 .chord
@@ -202,7 +164,6 @@ impl App {
         };
         let Some(v) = self.panes.get_mut(&c.key) else {
             self.copy = None;
-            self.ime_for_modes();
             return false;
         };
         let out = c.cm.key(&mut v.term.lock(), inp);
@@ -213,7 +174,6 @@ impl App {
             Outcome::Ignored | Outcome::Redraw => {}
             Outcome::Copy(text) => {
                 self.copy = None;
-                self.ime_for_modes();
                 let n = text.chars().count();
                 if !text.is_empty() {
                     self.set_clipboard(&text, true);
@@ -222,7 +182,6 @@ impl App {
             }
             Outcome::Exit => {
                 self.copy = None;
-                self.ime_for_modes();
                 self.say(i18n::t(K::AxAnnCopyModeOff).to_owned());
             }
         }
@@ -233,6 +192,10 @@ impl App {
     /// Committed IME text while a mode is on (a Hangul search query): to the prompt, never to
     /// the shell. True when consumed.
     pub(crate) fn mode_text(&mut self, text: &str) -> bool {
+        if self.copy.is_some() && self.copy_here().is_none() {
+            // As with a key: whoever types elsewhere is done with it.
+            self.close_copy_mode();
+        }
         if let Some(c) = self.copy.as_mut() {
             c.cm.prompt_text(text);
             self.redraw();
@@ -332,7 +295,6 @@ impl App {
             open_default,
             shift: false,
         });
-        self.ime_for_modes();
         let how = hints_footer(open_default, cfg!(target_os = "macos"));
         self.say(i18n::f(K::AxAnnHints, &[&n.to_string(), &how]));
         self.redraw();
@@ -340,7 +302,6 @@ impl App {
 
     fn close_hints(&mut self) {
         if self.hints.take().is_some() {
-            self.ime_for_modes();
             self.say(i18n::t(K::AxAnnHintsOff).to_owned());
             self.redraw();
         }
@@ -364,16 +325,15 @@ impl App {
         if chord.cmd || chord.ctrl {
             return self.close_hints();
         }
-        let Some(c) = press.base.map(latin) else {
+        let Some(c) = press.base else {
             return;
         };
-        h.shift |= chord.shift || c.is_ascii_uppercase();
+        h.shift |= chord.shift;
         match h.input.push(c, &h.distinct) {
             HintResult::Pending => self.redraw(),
             HintResult::NoMatch => self.close_hints(),
             HintResult::Chosen(i) => {
                 let Some(h) = self.hints.take() else { return };
-                self.ime_for_modes();
                 let Some((k, f)) = h.first.get(i).and_then(|&t| h.targets.get(t)).cloned() else {
                     return;
                 };
@@ -479,69 +439,77 @@ mod tests {
     }
 
     use super::*;
-    use crate::input::Chord;
-    use crate::term::keys::Press;
-    use lb_term::input::{KeyAction, Mods};
+    use crate::term::keys::{self, Press};
+    use lb_term::input::KeyAction;
+    use winit::keyboard::{
+        Key as LKey, KeyCode, KeyLocation, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey,
+    };
 
-    fn press(
-        key: &str,
-        base: Option<char>,
-        shifted: Option<char>,
-        shift: bool,
-        ctrl: bool,
-    ) -> Press {
-        Press {
-            chord: Some(Chord {
-                cmd: false,
-                ctrl,
-                alt: false,
-                shift,
-                key: key.into(),
-            }),
-            alts: Vec::new(),
-            key: None,
-            mods: Mods::default(),
+    /// A key of the US or the Korean layout.
+    fn press(code: KeyCode, base: char, made: char, m: ModifiersState) -> Press {
+        keys::press(&keys::Raw {
             action: KeyAction::Press,
+            logical: &LKey::Character(made.to_string().into()),
+            physical: PhysicalKey::Code(code),
+            location: KeyLocation::Standard,
+            base: &LKey::Character(base.to_string().into()),
+            text: Some(&made.to_string()),
+            all: None,
+            mods: m,
+        })
+    }
+
+    fn named(n: NamedKey, m: ModifiersState) -> Press {
+        keys::press(&keys::Raw {
+            action: KeyAction::Press,
+            logical: &LKey::Named(n),
+            physical: PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+            location: KeyLocation::Standard,
+            base: &LKey::Named(n),
             text: None,
-            base,
-            shifted,
-            ui: None,
-        }
+            all: None,
+            mods: m,
+        })
     }
 
     #[test]
     fn presses_become_copy_mode_keys() {
-        let p = press("g", Some('g'), Some('G'), true, false);
-        assert_eq!(copy_input(&p), Some(Input::ch('G')));
-        let p = press("4", Some('4'), Some('$'), true, false);
-        assert_eq!(copy_input(&p), Some(Input::ch('$')));
-        let p = press("v", Some('v'), None, false, true);
-        assert_eq!(copy_input(&p), Some(Input::ctrl('v')));
-        let p = press("escape", None, None, false, false);
-        assert_eq!(copy_input(&p), Some(Input::key(Key::Escape)));
-        let p = press("space", None, None, false, true);
-        assert_eq!(copy_input(&p), Some(Input::ctrl(' ')));
-        // Korean input source: the jamo maps to the key under it.
-        let p = press("ㅓ", Some('ㅓ'), None, false, false);
-        assert_eq!(copy_input(&p), Some(Input::ch('j')));
-        let p = press("ㅎ", Some('ㅎ'), None, true, false);
-        assert_eq!(copy_input(&p), Some(Input::ch('G')));
-        // cmd chords and bare modifiers are not copy-mode keys.
-        let mut p = press("c", Some('c'), None, false, false);
-        if let Some(ch) = p.chord.as_mut() {
-            ch.cmd = true;
+        let (none, shift) = (ModifiersState::empty(), ModifiersState::SHIFT);
+        let ctrl = ModifiersState::CONTROL;
+        let input = |p: Press| copy_input(&p, false);
+        for (p, want) in [
+            (press(KeyCode::KeyG, 'g', 'G', shift), Input::ch('G')),
+            (press(KeyCode::Digit4, '4', '$', shift), Input::ch('$')),
+            (press(KeyCode::KeyV, 'v', 'v', ctrl), Input::ctrl('v')),
+            (named(NamedKey::Escape, none), Input::key(Key::Escape)),
+            (named(NamedKey::Space, ctrl), Input::ctrl(' ')),
+            // Another script: the letter on the key.
+            (press(KeyCode::KeyJ, 'ㅓ', 'ㅓ', none), Input::ch('j')),
+            (press(KeyCode::KeyG, 'ㅎ', 'ㅎ', shift), Input::ch('G')),
+            (press(KeyCode::KeyJ, 'о', 'о', none), Input::ch('j')),
+        ] {
+            assert_eq!(input(p), Some(want));
         }
-        assert_eq!(copy_input(&p), None);
-        let p = press("shift", None, None, true, false);
-        assert_eq!(copy_input(&p), None);
+        // cmd chords and bare modifiers are not copy-mode keys.
+        let cmd = ModifiersState::SUPER;
+        assert_eq!(input(press(KeyCode::KeyC, 'c', 'c', cmd)), None);
+        assert_eq!(input(named(NamedKey::Shift, shift)), None);
+        // Emacs keys: alt+> has shift, and what a Mac composes with alt does not matter.
+        let p = press(KeyCode::Period, '.', '˘', ModifiersState::ALT | shift);
+        assert_eq!(input(p), Some(Input::alt('>')));
+        let p = press(KeyCode::Digit5, '5', '[', ModifiersState::ALT);
+        assert_eq!(input(p), Some(Input::ch('[')));
     }
 
     #[test]
-    fn hangul_jamo_map_to_qwerty() {
-        assert_eq!(latin('ㅁ'), 'a');
-        assert_eq!(latin('ㄴ'), 's');
-        assert_eq!(latin('ㅃ'), 'Q');
-        assert_eq!(latin('x'), 'x');
-        assert_eq!(latin('한'), '한');
+    fn a_search_takes_what_is_typed() {
+        let none = ModifiersState::empty();
+        let input = |p: Press| copy_input(&p, true);
+        let p = press(KeyCode::KeyJ, 'о', 'о', none);
+        assert_eq!(input(p), Some(Input::ch('о')));
+        let p = press(KeyCode::KeyJ, 'ㅓ', 'ㅓ', none);
+        assert_eq!(input(p), Some(Input::ch('j')));
+        let p = press(KeyCode::KeyG, 'ㅎ', 'ㅎ', ModifiersState::CONTROL);
+        assert_eq!(input(p), Some(Input::ctrl('g')));
     }
 }

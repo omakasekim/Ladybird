@@ -65,9 +65,9 @@ worktree, has no counterpart on a key. Four do something close instead: `e` open
 editor; `g` and `w` open the same list; `o` goes to the next agent that waits, not to the last
 notification; `?` opens the list of all actions, which shows their keys.
 
-With a Korean input source switched on, the second key does not arrive, because the input method takes
-the letter. herdr can switch the input source for that moment
-(`switch_ascii_input_source_in_prefix`); Ladybird cannot yet. The direct keys work.
+The letter printed on the key counts, whatever input source is selected: `ctrl+b c` opens a tab with
+Korean switched on as well, and the syllable you were writing is typed first. herdr does this with
+`switch_ascii_input_source_in_prefix`; here it is always so, and the input source is not touched.
 
 ## What works differently
 

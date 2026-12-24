@@ -425,6 +425,18 @@ throughput, input latency, startup, idle CPU and memory; and a clean, quiet look
     forwards output, locks a pane briefly to build its damaged rows, and draws a key's echo in an early
     frame (`app/parse.rs`), so a flooding pane cannot delay typing in another. `LB_PARSE_THREAD=0` parses
     on the UI thread instead.
+- Keys: `term/keys.rs` makes one `Press` of a key event. Chords and one-letter commands have the Latin
+  letter that is printed on the key (`input/layout.rs`), text keeps the character of the layout.
+  - `app/typing.rs` finds out after every event what the keyboard is for: text for a pane, text for a field,
+    or commands (the next key of a sequence, copy mode, labels, key modes). For commands the input method is
+    switched off. A syllable that is being composed is finished first, at the place where it is shown.
+  - Under X11 winit cannot switch it off for a moment: it would get no key after that. It stays on there, and
+    `app/hand.rs` tells the letters from what it shows, and takes the commands out of what it composes.
+  - winit 0.30 drops the key that ends a Hangul syllable on macOS. `app/macos.rs` looks at such a key before
+    the input method has it and finishes the syllable; the rules are in `app/ime.rs`.
+  - `app/typing_tests.rs` types into the real app and a real shell, through a model of X11, winit and ibus
+    (`app/drive_x11.rs`), and on a Mac through one of AppKit, winit and the two-set input method
+    (`app/drive_mac.rs`).
 - The core (`app.rs main.rs model.rs render/ term/ layout/ net/ input/`) implements the primitives in
   `ui.rs`; the chrome (`chrome/ theme/`) builds on `ui.rs` and `model.rs` only.
 - `ui.rs`: immediate drawing + hit testing for the chrome:

@@ -149,7 +149,7 @@ impl App {
                 }
                 if e.finder_choose {
                     // Choose through the normal keyboard path on the next frame.
-                    self.ui_in.keys.push(Key::Enter);
+                    self.ui_key(Key::Enter);
                 }
                 self.redraw();
             }
