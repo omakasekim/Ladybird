@@ -32,7 +32,7 @@ what and why). Which version knows what, up to 0.7: `docs/contract-history.md`.
   - `ladybird.sock`: Unix socket (newline-delimited JSON, same messages as WebSocket text frames).
   - `state.json`: model snapshot (sessions, tabs, layouts, pane metadata); `state.journal`: write-ahead log since the snapshot.
   - `backups/<version>/`: the state as a server of that version left it (docs/sessions.md).
-  - `scrollback/<pane-id>.bin`: last 4 MiB of raw PTY output per pane.
+  - `scrollback/<pane-id>.bin`: a snapshot of each pane: its screen, scrollback and modes (see "Snapshots").
   - `uploads/`: files dropped into the GUI.
   - `init.lua`: user config (optional). `settings.lua`: overrides written by the GUI and `config.set`. `themes/*.json`: user themes (optional).
   - (v0.2+) `logs/ladybirdd.log` (rotated JSON lines), `crashes/` (local crash reports, `lb doctor`), `tls/` (self-signed cert for wss),
@@ -262,11 +262,21 @@ Added in v0.7
 
 ## Program Status Protocol (OSC 7711)
 
-Programs can report status to Ladybird by printing:
-- `ESC ] 7711 ; status=working ST` (also `waiting`, `done`, `failed`, `idle`), optional `;reason=<text>`.
-- `ESC ] 7711 ; resume=<shell-quoted command> ST` — how to restart this program after a restore.
-- `ESC ] 7711 ; label=<name> ST`.
-ST = `ESC \` or BEL. Unknown keys are ignored.
+A program can say what it does by printing a sequence. It needs no library for that:
+
+```sh
+printf '\033]7711;status=working;reason=indexing\007'
+printf '\033]7711;status=waiting;reason=approve the migration?\007'
+printf '\033]7711;status=done\007'                   # also: failed, idle
+printf '\033]7711;label=indexer\007'                 # the name of the pane; an empty one takes it away
+printf '\033]7711;resume=myagent --continue\007'     # how to start it again after a restart of the server
+```
+
+- It ends with BEL, as here, or with `ESC \`. Unknown keys are ignored. `reason=` and `resume=` take the rest of the
+  sequence, `;` included, so they come last.
+- `resume=` is a command with the quoting of a shell. It is accepted only when it names the program that runs in that pane.
+  A shell cannot set one, and neither can programs that print what others wrote, such as `ssh`, `curl` or `cat`
+  (docs/SECURITY.md, "Resume commands").
 
 Heuristics (lb-term, source "heuristic") when a program does not speak the protocol:
 - Agent detection from the command lines of the processes in the terminal's foreground: `claude`, `codex`,

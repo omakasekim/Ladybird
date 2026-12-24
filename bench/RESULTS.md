@@ -48,6 +48,22 @@ start-up and memory were measured: 0.199 s to draw its prompt, 80–130 MiB RSS.
 The goal of beating Ghostty on every row is **not met yet**. Throughput and 10-pane idle CPU
 are still behind.
 
+### Since then
+
+The table has not been measured again as a whole. What changed after 0.1.0, each measured on its own:
+
+- **Parsing** (0.1): 2.2 times as fast as the build in the table on mixed output, 2.4 to 3.3 times on ASCII.
+- **Server** (0.2, 0.4): 50 panes need 11 threads instead of 206, and an idle server without panes does
+  not wake up at all.
+- **Typing while another pane floods** (0.3): the slowest 1 % of keys took 17 to 176 ms to a finished frame and take
+  1.3 to 5.2 ms, in three of five runs on a busy computer; about 20 ms in the other two.
+- **Memory of a full scrollback** (0.7), panes of 80x24 with 10,000 lines: 1 pane 26.5 → 5.2 MiB, 20 panes
+  410 → 36 MiB, 100 panes 2018 → 168 MiB ([docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#memory)).
+- **Attaching** to a pane with 10,000 lines (0.9): 15 → 3.0 ms. Searching them: 10.4 → 1.3 ms.
+
+A change that makes the terminal need more instructions or memory than the stored limits fails a check before a release
+([docs/speed.md](../docs/speed.md)).
+
 ## Ladybird-only measurements (`bench/server.sh`, no GUI)
 
 These cover the CLI and the server on their own, with the same release build.
