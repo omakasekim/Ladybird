@@ -269,7 +269,8 @@ Programs can report status to Ladybird by printing:
 ST = `ESC \` or BEL. Unknown keys are ignored.
 
 Heuristics (lb-term, source "heuristic") when a program does not speak the protocol:
-- Agent detection from the foreground process name / command line: `claude`, `codex`, `gemini`/`agy`, `aider`.
+- Agent detection from the command lines of the processes in the terminal's foreground: `claude`, `codex`,
+  `gemini`/`agy`, `aider`, in a shell too (docs/attention.md, "Which panes have an agent").
 - Output in the last 1.5 s → `working`; BEL or OSC 9/777 notification → `waiting`; agent prompt patterns
   (e.g. permission questions, "Do you want", "❯ 1. Yes") → `waiting`; quiet for 4 s after work → `done`
   for agents, `idle` for shells. Process exit → `done` (code 0) or `failed` (non-zero, reason "exit N").

@@ -14,6 +14,9 @@ pub mod hash;
 pub mod open;
 pub mod runbook;
 pub mod settings;
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod standins;
 #[doc(hidden)]
 pub mod testdir;
 pub mod time;

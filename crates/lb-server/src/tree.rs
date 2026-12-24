@@ -79,13 +79,14 @@ pub fn fork_command(parent: &Pane) -> Vec<String> {
     let mut cmd = if resuming {
         base
     } else {
-        // Keep the executable (it may be a wrapper path); drop the prompt and flags.
+        // Keep the executable (it may be a wrapper path); drop the prompt and flags. In a shell the
+        // agent was typed.
+        let own = parent
+            .command
+            .first()
+            .filter(|_| !crate::pty::is_shell(&parent.command));
         vec![
-            parent
-                .command
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "claude".into()),
+            own.cloned().unwrap_or_else(|| "claude".into()),
             "--continue".into(),
         ]
     };

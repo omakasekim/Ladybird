@@ -40,6 +40,24 @@ impl Default for Timings {
     }
 }
 
+/// A shell says that a command starts (OSC 133;C) before it has started the program, and a wrapper takes its
+/// time until it has found the agent. So long after the command it is looked which program that is.
+const LOOKS: [Duration; 4] = [
+    Duration::from_millis(60),
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+/// Another program may follow in the same line (`make; claude`), and a shell without OSC 133 tells nothing.
+/// So it is looked again after output, twice a second at most.
+const NEXT_LOOK: Duration = Duration::from_millis(500);
+/// A process group that has shown no agent for so long is searched less often (first the time, then the
+/// pause): it may have many processes, and new ones all the time (`make -j`).
+const RARER: [(Duration, Duration); 2] = [
+    (Duration::from_secs(5), Duration::from_secs(2)),
+    (Duration::from_secs(30), Duration::from_secs(5)),
+];
+
 /// So many of the last rows are searched for the user's own patterns and for signs of work.
 const LAST_ROWS: usize = 12;
 
@@ -55,6 +73,18 @@ const LAST_ROWS: usize = 12;
 /// assert_eq!(detect_agent(&argv(&["vim", "notes.md"])), None);
 /// ```
 pub fn detect_agent(cmdline: &[String]) -> Option<Agent> {
+    agent_at(cmdline).map(|(_, agent)| agent)
+}
+
+/// The agent of a command line, and which of its words names it.
+fn agent_at(cmdline: &[String]) -> Option<(usize, Agent)> {
+    if cmdline
+        .first()
+        .is_some_and(|a| a.contains(' ') && !a.starts_with(['/', '.']))
+    {
+        // No path but a title, which the program has written over its words (`npm install codex`).
+        return None;
+    }
     for (i, a) in cmdline.iter().enumerate() {
         if i >= 6 {
             break;
@@ -65,26 +95,85 @@ pub fn detect_agent(cmdline: &[String]) -> Option<Agent> {
             .strip_suffix(".js")
             .or_else(|| base.strip_suffix(".mjs"))
             .unwrap_or(base);
-        match base {
-            "claude" | "claude-code" => return Some(Agent::Claude),
-            "codex" => return Some(Agent::Codex),
-            "gemini" | "agy" | "antigravity" => return Some(Agent::Gemini),
-            "aider" => return Some(Agent::Aider),
+        let agent = match base {
+            "claude" | "claude-code" => Agent::Claude,
+            "codex" => Agent::Codex,
+            "gemini" | "agy" | "antigravity" => Agent::Gemini,
+            "aider" => Agent::Aider,
             "opencode" | "cursor-agent" | "amp" | "goose" | "crush" | "qwen" | "pi" | "copilot" => {
-                return Some(Agent::Other);
+                Agent::Other
             }
             // `Python` is what a macOS framework build (python.org, Homebrew) runs as.
             "node" | "bun" | "deno" | "python" | "Python" | "python3" | "npx" | "bunx" | "pnpx"
-            | "env" | "uv" | "uvx" | "run" | "exec" => {}
-            _ if base.starts_with("python3.") || a.starts_with('-') => {}
-            // `@anthropic-ai/claude-code` and similar package specs or install paths.
-            _ if a.contains("claude-code") => return Some(Agent::Claude),
-            _ if a.contains("@openai/codex") => return Some(Agent::Codex),
-            _ if a.contains("gemini-cli") => return Some(Agent::Gemini),
+            | "env" | "uv" | "uvx" | "run" | "exec" => continue,
+            _ if base.starts_with("python3.") || a.starts_with('-') => continue,
+            _ if is_package(a, "@anthropic-ai/claude-code") => Agent::Claude,
+            _ if is_package(a, "@openai/codex") => Agent::Codex,
+            _ if is_package(a, "@google/gemini-cli") => Agent::Gemini,
             _ => return None,
-        }
+        };
+        return Some((i, agent));
     }
     None
+}
+
+/// Whether a word names this package (`@openai/codex@latest`) or a file in it.
+fn is_package(word: &str, package: &str) -> bool {
+    let after = word.split_once(package).map(|(_, rest)| rest);
+    after.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '@']))
+}
+
+/// What the command line of an agent says about it.
+///
+/// ```
+/// use lb_term::status::Started;
+/// let of = |a: &[&str]| Started::of(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+/// assert!(of(&["claude", "-p", "What is new?"]).once);
+/// assert!(!of(&["python3", "-m", "aider"]).once);
+/// assert!(of(&["codex", "Fix the tests"]).task);
+/// assert!(!of(&["codex", "--full-auto"]).task);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Started {
+    pub agent: Agent,
+    /// It gives one answer and ends (`claude -p`, `codex exec`): nobody talks to it.
+    pub once: bool,
+    /// It has something to do from the start (`claude "Fix the tests"`). Also true when that cannot be told
+    /// from the value of an option (`--model opus`).
+    pub task: bool,
+}
+
+impl Started {
+    pub fn of(cmdline: &[String]) -> Option<Started> {
+        let (at, agent) = agent_at(cmdline)?;
+        let words = &cmdline[at + 1..];
+        let once: &[&str] = match agent {
+            Agent::Claude => &["-p", "--print"],
+            Agent::Codex => &["exec", "e", "review"],
+            Agent::Gemini => &["-p", "--prompt"],
+            Agent::Aider => &["-m", "--message", "-f", "--message-file"],
+            Agent::Other => &["run", "-p", "--print", "-x", "--execute"],
+        };
+        Some(Started {
+            agent,
+            once: words.iter().any(|w| once.contains(&w.as_str())),
+            task: words.iter().any(|w| !w.starts_with('-')),
+        })
+    }
+
+    /// The same from the line that was typed: some programs write their title over their own words.
+    pub fn typed(line: &str, agent: Agent) -> Option<Started> {
+        let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let mut from = (0..words.len()).filter_map(|i| Started::of(&words[i..]));
+        from.find(|s| s.agent == agent)
+    }
+}
+
+/// Whether a shell gives this exit code to a command that was only stopped (ctrl+z): 128 and the number of
+/// SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU. macOS and Linux number them differently, but none of these
+/// numbers ends a program on either.
+pub fn is_stopped(exit_code: Option<i32>) -> bool {
+    matches!(exit_code, Some(145..=150))
 }
 
 /// Default resume command for a known agent (ARCHITECTURE "Persistence and restore").
@@ -117,8 +206,16 @@ pub struct StatusTracker {
     shell: bool,
     /// The program speaks OSC 7711.
     protocol: bool,
+    /// It has done so since the running command started.
+    reported: bool,
     /// The shell speaks OSC 133 and a command is running.
     command_running: bool,
+    /// When that command started.
+    command_at: Option<Instant>,
+    /// When to look which program runs in the foreground.
+    look_who: Option<Instant>,
+    /// The process group that was there at the last look, since when, and when to search it again.
+    front: Option<(i32, Instant, Instant)>,
     shell_integration: bool,
     /// When the screen may have changed last; `None` once it was looked at.
     stirred: Option<Instant>,
@@ -150,7 +247,11 @@ impl StatusTracker {
             asked: false,
             shell: false,
             protocol: false,
+            reported: false,
             command_running: false,
+            command_at: None,
+            look_who: None,
+            front: None,
             shell_integration: false,
             stirred: None,
             printed: false,
@@ -194,12 +295,70 @@ impl StatusTracker {
         self.is_agent
     }
 
-    /// The foreground program changed (agent detection re-run by the host).
-    pub fn set_agent(&mut self, is_agent: bool) {
-        if self.is_agent != is_agent {
-            self.is_agent = is_agent;
-            self.protocol = false;
+    /// The foreground program changed (agent detection re-run by the host). Returns true if the state
+    /// changed.
+    pub fn set_agent(&mut self, is_agent: bool) -> bool {
+        if self.is_agent == is_agent {
+            return false;
         }
+        self.is_agent = is_agent;
+        // What was reported since the command started came from the agent itself.
+        self.protocol &= is_agent && self.command_running && self.reported;
+        if is_agent || !self.shell || self.exited {
+            return false;
+        }
+        // The agent has ended, and the shell goes on.
+        if self.command_running {
+            // With the rest of the line (`claude; make`).
+            self.waiting_for_input = false;
+            return self.set(StatusState::Working, None);
+        }
+        if self.shell_integration || self.state == StatusState::Working {
+            // It has said itself how the command ended, or it is still printing.
+            return false;
+        }
+        self.waiting_for_input = false;
+        self.set(StatusState::Idle, None)
+    }
+
+    /// Whether it is time to look which program runs in the foreground, for
+    /// [`set_agent`](Self::set_agent).
+    pub fn who_due(&mut self, now: Instant) -> bool {
+        if self.look_who.is_none_or(|t| t > now) {
+            return false;
+        }
+        let started = self.command_at.filter(|_| !self.is_agent);
+        let later = |t: Instant| LOOKS.iter().map(move |d| t + *d).find(|t| *t > now);
+        self.look_who = started.and_then(later);
+        true
+    }
+
+    /// Whether the process group in the foreground is to be searched for an agent, once
+    /// [`who_due`](Self::who_due) has said that it is time to look.
+    pub fn is_worth_a_search(&mut self, now: Instant, group: i32) -> bool {
+        let known = self.front.filter(|(g, ..)| *g == group);
+        let (_, since, again) = known.unwrap_or((group, now, now));
+        if now < again {
+            return false;
+        }
+        let there = now.saturating_duration_since(since);
+        let rarer = RARER.iter().rev().find(|(after, _)| there >= *after);
+        let pause = rarer.map_or(Duration::ZERO, |(_, pause)| *pause);
+        self.front = Some((group, since, now + pause));
+        true
+    }
+
+    /// Whether output can come from an agent that is not known yet, or not from the known one any more.
+    fn who_is_open(&self) -> bool {
+        if !self.shell {
+            return !self.is_agent;
+        }
+        self.command_running || !self.shell_integration
+    }
+
+    /// An agent rests when it is quiet, also in a shell, where the command that it is goes on running.
+    fn may_rest(&self) -> bool {
+        self.state == StatusState::Working && (self.is_agent || !self.command_running)
     }
 
     /// Whether the current state came from the program itself (OSC 7711 / manual).
@@ -270,6 +429,9 @@ impl StatusTracker {
         self.stirred = Some(now);
         self.printed = true;
         self.last_output = Some(now);
+        if self.who_is_open() && !self.exited {
+            self.look_who.get_or_insert(now + NEXT_LOOK);
+        }
         if !self.heuristics_on() {
             return false;
         }
@@ -323,6 +485,7 @@ impl StatusTracker {
             return false;
         }
         self.protocol = true;
+        self.reported = true;
         self.waiting_for_input = state == StatusState::Waiting;
         self.set(state, reason)
     }
@@ -339,6 +502,8 @@ impl StatusTracker {
             return false;
         }
         self.command_running = false;
+        self.command_at = None;
+        self.look_who = None;
         if !self.heuristics_on() || self.state != StatusState::Working {
             return false;
         }
@@ -349,6 +514,10 @@ impl StatusTracker {
     pub fn on_command_start(&mut self, now: Instant) -> bool {
         self.shell_integration = true;
         self.command_running = true;
+        self.reported = false;
+        self.command_at = Some(now);
+        self.look_who = self.shell.then(|| now + LOOKS[0]);
+        self.front = None;
         self.waiting_for_input = false;
         if !self.heuristics_on() {
             return false;
@@ -361,6 +530,9 @@ impl StatusTracker {
     pub fn on_command_end(&mut self, _now: Instant, exit_code: Option<i32>) -> bool {
         self.shell_integration = true;
         let was_running = std::mem::replace(&mut self.command_running, false);
+        self.command_at = None;
+        self.look_who = None;
+        self.front = None;
         if !was_running || self.exited {
             return false;
         }
@@ -368,6 +540,7 @@ impl StatusTracker {
         self.protocol = false;
         self.waiting_for_input = false;
         match exit_code {
+            code if is_stopped(code) => self.set(StatusState::Idle, None),
             Some(c) if c != 0 => self.set(StatusState::Failed, Some(format!("exit {c}"))),
             _ => self.set(StatusState::Done, None),
         }
@@ -376,6 +549,7 @@ impl StatusTracker {
     /// The pane's process exited.
     pub fn on_exit(&mut self, code: i32) -> StatusState {
         self.exited = true;
+        self.look_who = None;
         if code == 0 {
             self.set(StatusState::Done, None);
         } else {
@@ -424,10 +598,7 @@ impl StatusTracker {
             }
         }
         let quiet = since(self.last_output);
-        if self.state == StatusState::Working
-            && !self.command_running
-            && quiet.is_some_and(|q| q >= self.timings.done_after)
-        {
+        if self.may_rest() && quiet.is_some_and(|q| q >= self.timings.done_after) {
             let next = if self.is_agent {
                 StatusState::Done
             } else {
@@ -495,14 +666,14 @@ impl StatusTracker {
     /// When to call `tick` next (None: nothing pending, sleep until the next event).
     pub fn next_deadline(&self) -> Option<Instant> {
         if !self.heuristics_on() {
-            return None;
+            return self.look_who;
         }
         let look = self.stirred.map(|t| t + self.timings.settle);
         let done = self
             .last_output
-            .filter(|_| self.state == StatusState::Working && !self.command_running)
+            .filter(|_| self.may_rest())
             .map(|t| t + self.timings.done_after);
-        [look, done].into_iter().flatten().min()
+        [self.look_who, look, done].into_iter().flatten().min()
     }
 }
 
@@ -555,10 +726,186 @@ mod tests {
         assert_eq!(detect_agent(&s(&["zsh", "-l"])), None);
         assert_eq!(detect_agent(&s(&["vim", "claude.md"])), None);
         assert_eq!(detect_agent(&[]), None);
+        for none in [
+            &["git", "log", "--", "claude"][..],
+            &["npm", "install", "@anthropic-ai/claude-code"],
+            // npm writes its title over its words, node and the rest are gone then.
+            &["npm install @anthropic-ai/claude-code", "", ""],
+            &["npm exec claude", ""],
+            // Another package, and a project in a folder with such a name.
+            &["npx", "@openai/codex-tools"],
+            &["node", "/src/claude-code-viewer/node_modules/.bin/vite"],
+            &["python3", "-m", "pip", "install", "aider"],
+        ] {
+            assert_eq!(detect_agent(&s(none)), None, "{none:?}");
+        }
+        let modules = "/opt/homebrew/lib/node_modules";
+        for (path, agent) in [
+            ("@anthropic-ai/claude-code/cli.js", Agent::Claude),
+            ("@openai/codex/dist/main.js", Agent::Codex),
+        ] {
+            let argv = s(&["node", &format!("{modules}/{path}")]);
+            assert_eq!(detect_agent(&argv), Some(agent), "{path}");
+        }
+        assert_eq!(
+            detect_agent(&s(&["npx", "@openai/codex@latest"])),
+            Some(Agent::Codex)
+        );
+        assert_eq!(
+            detect_agent(&s(&["/Users/x/My Tools/claude"])),
+            Some(Agent::Claude)
+        );
         assert_eq!(
             default_resume(Agent::Claude),
             Some(s(&["claude", "--continue"]))
         );
+    }
+
+    #[test]
+    fn what_a_command_line_says_about_an_agent() {
+        let of = |v: &[&str]| Started::of(&s(v)).map(|s| (s.once, s.task));
+        assert_eq!(of(&["claude"]), Some((false, false)));
+        assert_eq!(of(&["claude", "--continue"]), Some((false, false)));
+        assert_eq!(of(&["claude", "Fix the tests"]), Some((false, true)));
+        assert_eq!(of(&["claude", "-p", "Why?"]), Some((true, true)));
+        assert_eq!(of(&["node", "/x/codex", "exec", "go"]), Some((true, true)));
+        assert_eq!(of(&["codex", "resume", "--last"]), Some((false, true)));
+        // The words in front of its name are not for the agent.
+        assert_eq!(of(&["python3", "-m", "aider"]), Some((false, false)));
+        assert_eq!(of(&["vim", "claude"]), None);
+        // Written over: nobody knows, and the end of its work is not to be missed.
+        assert_eq!(of(&["claude", "", ""]), Some((false, true)));
+        let typed = |line| Started::typed(line, Agent::Claude).map(|s| (s.once, s.task));
+        assert_eq!(typed("claude -p 'Why?'"), Some((true, true)));
+        assert_eq!(typed("cd x && claude --continue"), Some((false, false)));
+        assert_eq!(typed("codex; claude"), Some((false, false)));
+        assert_eq!(typed("work"), None);
+    }
+
+    /// The shell says that a command starts before it has started the program.
+    #[test]
+    fn an_agent_that_is_typed_into_a_shell() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StatusTracker::new(false);
+        s.set_shell(true);
+        s.on_prompt();
+        assert_eq!(s.next_deadline(), None);
+        s.on_input(at(0));
+        s.on_command_start(at(0));
+        for ms in [60, 200, 500, 1000] {
+            assert_eq!(s.next_deadline(), Some(at(ms)));
+            assert!(!s.who_due(at(ms - 1)) && s.who_due(at(ms)));
+        }
+        // Then only after output, twice a second at most.
+        assert_eq!(s.next_deadline(), None);
+        s.on_output(at(2000), b"Now using node v22");
+        s.on_output(at(2400), b"\r\n");
+        assert!(!s.who_due(at(2499)) && s.who_due(at(2500)));
+        assert_eq!(s.state(), StatusState::Working);
+        s.on_output(at(3000), b"Welcome");
+        assert!(!s.set_agent(true));
+        assert_eq!(s.tick(at(7000)), Some(StatusState::Done));
+        s.on_input(at(8000));
+        s.on_output(at(9000), b"thinking");
+        assert_eq!(s.state(), StatusState::Working);
+        assert_eq!(s.tick(at(13_000)), Some(StatusState::Done));
+        // It ends, and the rest of the line runs: quiet or not, that has not finished.
+        assert!(s.set_agent(false));
+        assert_eq!(s.state(), StatusState::Working);
+        assert_eq!(s.tick(at(60_000)), None);
+        s.on_command_end(at(60_000), Some(1));
+        assert_eq!(s.state(), StatusState::Failed);
+        assert_eq!(s.next_deadline(), None);
+    }
+
+    /// It may do so before it is known here. What was there before it does not count.
+    #[test]
+    fn an_agent_that_says_its_state_right_away() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (before, then) in [(false, StatusState::Working), (true, StatusState::Done)] {
+            let mut s = StatusTracker::new(false);
+            s.set_shell(true);
+            s.on_prompt();
+            if before {
+                s.set_manual(StatusState::Working, None);
+            }
+            s.on_command_start(at(0));
+            if !before {
+                s.on_protocol(StatusState::Working, None);
+            }
+            s.on_output(at(400), b"Welcome");
+            s.set_agent(true);
+            s.on_output(at(500), b"thinking");
+            s.tick(at(60_000));
+            assert_eq!(s.state(), then, "reported before: {before}");
+        }
+    }
+
+    #[test]
+    fn an_agent_in_a_shell_that_tells_nothing() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StatusTracker::new(false);
+        s.set_shell(true);
+        s.on_input(at(0));
+        s.on_output(at(10), b"claude\r\nWelcome");
+        assert!(!s.who_due(at(509)) && s.who_due(at(510)));
+        s.set_agent(true);
+        s.on_input(at(1000));
+        s.on_output(at(2000), b"thinking");
+        assert_eq!(s.tick(at(6000)), Some(StatusState::Done));
+        // Back at the prompt, which is no end of anything.
+        s.on_input(at(7000));
+        s.on_output(at(7010), b"$ ");
+        assert!(s.who_due(at(7510)));
+        assert!(s.set_agent(false));
+        assert_eq!(s.state(), StatusState::Idle);
+    }
+
+    /// ctrl+z is no failure, whatever number the system has for the signal.
+    #[test]
+    fn a_command_that_is_put_aside() {
+        for (code, state) in [
+            (146, StatusState::Idle),
+            (148, StatusState::Idle),
+            (143, StatusState::Failed),
+            (1, StatusState::Failed),
+            (0, StatusState::Done),
+        ] {
+            let mut s = StatusTracker::new(false);
+            s.on_command_start(Instant::now());
+            s.on_command_end(Instant::now(), Some(code));
+            assert_eq!(s.state(), state, "{code}");
+        }
+    }
+
+    /// A build has many processes and prints all the time.
+    #[test]
+    fn what_shows_no_agent_is_searched_less_and_less() {
+        let t0 = Instant::now();
+        let mut s = StatusTracker::new(false);
+        s.set_shell(true);
+        s.on_command_start(t0);
+        let mut searched = Vec::new();
+        for half in 1..=240 {
+            let now = t0 + Duration::from_millis(half * 500);
+            if s.is_worth_a_search(now, 7) {
+                searched.push(half as f32 / 2.0);
+            }
+        }
+        assert_eq!(&searched[..3], &[0.5, 1.0, 1.5]);
+        let times =
+            |from: f32, to: f32| searched.iter().filter(|t| (from..to).contains(*t)).count();
+        assert_eq!((times(0.0, 5.5), times(5.5, 30.5)), (10, 13));
+        assert_eq!(times(60.0, 120.0), 12);
+        // The next command, or another one in the same line, is looked at right away.
+        let now = t0 + Duration::from_millis(120_100);
+        assert!(!s.is_worth_a_search(now, 7) && s.is_worth_a_search(now, 8));
+        s.on_command_end(now, Some(0));
+        s.on_command_start(now);
+        assert!(s.is_worth_a_search(now, 8));
     }
 
     #[test]

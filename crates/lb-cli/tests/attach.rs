@@ -8,8 +8,9 @@
 mod common;
 
 use common::Server;
+use lb_common::standins::{self, StandIns};
 use lb_term::Terminal;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -118,12 +119,8 @@ impl Drop for Attached {
     }
 }
 
-fn floods(name: &str, lb: impl Fn(&Server) -> Command) {
-    let srv = Server::start(name);
-    let r = srv.call("session.create", json!({ "command": ["sh"] }));
-    let pane = r["pane"]["id"].as_str().unwrap().to_string();
-    let mut cmd = lb(&srv);
-    cmd.args(["attach", &pane]);
+fn attach(mut cmd: Command, pane: &str) -> Attached {
+    cmd.args(["attach", pane]);
     let mut a = Attached::start(cmd);
     // It throws away what was typed before it had the terminal, which it then clears.
     let t = Instant::now();
@@ -131,6 +128,14 @@ fn floods(name: &str, lb: impl Fn(&Server) -> Command) {
         a.pump(Duration::from_millis(10));
         assert!(t.elapsed() < Duration::from_secs(20), "lb wrote nothing");
     }
+    a
+}
+
+fn floods(name: &str, lb: impl Fn(&Server) -> Command) {
+    let srv = Server::start(name);
+    let r = srv.call("session.create", json!({ "command": ["sh"] }));
+    let pane = r["pane"]["id"].as_str().unwrap().to_string();
+    let mut a = attach(lb(&srv), &pane);
     a.send("echo ready-$((1+1))\r");
     a.until("ready-2", Duration::from_secs(20))
         .expect("attached");
@@ -186,4 +191,41 @@ fn the_screen_follows_ctrl_c_out_of_a_flood_over_a_websocket() {
         c.args(["--token", v["token"].as_str().unwrap()]);
         c
     });
+}
+
+/// An agent that is typed into a shell here is the pane's agent for everybody, at work and done, put aside with
+/// ctrl+z and brought back.
+#[test]
+fn an_agent_that_is_typed_into_the_shell() {
+    let mut srv = Server::prepare("attachagent");
+    let its = StandIns::new(&srv.user).unwrap();
+    srv.spawn_with(&[("PATH", standins::PATH)]);
+    let r = srv.call("session.create", json!({}));
+    let pane = r["pane"]["id"].as_str().unwrap().to_string();
+    let until = |what: &str, is: &dyn Fn(&Value) -> bool| {
+        srv.until(20, what, || Some(srv.pane(&pane)).filter(|p| is(p)))
+    };
+    let mut a = attach(srv.lb_cmd(), &pane);
+    a.send("command -v claude\r");
+    let there = its.path("claude");
+    a.until(there.to_str().unwrap(), Duration::from_secs(20))
+        .expect("the stand-in");
+    a.send("claude\r");
+    until("known and at rest", &|p| {
+        p["agent"] == "claude" && p["status"]["state"] == "done"
+    });
+    a.until("in claude", SOON).expect("its first words");
+    a.send("one\r");
+    until("at work", &|p| p["status"]["state"] == "working");
+    until("done", &|p| p["status"]["state"] == "done");
+    a.until("claude finished one", SOON)
+        .expect("its last words");
+    a.send("\x1a");
+    until("a shell", &|p| {
+        p["agent"].is_null() && p["status"]["state"] == "idle"
+    });
+    a.send("fg\r");
+    until("back", &|p| p["agent"] == "claude");
+    a.send("/exit\r");
+    until("a shell again", &|p| p["agent"].is_null());
 }

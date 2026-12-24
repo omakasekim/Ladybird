@@ -50,6 +50,13 @@ pub struct Server {
 
 impl Server {
     pub fn start(name: &str) -> Server {
+        let mut s = Server::prepare(name);
+        s.spawn();
+        s
+    }
+
+    /// Its folders, for a test that puts something there before the server starts.
+    pub fn prepare(name: &str) -> Server {
         let home = testdir::short_root().join(format!(
             "lbc-{}-{}-{}",
             name,
@@ -59,16 +66,19 @@ impl Server {
         let _ = std::fs::remove_dir_all(&home);
         let user = home.join("user");
         std::fs::create_dir_all(user.join("bin")).unwrap();
-        let mut s = Server {
+        Server {
             child: None,
             home,
             user,
-        };
-        s.spawn();
-        s
+        }
     }
 
     pub fn spawn(&mut self) {
+        self.spawn_with(&[]);
+    }
+
+    /// With more in its environment.
+    pub fn spawn_with(&mut self, env: &[(&str, &str)]) {
         let _ = std::fs::remove_file(self.home.join("server.json"));
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -84,6 +94,7 @@ impl Server {
             .env("LADYBIRD_NO_OSASCRIPT", "1")
             .env_remove("LADYBIRD_PANE")
             .env_remove("LADYBIRD_SERVER")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

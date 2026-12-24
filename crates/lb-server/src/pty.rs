@@ -68,8 +68,10 @@ pub struct WaitState {
 pub struct PaneInner {
     pub term: Terminal,
     pub tracker: StatusTracker,
-    /// The agent that runs here, as the model has it.
+    /// The agent that runs here, as the model has it, unless it only gives one answer and ends.
     pub agent: Option<Agent>,
+    /// The process that was found to be an agent (`Server::check_foreground`).
+    pub agent_pid: Option<i32>,
     /// Waiting / unread / finished state (attention.rs, v0.6).
     pub attn: crate::attention::Attn,
     /// Scrollback changed since the last flush.
@@ -94,10 +96,10 @@ impl PaneInner {
         [status, question].into_iter().flatten().min()
     }
 
-    /// Another program runs in the foreground.
-    pub fn set_agent(&mut self, agent: Option<Agent>) {
+    /// Another program runs in the foreground. Returns true if the state of the pane changed.
+    pub fn set_agent(&mut self, agent: Option<Agent>) -> bool {
         self.agent = agent;
-        self.tracker.set_agent(agent.is_some());
+        self.tracker.set_agent(agent.is_some())
     }
 }
 
@@ -269,6 +271,7 @@ impl PaneRt {
                 term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), lines),
                 tracker: StatusTracker::new(agent.is_some()),
                 agent,
+                agent_pid: None,
                 attn: Default::default(),
                 dirty: false,
                 stamps: 0,

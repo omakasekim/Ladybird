@@ -42,6 +42,29 @@ nothing new to look at.
 - typing into the pane (it clears `unread` and `bell`);
 - the next command starting (it clears `finished`).
 
+## Which panes have an agent
+
+An agent is recognised by its command line, as the program in the foreground of the pane's terminal. It does not
+matter how it got there: as the pane's own program, or typed into a shell by its name or path, behind an alias, a
+function, `npx`, a version manager, or a script that starts it. When it ends, the pane is a shell again.
+
+| Moment | State |
+|---|---|
+| Started, and quiet for 4 s | `done`, but not `unread`: nobody has given it anything to do. With a task in its command line (`claude "Fix the tests"`) it is `unread` like after any other turn |
+| You gave it something | `working` while it prints, `done` and `unread` once it is quiet for 4 s, `waiting` when it asks |
+| It only gives one answer (`claude -p`, `codex exec`, `gemini -p`, `aider --message`, `opencode run`) | `working` until it ends, however quiet it is |
+| Put aside with ctrl+z | `idle`, and the pane is a shell; `fg` brings the agent back |
+| It ended | what the shell says about any command: `done`, or `failed` with its exit code |
+
+The server looks 60 ms, 200 ms, 500 ms and 1 s after the shell has reported the start of a command (OSC 133 C),
+then after new output, twice a second at most. While the same command goes on without an agent it looks less
+often: every 2 s after 5 s, every 5 s after 30 s. A quiet pane costs nothing. Without shell integration there is only
+the output to go by, so the end of an agent is noticed with the shell's next prompt.
+
+An agent is not seen when it has another terminal in between or runs somewhere else: in `tmux`, behind `ssh`, in a
+container, as another user. There only the program itself can report its state (OSC 7711). On FreeBSD a script has
+to become the agent (`exec claude`); one that has it as a child is not recognised.
+
 ## What counts as a question
 
 A question is recognised by where it is and what is around it, in any language, once output has been

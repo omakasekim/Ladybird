@@ -136,8 +136,8 @@ pub struct Attn {
     /// Something happened that may change `cur` (checked after the parse turn).
     dirty: bool,
     prev_state: Option<StatusState>,
-    /// The pane replays its saved text: going quiet after that is not news.
-    replayed: bool,
+    /// Going quiet is no news the next time: the pane replays its saved text, or an agent was only started.
+    no_news: bool,
     exited: bool,
     /// Commands ended + process exits; `wait { fresh }` compares it.
     ends: u64,
@@ -183,7 +183,7 @@ impl Attn {
     pub fn on_event(&mut self, ev: &TermEvent) {
         match ev {
             TermEvent::CommandStart { .. } => {
-                self.replayed = false;
+                self.no_news = false;
                 self.cur.finished = None;
                 self.quiet = Quiet::Fresh;
                 self.question.clear();
@@ -192,8 +192,11 @@ impl Attn {
             TermEvent::Prompt => self.question.clear(),
             TermEvent::CommandEnd { exit_code, .. } => {
                 self.question.clear();
-                self.cur.finished = Some(exit_code.unwrap_or(0));
-                self.cur.unread = true;
+                // What was stopped with ctrl+z has not finished, and the user has just seen it.
+                if !lb_term::status::is_stopped(*exit_code) {
+                    self.cur.finished = Some(exit_code.unwrap_or(0));
+                    self.cur.unread = true;
+                }
                 self.ends += 1;
                 self.dirty = true;
             }
@@ -246,12 +249,16 @@ impl Attn {
 
     /// The pane is about to replay the text it had before the server restarted.
     pub fn on_replay(&mut self) {
-        self.replayed = true;
+        self.no_news = true;
+    }
+
+    /// An agent was started that nobody has given anything to do yet.
+    pub fn on_idle_agent(&mut self) {
+        self.no_news = true;
     }
 
     /// The user typed into the pane: they are looking at it.
     pub fn on_input(&mut self) {
-        self.replayed = false;
         if self.cur.unread || self.cur.bell {
             self.cur.unread = false;
             self.cur.bell = false;
@@ -336,7 +343,7 @@ impl Attn {
         self.dirty = false;
         let state = tracker.state();
         if self.prev_state == Some(StatusState::Working) && state != StatusState::Working {
-            self.cur.unread |= !std::mem::take(&mut self.replayed);
+            self.cur.unread |= !std::mem::take(&mut self.no_news);
         }
         self.prev_state = Some(state);
         let quiet = self.last_output.map(|t| now.saturating_duration_since(t));
@@ -541,6 +548,9 @@ pub fn input<C: Deref<Target = Cfg>>(
                 inner.attn.tell |= inner.attn.question.on_type(now, data, seen);
             }
         }
+    }
+    if keys != Keys::Report {
+        inner.attn.no_news = false;
     }
     let c = &inner.attn.cur;
     if c.unread || c.bell || c.need == Some(Need::Bell) {
@@ -925,6 +935,8 @@ mod tests {
                 let due = due.into_iter().flatten().min().filter(|d| *d <= until);
                 let Some(d) = due else { break };
                 self.now = self.now.max(d);
+                // Nobody is there to look at the processes, as `look_at` in server.rs does.
+                inner.tracker.who_due(self.now);
                 out.extend(tick(inner, self.now, &self.cfg).1);
                 let next = inner.attn.next_deadline(&inner.tracker, &self.cfg);
                 assert!(next.is_none_or(|n| n > self.now), "it would never sleep");

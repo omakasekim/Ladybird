@@ -4,7 +4,7 @@ use crate::conn::ConnQueue;
 use crate::layout;
 use crate::luahost::{self, ConfigState, Host, LuaHandle};
 use crate::pty::{self, PaneInner, PaneRt, Spawn};
-use crate::term::{self, TermEvent};
+use crate::term::{self, Started, TermEvent};
 use crate::{git, procinfo, shellint, upload};
 use lb_proto::model::{
     Agent, Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab,
@@ -98,6 +98,12 @@ impl Model {
                 .map(|p| (p.id.clone(), p.clone()))
                 .collect(),
         }
+    }
+
+    /// The pane runs an interactive shell, the default one or one that was named.
+    pub fn is_shell(&self, num: u32) -> bool {
+        let named = |p: &Pane| pty::is_interactive_shell(&p.command);
+        self.shells.contains(&num) || self.panes.get(&num).is_some_and(named)
     }
 
     /// Repair layouts and drop dangling references.
@@ -797,6 +803,9 @@ impl Server {
     ) -> anyhow::Result<Option<u32>> {
         let mut argv = pty::resolve_argv(command.to_vec());
         rt.set_shell(&argv);
+        if Started::of(&agent_cmdline(command)).is_some_and(|s| !s.task) {
+            rt.inner.lock().attn.on_idle_agent();
+        }
         // Only interactive shells get the integration (never `sh -c ...` or scripts).
         if pty::is_interactive_shell(&argv)
             && self.setting_bool("shell_integration", true)
@@ -843,6 +852,9 @@ impl Server {
             if let Some(c) = command {
                 p.agent = term::detect_agent(&agent_cmdline(&c));
                 p.command = c;
+            } else if pty::is_interactive_shell(&p.command) {
+                // An agent that was typed into it has ended with it.
+                p.agent = None;
             }
             p.exit_code = None;
             p.status = Status {
@@ -979,16 +991,13 @@ impl Server {
         attention: Option<crate::attention::Change>,
     ) {
         self.redate();
-        if let Some(t) = &status {
-            if t.state == StatusState::Working && t.source == StatusSource::Heuristic {
-                self.check_foreground(rt);
-            }
-            if matches!(
+        if let Some(t) = &status
+            && matches!(
                 t.state,
                 StatusState::Idle | StatusState::Done | StatusState::Failed
-            ) {
-                self.git_refresh(rt.num);
-            }
+            )
+        {
+            self.git_refresh(rt.num);
         }
         let mut done = rt.published.lock();
         let status = status
@@ -1126,28 +1135,69 @@ impl Server {
         }
     }
 
-    /// Detect an agent running in the foreground of a pane (e.g. `claude` started from a shell).
-    fn check_foreground(&self, rt: &Arc<PaneRt>) {
-        let Some(pid) = rt.foreground_pid() else {
-            return;
+    /// See which agent runs in the foreground of a pane (`claude` that was typed into a shell, say).
+    /// Returns whether that is another one than before, or none any more.
+    fn check_foreground(&self, rt: &Arc<PaneRt>, now: Instant) -> bool {
+        let Some(leader) = rt.foreground_pid() else {
+            return false;
         };
-        let agent = procinfo::cmdline_of(pid).and_then(|c| term::detect_agent(&c));
-        let changed = {
-            let mut m = self.model.lock();
-            let shell = m.shells.contains(&rt.num);
-            match m.panes.get_mut(&rt.num) {
-                // A pane started as an agent keeps its agent even if detection misses it.
-                Some(p) if p.agent != agent && (agent.is_some() || shell) => {
-                    p.agent = agent;
-                    true
-                }
-                _ => false,
+        {
+            let inner = &mut *rt.inner.lock();
+            let search = match inner.agent_pid {
+                Some(pid) => !procinfo::is_in_group(pid, leader),
+                None => inner.tracker.is_worth_a_search(now, leader),
+            };
+            if !search {
+                return false;
             }
+        }
+        let (shell, known) = {
+            let m = self.model.lock();
+            let p = m.panes.get(&rt.num);
+            (m.is_shell(rt.num), p.is_some_and(|p| p.agent.is_some()))
         };
-        if changed {
-            rt.inner.lock().set_agent(agent);
+        let found = procinfo::agent_in(leader, shell || !known);
+        let pid = found.as_ref().map(|(pid, _)| *pid);
+        let started = found.and_then(|(_, argv)| how_started(rt, &argv));
+        // One that a script asks something does not make the script an agent.
+        let started = started.filter(|s| shell || !s.once);
+        if started.is_none() && !shell {
+            // A pane started as an agent keeps its agent even if detection misses it.
+            return false;
+        }
+        let agent = started.map(|s| s.agent);
+        let other = {
+            let mut m = self.model.lock();
+            let p = m.panes.get_mut(&rt.num);
+            p.is_some_and(|p| std::mem::replace(&mut p.agent, agent) != agent)
+        };
+        // One that only gives an answer works until its command ends, however quiet it is.
+        let talks = agent.filter(|_| started.is_some_and(|s| !s.once));
+        let (turned, status, attention) = {
+            let inner = &mut *rt.inner.lock();
+            let next = inner.agent_pid.is_some() && pid.is_some();
+            inner.agent_pid = pid;
+            let turned = next || inner.agent != talks;
+            // The next one in the same line (`claude; codex`) starts from the beginning.
+            let ended = turned && inner.set_agent(None);
+            let status = inner.set_agent(talks) || ended;
+            if started.is_some_and(|s| !s.task) {
+                inner.attn.on_idle_agent();
+            }
+            let attention = crate::attention::refresh(inner, now, &self.attn.get());
+            (turned, status.then(|| tracked(inner)), attention)
+        };
+        if status.is_some() || attention.is_some() {
+            self.publish(rt, status, attention);
+        }
+        if other {
             self.changed();
         }
+        if pid.is_some() {
+            // It may have ended meanwhile, and the shell has said so before there was an agent to forget.
+            self.check_foreground(rt, now);
+        }
+        other || turned
     }
 
     pub fn on_term_event(&self, rt: &Arc<PaneRt>, ev: TermEvent) {
@@ -1244,6 +1294,11 @@ impl Server {
             TermEvent::CommandEnd { block, exit_code } => {
                 if let Some(h) = self.history.get() {
                     h.on_command_end(self, rt, block, exit_code);
+                }
+                // An agent that ran in the shell has ended with it.
+                let had = |p: &Pane| p.agent.is_some();
+                if self.model.lock().panes.get(&num).is_some_and(had) {
+                    self.check_foreground(rt, Instant::now());
                 }
                 self.git_refresh(num);
             }
@@ -1544,6 +1599,9 @@ impl Server {
                 if shell {
                     model.shells.insert(num);
                 }
+            } else {
+                // An agent that was typed into it has ended with it.
+                p.agent = None;
             }
             // Bounded like `pane.resize`, whatever state.json or the journal says.
             p.cols = p.cols.clamp(2, 1000);
@@ -1901,6 +1959,19 @@ pub fn lb_shell_join(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// What the command line of an agent in the foreground says about it, or the line that was typed: some
+/// write their title over their own words.
+fn how_started(rt: &PaneRt, argv: &[String]) -> Option<Started> {
+    let started = Started::of(argv)?;
+    if !argv.iter().any(String::is_empty) {
+        return Some(started);
+    }
+    let inner = rt.inner.lock();
+    let block = inner.term.blocks_iter().next_back();
+    let line = block.and_then(|b| b.command.as_deref()).unwrap_or_default();
+    Some(Started::typed(line, started.agent).unwrap_or(started))
+}
+
 /// Command line used for agent detection (`sh -c "claude ..."` → the inner words).
 pub fn agent_cmdline(command: &[String]) -> Vec<String> {
     if command.len() >= 3
@@ -2015,7 +2086,9 @@ fn look_at(
 ) -> Option<Instant> {
     let cfg = srv.attn.get();
     let inner = &mut *g;
-    let (status, attention) = crate::attention::tick(inner, Instant::now(), &cfg);
+    let now = Instant::now();
+    let who = inner.tracker.who_due(now);
+    let (status, attention) = crate::attention::tick(inner, now, &cfg);
     let next = [
         inner.tracker.next_deadline(),
         inner.attn.next_deadline(&inner.tracker, &cfg),
@@ -2023,6 +2096,10 @@ fn look_at(
     drop(g);
     if status.is_some() || attention.is_some() {
         srv.publish(rt, status, attention);
+    }
+    if who && srv.check_foreground(rt, now) {
+        // An agent rests at other times than a shell does.
+        return Some(now);
     }
     next.into_iter().flatten().min()
 }
