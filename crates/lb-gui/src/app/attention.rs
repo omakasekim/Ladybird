@@ -87,7 +87,7 @@ impl App {
         let id = self
             .net
             .call(&f.server, "attention.ack", json!({ "target": f.pane }));
-        self.calls.insert(id, Pending::Ignore);
+        self.calls.insert(id, Pending::Quiet);
     }
 
     /// Ask every online server for its agents' last lines while the overview is open

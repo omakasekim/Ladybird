@@ -57,7 +57,12 @@ fn serves_assets_with_a_strict_csp() {
     let port = srv.info()["port"].as_u64().unwrap() as u16;
     let host = format!("Host: 127.0.0.1:{port}\r\n");
 
-    for path in ["/app", "/app/"] {
+    // The page's URLs are relative, so it needs its slash. The token is in the fragment, which the
+    // browser keeps to itself and carries over.
+    let (head, _) = get(port, "/app", &host);
+    assert!(head.starts_with("HTTP/1.1 307"), "{head}");
+    assert_eq!(header(&head, "location"), Some("/app/"));
+    for path in ["/app/", "/app/index.html"] {
         let (head, body) = get(port, path, &format!("{host}Accept-Encoding: gzip, br\r\n"));
         assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
         assert_eq!(

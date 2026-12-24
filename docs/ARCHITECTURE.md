@@ -33,6 +33,7 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
   - `server.json`: `{ "pid", "port", "token", "socket", "version" }`, written by the server at start (mode 0600).
   - `ladybird.sock`: Unix socket (newline-delimited JSON, same messages as WebSocket text frames).
   - `state.json`: model snapshot (sessions, tabs, layouts, pane metadata); `state.journal`: write-ahead log since the snapshot.
+  - `backups/<version>/`: the state as a server of that version left it (docs/sessions.md).
   - `scrollback/<pane-id>.bin`: last 4 MiB of raw PTY output per pane.
   - `uploads/`: files dropped into the GUI.
   - `init.lua`: user config (optional). `settings.lua`: overrides written by the GUI and `config.set`. `themes/*.json`: user themes (optional).
@@ -44,7 +45,7 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
     `Authorization: Bearer` or, for browsers, as the subprotocol `lb.token.<token>` next to `ladybird`.
     (v0.8) Our own clients send `Authorization: Bearer`; `?token=` is refused on a proxied name.
   - (v0.8) On loopback, `Host` is this computer or an https name of a reverse proxy the owner allowed:
-    `share.hosts`, `share.host_add { host }`, `share.host_remove { host }` (owner only; `web-hosts.json`, 0600).
+    `share.hosts`, `share.host_add { host }` (`name[:port][/path]`), `share.host_remove { host }` (owner only; `web-hosts.json`, 0600).
     Forwarding headers are only ever a reason to refuse. docs/web.md "Behind a reverse proxy".
   - (v0.4) `GET /app`, `/app/<asset>`: the embedded web client (docs/web.md), strict CSP, cargo feature `web`.
   - `GET /health` → `{"ok":true,"version":"0.4.0"}` (no token).
@@ -107,7 +108,8 @@ Status  { "state": "idle" | "working" | "waiting" | "done" | "failed",
 Introspection
 - `api.list` → `{ "methods": [{ "name", "summary", "params": {...json-schema-ish...} }] }` (self-documenting; CLI `lb api`).
 - `server.info` → `{ "version", "pid", "hostname", "home", "started_at", "uptime_s" }`.
-- `state.get` → `{ "sessions": [Session], "panes": { "p1": Pane, ... } }`.
+- `state.get` → `{ "sessions": [Session], "panes": { "p1": Pane, ... }, "now": unix_s }`. `now` (0.9) is the server's clock, the one the
+  `since` times are from. When that clock is set, the server moves them along.
 
 Sessions / tabs
 - `session.create { name?, cwd?, command?, env? }` → `{ session: Session, pane: Pane }` (one tab, one pane).
@@ -118,6 +120,7 @@ Sessions / tabs
 Panes
 - `pane.split { target, direction: "right"|"left"|"below"|"above", cwd?, command?, label?, ratio? }` → `{ pane }`.
   cwd defaults to the target pane's current cwd (tracked via OSC 7 or the process cwd).
+- `pane.swap { target, direction: "left"|"right"|"up"|"down" }` (0.9) → `{ moved, with? }`: the pane and its neighbour trade places.
 - `pane.close { target }`, `pane.focus { target }`, `pane.zoom { target, on? }` (toggle when `on` absent).
 - `pane.resize_split { target, direction, amount }` (amount = fraction, e.g. 0.05).
 - `pane.set_ratios { tab, path: [int], ratios: [..] }` (drag handles; path indexes into the layout tree).
@@ -186,7 +189,8 @@ Added in v0.2 to v0.4 (parameters: `lb api <method>`, which reads the server's `
 - Sharing and presence: `share.create`, `share.list`, `share.revoke`, `presence.set`, `presence.list` (docs/sharing.md).
 - TCP forwarding: `tcp.forward { channel, port, host? }`, `tcp.close { channel }` (binary kind 4).
 - History and search: `history.search`, `history.get`, `history.delete`, `history.prune`, `history.stats`,
-  `history.private { target, on? }`, `search.scrollback { pattern, ... }`.
+  `history.private { target, on? }`, `search.scrollback { pattern, ... }`. With `per_pane: n` (0.9): the newest
+  `n` matches of each pane, and `counts: { pane: total }`. Each match has `span: [from, to]`, bytes in `text`.
 
 Added in v0.5
 - Local AI: `ai.context { target?, block?: "last"|"last_failed"|id, lines?, question? }` →
@@ -205,6 +209,8 @@ Added in v0.6
   since, unread, bell, finished? }` (additive, omitted when empty). `attention.list { agents?, needs? }` →
   `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd,
   session, tab }] }`;
+  a pane that asks something has `ask { id, lines, choices, text, enter, secret, cut? }`, and `attention.answer { target, ask,
+  choice | text | enter }` (v0.9) types the answer if it still asks the same.
   `attention.ack { target }` clears unread/bell/finished. `wait` gains `until: "done"|"exit"|"idle"|"prompt"` and
   `fresh` (only a command that ends after the call counts) and its result gains `attention`. New event
   `pane.attention { pane, attention }`. Desktop notifications (GUI and the server's fallback) need `notifications = true`.

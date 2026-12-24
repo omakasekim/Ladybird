@@ -233,6 +233,21 @@ fn scrollback_search_across_panes() {
     );
     assert_eq!(r["matches"].as_array().unwrap().len(), 5);
     assert_eq!(r["truncated"], true);
+    // `per_pane`: the newest of each pane, how many there were, and where the hit is.
+    let r = c.call(
+        "search.scrollback",
+        json!({ "pattern": "row-|needle", "per_pane": 2 }),
+    );
+    let m = r["matches"].as_array().unwrap();
+    let texts: Vec<&str> = m.iter().map(|x| x["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        texts,
+        ["row-2999", "found-in-p2 needle-777", "NEEDLE-777 in b"],
+        "{r}"
+    );
+    assert_eq!(r["counts"], json!({ p2.as_str(): 3001, p3.as_str(): 1 }));
+    assert_eq!(m[1]["span"], json!([12, 18]));
+    assert_eq!(r["truncated"], true);
     let bad = c.call_raw("search.scrollback", json!({ "pattern": "(" }));
     assert!(bad.get("error").is_some());
     // Reveal: focuses the pane and broadcasts the line.

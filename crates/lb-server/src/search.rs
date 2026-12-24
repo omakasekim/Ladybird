@@ -6,6 +6,7 @@
 
 use crate::server::{ApiErr, ApiResult, Server};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const CHUNK: i64 = 2048;
@@ -42,6 +43,11 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
         .map(|l| l as usize)
         .unwrap_or(200)
         .clamp(1, MAX_LIMIT);
+    // The newest hits of every pane instead of the oldest of all: one noisy pane hides no other.
+    let per_pane = p
+        .get("per_pane")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_LIMIT));
     let wanted: Option<Vec<u32>> = match p.get("panes") {
         Some(Value::Array(a)) => Some(
             a.iter()
@@ -75,6 +81,7 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
         v
     };
     let mut matches = Vec::new();
+    let mut counts = serde_json::Map::new();
     let mut lines = 0u64;
     let mut truncated = false;
     let mut buf: Vec<(i64, String)> = Vec::with_capacity(CHUNK as usize);
@@ -86,6 +93,8 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
             let g = rt.inner.lock();
             (g.term.first_abs_line(), g.term.cursor_abs_line())
         };
+        let mut newest: VecDeque<Value> = VecDeque::new();
+        let mut count = 0usize;
         while at <= last {
             buf.clear();
             {
@@ -100,13 +109,25 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
                 lines += 1;
                 if let Some(m) = re.find(text) {
                     let col = text[..m.start()].chars().count();
-                    matches.push(json!({
+                    let (text, a, b) = clip_around(text, m.start(), m.end());
+                    let hit = json!({
                         "pane": id,
                         "session": session,
                         "line": line,
                         "col": col,
-                        "text": clip_around(text, m.start(), m.end()),
-                    }));
+                        "text": text,
+                        // Where the hit is in `text`, in bytes.
+                        "span": [a, b],
+                    });
+                    if let Some(n) = per_pane {
+                        count += 1;
+                        if newest.len() == n {
+                            newest.pop_front();
+                        }
+                        newest.push_back(hit);
+                        continue;
+                    }
+                    matches.push(hit);
                     if matches.len() >= limit {
                         truncated = true;
                         break 'panes;
@@ -115,12 +136,21 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
             }
             if t0.elapsed() > BUDGET {
                 truncated = true;
-                break 'panes;
+                break;
             }
+        }
+        if count > 0 {
+            truncated |= count > newest.len();
+            counts.insert(id.clone(), json!(count));
+            matches.extend(newest);
+        }
+        if t0.elapsed() > BUDGET {
+            break;
         }
     }
     Ok(json!({
         "matches": matches,
+        "counts": counts,
         "host": srv.hostname,
         "panes": panes.len(),
         "lines": lines,
@@ -129,10 +159,10 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
     }))
 }
 
-/// At most `MAX_TEXT` bytes of a line, keeping the match in view.
-fn clip_around(text: &str, start: usize, end: usize) -> String {
+/// At most `MAX_TEXT` bytes of a line, keeping the match in view, and the match's bytes in it.
+fn clip_around(text: &str, start: usize, end: usize) -> (String, usize, usize) {
     if text.len() <= MAX_TEXT {
-        return text.to_owned();
+        return (text.to_owned(), start, end);
     }
     let mut a = start.saturating_sub(MAX_TEXT / 3);
     while !text.is_char_boundary(a) {
@@ -146,11 +176,12 @@ fn clip_around(text: &str, start: usize, end: usize) -> String {
     if a > 0 {
         s.push('…');
     }
+    let shift = s.len();
     s.push_str(&text[a..b]);
     if b < text.len() {
         s.push('…');
     }
-    s
+    (s, start - a + shift, end.min(b) - a + shift)
 }
 
 #[cfg(test)]
@@ -160,11 +191,16 @@ mod tests {
     #[test]
     fn clip_keeps_match() {
         let t = format!("{}NEEDLE{}", "a".repeat(1000), "b".repeat(1000));
-        let c = clip_around(&t, 1000, 1006);
+        let (c, a, b) = clip_around(&t, 1000, 1006);
+        assert_eq!(&c[a..b], "NEEDLE");
         assert!(c.contains("NEEDLE") && c.len() < 420, "{}", c.len());
-        assert_eq!(clip_around("short", 0, 1), "short");
+        assert_eq!(clip_around("short", 0, 1), ("short".into(), 0, 1));
         let u = "é".repeat(600);
-        let c = clip_around(&u, 600, 602);
+        let (c, a, b) = clip_around(&u, 600, 602);
         assert!(c.starts_with('…'));
+        assert_eq!(&c[a..b], "é");
+        // A hit longer than the text shown.
+        let (c, a, b) = clip_around(&u, 0, 1200);
+        assert_eq!((a, c.get(a..b).is_some()), (0, true));
     }
 }

@@ -76,6 +76,17 @@ pub struct SearchState {
     pub current: Option<usize>,
 }
 
+impl SearchState {
+    /// The newest match down to the bottom of the view becomes the current one, and is shown.
+    pub fn start(&mut self, t: &mut Terminal) {
+        let below = t.viewport_to_abs(usize::from(t.rows()));
+        self.current = self.search.nearest_from((below, 0), false);
+        if let Some(m) = self.current.and_then(|i| self.search.matches().get(i)) {
+            crate::app::find_all::center(t, m.start.0);
+        }
+    }
+}
+
 pub struct PaneView {
     #[allow(dead_code)] // identity, handy in traces and debugging
     pub server: String,
@@ -107,6 +118,8 @@ pub struct PaneView {
     last_shift: f32,
     peek: Vec<Inst>,
     pub search: Option<SearchState>,
+    /// Added to a line number of the server's terminal it gives the same line here.
+    pub line_delta: i64,
     search_rows: Vec<(usize, usize, usize)>,
     current_row: Option<(usize, usize, usize)>,
     pub preedit: String,
@@ -189,6 +202,7 @@ impl PaneView {
             last_shift: 0.0,
             peek: Vec::new(),
             search: None,
+            line_delta: 0,
             search_rows: Vec::new(),
             current_row: None,
             preedit: String::new(),

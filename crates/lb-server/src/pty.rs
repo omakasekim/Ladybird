@@ -17,6 +17,7 @@ mod ioloop;
 mod ioloop;
 // Kitty graphics file reads off the I/O loop thread, in output order.
 mod gfxread;
+pub mod sane;
 
 use crate::conn::ConnQueue;
 use crate::server::Server;
@@ -43,6 +44,9 @@ const PARSE_BATCH: usize = 1 << 20;
 const COMPACT_QUIET: u64 = 256 * 1024;
 /// Rows compressed per hold of the pane's lock (well under a millisecond).
 const COMPACT_ROWS: usize = 256;
+/// How long [`PaneRt::renew`] waits for the old output to be parsed. After that the cursor stays
+/// where the old program left it.
+const RENEW_WAIT: Duration = Duration::from_millis(500);
 /// Scrollback without the `scrollback_lines` setting.
 pub const SCROLLBACK_LINES: usize = 10_000;
 /// The most `scrollback_lines` may ask for.
@@ -67,6 +71,8 @@ pub struct PaneInner {
     pub dirty: bool,
     /// The last [`stamp`](PaneInner::stamp) given out.
     stamps: u64,
+    /// `Terminal::times_cleared` as the saved text has it ([`PaneRt::take_cleared`]).
+    clears: u64,
 }
 
 impl PaneInner {
@@ -157,6 +163,9 @@ pub struct PaneRt {
     /// before it. A command can be over before the `wait` that follows it arrives.
     sent: Mutex<Option<(Instant, u64)>>,
     epoch: AtomicU64,
+    /// Held while output of one generation is queued ([`PaneRt::while_current`]) and while the
+    /// generation changes: nothing of a killed process comes after `kill`.
+    current: Mutex<()>,
     /// The PTY has unflushed output (cheap check for the flusher).
     pub dirty: AtomicBool,
     /// Bytes parsed so far, and how many there were at the last [`compact`](PaneRt::compact).
@@ -220,6 +229,7 @@ impl PaneRt {
                 attn: Default::default(),
                 dirty: false,
                 stamps: 0,
+                clears: 0,
             }),
             published: Mutex::default(),
             feed: Mutex::new(FeedQ::default()),
@@ -231,6 +241,7 @@ impl PaneRt {
             wait_tx,
             sent: Mutex::new(None),
             epoch: AtomicU64::new(0),
+            current: Mutex::new(()),
             dirty: AtomicBool::new(false),
             fed: AtomicU64::new(0),
             fed_seen: AtomicU64::new(0),
@@ -243,6 +254,12 @@ impl PaneRt {
 
     pub fn generation(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Run `f` (which queues output and never blocks) if the pane still runs generation `epoch`.
+    fn while_current<R>(&self, epoch: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _g = self.current.lock();
+        (self.generation() == epoch).then(f)
     }
 
     /// Queue output for parsing and send it to attached clients. Never blocks. With `reader`
@@ -290,6 +307,16 @@ impl PaneRt {
         if let Some(b) = gfxread::inject(self, Bytes::copy_from_slice(bytes)) {
             self.push_output(b, None);
         }
+    }
+
+    /// Make the pane ready for another program after the one before is gone: its modes are put
+    /// back, the text stays, and the cursor is below it ([`sane`]). Then `text` is shown.
+    pub fn renew(self: &Arc<Self>, text: &[u8]) {
+        self.inject(sane::SANE);
+        self.drain(RENEW_WAIT);
+        let mut out = sane::below_text(&self.inner.lock().term);
+        out.extend_from_slice(text);
+        self.inject(&out);
     }
 
     /// Start a new pane from a saved snapshot, before any other output: parsed by the pool like
@@ -359,6 +386,13 @@ impl PaneRt {
 
     pub fn flushed(&self, cost: Duration) {
         *self.flush.lock() = (Some(Instant::now()), cost);
+    }
+
+    /// Whether the scrollback was cleared since the last call.
+    pub fn take_cleared(&self) -> bool {
+        let mut inner = self.inner.lock();
+        let now = inner.term.times_cleared();
+        std::mem::replace(&mut inner.clears, now) != now
     }
 
     /// Full snapshot (parsed state plus pending output); clears the dirty flag.
@@ -574,7 +608,10 @@ impl PaneRt {
 
     /// Stop the process (SIGHUP) and close the PTY. The I/O loop sees a new generation.
     pub fn kill(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let _g = self.current.lock();
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         let io = self.io.lock().take();
         if let Some(mut io) = io {
             let _ = io.killer.kill();
@@ -724,7 +761,10 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
         }
     };
     let killer = child.clone_killer();
-    let epoch = rt.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    let epoch = {
+        let _g = rt.current.lock();
+        rt.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    };
     let token = io.token();
     rt.wait_tx.send_modify(|w| w.exit_code = None);
     rt.inq.lock().clear();
@@ -927,6 +967,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
             let before = s.events.len();
             if std::mem::take(&mut snapshot) {
                 s.events.append(&mut inner.term.feed_snapshot(&c));
+                inner.clears = inner.term.times_cleared();
             } else {
                 inner.term.feed_into(&c, &mut s.events);
             }

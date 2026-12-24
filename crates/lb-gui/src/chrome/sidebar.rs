@@ -89,17 +89,16 @@ pub fn agent_counts(state: &AppState) -> AgentCounts {
     c
 }
 
-/// The waiting agent pane after the focused one, in sidebar order (local servers first, then
-/// sessions, tabs and layout order), wrapping around. `None` when no agent is waiting.
+/// The waiting pane (an agent, or one that `lb status` says waits) after the focused one, in sidebar order (local servers first, then
+/// sessions, tabs and layout order), wrapping around. `None` when none is waiting.
 pub fn next_waiting(state: &AppState) -> Option<Focus> {
     let mut list: Vec<Focus> = Vec::new();
     for sv in data::servers(state) {
         for s in &sv.sessions {
             for tab in &s.tabs {
                 data::for_each_pane(&tab.layout, &mut |id| {
-                    if sv.panes.get(id).is_some_and(|p| {
-                        p.agent.is_some() && p.status.state == StatusState::Waiting
-                    }) {
+                    let p = sv.panes.get(id);
+                    if p.is_some_and(|p| p.status.state == StatusState::Waiting) {
                         list.push(Focus {
                             server: sv.id.clone(),
                             session: s.id.clone(),
@@ -156,21 +155,23 @@ impl Sidebar {
             cur.y += 4.0;
         }
 
-        // Attention groups.
-        for (label, pred) in [
-            (
-                i18n::t(K::NeedsYou),
-                data::needs_you as fn(StatusState) -> bool,
-            ),
-            (i18n::t(K::Working), |s| s == StatusState::Working),
-            (i18n::t(K::Done), |s| s == StatusState::Done),
-        ] {
+        // Attention groups: whatever needs you, and the agents that work or are done. A shell's dot
+        // in the tree below says as much; listing it here too only pushed the tree down.
+        let agent = |p: &Pane, s| p.agent.is_some() && p.status.state == s;
+        type Listed<'a> = &'a dyn Fn(&Pane) -> bool;
+        let groups: [(K, Listed); 3] = [
+            (K::NeedsYou, &|p| data::needs_you(p.status.state)),
+            (K::Working, &|p| agent(p, StatusState::Working)),
+            (K::Done, &|p| agent(p, StatusState::Done)),
+        ];
+        for (label, pred) in groups {
+            let label = i18n::t(label);
             let count = cx
                 .state
                 .servers
                 .values()
                 .flat_map(|sv| sv.panes.values())
-                .filter(|p| pred(p.status.state))
+                .filter(|p| pred(p))
                 .count();
             if count == 0 {
                 continue;
@@ -179,7 +180,7 @@ impl Sidebar {
                 self.header(cx, r, label, Some(count));
             }
             for sv in data::servers(cx.state) {
-                for p in sv.panes.values().filter(|p| pred(p.status.state)) {
+                for p in sv.panes.values().filter(|p| pred(p)) {
                     if let Some(r) = cur.next(ROW2)
                         && self.pane_row(cx, r, sv, p, None, 0.0, true, false)
                     {
@@ -638,8 +639,16 @@ mod tests {
 
     #[test]
     fn groups_then_tree() {
-        let st = fixture();
+        let mut st = fixture();
         let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
+        // A shell that is done has its dot in the tree and no row of its own above it.
+        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        assert!(!p.texts().contains(&"Done"), "{:?}", p.texts());
+        let panes = &mut st.servers.get_mut("local").unwrap().panes;
+        let agent = panes.values().find_map(|p| p.agent);
+        let shell = panes.values_mut().find(|p| p.agent.is_none()).unwrap();
+        shell.status.state = StatusState::Done;
+        shell.agent = agent;
         let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
         let texts = p.texts();
         let pos = |s: &str| {

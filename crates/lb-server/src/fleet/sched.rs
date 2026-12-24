@@ -481,12 +481,17 @@ fn make_worktree(srv: &Arc<Server>, fleet: &str, attempt: &str) -> Launch<Worktr
         .attempts
         .iter()
         .find(|a| a.id == attempt)
-        .and_then(|a| a.worktree.clone());
+        .and_then(|a| Some((a.worktree.clone()?, a.began)));
     let repo = wt::Repo::of(Path::new(&f.repo)).map_err(fail)?;
-    if let Some(w) = old
-        && wt::resume_add(&w).map_err(|e| (e.0, None))?
-    {
-        return Ok(w);
+    if let Some((w, began)) = old {
+        match wt::resume_add(&w) {
+            Ok(true) => return Ok(w),
+            Ok(false) => {}
+            // The last server was killed after it ran the agent and before it saved the pane.
+            // Those changes are the attempt's own: it starts again on top of them.
+            Err(_) if began && wt::verify(&w).is_ok() => return Ok(w),
+            Err(e) => return Err((e.0, None)),
+        }
     }
     let stem = wt::sanitize_name(&format!("{fleet}-{attempt}"));
     for i in 1..1000 {
@@ -585,6 +590,11 @@ fn start_pane(
         }
     }
     p["lineage"] = lineage;
+    srv.fleets.update(srv, fleet, |f| {
+        if let Some(a) = f.attempt(attempt) {
+            a.began = true;
+        }
+    });
     let res = srv
         .rt
         .block_on(crate::api::call(srv, None, "run", p))

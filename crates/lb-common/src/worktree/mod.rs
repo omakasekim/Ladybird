@@ -22,8 +22,8 @@ mod tests;
 
 pub use changes::{Change, Changes, Commit, changes, changes_between, commits};
 pub use merge::{
-    Conflict, MainState, MergeOutcome, OnConflict, check_main, main_state, merge_branch,
-    merge_files,
+    Conflict, LeftOutcome, LeftPick, MainState, MergeOutcome, OnConflict, are_all_files,
+    check_main, left_outcome, left_pick, main_state, merge_branch, merge_files,
 };
 
 use serde::{Deserialize, Serialize};
@@ -608,18 +608,45 @@ fn exclude_root(repo: &Repo, root: &Path) {
 /// half-made entry of another one ("failed to read .git/worktrees/x/commondir"). An advisory lock
 /// on the shared git directory, so it covers every lb and ladybirdd process and leaves no file
 /// behind. Where a directory cannot be locked (Windows, some network disks) git is on its own.
-struct RepoLock(#[allow(dead_code, reason = "held for its Drop")] Option<std::fs::File>);
+///
+/// The git commands run under it ([`RepoLock::git`]) hold it too: when lb is killed, they go on
+/// for a moment, and whoever comes next waits for them.
+struct RepoLock(Option<std::fs::File>);
+
+/// How long to wait for the lock. A git that hangs (in a hook, on a network disk) is not waited
+/// for for ever.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl RepoLock {
     fn new(common: &Path) -> RepoLock {
-        RepoLock(
-            std::fs::File::open(common)
-                .ok()
-                .and_then(|f| f.lock().is_ok().then_some(f)),
-        )
+        let Ok(f) = std::fs::File::open(common) else {
+            return RepoLock(None);
+        };
+        let started = std::time::Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => return RepoLock(Some(f)),
+                Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return RepoLock(None),
+            }
+        }
     }
     fn of(repo: &Path) -> Result<RepoLock> {
         Ok(RepoLock::new(&Repo::of(repo)?.common))
+    }
+    /// [`command`] with the lock as its input, which git does not read and does not hand on to
+    /// hooks.
+    fn command(&self, dir: &Path) -> Command {
+        let mut c = command(dir);
+        if let Some(f) = self.0.as_ref().and_then(|f| f.try_clone().ok()) {
+            c.stdin(f);
+        }
+        c
+    }
+    fn git<S: AsRef<OsStr>>(&self, dir: &Path, args: &[S]) -> Result<String> {
+        capture(self.command(dir), args).map(text)
     }
 }
 
@@ -669,6 +696,7 @@ pub fn add(repo: &Repo, w: &Worktree) -> std::result::Result<(), AddError> {
     let Some(base) = w.base.as_deref() else {
         return Err(failed(format!("{} has no base commit", w.name)));
     };
+    let lock = RepoLock::new(&repo.common);
     match std::fs::create_dir(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(AddError::Taken),
@@ -682,7 +710,7 @@ pub fn add(repo: &Repo, w: &Worktree) -> std::result::Result<(), AddError> {
     }
     let full = w.branch_ref();
     // An empty old value means "must not exist yet".
-    if let Err(e) = git(
+    if let Err(e) = lock.git(
         &repo.path,
         &["update-ref", "-m", "lb: worktree", &full, base, ""],
     ) {
@@ -699,8 +727,7 @@ pub fn add(repo: &Repo, w: &Worktree) -> std::result::Result<(), AddError> {
         }
         return Err(AddError::Failed(e));
     }
-    let _lock = RepoLock::new(&repo.common);
-    let r = git(
+    let r = lock.git(
         &repo.path,
         &[
             OsStr::new("worktree"),
@@ -715,7 +742,7 @@ pub fn add(repo: &Repo, w: &Worktree) -> std::result::Result<(), AddError> {
         Ok(_) => Ok(()),
         Err(e) => {
             // Nothing ran in it yet, and this call created both the directory and the branch.
-            let _ = git(
+            let _ = lock.git(
                 &repo.path,
                 &[
                     OsStr::new("worktree"),
@@ -726,7 +753,7 @@ pub fn add(repo: &Repo, w: &Worktree) -> std::result::Result<(), AddError> {
                 ],
             );
             let _ = std::fs::remove_dir_all(path);
-            let _ = git(&repo.path, &["update-ref", "-d", &full, base]);
+            let _ = lock.git(&repo.path, &["update-ref", "-d", &full, base]);
             Err(AddError::Failed(e))
         }
     }
@@ -742,6 +769,9 @@ const GIT_GRACE: std::time::Duration =
 /// Anything else in it is somebody's work, and an error.
 pub fn resume_add(w: &Worktree) -> Result<bool> {
     let base = w.base.as_deref().unwrap_or_default();
+    // From here on nothing of the killed `add` is running any more.
+    let lock = RepoLock::of(w.repo_dir())?;
+    // Unless the lock does not work here, or the `add` was one of an lb before 0.9.
     let started = std::time::Instant::now();
     let unfinished = loop {
         // git keeps the entry locked with this reason until the checkout is complete.
@@ -754,8 +784,7 @@ pub fn resume_add(w: &Worktree) -> Result<bool> {
     let dir_there = std::fs::symlink_metadata(w.dir()).is_ok();
     if unfinished {
         // Still "initializing" with git gone: no agent was ever started in it.
-        let _lock = RepoLock::of(w.repo_dir())?;
-        git(
+        lock.git(
             w.repo_dir(),
             &["worktree", "remove", "--force", "--force", "--", &w.path],
         )?;
@@ -773,7 +802,7 @@ pub fn resume_add(w: &Worktree) -> Result<bool> {
     }
     if branch_exists(w.repo_dir(), &w.branch) {
         // Only while it still points at the base: then no commit goes with it.
-        git(w.repo_dir(), &["update-ref", "-d", &w.branch_ref(), base])?;
+        lock.git(w.repo_dir(), &["update-ref", "-d", &w.branch_ref(), base])?;
     }
     Ok(false)
 }
@@ -1206,7 +1235,7 @@ pub fn snapshot(w: &Worktree) -> Result<String> {
 /// that is gone already only loses its registration (never `git worktree prune`, which would
 /// also forget worktrees on a drive that is not mounted right now).
 pub fn remove_dir(w: &Worktree, force: bool) -> Result<()> {
-    let _lock = RepoLock::of(w.repo_dir())?;
+    let lock = RepoLock::of(w.repo_dir())?;
     let gone = std::fs::symlink_metadata(w.dir()).is_err();
     if gone && !registered(w)? {
         return Ok(());
@@ -1220,7 +1249,7 @@ pub fn remove_dir(w: &Worktree, force: bool) -> Result<()> {
         args.push("--force");
     }
     args.extend(["--", &w.path]);
-    git(w.repo_dir(), &args)?;
+    lock.git(w.repo_dir(), &args)?;
     Ok(())
 }
 
@@ -1324,7 +1353,7 @@ pub fn remove_branch(w: &Worktree, into: &str, force: bool) -> Result<Option<Str
     }
     // Checked against `into` above (`branch -d` would compare with whatever HEAD is). git still
     // refuses a branch that is checked out somewhere.
-    let _lock = RepoLock::of(repo)?;
-    git(repo, &["branch", "--quiet", "-D", "--", &w.branch])?;
+    let lock = RepoLock::of(repo)?;
+    lock.git(repo, &["branch", "--quiet", "-D", "--", &w.branch])?;
     Ok(Some(tip))
 }

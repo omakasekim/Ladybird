@@ -625,10 +625,16 @@ fn check_permissions(home: &Path) -> Check {
                 files.extend(rd.flatten().map(|e| e.path()));
             }
         }
-        let dirs: Vec<PathBuf> = ["tls", "logs", "crashes", "scrollback", "uploads", "shell"]
+        let mut dirs: Vec<PathBuf> = ["tls", "logs", "crashes", "scrollback", "uploads", "shell"]
             .iter()
             .map(|d| home.join(d))
             .collect();
+        // Copies of the state, as private as the state itself.
+        for d in backup_dirs(home) {
+            let inside = std::fs::read_dir(&d).into_iter().flatten().flatten();
+            files.extend(inside.map(|e| e.path()).filter(|p| !p.is_dir()));
+            dirs.push(d);
+        }
         let mut c = Check::new("permissions", Level::Ok, "private (files 0600, dirs 0700)");
         let mut bad = Vec::new();
         let mut foreign = Vec::new();
@@ -1147,6 +1153,20 @@ fn check_disk(home: &Path) -> Check {
         }
     }
     c
+}
+
+/// `backups/`, each copy in it and the folders of those, without following links.
+fn backup_dirs(home: &Path) -> Vec<PathBuf> {
+    let real = |p: &PathBuf| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let mut out: Vec<PathBuf> = [home.join("backups")].into_iter().filter(real).collect();
+    let mut i = 0;
+    while let Some(d) = out.get(i) {
+        let inside = std::fs::read_dir(d).into_iter().flatten().flatten();
+        let new: Vec<PathBuf> = inside.map(|e| e.path()).filter(real).collect();
+        out.extend(new);
+        i += 1;
+    }
+    out
 }
 
 /// Leftover `write_atomic` temp files: `.<name>.tmp<pid>.<seq>`.

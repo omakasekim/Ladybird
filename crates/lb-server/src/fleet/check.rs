@@ -57,12 +57,25 @@ pub struct Check {
     pub tree: String,
 }
 
+/// Whether a check still has the log open. `probe` gets the lock this takes to find out.
+///
+/// A shared lock, not an exclusive one: a program that another thread starts at this very moment
+/// has a copy of every open file until it is executed, and with it the lock of the probe. The
+/// next probe would take that for a running check.
+fn held(log: &Path, probe: impl FnOnce(std::fs::File)) -> bool {
+    let Ok(f) = std::fs::File::open(log) else {
+        return false;
+    };
+    if matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)) {
+        return true;
+    }
+    probe(f);
+    false
+}
+
 /// Stop what is left of a check from before the server was killed. The caller starts it again.
 pub fn stop_orphan(log: &Path, pgid: Option<u32>) {
-    let alive = || {
-        std::fs::File::open(log)
-            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
-    };
+    let alive = || held(log, drop);
     let Some(pgid) = pgid else { return };
     for kill in [false, true] {
         if !alive() || !signal_group(pgid, kill) {
@@ -104,6 +117,7 @@ pub fn run(r: &Run<'_>, started: impl FnOnce(u32) -> bool) -> Ended {
     };
     let mut c = shell_command(r.shell, r.command);
     lb_common::worktree::clean_env(&mut c);
+    lb_common::child::only_stdio(&mut c);
     c.current_dir(r.cwd)
         .envs(r.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())
@@ -336,7 +350,18 @@ mod tests {
     }
 
     fn locked(p: &Path) -> bool {
-        std::fs::File::open(p).unwrap().try_lock().is_err()
+        assert!(p.exists());
+        held(p, drop)
+    }
+
+    /// Whether nothing holds the log. The other tests start programs all the time, and each may
+    /// have a copy of the check's own lock until it is executed, see [`held`].
+    fn freed(p: &Path) -> bool {
+        let t = Instant::now();
+        while locked(p) && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !locked(p)
     }
 
     const LONG: Duration = Duration::from_secs(20);
@@ -402,7 +427,7 @@ mod tests {
         // A background process left behind by a check that is done.
         let (r, _) = go(&d.0, "sleep 300 & exit 0", LONG, &no);
         assert_eq!(r.0, Outcome::Passed);
-        assert!(!locked(&d.0.join("log")), "nothing holds the log any more");
+        assert!(freed(&d.0.join("log")), "nothing holds the log any more");
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(200));
@@ -446,7 +471,7 @@ mod tests {
         let pg = child.id();
         let reap = std::thread::spawn(move || child.wait());
         stop_orphan(&log, Some(pg));
-        assert!(!locked(&log));
+        assert!(freed(&log));
         assert!(!reap.join().unwrap().unwrap().success());
         // Free lock: the number may belong to somebody else now and is not signalled.
         let mut other = Command::new("/bin/sleep").arg("300").spawn().unwrap();
@@ -454,6 +479,23 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    /// See [`held`]: the copy of a probe's lock that a starting program has.
+    #[test]
+    fn a_probe_is_not_taken_for_a_check() {
+        let d = dir("probe");
+        let log = d.0.join("log");
+        drop(open_log(&log).unwrap());
+        assert!(freed(&log));
+        let mut copy = None;
+        assert!(!held(&log, |f| copy = Some(f)));
+        assert!(!held(&log, drop), "only a probe holds it");
+        drop(copy);
+        let check = open_log(&log).unwrap();
+        assert!(held(&log, drop));
+        drop(check);
+        assert!(freed(&log));
     }
 
     #[test]

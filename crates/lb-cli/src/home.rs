@@ -117,6 +117,7 @@ pub fn spawn_server(home: &Path, extra: &[String]) -> Result<Started> {
         .stderr(log2);
     // Started from a git hook, every pane would inherit the hook's $GIT_DIR.
     lb_common::worktree::clean_env(&mut cmd);
+    lb_common::child::only_stdio(&mut cmd);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
@@ -130,6 +131,16 @@ pub fn spawn_server(home: &Path, extra: &[String]) -> Result<Started> {
     Ok(Started { child, log_from })
 }
 
+/// The version that saved this home last, if it is a newer one than this.
+fn newer_owner(home: &Path) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join("state.json")).ok()?).ok()?;
+    let by = v.get("saved_by")?.as_str()?;
+    lb_common::version::newer(by, lb_proto::VERSION)
+        // From a file, for the terminal.
+        .then(|| by.chars().filter(|c| !c.is_control()).take(32).collect())
+}
+
 /// Connect locally, starting the server when it is not running.
 pub fn connect_or_start(home: &Path) -> Result<Conn> {
     if let Some(c) = try_connect_local(home) {
@@ -139,6 +150,16 @@ pub fn connect_or_start(home: &Path) -> Result<Conn> {
         bail!(
             "ladybirdd is not running in {} (LADYBIRD_NO_AUTOSTART is set)",
             home.display()
+        );
+    }
+    if let Some(newer) = newer_owner(home) {
+        bail!(
+            "{} was last used by Ladybird {newer}, and this lb is the older {}: a server of this \
+             version may drop what only the newer one knows, so none was started. Use the newer \
+             lb, or name another home (--home, LADYBIRD_HOME). To go back to this version on \
+             purpose: lb server start (the state is copied to backups/ first)",
+            home.display(),
+            lb_proto::VERSION
         );
     }
     let started = spawn_server(home, &[])?;

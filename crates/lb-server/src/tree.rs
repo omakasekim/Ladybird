@@ -572,6 +572,7 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
                     .map_err(|_| ApiErr::bad(format!("bad scrollback for {old}")))?;
                 prelude = sanitize_snapshot(trim_to(&raw, PANE_SCROLLBACK_CAP));
                 if !prelude.is_empty() {
+                    prelude.extend_from_slice(crate::pty::sane::SANE);
                     prelude.extend_from_slice(b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 imported \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
                 }
             }

@@ -3,7 +3,9 @@
 
 pub mod ai;
 pub mod api;
+pub mod ask;
 pub mod attention;
+mod backup;
 pub mod closed;
 pub mod conn;
 pub mod crash;
@@ -230,11 +232,16 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         }
     }
 
+    let found = backup::on_start(&home);
+    if let Some(text) = &found.notice {
+        log(text);
+        srv.tell("Another Ladybird version used this home", text);
+    }
     if opts.no_restore {
         journal::keep_old(&home);
     } else {
         let s = srv.clone();
-        tokio::task::spawn_blocking(move || s.restore()).await?;
+        tokio::task::spawn_blocking(move || s.restore(found.made.as_deref())).await?;
     }
     fleet::start(&srv);
     // Before any client can connect: shares bound to panes or sessions that did not come back.
@@ -262,9 +269,11 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     tokio::spawn(server::ticker(srv.clone()));
     tokio::spawn(share::presence_broadcaster(srv.clone()));
     tokio::spawn(share::reaper(srv.clone()));
+    tokio::spawn(share::page_beat(srv.clone()));
     // Shares from before 0.7.1 get their second clock now, not when the first five minutes are over.
     srv.shares.checkpoint();
     tokio::spawn(share::keep_time(srv.clone()));
+    tokio::spawn(backup::expire(home.clone()));
     {
         let s = srv.clone();
         tokio::spawn(async move {
@@ -332,8 +341,9 @@ fn shutdown(srv: &Server) {
     }
     // Panes closed a moment ago stay closed.
     for n in srv.closed.numbers() {
-        let _ = std::fs::remove_file(srv.home.join("scrollback").join(format!("p{n}.bin")));
+        srv.forget_text(n);
     }
+    backup::on_stop(&srv.home);
     for c in srv.conns.lock().iter() {
         c.close();
     }

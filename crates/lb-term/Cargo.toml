@@ -9,6 +9,8 @@ publish.workspace = true
 lb_proto = { path = "../lb-proto" }
 alacritty_terminal = "0.26"
 memchr = "2"
+# Literal prefixes of search patterns (needles.rs); alacritty's regex engine brings it in anyway.
+regex-syntax = "0.8"
 unicode-width = "0.2"
 # Bidi display order (bidi.rs): UAX #9 and Bidi_Mirroring_Glyph.
 unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }

@@ -7,14 +7,14 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#141518">
 <title>Ladybird</title>
-<link rel="icon" href="/app/icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="/app/icon-192.png">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/app/manifest.json">
-<link rel="stylesheet" href="/app/app.css">
-<script type="module" src="/app/app.js"></script>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
 <button id="skip" class="peek" type="button" data-t="Go to the terminal">Go to the terminal</button>
@@ -22,6 +22,7 @@
   <nav id="tabs" aria-label="Sessions, tabs and panes" data-tl="Sessions, tabs and panes"></nav>
   <div id="right">
     <button id="reconn" class="pill warn" type="button" hidden title="Retry now" data-tt="Retry now">Reconnecting…</button>
+    <button id="ask" class="pill warn" type="button" aria-haspopup="dialog" hidden></button>
     <span id="who" class="pill" hidden></span>
     <button id="fit" class="pill" type="button" hidden title="Resize the shared pane to this screen" data-tt="Resize the shared pane to this screen" data-t="Fit">Fit</button>
     <button id="copy" class="pill" type="button" title="Copy the selection, or the visible screen" data-tt="Copy the selection, or the visible screen" data-t="Copy">Copy</button>
@@ -38,9 +39,15 @@
   </div>
   <label class="row"><b data-t="Announce output to screen readers">Announce output to screen readers</b> <input id="m-speak" type="checkbox"></label>
   <label class="row"><b data-t="Remember this link on this device">Remember this link on this device</b> <input id="m-remember" type="checkbox"></label>
+  <button id="m-fleets" type="button" aria-haspopup="dialog" hidden data-t="Agent fleets">Agent fleets</button>
   <button id="m-install" type="button" hidden data-t="Install app">Install app</button>
   <p id="m-ios" hidden data-t="To install: Share, then Add to Home Screen.">To install: Share, then Add to Home Screen.</p>
 </div>
+<dialog id="sheet" aria-labelledby="sheet-title">
+  <header><h2 id="sheet-title" tabindex="-1"></h2><button id="sheet-close" type="button" aria-label="Close" data-tl="Close">&#10005;</button></header>
+  <p id="sheet-msg" role="status"></p>
+  <ul id="sheet-list"></ul>
+</dialog>
 <div id="clip" role="alertdialog" aria-labelledby="clip-msg" hidden>
   <p id="clip-msg"></p>
   <code id="clip-text"></code>

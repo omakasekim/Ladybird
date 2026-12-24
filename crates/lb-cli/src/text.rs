@@ -86,21 +86,50 @@ impl Style {
 /// terminal (docs/SECURITY.md). Newlines and tabs stay.
 pub fn clean_value(v: &Value) -> Value {
     match v {
-        Value::String(t) => Value::String(
-            t.chars()
-                .filter(|c| {
-                    matches!(c, '\n' | '\t')
-                        || !(c.is_control()
-                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-                })
-                .collect(),
-        ),
+        Value::String(t) => Value::String(clean(t)),
         Value::Array(a) => Value::Array(a.iter().map(clean_value).collect()),
         Value::Object(o) => {
             Value::Object(o.iter().map(|(k, v)| (k.clone(), clean_value(v))).collect())
         }
         other => other.clone(),
     }
+}
+
+/// [`clean_value`] for one text.
+pub fn clean(t: &str) -> String {
+    t.chars()
+        .filter(|c| {
+            matches!(c, '\n' | '\t')
+                || !(c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect()
+}
+
+/// Text for the terminal without any control character but line ends, tabs and the colours `lb`
+/// itself sets (`ESC [ digits and ; m`). The last guard: whatever a server on another computer
+/// sent, printing it moves no cursor and sets no title or clipboard.
+pub fn only_colours(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(i) = rest.find(|c: char| c.is_control() && c != '\n' && c != '\t') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let colour = rest.strip_prefix("\x1b[").and_then(|r| {
+            let n = r.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+            r[n..].starts_with('m').then_some(2 + n + 1)
+        });
+        let n = colour.unwrap_or(0);
+        out.push_str(&rest[..n]);
+        let skip = if n > 0 {
+            n
+        } else {
+            rest.chars().next().map_or(0, char::len_utf8)
+        };
+        rest = &rest[skip..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -268,6 +297,21 @@ pub fn extract_diff(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_colours_get_through() {
+        let kept = "a\tb\n\x1b[1;31mrot\x1b[0m 한글 \u{5d0}";
+        assert_eq!(only_colours(kept), kept);
+        for (bad, left) in [
+            ("\x1b]0;x\x07y", "]0;xy"),
+            ("\x1b[2Jx", "[2Jx"),
+            ("\x1b[31", "[31"),
+            ("a\rb\u{9b}2J", "ab2J"),
+            ("\x1b\x1b[3m", "\x1b[3m"),
+        ] {
+            assert_eq!(only_colours(bad), left);
+        }
+    }
     use serde_json::json;
 
     #[test]

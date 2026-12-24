@@ -7,15 +7,20 @@ use super::widgets::{Edit, TextInput, hit, icon_button, state_fill};
 use crate::i18n::{self, K};
 use crate::model::{Intent, SearchView};
 use crate::theme::Resolved;
-use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
+use crate::ui::{Icon, Input, Key, Painter, Rect, Rgba, Weight};
 use std::io::{Cursor, Write};
 
-const MAX_W: f32 = 340.0;
+const MAX_W: f32 = 360.0;
 const FIELD_H: f32 = 32.0;
 const MARGIN: f32 = 8.0;
 const PAD: f32 = 8.0;
 const GAP: f32 = 8.0;
 const BTN: f32 = 24.0;
+const BTN_GAP: f32 = 4.0;
+/// The text is never narrower than this.
+const MIN_INPUT: f32 = 60.0;
+/// Kept for the count when it is decided which buttons fit.
+const COUNT_W: f32 = 64.0;
 const SHADOW_BLUR: f32 = 12.0;
 
 #[derive(Default)]
@@ -50,11 +55,19 @@ impl SearchField {
             match self.input.handle(cx.input) {
                 Edit::Changed => query_changed = true,
                 Edit::Submit => {
-                    let step = if cx.input.mods.shift { -1 } else { 1 };
+                    // It starts at the newest match: on to the older ones.
+                    let step = if cx.input.mods.shift { 1 } else { -1 };
                     cx.out.push(Intent::SearchStep(step));
                 }
                 Edit::Cancel => cx.out.push(Intent::SearchClose),
                 Edit::None => {}
+            }
+            for k in &cx.input.keys {
+                match k {
+                    Key::Up => cx.out.push(Intent::SearchStep(-1)),
+                    Key::Down => cx.out.push(Intent::SearchStep(1)),
+                    _ => {}
+                }
             }
         }
 
@@ -73,18 +86,6 @@ impl SearchField {
         let (icon_slot, rest) = inner.take_left(ICON);
         let (_, rest) = rest.take_left(GAP);
 
-        let by = r.center_v(BTN);
-        let (close_slot, rest) = rest.take_right(BTN);
-        let (_, rest) = rest.take_right(GAP);
-        let (next_slot, rest) = rest.take_right(BTN);
-        let (_, rest) = rest.take_right(GAP);
-        let (prev_slot, rest) = rest.take_right(BTN);
-        let (_, rest) = rest.take_right(GAP);
-        let (case_slot, rest) = rest.take_right(BTN);
-        let (_, rest) = rest.take_right(GAP);
-        let (regex_slot, rest) = rest.take_right(BTN);
-        let (_, rest) = rest.take_right(GAP);
-
         let mut count_buf = [0u8; 48];
         let (count_str, count_color) = if sv.error.is_some() {
             (i18n::t(K::InvalidRegex), cx.t.failed)
@@ -101,8 +102,37 @@ impl SearchField {
             ("", cx.t.text_muted)
         };
 
+        let (cw, clh) = cx.m.measure(cx.p, count_str, FONT_XS, Weight::Regular);
+        let all = i18n::t(K::FindAllShort);
+        let all_w = (cx.m.width(cx.p, all, FONT_XS, Weight::Medium) + 12.0).max(BTN);
+        // A small pane keeps room for the text. Enter and the arrow keys step without the arrows,
+        // and `search.open` again finds in all panes without its button.
+        // By the width alone: no button moves when the count changes.
+        let mut room = rest.w - (BTN + GAP) - MIN_INPUT;
+        let count_str = if room < cw + GAP { "" } else { count_str };
+        room -= COUNT_W;
+        let mut fits = |w: f32| {
+            let ok = room >= w;
+            room = if ok { room - w } else { 0.0 };
+            ok
+        };
+        let toggles = fits(2.0 * (BTN + BTN_GAP));
+        let has_all = !sv.scoped && fits(all_w + BTN_GAP);
+        let arrows = fits(2.0 * (BTN + BTN_GAP));
+
+        let mut rest = rest;
+        let mut slot = |w: f32| {
+            let (s, left) = rest.take_right(w);
+            rest = left.take_right(BTN_GAP).1;
+            Rect::new(s.x, r.center_v(BTN), w, BTN)
+        };
+        let close_r = slot(BTN);
+        let arrows = arrows.then(|| (slot(BTN), slot(BTN)));
+        let toggles = toggles.then(|| (slot(BTN), slot(BTN)));
+        let all_r = has_all.then(|| slot(all_w));
+        let (_, rest) = rest.take_right(GAP - BTN_GAP);
+
         let (input_r, count_draw) = if !count_str.is_empty() {
-            let (cw, clh) = cx.m.measure(cx.p, count_str, FONT_XS, Weight::Regular);
             let (count_r, rest) = rest.take_right(cw);
             let (_, input_r) = rest.take_right(GAP);
             (input_r, Some((count_r, clh)))
@@ -140,25 +170,31 @@ impl SearchField {
             );
         }
 
-        let regex_r = Rect::new(regex_slot.x, by, BTN, BTN);
-        let case_r = Rect::new(case_slot.x, by, BTN, BTN);
-        let prev_r = Rect::new(prev_slot.x, by, BTN, BTN);
-        let next_r = Rect::new(next_slot.x, by, BTN, BTN);
-        let close_r = Rect::new(close_slot.x, by, BTN, BTN);
-
-        if text_toggle(cx.p, cx.m, cx.input, regex_r, ".*", self.regex, cx.t) {
-            self.regex = !self.regex;
-            query_changed = true;
+        if let Some(r) = all_r
+            && text_toggle(cx.p, cx.m, cx.input, r, all, false, cx.t)
+        {
+            cx.out.push(Intent::Action {
+                name: "search.all".into(),
+                args: serde_json::json!({}),
+            });
         }
-        if text_toggle(cx.p, cx.m, cx.input, case_r, "Aa", self.case, cx.t) {
-            self.case = !self.case;
-            query_changed = true;
+        if let Some((case_r, regex_r)) = toggles {
+            if text_toggle(cx.p, cx.m, cx.input, regex_r, ".*", self.regex, cx.t) {
+                self.regex = !self.regex;
+                query_changed = true;
+            }
+            if text_toggle(cx.p, cx.m, cx.input, case_r, "Aa", self.case, cx.t) {
+                self.case = !self.case;
+                query_changed = true;
+            }
         }
-        if text_button(cx.p, cx.m, cx.input, prev_r, "↑", cx.t.text_muted, cx.t) {
-            cx.out.push(Intent::SearchStep(-1));
-        }
-        if text_button(cx.p, cx.m, cx.input, next_r, "↓", cx.t.text_muted, cx.t) {
-            cx.out.push(Intent::SearchStep(1));
+        if let Some((next_r, prev_r)) = arrows {
+            if text_button(cx.p, cx.m, cx.input, prev_r, "↑", cx.t.text_muted, cx.t) {
+                cx.out.push(Intent::SearchStep(-1));
+            }
+            if text_button(cx.p, cx.m, cx.input, next_r, "↓", cx.t.text_muted, cx.t) {
+                cx.out.push(Intent::SearchStep(1));
+            }
         }
         if icon_button(cx.p, cx.input, close_r, Icon::Close, cx.t.text_muted, cx.t) {
             cx.out.push(Intent::SearchClose);
@@ -177,6 +213,18 @@ impl SearchField {
 
     pub fn focused(&self) -> bool {
         self.focused
+    }
+
+    /// The text (kept while the field is closed), regex, case.
+    pub fn query(&self) -> (String, bool, bool) {
+        (self.input.text.clone(), self.regex, self.case)
+    }
+
+    /// Takes the keyboard, with this text selected.
+    pub fn start(&mut self, query: &str) {
+        self.input.set(query);
+        self.input.select_all();
+        self.focused = true;
     }
 }
 
@@ -198,7 +246,7 @@ fn fmt_ratio(buf: &mut [u8; 48], current: usize, total: usize) -> &str {
     std::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
-fn text_toggle(
+pub(super) fn text_toggle(
     p: &mut dyn Painter,
     m: &mut Measurer,
     input: &Input,
@@ -316,7 +364,7 @@ mod tests {
         );
         assert!(field.focused());
 
-        let expected = Rect::new(PANE.right() - 8.0 - 340.0, PANE.y + 8.0, 340.0, 32.0);
+        let expected = Rect::new(PANE.right() - 8.0 - 360.0, PANE.y + 8.0, 360.0, 32.0);
         assert!(
             matches!(rec.ops[0], Op::Shadow(r, RADIUS, 12.0, c) if r == expected && c == t.shadow)
         );
@@ -364,6 +412,30 @@ mod tests {
         )));
     }
 
+    /// Whatever the pane's width: nothing is drawn over something else, and the text has room.
+    #[test]
+    fn a_small_pane_drops_buttons_before_text() {
+        let mut field = SearchField::default();
+        field.start("needle");
+        let sv = SearchView::default();
+        let mut shown = Vec::new();
+        for w in (180..=400).step_by(4) {
+            let pane = Rect::new(0.0, 0.0, w as f32, 300.0);
+            let (rec, _) = draw_frame(&mut field, &sv, pane, &Input::default(), true);
+            let xs = ["needle", "No results", "All", ".*", "Aa", "↑", "↓"];
+            let xs = xs.map(|t| rec.text_pos(t).map(|p| p.0));
+            let there: Vec<f32> = xs.iter().flatten().copied().collect();
+            assert!(there.is_sorted(), "{w}: {xs:?}");
+            if let (Some(a), Some(b)) = (xs[0], xs[1]) {
+                assert!(b - a >= 60.0, "{w}: the text has {}", b - a);
+            }
+            assert!(xs[0].is_some(), "{w}: no text");
+            shown.push(there.len());
+        }
+        assert!(shown.is_sorted(), "{shown:?}");
+        assert_eq!((shown[0], *shown.last().unwrap()), (1, 7));
+    }
+
     #[test]
     fn enter_and_shift_enter_emit_search_step() {
         let mut field = SearchField::default();
@@ -375,7 +447,7 @@ mod tests {
             ..Default::default()
         };
         let (_, out) = draw_frame(&mut field, &sv, PANE, &enter, true);
-        assert!(out.iter().any(|i| matches!(i, Intent::SearchStep(1))));
+        assert!(out.iter().any(|i| matches!(i, Intent::SearchStep(-1))));
 
         let shift_enter = Input {
             keys: vec![Key::Enter],
@@ -387,7 +459,7 @@ mod tests {
             ..Default::default()
         };
         let (_, out) = draw_frame(&mut field, &sv, PANE, &shift_enter, true);
-        assert!(out.iter().any(|i| matches!(i, Intent::SearchStep(-1))));
+        assert!(out.iter().any(|i| matches!(i, Intent::SearchStep(1))));
     }
 
     #[test]

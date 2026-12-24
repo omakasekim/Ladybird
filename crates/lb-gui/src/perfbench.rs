@@ -586,3 +586,83 @@ fn frame_allocs() {
     assert_eq!(idle.0.0, 0, "idle build allocates");
     assert_eq!(blink.0.0, 0, "blink build allocates");
 }
+
+/// Physical memory of this process in MiB, as Activity Monitor counts it.
+#[cfg(target_os = "macos")]
+fn footprint_mib() -> f64 {
+    let out = std::process::Command::new("footprint")
+        .args(["-f", "bytes", &std::process::id().to_string()])
+        .output()
+        .expect("footprint");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (_, rest) = text.split_once("phys_footprint: ").expect("phys_footprint");
+    let bytes: f64 = rest
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.parse().ok())
+        .expect("a number");
+    bytes / (1024.0 * 1024.0)
+}
+
+/// Memory of a window with `LB_PANES` panes side by side (default 20), each with 11,000 lines, drawn
+/// once and then quiet: the renderer alone, with the panes, and after old lines are compressed.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn pane_memory() {
+    let n: usize = std::env::var("LB_PANES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    let fonts = Fonts::new("Menlo", FONT_PX, None);
+    let mut r = Renderer::new_offscreen(WIDTH, HEIGHT, fonts).expect("new_offscreen");
+    let theme = builtin().into_iter().next().expect("builtin theme");
+    let resolved = Resolved::from_theme(&theme);
+    let st = ViewStyle {
+        selection: resolved.selection.0,
+        search_match: resolved.search_match.0,
+        search_current: resolved.search_current.0,
+        cursor: resolved.cursor.0,
+        cursor_text: resolved.cursor_text.0,
+        link: resolved.link.0,
+        failed: resolved.gutter_failed.0,
+        pad_x: 4.0,
+        pad_y: 4.0,
+    };
+    let cell = r.glyphs.fonts.cell;
+    println!("bench: pane_memory, {n} panes");
+    println!("memory.renderer_mib: {:.1}", footprint_mib());
+    let across = (n as f64).sqrt().ceil() as usize;
+    let (w, h) = (
+        WIDTH as f32 / across as f32,
+        HEIGHT as f32 / n.div_ceil(across) as f32,
+    );
+    let mut data = Vec::new();
+    for i in 0..11_000 {
+        data.extend_from_slice(
+            format!("\x1b[32mline {i}\x1b[0m of ordinary output\r\n").as_bytes(),
+        );
+    }
+    let mut evs = Vec::new();
+    let mut panes: Vec<PaneView> = (0..n)
+        .map(|i| {
+            let mut p = make_pane(cell.w, cell.h, &theme, &st);
+            p.rect = Rect::new((i % across) as f32 * w, (i / across) as f32 * h, w, h);
+            let (cols, rows) = layout::grid(p.rect, cell.w, cell.h, st.pad_x, st.pad_y);
+            p.resize(cols, rows);
+            feed_slice(&mut p, &data, &mut evs);
+            p.build(&mut r.glyphs, &st, i == 0, true, &[]);
+            p
+        })
+        .collect();
+    {
+        let mut batches: Vec<&mut Batch> = panes.iter_mut().map(|p| &mut p.batch).collect();
+        r.render(resolved.chrome_bg.0, &mut batches);
+    }
+    r.wait_idle();
+    println!("memory.drawn_mib: {:.1}", footprint_mib());
+    for p in &panes {
+        while p.term.lock().compact_step(4096) {}
+    }
+    println!("memory.quiet_mib: {:.1}", footprint_mib());
+}

@@ -42,6 +42,22 @@ every 2 seconds, also with an atomic rename. This covers a crash, `kill -9`, pow
 - **A program is gone** (uninstalled, renamed). The pane opens your default shell and says why. If that
   does not start either, the pane stays and can be restarted.
 
+### Several versions on one home
+
+`state.json` says which version saved it last. The state is copied to `backups/<version>/` in the Ladybird home (for
+other versions than the running one: the four newest, for 14 days) when a server stops, and when a server of another version starts, before it changes anything.
+Unchanged files are hard links, so a copy takes little space. An ordinary upgrade needs no action and says nothing.
+
+- `lb` does not start its own server on a home that a newer 0.X used last. It says which one that was. To go back to the
+  older version on purpose: `lb server start`.
+- When an older version ran on the home in between, the newer one says so at its next start, and where both states are
+  (`backups/<version>-earlier/` is its own).
+- To take a copy back: stop the server (`lb server stop`), copy the contents of `backups/<version>/` over the
+  Ladybird home, and delete `state.journal` if the copy has none.
+- The copies follow what you remove: when a pane is closed for good or its scrollback is cleared, its saved text is
+  deleted from all of them. Its name, folder and command stay in a copy as long as the copy does. Details and
+  exceptions: docs/SECURITY.md, "Copies of the state". You can delete the `backups` folder at any time.
+
 ### On-disk format
 
 `state.json` carries `"schema": 2` from v0.6.0 on. Older files have no `schema` field and read

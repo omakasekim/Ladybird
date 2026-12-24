@@ -49,6 +49,14 @@ fn create_split_run_wait_capture() {
     // Focus by direction, zoom, labels, close with collapse.
     let f = c.call("pane.focus", json!({ "target": p2, "direction": "left" }));
     assert_eq!(f["pane"], p1.as_str());
+    // Trade places with the neighbour, and back; nothing is on the outer side.
+    let left = json!({ "target": p2, "direction": "left" });
+    assert_eq!(c.call("pane.swap", left.clone())["with"], p1.as_str());
+    let st = c.call("state.get", json!({}));
+    let layout = st["sessions"][0]["tabs"][0]["layout"].to_string();
+    assert!(layout.find(&p2) < layout.find(&p1), "{layout}");
+    assert_eq!(c.call("pane.swap", left)["moved"], false);
+    c.call("pane.swap", json!({ "target": p1, "direction": "left" }));
     assert_eq!(c.call("pane.zoom", json!({ "target": p1 }))["zoomed"], true);
     let e = c.call_raw("pane.label", json!({ "target": p1, "label": "job" }));
     assert_eq!(e["error"]["code"], "conflict");

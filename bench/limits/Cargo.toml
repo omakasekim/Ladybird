@@ -1,0 +1,16 @@
+[package]
+name = "lb_limits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Speed check: instructions and heap bytes of fixed work, compared with stored figures."
+
+[dependencies]
+lb_term = { path = "../../crates/lb-term" }
+lb_web = { path = "../../crates/lb-web" }
+base64.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"

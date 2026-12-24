@@ -72,7 +72,7 @@ button.pill:hover { color: var(--fg); }
   width: min(300px, calc(100vw - 16px)); display: flex; flex-direction: column; gap: 10px;
 }
 #menu label, #menu .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#menu select, #menu .row button, #m-install, #clip button {
+#menu select, #menu .row button, #m-install, #m-fleets, #clip button {
   font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border);
   border-radius: 6px; height: 28px; padding: 0 8px;
 }
@@ -90,6 +90,69 @@ button.pill:hover { color: var(--fg); }
 }
 #clip div { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 #clip-ok { border-color: var(--accent) !important; }
+
+/* Who waits, and the fleets: a sheet at the side, the whole screen on a phone. */
+#sheet {
+  position: fixed; inset: var(--vvt, 0) 0 auto auto; margin: 0; padding: 0; border: 0;
+  width: min(460px, 100vw); max-width: none; height: var(--vvh, 100%); max-height: none;
+  background: var(--bg); color: var(--fg); border-left: 1px solid var(--border);
+  overflow: hidden; font-size: 13px;
+}
+#sheet[open] { display: flex; flex-direction: column; }
+#sheet::backdrop { background: rgb(0 0 0 / .35); }
+#sheet > header {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  padding: calc(8px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 8px 14px;
+  background: var(--bar); border-bottom: 1px solid var(--border);
+}
+#sheet h2, #sheet h3 { margin: 0; font-size: 14px; font-weight: 600; outline: 0; }
+#sheet h3 { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#sheet-close { width: 36px; height: 36px; }
+#sheet-msg { flex: none; margin: 0; padding: 8px 14px 0; color: var(--muted); }
+#sheet-msg:empty { padding: 0; }
+#sheet ul { list-style: none; margin: 0; padding: 0; }
+#sheet-list {
+  flex: 1; overflow-y: auto; overscroll-behavior: contain;
+  padding: 10px 14px calc(14px + env(safe-area-inset-bottom)) !important;
+}
+.card { border: 1px solid var(--border); border-radius: 10px; padding: 10px; margin-bottom: 10px; background: var(--bar); }
+.card .head, .attempts li { display: flex; align-items: center; gap: 8px; }
+.card .age { margin-left: auto; flex: none; }
+.card p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.dim, .none { color: var(--muted); }
+.card pre {
+  margin: 8px 0 0; padding: 8px; max-height: 40vh; overflow: auto; border-radius: 6px;
+  background: var(--bg); font: 12px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.card .q { position: relative; }
+.card .up {
+  position: absolute; top: 6px; right: 6px; width: 36px; height: 36px; border-radius: 50%;
+  background: var(--bar); border: 1px solid var(--border);
+}
+.card .note { display: flex; align-items: center; gap: 10px; color: var(--waiting); }
+.card .note span { flex: 1; }
+.act { margin-top: 8px; display: flex; gap: 6px; }
+.act.choices { flex-direction: column; }
+#sheet .act button, #sheet .small {
+  min-height: 36px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg);
+}
+#sheet .small { min-height: 28px; padding: 0 10px; flex: none; }
+.act.choices button { display: flex; gap: 10px; text-align: left; align-items: center; }
+.act kbd { color: var(--accent); font: 12px ui-monospace, Menlo, monospace; }
+.act button:disabled, .act input:disabled { opacity: .5; }
+.act input {
+  flex: 1; min-width: 0; height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--fg); font: 16px ui-monospace, Menlo, monospace;
+}
+.attempts { margin-top: 8px !important; }
+.attempts li { padding: 5px 0; flex-wrap: wrap; }
+.attempts .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+@media (pointer: coarse) {
+  #sheet .act button, .act input { min-height: 44px; }
+  #sheet .small { min-height: 36px; }
+  #ask { height: 26px; min-width: 32px; }
+}
 
 #work { flex: 1; position: relative; overflow: hidden; }
 .pane {
@@ -160,7 +223,7 @@ body.kb #keys { padding-bottom: 4px; }
 /* iOS zooms the page when a field below 16 px gets the focus, and stays zoomed. */
 @media (pointer: coarse) {
   #login input, #menu select { font-size: 16px; }
-  #menu .row button, #menu select, #m-install, #clip button { height: 36px; }
+  #menu .row button, #menu select, #m-install, #m-fleets, #clip button { height: 36px; }
   #menu input[type=checkbox], #login .remember input { width: 22px; height: 22px; }
 }
 #login .remember { color: var(--muted); display: flex; gap: 6px; align-items: center; justify-content: center; }

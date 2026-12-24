@@ -7,7 +7,10 @@ mod attention;
 pub(crate) mod blocks;
 mod close;
 mod domains;
+#[cfg(test)]
+mod drive;
 mod events;
+pub(crate) mod find_all;
 pub(crate) mod fleet;
 mod ime;
 mod keyboard;
@@ -83,6 +86,26 @@ pub enum UserEvent {
     Review,
 }
 
+/// The way back into the event loop from other threads. In tests there is no event loop (AppKit
+/// only allows one, on the main thread): a queue that app/drive.rs empties.
+#[derive(Clone)]
+pub(crate) enum Proxy {
+    Loop(EventLoopProxy<UserEvent>),
+    #[cfg(test)]
+    Queue(std::sync::mpsc::Sender<UserEvent>),
+}
+
+impl Proxy {
+    /// False when the loop is gone (the app is closing).
+    pub fn send_event(&self, ev: UserEvent) -> bool {
+        match self {
+            Proxy::Loop(p) => p.send_event(ev).is_ok(),
+            #[cfg(test)]
+            Proxy::Queue(q) => q.send(ev).is_ok(),
+        }
+    }
+}
+
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(e: accesskit_winit::Event) -> Self {
         UserEvent::A11y(e)
@@ -103,6 +126,12 @@ pub(crate) enum Pending {
     /// `history.search` for the history finder; the value is `HistoryView::generation` at
     /// request time (stale answers are dropped).
     History(u64),
+    /// `search.scrollback` for the Nth search over all panes (app/find_all.rs).
+    FindAll(u64),
+    /// The focus went here and the server has not said so yet: see [`App::keep_focus`].
+    Focus(Focus),
+    /// A tab or session made by its action: the new pane gets the focus.
+    Opened,
     /// `presence.set`: the result carries our connection id.
     Presence,
     /// `ai.context` for "Explain last failure" request N (app/ai.rs).
@@ -133,6 +162,8 @@ pub(crate) enum Pending {
     Layouts,
     LayoutSpec(String),
     LayoutOp(crate::model::LayoutOp),
+    /// Housekeeping of a pane that may just have been closed: a refusal is no news.
+    Quiet,
     Ignore,
 }
 
@@ -163,7 +194,7 @@ pub struct Trace {
 }
 
 pub struct App {
-    pub(crate) proxy: EventLoopProxy<UserEvent>,
+    pub(crate) proxy: Proxy,
     pub(crate) t0: Instant,
     pub(crate) window: Option<Arc<Window>>,
     pub(crate) r: Option<Renderer>,
@@ -208,7 +239,11 @@ pub struct App {
     pub(crate) paste_held: Option<(PaneKey, String)>,
     pub(crate) exists: HashMap<String, bool>,
     pub(crate) hover_tip: Option<String>,
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) clipboard: Option<arboard::Clipboard>,
+    /// Tests never touch the user's clipboard, nor start a program that opens something.
+    #[cfg(test)]
+    pub(crate) test_clipboard: Option<String>,
     /// Clipboard sync state (last text, our source id for echo suppression).
     pub(crate) last_clip: crate::net::clip::ClipSync,
     /// Clipboard policy per registered server id (servers.json `clipboard_sync`); servers not in
@@ -226,6 +261,9 @@ pub struct App {
     pub(crate) fleet: fleet::FleetState,
     pub(crate) remotes: Vec<(String, String, String)>,
     pub(crate) search_query: Option<(String, bool, bool)>,
+    /// The pane it was searched in.
+    pub(crate) search_on: Option<PaneKey>,
+    find_all: find_all::State,
     pub(crate) pending_open: Option<(String, Option<u32>, Option<u32>)>,
     pub(crate) auto_session: bool,
     pub(crate) last_frame: Instant,
@@ -304,6 +342,7 @@ fn default_state() -> AppState {
         focused_pane_rect: None,
         previews: Default::default(),
         presence: Default::default(),
+        find_all: Default::default(),
         history: Default::default(),
         block_info: None,
         ai: None,
@@ -370,7 +409,7 @@ pub fn run() -> anyhow::Result<()> {
         let _ = wake_proxy.send_event(UserEvent::Wake);
     }));
     let home = ladybird_home();
-    let mut app = App::new(proxy, t0, net, home);
+    let mut app = App::new(Proxy::Loop(proxy), t0, net, home);
     app.connect_servers();
     if tr {
         eprintln!(
@@ -383,7 +422,7 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<UserEvent>, t0: Instant, net: Net, home: PathBuf) -> App {
+    fn new(proxy: Proxy, t0: Instant, net: Net, home: PathBuf) -> App {
         let now = Instant::now();
         let keys = Engine::default();
         let mut state = default_state();
@@ -437,6 +476,8 @@ impl App {
             exists: HashMap::new(),
             hover_tip: None,
             clipboard: None,
+            #[cfg(test)]
+            test_clipboard: None,
             last_clip: crate::net::clip::ClipSync::new(),
             clip_policy: HashMap::new(),
             home,
@@ -465,6 +506,8 @@ impl App {
             fleet: Default::default(),
             remotes: Vec::new(),
             search_query: None,
+            search_on: None,
+            find_all: Default::default(),
             pending_open: None,
             auto_session: false,
             last_frame: now,
@@ -870,7 +913,7 @@ impl App {
             let id = self
                 .net
                 .call(&k.0, "pane.detach", serde_json::json!({ "target": k.1 }));
-            self.calls.insert(id, Pending::Ignore);
+            self.calls.insert(id, Pending::Quiet);
         }
         // Focused pane rect for the chrome (search field).
         self.state.focused_pane_rect = self.focused_key().and_then(|(_, p)| {
@@ -905,7 +948,7 @@ impl App {
                     req["cell_h"] = h.into();
                 }
                 let id = self.net.call(&k.0, "pane.resize", req);
-                self.calls.insert(id, Pending::Ignore);
+                self.calls.insert(id, Pending::Quiet);
             }
         }
     }
@@ -1426,7 +1469,10 @@ impl App {
         let tr = self.trace.on || std::env::var_os("LADYBIRD_STARTUP").is_some();
         let tw = Instant::now();
         let window = Arc::new(el.create_window(attrs)?);
-        self.a11y.attach(el, &window, self.proxy.clone());
+        #[cfg_attr(not(test), allow(irrefutable_let_patterns))]
+        if let Proxy::Loop(p) = &self.proxy {
+            self.a11y.attach(el, &window, p.clone());
+        }
         window.set_visible(true);
         crate::timing::mark("window-created@");
         if tr {
@@ -1590,6 +1636,50 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
+        self.on_user_event(ev);
+    }
+
+    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.on_window_event(event);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.pumped = false;
+        self.collect_parsed();
+        let now = Instant::now();
+        self.flush_resizes(now);
+        self.pump_paste();
+        self.search_tick();
+        if self.needs_redraw && self.window.is_some() {
+            let due = self.last_frame + self.frame_interval;
+            // An echo of a key just sent skips the pacing slot (once per interval).
+            let early = now < due && self.parse.early_frame_ok(now, self.frame_interval);
+            if self.paced && now < due && !early {
+                // At most one frame per display refresh; the rest coalesce into it.
+                self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
+            } else {
+                if self.redraw_at.is_some_and(|t| t <= now) {
+                    self.redraw_at = None;
+                }
+                self.last_frame = now;
+                self.frame();
+            }
+        }
+        let now = Instant::now();
+        match self.next_deadline(now) {
+            Some(t) if t <= now => el.set_control_flow(ControlFlow::Poll),
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
+        }
+        // Decided in the frame just drawn (a click on Quit, the action).
+        if self.quit {
+            el.exit();
+        }
+    }
+}
+
+impl App {
+    fn on_user_event(&mut self, ev: UserEvent) {
         match ev {
             UserEvent::Wake => self.pump(),
             UserEvent::Review => {
@@ -1644,7 +1734,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn on_window_event(&mut self, event: WindowEvent) {
         if let Some(w) = &self.window {
             self.a11y.process_event(w, &event);
         }
@@ -1722,40 +1812,6 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
-
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        self.pumped = false;
-        self.collect_parsed();
-        let now = Instant::now();
-        self.flush_resizes(now);
-        self.pump_paste();
-        self.step_searches();
-        if self.needs_redraw && self.window.is_some() {
-            let due = self.last_frame + self.frame_interval;
-            // An echo of a key just sent skips the pacing slot (once per interval).
-            let early = now < due && self.parse.early_frame_ok(now, self.frame_interval);
-            if self.paced && now < due && !early {
-                // At most one frame per display refresh; the rest coalesce into it.
-                self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
-            } else {
-                if self.redraw_at.is_some_and(|t| t <= now) {
-                    self.redraw_at = None;
-                }
-                self.last_frame = now;
-                self.frame();
-            }
-        }
-        let now = Instant::now();
-        match self.next_deadline(now) {
-            Some(t) if t <= now => el.set_control_flow(ControlFlow::Poll),
-            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
-            None => el.set_control_flow(ControlFlow::Wait),
-        }
-        // Decided in the frame just drawn (a click on Quit, the action).
-        if self.quit {
-            el.exit();
-        }
-    }
 }
 
 impl App {
@@ -1795,7 +1851,15 @@ impl App {
         }
     }
 
-    pub(crate) fn step_searches(&mut self) {
+    /// The searches' share of a turn of the loop.
+    pub(crate) fn search_tick(&mut self) {
+        self.find_all_tick();
+        self.follow_search();
+        self.step_searches();
+        self.jump_tick();
+    }
+
+    fn step_searches(&mut self) {
         let mut changed = false;
         let focus = self.focused_key();
         for (k, v) in self.panes.iter_mut() {
@@ -1811,18 +1875,9 @@ impl App {
                     sv.busy = !done;
                 }
                 if done && s.current.is_none() {
-                    let at = (v.term.lock().cursor_abs_line(), 0);
-                    s.current = s.search.nearest_from(at, false);
+                    s.start(&mut v.term.lock());
                     if let (Some(i), Some(sv)) = (s.current, &mut self.state.search) {
                         sv.current = i + 1;
-                    }
-                    if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
-                        let mut t = v.term.lock();
-                        let rows = t.rows() as i64;
-                        let top = t.viewport_to_abs(0);
-                        if m.start.0 < top || m.start.0 >= top + rows {
-                            t.scroll_to_abs_line(m.start.0 - rows / 2);
-                        }
                     }
                 }
             }

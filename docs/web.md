@@ -13,11 +13,11 @@ lb share create --session main --read-only --web       # a viewer link
 share 3fa2c1d0: controller, pane p3, expires in 60m
 token lbs_…
 connect: lb --server wss://my-mac.local:7711 --fingerprint sha256:… --token lbs_… attach <pane>
-browser: https://my-mac.local:7711/app#token=lbs_…
+browser: https://my-mac.local:7711/app/#token=lbs_…
 ```
 
 Send the `browser:` link. To open your own sessions with the owner token, use
-`http://127.0.0.1:<port>/app#token=<token from server.json>`, or paste that token into the
+`http://127.0.0.1:<port>/app/#token=<token from server.json>`, or paste that token into the
 form `/app` shows when the link has none.
 
 On a phone the certificate warning of `--tls` is a nuisance, and some features (the clipboard,
@@ -44,7 +44,9 @@ What the proxy has to do:
 - **Keep `Host`.** `tailscale serve` and Caddy do. nginx needs `proxy_set_header Host $host;` (and
   `$http_host` when the port is not 443), and for WebSockets `proxy_http_version 1.1;` with the
   `Upgrade` and `Connection` headers.
-- **Forward the whole name**, not a path below it.
+- **A path is fine**, when it is on the list: `lb share host add mac.tail1234.ts.net/ladybird` for
+  `tailscale serve --bg --set-path /ladybird 7711`. It does not matter whether the proxy takes the path
+  off (`tailscale serve`, Caddy `handle_path`) or leaves it on. One path for each name.
 - Give the port too when it is not 443: `lb share host add mac.tail1234.ts.net:8443`.
 
 How it stays safe:
@@ -56,6 +58,10 @@ How it stays safe:
   the server refuse: a proxied request that arrives under a local name is one whose proxy hides the
   real name, and gets 403. They never set an address, a scheme or an identity. The
   `Tailscale-User-*` headers are ignored: whoever comes in needs a token as anywhere else.
+- **A path protects nothing.** The path comes from your list, never from the request, and only decides
+  where links and redirects point. For a browser every app under `https://<name>` is the same site:
+  a script in another app there can read a token that this client remembers. Put Ladybird next to
+  apps you trust, or give it a name of its own.
 - **DNS rebinding and `Origin`** are checked as without a proxy: a name that is not on the list gets
   403 on every path, and `/ws` takes only the origin `https://<name>` that belongs to the request's
   own `Host`.
@@ -88,6 +94,15 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
 - **Selecting and links.** Drag; double-click takes a word, a path or an address, triple-click a
   line. A selection stays on its text while output scrolls. Cmd+click (macOS) or ctrl+click opens
   an http(s) address in a new tab (ctrl+shift+click while a program tracks the mouse).
+- **Who waits.** When a pane waits for an answer, the bar shows how many do. The button opens a list:
+  each pane, what it asks, and buttons for the choices it offers, or a field for a line of text
+  (docs/attention.md, "Answering"). The card has the whole screen of the pane, the question in view and
+  the rest above it. When the question may begin above the screen, a warning at the buttons says so and
+  leads to the pane. An empty answer is not sent; **Press Enter** is a button of its own. An answer goes to the question you saw or nowhere: if the pane has
+  moved on, the page says so. Taps within half a second of a change in the list are ignored, because
+  they were meant for what was there before. With a view-only link the list has no buttons.
+- **Agent fleets** (owner only), in the ⋯ menu: every fleet with its attempts, their state, check, time
+  and what was chosen or merged. It only shows; choosing and merging stay in the desktop app and `lb fleet`.
 - **Mouse.** Programs that turn on mouse reporting (htop, vim with `mouse=a`, tmux) get clicks,
   drags, motion and the wheel, encoded exactly as `lb_term::input` does it: X10/normal
   (1000/1002/1003), SGR (1006) and SGR-pixels (1016, pixel positions in the server's cell
@@ -129,7 +144,8 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
 - **Theme.** The owner sees the configured theme (`config.get` + `themes.list`). Guests see
   Ladybird Night or Day, following the browser's light or dark setting.
 - **Presence.** The client reports the name `web` (`localStorage["lb.name"]` overrides it).
-  The desktop app shows it like any other client.
+  The desktop app shows it like any other client. The server asks every page for a sign of life each
+  15 s: one that is silent for 40 s leaves the presence list, and after 5 minutes its connection is closed.
 - **Reconnecting.** A dropped connection retries with exponential backoff (0.5 s doubling to
   15 s, with jitter; a minute while the page is hidden) and shows a **Reconnecting in N s** pill; a
   click on it, the browser coming back online, or the tab becoming visible again retries at once.
@@ -162,6 +178,9 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
 |---|---|---|---|
 | see panes in scope | all | yes | yes |
 | type, paste | yes | into shared panes | no (no input box, no key row) |
+| list of waiting panes | all | of the shared panes | of the shared panes |
+| answer them | yes | yes | no |
+| fleets | yes | no | no |
 | resize panes (Fit) | yes | no | no |
 | theme from config | yes | built-in | built-in |
 
@@ -194,9 +213,8 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   `ladybirdd` is picked up at once. Terminal data never touches it: the WebSocket is not a
   fetch, and every other request passes through uncached. Request URLs never carry the token
   (it lives in the fragment), so nothing secret is stored. It needs a secure context (https, or
-  localhost/127.0.0.1). A `/app#token=` link loads `/app`, just outside the worker's `/app/`
-  scope; the client moves the address to `/app/`, so the worker controls the page from the
-  next load on (an installed app starts at `/app/` and is controlled at once).
+  localhost/127.0.0.1). `/app` redirects to `/app/`, which is the worker's scope. Under a path the
+  worker, its cache and the stored settings belong to that path only, and it deletes no other cache.
 - **Same origin only.** `/ws` still refuses every `Origin` except one: the listener's own,
   built as exactly `http(s)://<Host>`, with the scheme matching the connection (TLS or
   not). A page on another site sends its own origin and gets 403 before the token is
@@ -245,9 +263,10 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
     with a minimal reproducer. The kitty keyboard stack (`CSI = u`, `>u`, `<u`) changes how
     keys are encoded, not the grid, and the browser sends legacy xterm keys (see Limits).
 - **What it leaves to the server** (`src/ext.rs`). lb_term has functions the browser does not
-  mirror: left and right margins, protected cells, rectangles, inserting and deleting columns,
-  national character sets, reverse wraparound, saved modes, soft reset (DECSTR), LNM, SS2/SS3 and
-  LS2/LS3, and the colour specs vte reads differently. The client finds them in the stream and,
+  mirror: national character sets, saved modes, soft reset (DECSTR), LNM, SS2/SS3 and LS2/LS3,
+  reverse wraparound at a left margin, and the colour specs vte reads differently. Left and right
+  margins, protected cells, rectangles and inserted or deleted columns are drawn here since v0.9
+  (`src/emu/margins.rs`, `src/emu/rect.rs`). The client finds them in the stream and,
   when one could change the picture, re-attaches for a snapshot, at most every 0.6 s. A mode that
   is on without effect costs nothing.
 - **Images** (`src/gfx.rs`). The WASM grid runs the kitty graphics protocol itself, mirrored
@@ -277,7 +296,7 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
     shared across panes by content hash and capped at 96 MiB on touch devices and 256 MiB
     elsewhere, least recently drawn first; an evicted one is decoded again when it comes back
     into view.
-- `crates/lb-web/web/` holds the client by hand: `app.js` (about 2,000 lines, no framework),
+- `crates/lb-web/web/` holds the client by hand: `app.js` (about 2,400 lines, no framework),
   `app.css`, `index.html`, `sw.js` (the service worker) and the manifest and icons. It draws each pane on a Canvas2D through a monospace **glyph
   atlas**:
   - One 2048² atlas per font size and DPR, keyed by text, style and colour.
@@ -301,15 +320,15 @@ Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for 
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 269,762 B | 88,940 B |
-| lb_web.js (wasm-bindgen glue) | 22,691 B | 5,251 B |
-| app.js | 87,307 B | 29,519 B |
-| app.css + index.html | 16,304 B | 4,678 B |
-| sw.js + manifest.json + icon.svg | 3,565 B | 1,712 B |
+| lb_web_bg.wasm | 277,459 B | 92,891 B |
+| lb_web.js (wasm-bindgen glue) | 22,758 B | 5,271 B |
+| app.js | 101,883 B | 34,362 B |
+| app.css + index.html | 20,073 B | 5,447 B |
+| sw.js + manifest.json + icon.svg | 3,857 B | 1,868 B |
 | icon-192.png + icon-512.png | 7,389 B | 6,196 B |
-| **total** | 407,018 B | **136,296 B** |
+| **total** | 433,419 B | **146,035 B** |
 
-That is 53 % of the budget (v0.7: 113,122 B). wasm-opt was not available, so it was not run; `build.sh` runs it when it is
+That is 57 % of the budget (v0.8: 136,296 B). wasm-opt was not available, so it was not run; `build.sh` runs it when it is
 installed. `build.sh` remaps the checkout and home directory out of the wasm's panic strings
 (no `/Users/…` path ships).
 
@@ -373,7 +392,7 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   - Screenshots land in `.scratch/webe2e/out/*.png` (controller, viewer and owner pages, splits,
     colours, images, iTerm2, scrollback, IME, a resized guest, and phones in portrait, small and
     landscape).
-  - 149 checks; a full run takes about 4 minutes. It checks:
+  - 211 checks; a full run takes about 5 minutes. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;
   - viewer read-only, tabs and splits, owner Fit plus re-attach;
@@ -400,6 +419,12 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
     100 KB/s, a reload on a dead link; the accessibility tree, announcements, focus and Escape;
     Korean; word, line and link clicks; and on a 360x740 touch screen: scrolling without the
     keyboard, press and hold, the selection bar, the second key row, Paste and repeating arrows.
+  - v0.9 (`e2e/v9.mjs`, `LB_E2E_ONLY=v9`): answering on a 390x760 touch screen (menu, `[y/N]`, a line, a
+    password, a tap that comes too late, an answer that comes too late); questions of 30 rows, of 460 columns, in a
+    box and beginning above the screen; no empty answer, and Enter by its name; a viewer that has no buttons and is
+    refused when it sends an answer anyway; the fleets of the owner; margins, rectangles and protected
+    cells drawn without a new attach and equal to `lb capture`; the client under `/ladybird`, through a
+    proxy that takes the path off and one that leaves it on; a page that vanished.
 
 ## Limits
 
@@ -412,13 +437,13 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   cursor is where it was before the image. The same holds for a kitty image when the desktop
   app changed the cell size after this client attached.
 - Focus reports (DEC 1004) are not sent: several clients share a pane.
-- Output that uses what `ext.rs` names (left and right margins above all) is right only after the
-  snapshot, 0.2 to 0.6 s later. A program that keeps margins set redraws at that pace.
+- Output that uses what `ext.rs` still leaves to the server (national character sets above all) is right
+  only after the snapshot, 0.2 to 0.6 s later.
   A national character set that only a saved cursor holds is not known after a re-attach.
-- A phone that vanished without closing its connection stays in the presence list until the
-  server's system notices.
+- A question that an agent asks in words no pattern knows is not in the list of waiting panes
+  (docs/attention.md).
 - Checked in headless Chrome, with Chrome's touch emulation and accessibility tree. Not checked: Safari
   and a real iPhone, Firefox, VoiceOver, TalkBack and NVDA themselves, and the real `tailscale serve`.
 - The kitty keyboard protocol is not encoded. Keys use the legacy xterm encoding.
 - A self-signed certificate means a browser warning, once per browser; a reverse proxy avoids it.
-- Behind a proxy the client must own the whole host name: a path prefix does not work.
+- A proxied name has one path at most, and apps under one name are not protected from each other.

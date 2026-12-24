@@ -4,10 +4,17 @@
 // the network untouched. Network first, so a new ladybirdd's client is picked up at once; the
 // cache answers when the server can't be reached: no network, a proxy that says 502, or a link so
 // bad that the page has not come after SLOW ms.
-const CACHE = 'lb-shell-v2';
+//
+// Behind a reverse proxy the client may live under a path (`/ladybird/app/`), next to other apps
+// and even another Ladybird on the same origin: BASE is where this file is, and only caches with
+// that name are this worker's to delete.
+const BASE = new URL('./', self.location).pathname;
+const AT = BASE === '/app/' ? '' : '@' + BASE;
+const CACHE = 'lb-shell-v3' + AT;
+const own = (k) => /^lb-shell-v\d+/.test(k) && k.replace(/^lb-shell-v\d+/, '') === AT;
 const SLOW = 4000;
-const SHELL = ['/app/', '/app/app.js', '/app/app.css', '/app/lb_web.js', '/app/lb_web_bg.wasm',
-  '/app/icon.svg', '/app/icon-192.png', '/app/icon-512.png', '/app/manifest.json'];
+const SHELL = ['', 'app.js', 'app.css', 'lb_web.js', 'lb_web_bg.wasm',
+  'icon.svg', 'icon-192.png', 'icon-512.png', 'manifest.json'].map((f) => BASE + f);
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -15,7 +22,7 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+    .then((keys) => Promise.all(keys.filter((k) => own(k) && k !== CACHE).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 
@@ -24,8 +31,7 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  // `/app` and `/app/index.html` are the same page as `/app/`.
-  const path = url.pathname === '/app' || url.pathname === '/app/index.html' ? '/app/' : url.pathname;
+  const path = url.pathname === BASE + 'index.html' ? BASE : url.pathname;
   if (!SHELL.includes(path) || url.search) return;
   const nav = req.mode === 'navigate';
   e.respondWith(answer(path, nav, nav ? e.resultingClientId : e.clientId));

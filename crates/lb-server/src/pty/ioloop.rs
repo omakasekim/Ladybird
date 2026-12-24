@@ -520,16 +520,18 @@ impl Entry {
             }
             total += filled;
             if filled > 0 {
-                if self.rt.generation() != self.epoch {
-                    close_fd(io, self);
-                    return total;
-                }
-                if self
-                    .rt
-                    .push_pty(Bytes::copy_from_slice(&buf[..filled]), self.token)
-                {
-                    self.paused = true;
-                    self.rearm(io);
+                let chunk = Bytes::copy_from_slice(&buf[..filled]);
+                let push = || self.rt.push_pty(chunk, self.token);
+                match self.rt.while_current(self.epoch, push) {
+                    None => {
+                        close_fd(io, self);
+                        return total;
+                    }
+                    Some(true) => {
+                        self.paused = true;
+                        self.rearm(io);
+                    }
+                    Some(false) => {}
                 }
             }
             if hit_eof || drained {

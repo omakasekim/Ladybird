@@ -1,11 +1,11 @@
 //! Looking at a fleet and ending it: compare, pick, stop, clean.
 
 use super::sched::stop_pane;
-use super::{Attempt, Fleet, Merged, State, flag, git_err, now_ms, strings, text, view};
+use super::{Attempt, Fleet, Left, Merged, State, flag, git_err, now_ms, strings, text, view};
 use crate::server::{ApiErr, ApiResult, Server};
 use lb_common::worktree::patch::{self, PatchOptions};
 use lb_common::worktree::{
-    self as wt, Change, Commit, MergeOutcome, OnConflict, Repo, WorkState, Worktree,
+    self as wt, Change, Commit, LeftOutcome, MergeOutcome, OnConflict, Repo, WorkState, Worktree,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,6 +113,80 @@ fn inspect_all(f: &Fleet, into: &str) -> BTreeMap<String, Result<Work, String>> 
     out
 }
 
+impl Attempt {
+    /// `files` (none: everything) of its branch, which was at `tip`, are in `into` now.
+    fn took(&mut self, files: &[String], tip: Option<String>, into: String, commit: String) {
+        let (files, tip) = match &self.merged {
+            _ if files.is_empty() => (Vec::new(), None),
+            // Everything stays everything when a file is taken again later.
+            Some(m) if m.files.is_empty() => (Vec::new(), None),
+            Some(m) => {
+                let mut all = m.files.clone();
+                all.extend(files.iter().filter(|x| !m.files.contains(x)).cloned());
+                (all, tip.filter(|t| m.tip.as_ref() == Some(t)))
+            }
+            None => (files.to_vec(), tip),
+        };
+        self.merged = Some(Merged {
+            into,
+            commit: Some(commit),
+            files,
+            tip,
+            at: now_ms() / 1000,
+        });
+    }
+}
+
+/// Files whose conflicts were left to the user: once they are committed, they count as merged.
+/// Looks at `id`, or at every fleet; asks git only for attempts where something was left.
+pub(super) fn notice_left(srv: &Server, id: Option<&str>) {
+    let waiting: Vec<(String, String, String, Left)> = {
+        let map = srv.fleets.map.lock();
+        map.values()
+            .filter(|f| id.is_none_or(|id| f.id == id))
+            .flat_map(|f| f.attempts.iter().map(move |a| (f, a)))
+            .filter_map(|(f, a)| {
+                let left = a.left.clone()?;
+                Some((f.id.clone(), a.id.clone(), f.repo.clone(), left))
+            })
+            .collect()
+    };
+    for (fleet, attempt, repo, left) in waiting {
+        let done = match wt::left_outcome(Path::new(&repo), &left.pick) {
+            // An error may go away: the repository is on a disk that is not there just now.
+            Ok(LeftOutcome::Open) | Err(_) => continue,
+            Ok(LeftOutcome::Merged { commit, files }) => Some((commit, files)),
+            Ok(LeftOutcome::Dropped) => None,
+        };
+        srv.fleets.update(srv, &fleet, |f| {
+            let Some(a) = f.attempt(&attempt) else { return };
+            // Unless another pick was started meanwhile.
+            if a.left.take_if(|l| l.pick == left.pick).is_some()
+                && let Some((commit, files)) = done
+            {
+                a.took(&files, left.tip, left.pick.into, commit);
+            }
+        });
+    }
+}
+
+/// Whether all that `a` did was taken, file by file, and nothing came after that.
+fn taken_in_parts(a: &Attempt, w: &Worktree, st: &WorkState) -> bool {
+    a.merged.as_ref().is_some_and(|m| {
+        !m.files.is_empty()
+            && m.tip.is_some()
+            && m.tip == st.head
+            && wt::branch_tip(Path::new(&w.repo), &w.branch) == m.tip
+            && wt::are_all_files(
+                Path::new(&w.repo),
+                &format!("refs/heads/{}", m.into),
+                m.tip.as_deref().unwrap_or_default(),
+                &m.files,
+            )
+            .unwrap_or(false)
+    })
+}
+
 /// Notice what happened to attempts outside of the fleet (`lb agent finish`, git by hand): merged,
 /// or removed altogether.
 fn sync(
@@ -149,6 +223,7 @@ fn sync(
                     into: into.1.clone(),
                     commit: None,
                     files: Vec::new(),
+                    tip: None,
                     at: now_ms() / 1000,
                 });
             }
@@ -160,6 +235,7 @@ fn sync(
 }
 
 pub fn compare(srv: &Arc<Server>, id: &str) -> ApiResult<Value> {
+    notice_left(srv, Some(id));
     let f = srv.fleets.get(id)?;
     let into = target(&f);
     let work = inspect_all(&f, &into.0);
@@ -364,6 +440,7 @@ pub fn pick(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
         ));
     }
     let _one = srv.fleets.git.lock();
+    notice_left(srv, Some(id));
     let f = srv.fleets.get(id)?;
     let a = f.find(which)?;
     if a.cleaned {
@@ -384,29 +461,14 @@ pub fn pick(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
         }
         let done = bring_home(&f, a, w, into, &files, commit, message, on)?;
         out["into"] = json!(done.into);
+        let tip = wt::branch_tip(Path::new(&w.repo), &w.branch);
         match done.outcome {
             MergeOutcome::Merged(c) => {
                 out["merged"] = json!(true);
                 out["commit"] = json!(c);
                 srv.fleets.update(srv, id, |f| {
                     if let Some(a) = f.attempt(&a.id) {
-                        a.merged = Some(Merged {
-                            into: done.into.clone(),
-                            commit: Some(c),
-                            // Everything stays everything when a file is taken again later.
-                            files: match &a.merged {
-                                Some(m) if m.files.is_empty() => Vec::new(),
-                                Some(m) => {
-                                    let mut v = m.files.clone();
-                                    v.extend(
-                                        files.iter().filter(|x| !m.files.contains(x)).cloned(),
-                                    );
-                                    if merge { Vec::new() } else { v }
-                                }
-                                None => files.clone(),
-                            },
-                            at: now_ms() / 1000,
-                        });
+                        a.took(&files, tip, done.into, c);
                     }
                 });
             }
@@ -428,6 +490,15 @@ pub fn pick(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
                 } else {
                     "git cherry-pick --abort"
                 });
+                if !merge {
+                    let repo = Repo::of(Path::new(&w.repo)).map_err(git_err)?;
+                    let left = wt::left_pick(&repo, &done.into).map_err(git_err)?;
+                    srv.fleets.update(srv, id, |f| {
+                        if let Some(a) = f.attempt(&a.id) {
+                            a.left = left.map(|pick| Left { pick, tip });
+                        }
+                    });
+                }
             }
         }
     }
@@ -619,6 +690,7 @@ pub fn stop(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
 pub fn clean(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
     let force = flag(p, "force")?;
     let _one = srv.fleets.git.lock();
+    notice_left(srv, Some(id));
     let f = srv.fleets.get(id)?;
     let ids = chosen(&f, p)?;
     let active: Vec<String> = f
@@ -699,6 +771,12 @@ fn clean_one(
     // Before the pane goes: a refusal must change nothing.
     let st = wt::work_state(w, &into.0).map_err(|e| e.0)?;
     let loses = st.loses(w, &into.1);
+    // Its commits are on no other branch then, but what they did is.
+    let parts = st.dirty.is_empty()
+        && st.stray == 0
+        && st.submodules.iter().all(|s| s.unpushed == 0)
+        && taken_in_parts(a, w, &st);
+    let force = force || parts;
     if !force && let Some(why) = loses {
         return Err(match &a.merged {
             Some(m) if !m.files.is_empty() => {

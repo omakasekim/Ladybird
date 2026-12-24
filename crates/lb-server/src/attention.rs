@@ -132,6 +132,8 @@ pub struct Attn {
     /// Commands ended + process exits; `wait { fresh }` compares it.
     ends: u64,
     published_ends: u64,
+    /// Questions so far, and answers given to them (`ask.rs`): part of a question's id.
+    asked: u64,
     cfg_gen: u64,
 }
 
@@ -142,6 +144,16 @@ impl Attn {
 
     pub fn ends(&self) -> u64 {
         self.ends
+    }
+
+    pub fn asked(&self) -> u64 {
+        self.asked
+    }
+
+    /// The question on the screen was answered, by `attention.answer` or by somebody at the pane:
+    /// its id is used up, also while the program has not taken the question off the screen yet.
+    pub fn answered(&mut self) {
+        self.asked += 1;
     }
 
     /// Hot path: one store and one compare per chunk.
@@ -190,9 +202,10 @@ impl Attn {
 
     /// Process restarted in the same pane: start over (the counter keeps counting).
     pub fn on_restart(&mut self) {
-        let ends = self.ends;
+        let (ends, asked) = (self.ends, self.asked);
         *self = Attn {
             ends,
+            asked,
             published_ends: self.published_ends,
             published: std::mem::take(&mut self.published),
             dirty: true,
@@ -224,6 +237,12 @@ impl Attn {
         self.cur.bell = false;
         self.cur.finished = None;
         self.dirty = true;
+    }
+
+    /// The computer's clock was set: move the time that is out already.
+    pub fn redate(&mut self, shift: impl Fn(&mut u64)) {
+        shift(&mut self.cur.since);
+        shift(&mut self.published.since);
     }
 
     /// Re-derive the state. Returns the new state when it changed.
@@ -274,6 +293,7 @@ impl Attn {
             None
         };
         if need != self.cur.need {
+            self.asked += u64::from(need.is_some_and(Need::asks));
             self.cur.need = need;
             self.cur.since = if need.is_some() { now_s() } else { 0 };
         }
@@ -353,7 +373,11 @@ pub fn with(srv: &Server, rt: &Arc<PaneRt>, f: impl FnOnce(&mut Attn)) {
 /// Input reached the pane (keys, paste, `lb send`).
 pub fn on_input(srv: &Server, rt: &Arc<PaneRt>) {
     let busy = {
-        let g = rt.inner.lock();
+        let mut g = rt.inner.lock();
+        // Whoever has the question on a phone answers what was there before these keys.
+        if g.attn.cur.need.is_some_and(Need::asks) {
+            g.attn.answered();
+        }
         let c = g.attn.current();
         c.unread || c.bell || c.need == Some(Need::Bell)
     };
@@ -438,7 +462,11 @@ fn is_frame(c: char) -> bool {
 type ListRow = (u32, lb_proto::model::Pane, Option<(String, String)>);
 
 /// `attention.list { agents?, needs? }`: every pane (or agent panes / panes that need you).
-pub fn list(srv: &Server, agents_only: bool, needs_only: bool) -> Value {
+/// A guest gets the panes of its share.
+pub fn list(srv: &Server, p: &Value, guest: Option<&crate::share::Grant>) -> Value {
+    let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let (agents_only, needs_only) = (flag("agents"), flag("needs"));
+    srv.redate();
     let now = now_s();
     let rows: Vec<ListRow> = {
         let m = srv.model.lock();
@@ -459,12 +487,13 @@ pub fn list(srv: &Server, agents_only: bool, needs_only: bool) -> Value {
     };
     let panes: Vec<Value> = rows
         .into_iter()
+        .filter(|(n, ..)| guest.is_none_or(|g| crate::share::pane_allowed(srv, g, *n)))
         .map(|(n, p, place)| {
-            let last = srv.pane_rt(n).and_then(|rt| {
+            let (last, ask) = srv.pane_rt(n).map_or((None, None), |rt| {
                 let g = rt.inner.lock();
-                last_line(&g.term, &g.tracker)
+                (last_line(&g.term, &g.tracker), crate::ask::list_entry(&g))
             });
-            json!({
+            let mut row = json!({
                 "pane": p.id,
                 "label": p.label,
                 "title": p.title,
@@ -479,7 +508,11 @@ pub fn list(srv: &Server, agents_only: bool, needs_only: bool) -> Value {
                 "cwd": p.cwd,
                 "session": place.as_ref().map(|x| x.0.clone()),
                 "tab": place.map(|x| x.1),
-            })
+            });
+            if let Some(a) = ask {
+                row["ask"] = a;
+            }
+            row
         })
         .collect();
     json!({ "panes": panes })
@@ -489,19 +522,14 @@ pub fn list(srv: &Server, agents_only: bool, needs_only: bool) -> Value {
 pub fn call(srv: &Server, method: &str, p: &Value) -> crate::server::ApiResult<Value> {
     use crate::server::ApiErr;
     match method {
-        "attention.list" => {
-            let flag = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
-            Ok(list(srv, flag("agents"), flag("needs")))
-        }
+        "attention.list" => Ok(list(srv, p, None)),
         _ => {
             let target = p
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ApiErr::bad("missing `target`"))?;
             let num = srv.resolve(target)?;
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             with(srv, &rt, Attn::ack);
             Ok(json!({}))
         }

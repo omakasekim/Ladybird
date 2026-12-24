@@ -214,7 +214,7 @@ impl Drop for RunnerGuard {
     }
 }
 
-/// A fake agent: reports working, sleeps `$FAKE_WORK` s (default 0.3), reports done, idles.
+/// A fake agent: reports working, sleeps `$FAKE_WORK` s (default 0.3), waits for the file `$FAKE_HOLD`, reports done, idles.
 /// Started with `--continue` (its resume rule), it reports done at once.
 pub const FAKE_AGENT_DONE: &str = r#"#!/bin/bash
 printf 'fake argv:'; printf ' [%s]' "$@"; printf '\n'
@@ -226,6 +226,7 @@ for a in "$@"; do
 done
 printf '\033]7711;status=working\007'
 sleep "${FAKE_WORK:-0.3}"
+while [ -n "$FAKE_HOLD" ] && [ ! -e "$FAKE_HOLD" ]; do sleep 0.1; done
 if [ -n "${FAKE_TOUCH:-}" ]; then echo agent > "$FAKE_TOUCH"; fi
 printf '\033]7711;status=done;reason=finished\007'
 sleep 600

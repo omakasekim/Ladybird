@@ -45,6 +45,7 @@ The tokens live in `crates/lb-gui/src/chrome/style.rs`. All values are in logica
 | Activity width | 380 |
 | Settings size | 720 x 520 (sections on the left; one column under 560) |
 | Layout picker width | 680 (without the drawing under 520) |
+| Find in all panes | 720 wide, 28 a row; find field at most 360 |
 | Notices | 480 at most, 12 above the bottom edge |
 
 ### Monospace text
@@ -135,17 +136,20 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   - On the right: the key-mode pill (only when the status bar is off) and the needs-you badge, which opens Activity. When nothing needs you, the badge is a faint bell.
   - Hovering a tab for 0.6 s shows `repo · branch` with a dirty dot. The tab title itself never shows git info.
 - **Sidebar** (`sidebar.toggle`).
-  - First the groups that have panes: *Needs you*, *Working*, *Done*.
+  - First the groups that have panes: *Needs you* (every pane), *Working* and *Done* (agents only; a shell has its
+    dot in the tree below).
   - Then *Sessions*: each server (with its connection state), its sessions, their tabs, and the panes of split tabs.
   - A connected remote server shows its round-trip time in muted text (`42 ms`), or that it is reconnecting or not answering.
   - Agent panes get the agent mark, tinted by status. Two-line rows show `repo · branch` and a dirty dot.
 - **Palette** (`palette.open`) and **picker** (`session.picker`). These are one component: a field over a fuzzy-ranked list.
   - The palette lists every built-in and Lua action with its key binding, each key mode, and the
-    other themes. What you use often comes first.
+    other themes. What you use often comes first. The chosen row also shows the name that `lb.bind` takes.
   - Typing also finds sessions, tabs, panes, layouts, SSH hosts and servers, and every setting (by its
     label, its key in init.lua, or its English name). These are not in the list before you type, and
     the grey text says what they are.
-  - The picker lists every session, tab and pane across all servers.
+  - The picker lists every session, tab and pane across all servers. The grey text says where: folder, tab, session,
+    and the server when there are several.
+  - A list that opens under a resting pointer has one highlighted row, the chosen one.
   - The same component also hosts Lua `ui.pick` / `ui.input`, plus `context.copy` / `context.send` (what to take, then which pane).
 - **Activity.** A popover under the badge, newest first. Unread items are Medium weight with an accent dot. Click an item to jump to it; *Mark all read* clears them.
 - **Settings.** Sections on the left, one option per row: label, one line of explanation, control.
@@ -170,7 +174,14 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   missing it shows the reason and opens the log.
 - **First run.** The very first window shows one small card with four actions and their keys. It never
   comes back.
-- **Find field.** Floats at the top right of the focused pane. It shows the match count (`3/41`), toggles for `.*` (regex) and `Aa` (case), ↑/↓ and close. Enter and Shift+Enter step through matches.
+- **Find field.** Floats at the top right of the focused pane. It shows the match count (`3/41`), *All* (the same text in all panes), toggles for `.*` (regex) and `Aa` (case), ↑/↓ and close.
+  - Enter and ↑ go to the match above, Shift+Enter and ↓ to the one below: a search starts at the newest line.
+  - It follows the focus: another pane is searched at once, and find opened again searches the text it still has.
+  - In a small pane ↑/↓ go first, then *All*, the toggles and the count. The text always has room.
+- **Find in all panes** (`search.all`, or `search.open` twice). A field over the matches of every pane of every connected
+  server, the focused pane first, the newest match first, at most 50 a pane; the head of a pane has its name, its place and the
+  count. Enter or a click goes to the line, with the find field open on the same text. A server that could not be searched is
+  named at the end of the list.
 - **Paste confirmation.** Shows the size, a three-line preview, and *Cancel* / *Paste*.
 - **Status bar** (setting `status_bar`). One line: the mode pill, then `server · ~/cwd · branch` and a dirty dot. A remote server has its round-trip time or its state after the name.
 
@@ -180,6 +191,9 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   - arrows, Tab, ctrl+n/p, PageUp/PageDown, Enter and Escape;
   - text fields support cmd+a, alt/ctrl word deletion, cmd+backspace, readline ctrl+a/e/k/u/w, and IME preedit (drawn underlined at the caret, never committed early).
 - A click on the scrim closes the overlay. A Lua prompt closes as cancelled.
+- A new tab opens in the folder of the focused pane, like a split. What you make has the focus.
+- `pane.move.*` swaps the pane with its neighbour; sizes stay.
+- `agents.next` goes to the next pane that waits, on any server.
 - Closing a tab, pane or session is undone with `close.undo`, for `undo_close_s` seconds. Its programs
   keep running until then, so nothing asks first unless `confirm_close_running` is on.
 - Quitting asks only when a paste or an upload is not finished.

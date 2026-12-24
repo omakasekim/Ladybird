@@ -118,6 +118,10 @@ A command typed with a leading space is never recorded.
 | `pane.resize.right` | Grow pane to the right |
 | `pane.resize.up` | Grow pane upwards |
 | `pane.resize.down` | Grow pane downwards |
+| `pane.move.left` | Move the pane left: it trades places with its neighbour |
+| `pane.move.right` | Move the pane right |
+| `pane.move.up` | Move the pane up |
+| `pane.move.down` | Move the pane down |
 | `pane.fork` | Fork pane (same cwd, resume the agent) |
 | `pane.restart` | Restart the pane's command |
 | `tab.new` | New tab |
@@ -145,7 +149,8 @@ A command typed with a leading space is never recorded.
 | `font.smaller` | Smaller font |
 | `font.reset` | Reset font size |
 | `clear` | Clear screen and scrollback |
-| `search.open` | Search scrollback |
+| `search.open` | Search scrollback; again, while the field is open: in all panes |
+| `search.all` | Search the scrollback of all panes |
 | `history.open` | Command history |
 | `review.open` | Review agent worktrees (diffs, approve, request changes) |
 | `block.prev` | Jump to previous command |
@@ -177,6 +182,7 @@ A command typed with a leading space is never recorded.
 | `domain.pick` | New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell |
 | `fleet.open` | Fleets: what several agents made of one task, side by side; look at one, merge it, clean up |
 | `agents.overview` | Agents overview: every agent pane with its state, what it waits for, last line and time |
+| `agents.next` | Go to the next agent that waits for you |
 
 ## Default keymap
 
@@ -202,6 +208,7 @@ A command typed with a leading space is never recorded.
 | `cmd+p` | `palette.open` | - |
 | `cmd+shift+p` | `palette.open` | - |
 | `cmd+j` | `activity.toggle` | - |
+| `cmd+shift+j` | `agents.next` | - |
 | `cmd+b` | `sidebar.toggle` | - |
 | `cmd+,` | `settings.open` | - |
 | `cmd+r` | `mode.enter` | `{"name":"resize"}` |
@@ -235,6 +242,10 @@ A command typed with a leading space is never recorded.
 | `cmd+ctrl+up` | `pane.resize.up` | - |
 | `cmd+alt+down` | `pane.focus.down` | - |
 | `cmd+ctrl+down` | `pane.resize.down` | - |
+| `cmd+alt+shift+left` | `pane.move.left` | - |
+| `cmd+alt+shift+right` | `pane.move.right` | - |
+| `cmd+alt+shift+up` | `pane.move.up` | - |
+| `cmd+alt+shift+down` | `pane.move.down` | - |
 | `cmd+alt+shift+d` | `split.left` | - |
 | `cmd+alt+shift+u` | `split.above` | - |
 | `cmd+1` | `tab.goto` | `{"index":0}` |
@@ -269,6 +280,7 @@ A command typed with a leading space is never recorded.
 | `ctrl+shift+p` | `palette.open` | - |
 | `ctrl+alt+shift+p` | `palette.open` | - |
 | `ctrl+shift+j` | `activity.toggle` | - |
+| `ctrl+alt+shift+j` | `agents.next` | - |
 | `ctrl+shift+b` | `sidebar.toggle` | - |
 | `ctrl+shift+,` | `settings.open` | - |
 | `ctrl+shift+r` | `mode.enter` | `{"name":"resize"}` |

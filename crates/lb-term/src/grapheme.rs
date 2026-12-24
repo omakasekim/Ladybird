@@ -17,6 +17,8 @@ use crate::Listener;
 pub(crate) use crate::emoji::{is_emoji_modifier, is_regional_indicator, join_rule};
 
 /// Cell flags that belong to a cluster cell itself rather than a spacer cell.
+/// Take them off with `difference`: `!` also drops the bit of `rect::PROTECTED`, which bitflags does
+/// not know.
 const CLUSTER_CLEAR_FLAGS: Flags = Flags::WIDE_CHAR
     .union(Flags::WIDE_CHAR_SPACER)
     .union(Flags::LEADING_WIDE_CHAR_SPACER)
@@ -118,7 +120,7 @@ pub(crate) struct Bounds {
 
 /// The second half of a wide cluster.
 pub(crate) fn spacer_of(cluster: &Cell) -> Cell {
-    let flags = (cluster.flags & !CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
+    let flags = cluster.flags.difference(CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
     template_spacer(cluster, flags)
 }
 
@@ -146,7 +148,8 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize, end: usize) -> bool {
             }
             let mut wide_cell = row[Column(x)].clone();
             wide_cell.flags.insert(Flags::WIDE_CHAR);
-            let spacer_flags = (wide_cell.flags & !CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
+            let spacer_flags =
+                wide_cell.flags.difference(CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
             let spacer = template_spacer(&wide_cell, spacer_flags);
             row[Column(x)] = wide_cell;
             row[Column(x + 1)] = spacer;
@@ -183,8 +186,9 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize, end: usize) -> bool {
         cell.flags
             .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
         cell.flags.insert(Flags::WIDE_CHAR);
-        let leading_flags =
-            (cell.flags & !CLUSTER_CLEAR_FLAGS) | Flags::LEADING_WIDE_CHAR_SPACER | Flags::WRAPLINE;
+        let leading_flags = cell.flags.difference(CLUSTER_CLEAR_FLAGS)
+            | Flags::LEADING_WIDE_CHAR_SPACER
+            | Flags::WRAPLINE;
         row[Column(x)] = template_spacer(&cell, leading_flags);
         cell
     };
@@ -203,7 +207,7 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize, end: usize) -> bool {
             row[Column(2)].flags.remove(Flags::WIDE_CHAR_SPACER);
             damage_right = 2;
         }
-        let spacer_flags = (cluster.flags & !CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
+        let spacer_flags = cluster.flags.difference(CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
         let spacer = template_spacer(&cluster, spacer_flags);
         row[Column(0)] = cluster;
         row[Column(1)] = spacer;
@@ -260,7 +264,7 @@ pub(crate) fn join(term: &mut Term<Listener>, c: char, bounds: Option<Bounds>) -
                 return Joined::InPlace;
             }
             let cell = &mut term.grid_mut()[line][Column(prev_col)];
-            let blank = template_spacer(cell, cell.flags & !CLUSTER_CLEAR_FLAGS);
+            let blank = template_spacer(cell, cell.flags.difference(CLUSTER_CLEAR_FLAGS));
             let mut cluster = std::mem::replace(cell, blank);
             cluster.flags.remove(CLUSTER_CLEAR_FLAGS);
             cluster.flags.insert(Flags::WIDE_CHAR);

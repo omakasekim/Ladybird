@@ -58,6 +58,10 @@ pub(crate) trait RunHandler: Handler {
     #[inline]
     fn dcs_unhook(&mut self) {}
 
+    /// The DCS was cut off by CAN or SUB: forget it.
+    #[inline]
+    fn dcs_cancel(&mut self) {}
+
     /// OSC 1337 (iTerm2), parameters after `1337` (split on `;`).
     #[inline]
     fn osc_1337(&mut self, _params: &[&[u8]]) {}
@@ -609,6 +613,11 @@ where
     #[inline]
     fn unhook(&mut self) {
         self.handler.dcs_unhook();
+    }
+
+    #[inline]
+    fn cancel(&mut self) {
+        self.handler.dcs_cancel();
     }
 
     #[inline]

@@ -482,6 +482,39 @@ fn cut_by_sync(data: &[u8]) -> bool {
         })
 }
 
+/// `data` for vte, which carries out an OSC that CAN or SUB cancelled: those are blanked with NUL.
+fn without_cancelled_strings(data: &[u8]) -> Vec<u8> {
+    use alacritty_terminal::vte::{Parser, Perform};
+    #[derive(Default)]
+    struct Osc {
+        ended: bool,
+        cancelled: bool,
+    }
+    impl Perform for Osc {
+        fn osc_dispatch(&mut self, _: &[&[u8]], _: bool) {
+            self.ended = true;
+        }
+        fn execute(&mut self, byte: u8) {
+            self.cancelled = self.ended && matches!(byte, 0x18 | 0x1a);
+        }
+    }
+    let mut out = data.to_vec();
+    let mut parser: Parser = Parser::new();
+    let mut start = 0;
+    for (i, b) in data.iter().enumerate() {
+        let mut osc = Osc::default();
+        parser.advance(&mut osc, &[*b]);
+        if osc.cancelled {
+            out[start..i].fill(0);
+        }
+        // The ESC of the last string or sequence that can have begun.
+        if *b == 0x1b {
+            start = i;
+        }
+    }
+    out
+}
+
 fn run_case(
     seed: u64,
     case: usize,
@@ -494,7 +527,8 @@ fn run_case(
     let mut a = Terminal::new(cols as u16, rows as u16, scrollback);
     // Keep the per-char grapheme path out of this test (see `differential_fast_path_graphemes_on`).
     a.set_grapheme_clusters(false);
-    if crate::fork_semantics(data) {
+    let for_vte = without_cancelled_strings(data);
+    if crate::fork_semantics(&for_vte) {
         // The fork dispatches these differently from upstream vte on purpose: no panic only.
         for r in chunks(rng, data) {
             a.feed(&data[r]);
@@ -513,14 +547,15 @@ fn run_case(
             .iter()
             .filter(|e| matches!(e, TermEvent::Bell))
             .count();
-        b.feed(&data[r.clone()]);
+        b.feed(&for_vte[r.clone()]);
         if i == check_at && comparable(&a, r.end) {
             compare(
                 &mut a,
                 &mut b,
                 bells,
                 &format!(
-                    "seed {seed:#x} case {case} after chunk {i} ({cols}x{rows}, sb {scrollback})"
+                    "seed {seed:#x} case {case} after chunk {i} ({cols}x{rows}, sb {scrollback}), input {:?}",
+                    String::from_utf8_lossy(&data[..r.end])
                 ),
             );
         }

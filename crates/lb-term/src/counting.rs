@@ -33,6 +33,8 @@ pub(crate) struct Extra {
     pub line_max: usize,
     /// The primary scrollback was cleared (ED 3, RIS) during this parse.
     pub history_cleared: bool,
+    /// How often that happened.
+    pub clears: u64,
     /// The view was scrolled back when this parse began: lines the primary screen had stored and
     /// dropped by then, and the scroll offset ([`Counting::hold_view`]).
     pub held: Option<(u64, usize)>,

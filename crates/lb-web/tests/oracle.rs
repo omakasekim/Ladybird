@@ -319,6 +319,16 @@ fn fuzz_against_lb_term() {
         "\x1b[s",
         "\x1b[u",
         "\x1b[3;1H\x1b[2L",
+        "\x1b[?69h\x1b[3;7s",
+        "\x1b[?69l",
+        "\x1b[1\"q",
+        "\x1b[\"q",
+        "\x1bV",
+        "\x1bW",
+        "\x1b[?2J",
+        "\x1b[2;2;3;5$z",
+        "\x1b[1;1;3;4;1;2;6;1$v",
+        "\x1b[2'}",
     ];
     let mut seed: u64 = 0x5eed_1ad7_b12d;
     let mut next = move || {
@@ -509,6 +519,256 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
     assert!(mirrored > 0);
 }
 
+/// Tokens for [`drawn_here`], whatever modes are on.
+const DRAWN: &[&str] = &[
+    "abc",
+    "hello world ",
+    "#[x]|~",
+    "\u{d55c}",
+    "\u{d55c}\u{ae00}",
+    "e\u{301}",
+    "\u{301}",
+    // Clusters: these become wide by a later char, some in the last column of a margin.
+    "\u{2764}",
+    "\u{fe0f}",
+    "\u{1f468}\u{200d}\u{1f469}",
+    "\u{1f1f0}\u{1f1f7}",
+    "\r\n",
+    "\n",
+    "\r",
+    "\x08",
+    "\x08\x08",
+    "\t",
+    "\x1b[I",
+    "\x1b[2Z",
+    "\x1b[H",
+    "\x1b[4;6H",
+    "\x1b[3;99H",
+    "\x1b[9D",
+    "\x1b[3C",
+    "\x1b[2A",
+    "\x1b[3B",
+    "\x1b[2E",
+    "\x1b[F",
+    "\x1b[3e",
+    "\x1b[2a",
+    "\x1b[9a",
+    "\x1b[4G",
+    "\x1b[2d",
+    "\x1bM",
+    "\x1bD",
+    "\x1bE",
+    "\x1b[2S",
+    "\x1b[T",
+    "\x1b[2J",
+    "\x1b[J",
+    "\x1b[1J",
+    "\x1b[3J",
+    "\x1b[K",
+    "\x1b[1K",
+    "\x1b[4X",
+    "\x1b[2P",
+    "\x1b[2@",
+    "\x1b[2L",
+    "\x1b[M",
+    "\x1b[2;5r",
+    "\x1b[r",
+    "\x1b[?6h",
+    "\x1b[?6l",
+    "\x1b[4h",
+    "\x1b[4l",
+    "\x1b[?7l",
+    "\x1b[?7h",
+    "\x1b7",
+    "\x1b8",
+    "\x1b[s",
+    "\x1b[u",
+    "\x1b#8",
+    "\x1b[3b",
+    "\x1b(0q\x1b(B",
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b[2\"q",
+    "\x1bV",
+    "\x1bW",
+    "\x1b[?2J",
+    "\x1b[?J",
+    "\x1b[?1J",
+    "\x1b[?3J",
+    "\x1b[?K",
+    "\x1b[?1K",
+    "\x1b[?2K",
+    "\x1b[1;1;3;3$z",
+    "\x1b[2;4$z",
+    "\x1b[1;1;3;3${",
+    "\x1b[${",
+    "\x1b[65;2;2;4;4$x",
+    "\x1b[113;1;3$x",
+    "\x1b[233;3;1;3$x",
+    "\x1b[1;1;2;2;1;3;3;1$v",
+    "\x1b[2;2;9;9;1;1;1;1$v",
+    "\x1b[1;1;3;6;1;2;3;1$v",
+    "\x1b[2'}",
+    "\x1b['~",
+    "\x1b6",
+    "\x1b9",
+    // Not these functions, though they look like them.
+    "\x1b[>1s",
+    "\x1b[=2;5s",
+    "\x1b[>4;2$z",
+    "\x1b[1;1;3;3$'z",
+    "\x1b[?1;1;3;3$z",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+    "\x1b[?47h",
+    "\x1b[?47l",
+    "\x1b[?1048h",
+    "\x1b[?1048l",
+    "\x1bc",
+    "\x1b[1;31m",
+    "\x1b[44m",
+    "\x1b[m",
+    "\x1b_Ga=T,f=32,s=2,v=2,i=3,c=4,r=3,q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\",
+    "\x1b[?2026h\x1b[1;1;2;3$zsync\r\n\x1b[K\x1b[?2026l",
+];
+
+/// The same screen, cursor and history as lb_term after every token, from the output alone:
+/// never a snapshot.
+fn drawn_here(name: &str, extra: &[&str], seed: u64) {
+    let mut seed = seed;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let cases: u32 = std::env::var("LB_WEB_FUZZ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    for case in 0..cases {
+        let (cols, rows) = (6 + (next() % 22) as u16, 3 + (next() % 7) as u16);
+        let n = 5 + next() % 60;
+        let mut picked: Vec<&str> = (0..n)
+            .map(|_| {
+                // One in five is about the modes under test.
+                let from = if next() % 5 == 0 { extra } else { DRAWN };
+                from[(next() % from.len() as u64) as usize]
+            })
+            .collect();
+        let cut = next() as usize;
+        let run = |p: &[&str]| -> Result<(), String> {
+            let mut t = Terminal::new(cols, rows, 500);
+            t.set_replies(false);
+            let mut w = WebTerm::new(cols, rows, 500);
+            for (i, tok) in p.iter().enumerate() {
+                t.feed(tok.as_bytes());
+                let (a, b) = tok.as_bytes().split_at(cut % tok.len());
+                w.feed(a);
+                w.feed(b);
+                let ctx = format!("after {i}: {:?}", &p[..=i]);
+                if w.gfx_resync() {
+                    return Err(format!("{ctx}: asked for a snapshot"));
+                }
+                same_screen(&t, &w, &ctx)?;
+            }
+            same_all(&mut t, &mut w, &format!("{p:?}"))
+        };
+        if run(&picked).is_ok() {
+            continue;
+        }
+        let mut i = 0;
+        while i < picked.len() {
+            let mut shorter = picked.clone();
+            shorter.remove(i);
+            if run(&shorter).is_err() {
+                picked = shorter;
+            } else {
+                i += 1;
+            }
+        }
+        panic!("{name} {case} {cols}x{rows}: {}", run(&picked).unwrap_err());
+    }
+}
+
+#[test]
+fn margins_protection_and_rectangles_are_drawn_here() {
+    let margins = [
+        "\x1b[?69h",
+        "\x1b[?69h\x1b[3;7s",
+        "\x1b[?69h\x1b[2;5s",
+        "\x1b[?69h\x1b[4s",
+        "\x1b[1;4s",
+        "\x1b[;99s",
+        "\x1b[7;3s",
+        "\x1b[?69l",
+        "\x1b[?1045h",
+        "\x1b[?1045l",
+    ];
+    drawn_here("margins", &margins, 0x0069_1ad7_b12d);
+}
+
+#[test]
+fn reverse_wraparound_is_drawn_here() {
+    let modes = [
+        "\x1b[?45h",
+        "\x1b[?45h",
+        "\x1b[?45l",
+        "\x1b[?1045h",
+        "\x1b[?1045l",
+        "a line longer than the screen is wide",
+        "\x1b[30D",
+    ];
+    drawn_here("reverse wraparound", &modes, 0x0045_1ad7_b12d);
+}
+
+/// A line that never scrolls away keeps the marks of its cells, however many it has had: a
+/// spinner with combining marks, redrawn all day.
+#[test]
+fn marks_do_not_run_out_on_one_line() {
+    let mut w = WebTerm::new(10, 2, 0);
+    let mut out = String::from("o\u{308}");
+    for _ in 0..70_000 {
+        out.push_str("\x1b[1;3He\u{301}");
+    }
+    w.feed(out.as_bytes());
+    assert_eq!(w.cell_text(0, 2), "e\u{301}");
+    assert_eq!(w.cell_text(0, 0), "o\u{308}", "the other cells keep theirs");
+}
+
+/// An image in a synchronized update goes where the cursor is at that point of the stream.
+#[test]
+fn images_in_a_synchronized_update_are_in_order() {
+    let mut w = WebTerm::new(20, 6, 0);
+    w.feed(b"\x1b[?2026h\x1b[4;5H\x1b_Ga=T,f=32,s=2,v=2,q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\x");
+    assert!(w.in_sync());
+    w.feed(b"\x1b[?2026l");
+    assert!(!w.in_sync());
+    let at = w.gfx_visible();
+    assert_eq!(at[2..4], [3, 4], "row and column");
+    assert_eq!(w.cursor()[..2], [3, 6]);
+}
+
+/// XTSHIFTESCAPE (`CSI > Ps s`) is not DECSLRM.
+#[test]
+fn other_sequences_that_end_in_s_leave_the_margins() {
+    let mut w = WebTerm::new(20, 4, 0);
+    w.feed(b"\x1b[?69h\x1b[2;9H\x1b[>1sx");
+    assert_eq!(w.cursor()[..2], [1, 9]);
+}
+
+/// A row whose last cell was printed again ends there: copying puts a line break after it.
+#[test]
+fn a_row_that_no_longer_wraps_is_copied_with_a_break() {
+    let mut w = WebTerm::new(5, 3, 0);
+    w.feed(b"abcdefg");
+    assert_eq!(w.text(0, 0, 1, 5), "abcdefg");
+    w.feed(b"\x1b[1;5HX");
+    assert_eq!(w.text(0, 0, 1, 5), "abcdX\nfg");
+    w.feed(b"\x1b[2;1Habcde\x1b[1;1Habcdefg\x1b#8");
+    assert_eq!(w.text(0, 0, 1, 5), "EEEEE\nEEEEE");
+}
+
 /// Ordinary output never asks for a snapshot, whatever modes are on without effect.
 #[test]
 fn ordinary_output_asks_for_nothing() {
@@ -517,14 +777,13 @@ fn ordinary_output_asks_for_nothing() {
     w.feed(b"\x1b[?2026h\x1b[31m# [ok] {x}\x1b[m\r\n\x1b[?2026l\x1b[K\x1b[2J\x1b[H12\x08\x1b[D");
     w.feed(b"\x1b]11;#112233\x07\x1b]4;1;rgb:aa/bb/cc\x1b\\\x1b]0;#1 title\x07");
     assert!(!w.gfx_resync());
-    w.feed(b"\x1b[5;20s");
-    assert!(w.gfx_resync(), "margins");
-    w.feed(b"x");
-    assert!(w.gfx_resync(), "output inside margins");
-    w.feed(b"\x1b[?69l");
-    let _ = w.gfx_resync();
-    w.feed(b"x");
-    assert!(!w.gfx_resync(), "margins are off again");
+    // Margins, protected cells, rectangles and columns are drawn here, in a synchronized
+    // update too.
+    w.feed(b"\x1b[?2026h\x1b[5;20sx\r\n\x1b[2S\x1b[1;1;3;3$z\x1b[?2J\x1b[2'}\x1bVa\x1bW\x1b[2J");
+    w.feed(b"\x1b[?2026l\x08\x08\x08");
+    assert!(w.gfx_resync(), "mode 45 at the left margin");
+    w.feed(b"\x1b[?45l\x08\x08\x08\x1b[?69lx");
+    assert!(!w.gfx_resync());
     for osc in ["11;rgbi:0/0.5/1", "4;1;#12345", "10;rgb:+1/2/3"] {
         w.feed(format!("\x1b]{osc}\x07").as_bytes());
         assert!(w.gfx_resync(), "{osc}");

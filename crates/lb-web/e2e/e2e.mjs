@@ -12,6 +12,7 @@ import { createServer } from 'node:net';
 import { deflateSync } from 'node:zlib';
 import { launch } from './cdp.mjs';
 import { v8 } from './v8.mjs';
+import { v9 } from './v9.mjs';
 
 const [chrome, root, out] = process.argv.slice(2);
 const bin = (n) => join(root, 'target', 'debug', n);
@@ -76,7 +77,7 @@ main: try {
   lb('send', '--raw', 'demo', "printf 'hello \\344\\270\\226 web\\n'\r");
   const share = lb('share', 'create', '--pane', 'demo', '--label', 'phone', '--web');
   const shareUrl = share.match(/browser: (\S+)/)?.[1];
-  ok('lb share create --web prints a /app#token= link', shareUrl && /^http:\/\/127\.0\.0\.1:\d+\/app#token=lbs_[0-9a-f]+$/.test(shareUrl), shareUrl);
+  ok('lb share create --web prints a /app/#token= link', shareUrl && /^http:\/\/127\.0\.0\.1:\d+\/app\/#token=lbs_[0-9a-f]+$/.test(shareUrl), shareUrl);
   const viewUrl = lb('share', 'create', '--pane', 'demo', '--read-only', '--web').match(/browser: (\S+)/)?.[1];
 
   // --ignore-certificate-errors (in cdp.mjs): the TLS phase uses ladybirdd's self-signed cert.
@@ -105,6 +106,7 @@ main: try {
   if (process.env.LB_E2E_ONLY === 'v6') { await v6(base, sf, open); break main; }
   const ctx = { ok, bin, tmp, env, out, chrome, freePort, extra };
   if (process.env.LB_E2E_ONLY === 'v8') { await v8(ctx); break main; }
+  if (process.env.LB_E2E_ONLY === 'v9') { await v9(ctx); break main; }
 
   // ---- controller (share token) --------------------------------------------------------
   const p = await open(shareUrl);
@@ -167,7 +169,7 @@ main: try {
   lb('run', '--split', 'right', '--label', 'side', '--', '/usr/bin/env', 'PS1=% ', '/bin/sh', '-i');
   lb('run', '--split', 'tab', '--label', 'second', '--', '/bin/sh', '-c', 'echo second tab; sleep 600');
   await sleep(400);
-  const o = await open(`${base}/app#token=${sf.token}`, 1200, 700);
+  const o = await open(`${base}/app/#token=${sf.token}`, 1200, 700);
   await sleep(300);
   ok('owner role', (await o.evaluate(() => window.__lb.role())) === 'owner');
   const tabs = await o.evaluate(() => window.__lb.tabs());
@@ -203,7 +205,7 @@ main: try {
     "printf '\\033[38;2;255;120;0mtruecolor\\033[0m ┌──┬──┐ │한│글│ └──┴──┘ 🦀 e\\314\\201\\n'; sleep 600");
   await sleep(500);
   {
-    const c = await open(`${base}/app#token=${sf.token}`, 900, 400);
+    const c = await open(`${base}/app/#token=${sf.token}`, 900, 400);
     await c.evaluate(() => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes('colors'))?.click());
     await c.waitForFunction(() => window.__lb.ready() && (window.__lb.text() || '').includes('truecolor'), { timeout: 5000 }).catch(() => {});
     ok('attributes and colours render without errors', ((await screen(c)) || '').includes('truecolor') && c.errors.length === 0, c.errors.join(' | '));
@@ -214,6 +216,7 @@ main: try {
   await v5(base, sf, open);
   await v6(base, sf, open);
   await v8(ctx);
+  await v9(ctx);
 
   // ---- TLS: https page, wss socket, same-origin check on the secure scheme ---------------
   {
@@ -226,7 +229,7 @@ main: try {
       const tlb = (...a) => execFileSync(bin('lb'), a, { env: tenv, encoding: 'utf8' }).trim();
       tlb('run', '--label', 'tls', '--', '/bin/sh', '-c', 'echo over-tls; sleep 600');
       const link = tlb('share', 'create', '--pane', 'tls', '--web').match(/browser: (\S+)/)?.[1] || '';
-      ok('TLS server: --web prints an https link', /^https:\/\/[^/]+:\d+\/app#token=lbs_/.test(link), link);
+      ok('TLS server: --web prints an https link', /^https:\/\/[^/]+:\d+\/app\/#token=lbs_/.test(link), link);
       // The hostname may not resolve here: same server through 127.0.0.1.
       const url = link.replace(/^https:\/\/[^/]+:/, 'https://127.0.0.1:');
       const t = await open(url);
@@ -243,7 +246,7 @@ main: try {
 
   // ---- a bad token ends at the login form --------------------------------------------------
   const bad = await browser.newPage();
-  await bad.goto(`${base}/app#token=lbs_${'0'.repeat(64)}`);
+  await bad.goto(`${base}/app/#token=lbs_${'0'.repeat(64)}`);
   await bad.waitForFunction(() => !document.getElementById('login').hidden, { timeout: 15000 }).catch(() => {});
   ok('bad token: login form with a message', await bad.$eval('#login', (e) => !e.hidden));
 } catch (e) {
@@ -262,7 +265,7 @@ main: try {
 
 // ---- v0.5: mouse, images, OSC 52, mobile, reconnect ---------------------------------------
 async function v5(base, sf, open) {
-  const owner = `${base}/app#token=${sf.token}`;
+  const owner = `${base}/app/#token=${sf.token}`;
   async function ownerOn(label, w = 1000, h = 600) {
     const pg = await open(owner, w, h);
     await pg.evaluate((l) => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes(l))?.click(), label);
@@ -454,9 +457,6 @@ async function v5(base, sf, open) {
     ok('PWA: the service worker registers', !!swState, String(swState));
     const manifest = await pg.evaluate(async () => (await fetch('/app/manifest.json')).json());
     ok('PWA: manifest with 192/512 PNG icons and standalone display', manifest.display === 'standalone' && manifest.icons.some((i) => i.sizes === '512x512'));
-    // `ready` waits for a registration covering this page. A `/app#token=` link loads `/app`,
-    // which is outside the `/app/` scope until the client's replaceState (and a reload) moves
-    // it there, so wait for the worker itself instead.
     await pg.waitForFunction(async () => (await navigator.serviceWorker.getRegistration('/app/'))?.active?.state === 'activated', { timeout: 5000 }).catch(() => {});
     await sleep(500);
     const cached = await pg.evaluate(async () => (await caches.keys()).length && (await (await caches.open((await caches.keys())[0])).keys()).map((r) => new URL(r.url).pathname));
@@ -483,7 +483,7 @@ async function v5(base, sf, open) {
 
 // ---- v0.6: scrollback, resize, iTerm2, bracketed paste, revoked share, phone layout ----------
 async function v6(base, sf, open) {
-  const owner = `${base}/app#token=${sf.token}`;
+  const owner = `${base}/app/#token=${sf.token}`;
   async function ownerOn(label, w = 1000, h = 600) {
     const pg = await open(owner, w, h);
     await pg.evaluate((l) => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes(l))?.click(), label);

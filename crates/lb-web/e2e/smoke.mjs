@@ -162,7 +162,7 @@ async function main(root) {
   await sleep(200);
   const lb = (...a) => execFileSync(bin('lb'), a, { env: srvEnv, encoding: 'utf8' }).trim();
   const base = `http://127.0.0.1:${port}`;
-  const ownerUrl = () => `${base}/app#token=${JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token}`;
+  const ownerUrl = () => `${base}/app/#token=${JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token}`;
 
   // The client files, as the server serves them.
   const dir = mkdtempSync('/tmp/lbs-app-');

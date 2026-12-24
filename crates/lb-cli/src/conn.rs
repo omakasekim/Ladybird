@@ -329,7 +329,7 @@ impl Conn {
                 "{} (the running server is Ladybird {v}, this lb is {}). {}",
                 e.message,
                 lb_proto::VERSION,
-                if major_minor(&v) < major_minor(lb_proto::VERSION) {
+                if lb_common::version::newer(lb_proto::VERSION, &v) {
                     "Restart it to upgrade: lb kill-server, then any lb command. Sessions, \
                      layouts and scrollback are kept; running programs are stopped"
                 } else {
@@ -400,12 +400,6 @@ fn lost(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("lost the connection to the server: {e}")
 }
 
-/// (major, minor) of a version like `0.6.0`.
-pub fn major_minor(v: &str) -> Option<(u32, u32)> {
-    let mut it = v.split(['.', '-', '+']);
-    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
-}
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// TCP connect with a timeout per resolved address.
@@ -461,14 +455,6 @@ mod tests {
             (FRAME_BINARY, &[1, 2, 0, 0, 0, b'x'][..])
         );
         assert!(fr.read(&mut r).unwrap().is_none());
-    }
-
-    #[test]
-    fn versions_compare() {
-        assert_eq!(major_minor("0.6.0"), Some((0, 6)));
-        assert_eq!(major_minor("1.10-rc1"), Some((1, 10)));
-        assert!(major_minor("0.9.3") < major_minor("0.10.0"));
-        assert_eq!(major_minor("dev"), None);
     }
 
     #[test]

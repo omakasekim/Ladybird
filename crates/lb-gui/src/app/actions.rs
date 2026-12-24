@@ -29,14 +29,25 @@ use lb_term::search::escape as regex_escape;
 impl App {
     pub(crate) fn key_input(&mut self, ev: &KeyEvent) {
         let base = ev.key_without_modifiers();
-        let mut press = crate::term::keys::translate(ev, &base, None, self.mods);
+        let press = crate::term::keys::translate(ev, &base, None, self.mods);
+        self.key_event(press, &ev.logical_key, ev.physical_key, ev.text.as_deref());
+    }
+
+    /// The rest of a key event: everything but what only winit can make.
+    pub(crate) fn key_event(
+        &mut self,
+        mut press: crate::term::keys::Press,
+        logical: &winit::keyboard::Key,
+        physical: winit::keyboard::PhysicalKey,
+        text: Option<&str>,
+    ) {
         // Setting `option_as_alt = false` (macOS): Option types the layout's characters.
         if cfg!(target_os = "macos")
             && press.mods.alt
             && !press.mods.ctrl
             && !press.mods.super_
             && !self.setting_on("option_as_alt", true)
-            && let winit::keyboard::Key::Character(s) = &ev.logical_key
+            && let winit::keyboard::Key::Character(s) = logical
             && let Some(c) = s.chars().next()
         {
             press.mods.alt = false;
@@ -52,18 +63,18 @@ impl App {
         // A Hangul commit can swallow the press of the key that ended it (app/ime.rs):
         // replay its release as the press.
         let replayed = self.ime_fix.on_key(
-            ev.physical_key,
-            &ev.logical_key,
-            ev.state == winit::event::ElementState::Pressed,
+            physical,
+            logical,
+            press.action != KeyAction::Release,
             &korean_input_source,
         );
         let replay_text = if replayed {
             press.action = KeyAction::Press;
-            super::ime::replay_text(&ev.logical_key)
+            super::ime::replay_text(logical)
         } else {
             None
         };
-        let ev_text: Option<&str> = ev.text.as_deref().or(replay_text.as_deref());
+        let ev_text: Option<&str> = text.or(replay_text.as_deref());
         let pressed = press.action != KeyAction::Release;
         // Hint mode eats letters; copy mode every key but cmd chords (app/keyboard.rs).
         if pressed && self.hints.is_some() {
@@ -203,6 +214,9 @@ impl App {
             "close.undo" => self.undo_close(),
             "layouts.open" | "layouts.save" => self.layouts_action(name, &args),
             "pane.zoom" => self.call_focus("pane.zoom", json!({})),
+            n if n.starts_with("pane.move.") => {
+                self.call_focus("pane.swap", json!({ "direction": &n[10..] }));
+            }
             "pane.fork" => self.call_focus("pane.fork", json!({})),
             "pane.restart" => self.call_focus("pane.restart", json!({})),
             n if n.starts_with("pane.focus.") => {
@@ -245,11 +259,17 @@ impl App {
                 );
             }
             "tab.new" => {
-                if let Some(f) = focus {
-                    self.call(&f.server, "tab.create", json!({ "session": f.session }));
-                } else {
-                    self.call(super::LOCAL, "session.create", json!({}));
+                let Some(f) = focus else {
+                    return self.open_new(None, "session.create", json!({}));
+                };
+                // Where you are, as a split does.
+                let pane = self.state.servers.get(&f.server);
+                let pane = pane.and_then(|s| s.panes.get(&f.pane));
+                let mut p = json!({ "session": f.session });
+                if let Some(cwd) = pane.map(|p| &p.cwd).filter(|c| !c.is_empty()) {
+                    p["cwd"] = json!(cwd);
                 }
+                self.open_new(Some(f.server), "tab.create", p);
             }
             "tab.rename" => {
                 if let Some(f) = focus {
@@ -306,10 +326,7 @@ impl App {
                 }));
             }
             "session.new" => {
-                let server = focus
-                    .map(|f| f.server)
-                    .unwrap_or_else(|| super::LOCAL.to_string());
-                self.call(&server, "session.create", json!({}));
+                self.open_new(focus.map(|f| f.server), "session.create", json!({}));
             }
             "session.picker" => self.toggle_overlay(Overlay::Picker),
             "palette.open" => {
@@ -323,6 +340,7 @@ impl App {
                 self.toggle_overlay(Overlay::Agents);
                 self.refresh_agent_lines(true);
             }
+            "agents.next" => self.next_agent(),
             "fleet.open" => self.fleet_action(&args),
             "fleet.do" => self.fleet_do(&args),
             "settings.open" => match args.get("key").and_then(Value::as_str) {
@@ -388,13 +406,26 @@ impl App {
                 }
             }
             "search.open" => {
-                for v in self.panes.values_mut() {
-                    v.blocks.search_scope = None;
+                if self.state.overlays.find_all {
+                    // From all panes back to this one, with the same text.
+                    self.state.overlays.find_all = false;
+                    let (query, regex, case) = self.chrome.find_all.query();
+                    self.chrome.search.start(&query);
+                    self.find_here(query, regex, case);
+                } else if self.state.search.is_some() && self.chrome.search.focused() {
+                    self.find_all_open();
+                } else {
+                    let (query, regex, case) = self.chrome.search.query();
+                    self.chrome.search.start(&query);
+                    self.find_here(query, regex, case);
                 }
-                self.state.search = Some(SearchView {
-                    case: false,
-                    ..Default::default()
-                });
+            }
+            "search.all" => {
+                if self.state.overlays.find_all {
+                    self.state.overlays.find_all = false;
+                } else {
+                    self.find_all_open();
+                }
             }
             "hints.open" => self.open_quick_select(true),
             "hints.select" => self.open_quick_select(false),
@@ -482,9 +513,14 @@ impl App {
 
     /// What the palette searches besides actions: SSH hosts and the layouts.
     fn load_palette_sources(&mut self) {
-        let hosts = lb_remote::ssh_config::SshConfig::load_user()
-            .map(|c| c.aliases())
-            .unwrap_or_default();
+        // Not the hosts of whoever runs the tests.
+        let hosts = if cfg!(test) {
+            Vec::new()
+        } else {
+            lb_remote::ssh_config::SshConfig::load_user()
+                .map(|c| c.aliases())
+                .unwrap_or_default()
+        };
         if *self.state.hosts != hosts {
             self.state.hosts = std::sync::Arc::new(hosts);
         }
@@ -503,6 +539,7 @@ impl App {
             Overlay::Agents => &mut o.agents,
             Overlay::Layouts => &mut o.layouts,
             Overlay::Fleet => &mut o.fleet,
+            Overlay::FindAll => &mut o.find_all,
         };
         *slot = !*slot;
         if matches!(which, Overlay::Layouts) && self.state.overlays.layouts {
@@ -670,10 +707,16 @@ impl App {
                     .as_ref()
                     .is_none_or(|o| o.tab != f.tab || o.server != f.server);
                 if changed_tab {
-                    self.call(&f.server, "tab.focus", json!({ "tab": f.tab }));
+                    let id = self
+                        .net
+                        .call(&f.server, "tab.focus", json!({ "tab": f.tab }));
+                    self.calls.insert(id, Pending::Focus(f.clone()));
                 }
                 if !f.pane.is_empty() {
-                    self.call(&f.server, "pane.focus", json!({ "target": f.pane }));
+                    let id = self
+                        .net
+                        .call(&f.server, "pane.focus", json!({ "target": f.pane }));
+                    self.calls.insert(id, Pending::Focus(f.clone()));
                 }
                 // Optimistic local update so the switch is instant.
                 if let Some(sv) = self.state.servers.get_mut(&f.server)
@@ -705,6 +748,7 @@ impl App {
                     Overlay::Agents => o.agents = open,
                     Overlay::Layouts => o.layouts = open,
                     Overlay::Fleet => o.fleet = open,
+                    Overlay::FindAll => o.find_all = open,
                 }
                 if !was_history && self.state.overlays.history {
                     self.load_history();
@@ -813,6 +857,8 @@ impl App {
             }
             Intent::Search { query, regex, case } => self.search(query, regex, case),
             Intent::SearchStep(d) => self.search_step(d),
+            Intent::FindAll { query, regex, case } => self.find_all_typed(query, regex, case),
+            Intent::FindAllGo(to) => self.find_all_go(to),
             Intent::SearchClose => {
                 self.state.search = None;
                 self.search_query = None;
@@ -954,6 +1000,45 @@ impl App {
 
     // ----- search -----
 
+    /// Opens the find field on the focused pane.
+    fn find_here(&mut self, query: String, regex: bool, case: bool) {
+        for v in self.panes.values_mut() {
+            v.search = None;
+            v.blocks.search_scope = None;
+        }
+        self.state.search = Some(SearchView {
+            regex,
+            case,
+            ..Default::default()
+        });
+        self.search_query = Some((query, regex, case));
+        self.search_on = None;
+    }
+
+    /// The open find field searches the pane it is drawn on: again after the focus moved, or after
+    /// the pane was attached anew.
+    pub(crate) fn follow_search(&mut self) {
+        let (Some(sv), Some(q)) = (&self.state.search, &self.search_query) else {
+            return;
+        };
+        let Some(k) = self.focused_key() else { return };
+        let Some(v) = self.panes.get(&k) else { return };
+        let here = self.search_on.as_ref() == Some(&k);
+        if here && (v.search.is_some() || sv.error.is_some() || q.0.is_empty()) {
+            return;
+        }
+        let scoped = v.blocks.search_scope.is_some();
+        let (query, regex, case) = q.clone();
+        for v in self.panes.values_mut() {
+            v.search = None;
+        }
+        if let Some(sv) = &mut self.state.search {
+            sv.scoped = scoped;
+        }
+        self.search(query, regex, case);
+        self.redraw();
+    }
+
     fn search(&mut self, query: String, regex: bool, case: bool) {
         let Some(k) = self.focused_key() else { return };
         self.search_query = Some((query.clone(), regex, case));
@@ -965,6 +1050,7 @@ impl App {
         let Some(v) = self.panes.get_mut(&k) else {
             return;
         };
+        self.search_on = Some(k);
         let sv = self.state.search.get_or_insert_with(SearchView::default);
         sv.regex = regex;
         sv.case = case;
@@ -988,15 +1074,16 @@ impl App {
                 sv.total = s.count();
                 sv.busy = !done;
                 sv.error = None;
-                // Nearest match above the cursor becomes current (the incremental path does
-                // the same when it finishes).
-                let current = if done {
-                    s.nearest_from((v.term.lock().cursor_abs_line(), 0), false)
-                } else {
-                    None
+                let mut s = SearchState {
+                    search: s,
+                    current: None,
                 };
-                sv.current = current.map_or(0, |i| i + 1);
-                v.search = Some(SearchState { search: s, current });
+                // The incremental path does the same when it finishes.
+                if done {
+                    s.start(&mut v.term.lock());
+                }
+                sv.current = s.current.map_or(0, |i| i + 1);
+                v.search = Some(s);
             }
             Err(e) => {
                 sv.error = Some(e);
@@ -1017,13 +1104,7 @@ impl App {
         };
         s.current = s.search.nearest_from(at, d > 0);
         if let Some(m) = s.current.and_then(|i| s.search.matches().get(i).copied()) {
-            let mut t = v.term.lock();
-            let rows = t.rows() as i64;
-            let top = t.viewport_to_abs(0);
-            if m.start.0 < top || m.start.0 >= top + rows {
-                let first = t.first_abs_line();
-                t.scroll_to_abs_line((m.start.0 - rows / 2).max(first));
-            }
+            super::find_all::center(&mut v.term.lock(), m.start.0);
         }
         if let Some(sv) = &mut self.state.search {
             sv.current = s.current.map_or(0, |i| i + 1);
@@ -1354,6 +1435,10 @@ fn goto_index(i: i64, n: usize) -> Option<usize> {
 }
 
 fn spawn_detached(argv: &[String]) {
+    // Nothing opens on the screen of whoever runs the tests.
+    if cfg!(test) {
+        return;
+    }
     let Some((prog, args)) = argv.split_first() else {
         return;
     };

@@ -60,7 +60,7 @@ restart or a crash.
 
 **Agent aware**<br>
 Detects Claude Code, Codex, Gemini and aider. Status dots on tabs, a sidebar grouped by
-*needs you / working / done*, and a dock badge when something waits on you. Desktop
+*needs you / working / done*, and a dock badge when something waits on you; cmd+shift+j goes there. Desktop
 notifications are opt-in (`notifications = true`).
 
 </td>
@@ -165,6 +165,7 @@ TOML graph of agent and shell tasks that survives restarts ([`docs/plans.md`](do
 **History and search**<br>
 Every command from shell integration is indexed with its directory, exit code and output.
 `lb history`, `lb search` across all panes and servers, and a History finder (cmd+y).
+cmd+f finds in the pane, cmd+f again in all panes, and Enter goes to the line.
 
 </td>
 </tr>
@@ -282,7 +283,7 @@ Kitty animation and relative placements, animated GIFs and one memory budget for
 [CLI](docs/cli.md), [config](docs/config.md), [MCP](docs/mcp.md), [plans](docs/plans.md),
 [fleets](docs/fleet.md), [SSH](docs/ssh.md), [web](docs/web.md), [sharing](docs/sharing.md), [runbooks](docs/runbooks.md),
 [bidi](docs/bidi.md), [graphics](docs/graphics.md), [attention](docs/attention.md),
-[sessions](docs/sessions.md), [goldens](docs/goldens.md), [security](docs/SECURITY.md),
+[sessions](docs/sessions.md), [goldens](docs/goldens.md), [speed check](docs/speed.md), [security](docs/SECURITY.md),
 [architecture](docs/ARCHITECTURE.md).
 
 </td>

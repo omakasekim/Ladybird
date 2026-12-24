@@ -862,9 +862,9 @@ fn tools_call(st: &Arc<State>, id: Value, params: Value, modern: bool) {
 
 /// A tool execution error: reported in the result so the model can correct itself.
 fn tool_error(e: &anyhow::Error) -> Value {
-    let msg = match e.downcast_ref::<ServerError>() {
-        Some(se) => format!("{}: {}", se.code, se.message),
-        None => format!("{e:#}"),
+    let msg = match crate::advice::explain(e) {
+        (text, Some(step)) => format!("{text}\n{step}"),
+        (text, None) => text,
     };
     json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
 }
@@ -1146,10 +1146,14 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
         }
         "attention" => {
             let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
-            let r = ctx.connect()?.call(
+            let mut r = ctx.connect()?.call(
                 "attention.list",
                 json!({ "agents": flag("agents"), "needs": !flag("all") }),
             )?;
+            // The whole screen of every waiting pane, for people who answer; `capture` reads one.
+            for p in r["panes"].as_array_mut().into_iter().flatten() {
+                p.as_object_mut().map(|p| p.remove("ask"));
+            }
             ok(r)
         }
         "ack_attention" => {

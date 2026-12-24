@@ -38,6 +38,7 @@ const KO: &[(&str, &str)] = &[
     ("Copy Context\u{2026}", "컨텍스트 복사하기\u{2026}"),
     ("Send Context\u{2026}", "컨텍스트 보내기\u{2026}"),
     ("Find\u{2026}", "찾기\u{2026}"),
+    ("Find in All Panes\u{2026}", "모든 패널에서 찾기\u{2026}"),
     ("Open Link or File\u{2026}", "링크 또는 파일 열기\u{2026}"),
     ("Clear", "지우기"),
     ("View", "보기"),

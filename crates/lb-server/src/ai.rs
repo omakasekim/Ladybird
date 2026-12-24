@@ -46,9 +46,7 @@ pub fn context(srv: &Server, p: &Value) -> ApiResult<Value> {
         .get("lines")
         .and_then(Value::as_u64)
         .map_or(DEFAULT_LINES, |n| (n as usize).clamp(1, MAX_LINES));
-    let rt = srv
-        .pane_rt(num)
-        .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+    let rt = srv.terminal(num)?;
     let (block, mut output) = {
         let inner = rt.inner.lock();
         let blocks = inner.term.blocks();

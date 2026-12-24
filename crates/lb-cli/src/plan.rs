@@ -20,6 +20,7 @@ use crate::worktree::{self, Worktree};
 use crate::{Ctx, agent};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Args, Subcommand};
+use lb_common::clock::{Reading, Stamp};
 use lb_common::worktree as wt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -136,15 +137,9 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
             run_loop(ctx, &st.id, true)
         }
         PlanCmd::Resume { id, detach: d } => {
-            let st = load(ctx, &id)?;
-            if runner_alive(ctx, &st) {
-                bail!(
-                    "plan {id} is still running (runner pid {})",
-                    st.runner_pid.unwrap_or(0)
-                );
-            }
+            let st = resumable(ctx, &id)?;
             if st.state.is_terminal() {
-                ctx.out(&json!(st), || render(&st, now_f()))?;
+                ctx.out(&json!(st), || render(&st, &lb_common::clock::now()))?;
                 return Ok(st.exit_code());
             }
             if d {
@@ -168,7 +163,7 @@ pub fn run(ctx: &Ctx, cmd: PlanCmd) -> Result<i32> {
                 let mut v = json!(st);
                 v["runner_alive"] = json!(!dead_runner && !st.state.is_terminal());
                 ctx.out(&v, || {
-                    let mut s = render(&st, now_f());
+                    let mut s = render(&st, &lb_common::clock::now());
                     if dead_runner {
                         s.push_str(&format!(
                             "runner is not running: lb plan resume {}\n",
@@ -710,7 +705,10 @@ pub struct Task {
     pub pane: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<f64>,
-    /// The start on a clock that nobody can set: the time limit counts on it.
+    /// The start on a clock that nobody can set, for the time limit and the times shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Stamp>,
+    /// The same in the runner that has the task.
     #[serde(skip)]
     since: Option<Instant>,
     /// Seconds it ran, on the same clock.
@@ -749,8 +747,14 @@ pub struct PlanState {
     pub file: Option<String>,
     pub state: PlanStateKind,
     pub created_at: f64,
+    /// `created_at` on a clock that nobody can set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Stamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<f64>,
+    /// Seconds from the start to the end, on the same clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_pid: Option<u32>,
     /// `pid:started_at` of the server the running panes live on.
@@ -770,17 +774,26 @@ pub struct PlanState {
     pub tasks: Vec<Task>,
 }
 
+/// Seconds since a start. The computer's clock is asked only when there is nothing better: for a
+/// start saved before 0.9, or when the computer was restarted since.
+fn passed(start: Option<&Stamp>, at: f64, now: &Reading) -> f64 {
+    start
+        .and_then(|s| s.seconds(now))
+        .unwrap_or(now.wall_ms as f64 / 1000.0 - at)
+}
+
 impl Task {
     fn finish(&mut self, now: f64) {
         self.finished_at = Some(now);
         self.ran_s = self.since.map(|s| s.elapsed().as_secs_f64());
     }
 
-    /// A runner takes over a running task: how long it has run is only known from the computer's
-    /// clock. From here on that clock can be set without ending (or never ending) the task.
-    fn take_over(&mut self, now: f64) {
+    /// A runner takes over a running task. From here on the computer's clock can be set without
+    /// ending (or never ending) it.
+    fn take_over(&mut self, now: &Reading) {
         self.since = self.started_at.map(|s| {
-            let ran = Duration::try_from_secs_f64((now - s).max(0.0)).unwrap_or_default();
+            let ran = passed(self.start.as_ref(), s, now).max(0.0);
+            let ran = Duration::try_from_secs_f64(ran).unwrap_or_default();
             let at = Instant::now();
             at.checked_sub(ran).unwrap_or(at)
         });
@@ -788,6 +801,11 @@ impl Task {
 }
 
 impl PlanState {
+    fn finish(&mut self) {
+        let now = lb_common::clock::now();
+        self.finished_at = Some(now.wall_ms as f64 / 1000.0);
+        self.took_s = Some(passed(self.start.as_ref(), self.created_at, &now).max(0.0));
+    }
     fn count(&self, s: TaskState) -> usize {
         self.tasks.iter().filter(|t| t.state == s).count()
     }
@@ -901,6 +919,7 @@ fn create_state(ctx: &Ctx, plan: Plan, hooks: Hooks, file: Option<String>) -> Re
                 attempt: 0,
                 pane: None,
                 started_at: None,
+                start: None,
                 since: None,
                 ran_s: None,
                 finished_at: None,
@@ -926,6 +945,8 @@ fn create_state(ctx: &Ctx, plan: Plan, hooks: Hooks, file: Option<String>) -> Re
         file,
         state: PlanStateKind::Running,
         created_at: now_f(),
+        start: Some(lb_common::clock::now().into()),
+        took_s: None,
         finished_at: None,
         runner_pid: None,
         server: None,
@@ -966,6 +987,7 @@ fn detach(ctx: &Ctx, id: &str) -> Result<()> {
         .stderr(log2);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    lb_common::child::only_stdio(&mut cmd);
     // The runner records its own pid (writing it here could overwrite its first progress).
     let mut child = cmd.spawn().context("starting the plan runner")?;
     // In a process that goes on (`lb mcp`) a finished runner would stay as a zombie.
@@ -1005,6 +1027,25 @@ fn lock_runner(ctx: &Ctx, st: &PlanState, look: bool) -> Result<Option<std::fs::
         Err(std::fs::TryLockError::Error(e)) => {
             Err(e).with_context(|| format!("locking {}", p.display()))
         }
+    }
+}
+
+/// The plan, if no runner has it. A program that a killed runner was just starting has a copy of
+/// the runner's lock for a moment, so with a runner that is gone one look is not an answer.
+fn resumable(ctx: &Ctx, id: &str) -> Result<PlanState> {
+    let t = Instant::now();
+    loop {
+        let st = load(ctx, id)?;
+        if !runner_alive(ctx, &st) {
+            return Ok(st);
+        }
+        if st.runner_pid.is_some_and(pid_alive) || t.elapsed() > Duration::from_secs(2) {
+            bail!(
+                "plan {id} is still running (runner pid {}); lb plan status {id} --watch follows it",
+                st.runner_pid.unwrap_or(0)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1097,7 +1138,7 @@ fn apply_cancel(st: &mut PlanState, mut conn: Option<&mut crate::conn::Conn>) {
         }
     }
     st.state = PlanStateKind::Cancelled;
-    st.finished_at = Some(now);
+    st.finish();
     st.runner_pid = None;
 }
 
@@ -1323,7 +1364,7 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
                 continue;
             }
             if st.tasks[i].since.is_none() {
-                st.tasks[i].take_over(now_f());
+                st.tasks[i].take_over(&lb_common::clock::now());
             }
             let Some(out) = check(&mut r, &st.tasks[i], &snap) else {
                 dirty |= tell_cut_off(&mut r, &mut st, i, &snap);
@@ -1396,7 +1437,7 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
             } else {
                 PlanStateKind::Failed
             };
-            st.finished_at = Some(now_f());
+            st.finish();
             st.runner_pid = None;
             save(ctx, &st)?;
             r.log(&st, st.state.as_str());
@@ -1418,7 +1459,7 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
     r.drain_hooks();
     if r.verbose && !ctx.json_mode() {
         let st = load(ctx, id)?;
-        print!("{}", render(&st, now_f()));
+        print!("{}", render(&st, &lb_common::clock::now()));
     } else if ctx.json_mode() {
         let st = load(ctx, id)?;
         ctx.out(&json!(st), String::new)?;
@@ -1455,6 +1496,7 @@ fn after_restart(r: &mut Runner, st: &mut PlanState) {
         t.attempt = t.attempt.saturating_sub(1);
         t.state = TaskState::Pending;
         t.started_at = None;
+        t.start = None;
         changed = true;
     }
     if changed {
@@ -1624,6 +1666,7 @@ fn finish_attempt(r: &mut Runner, st: &mut PlanState, i: usize, out: Outcome) {
             t.state = TaskState::Pending;
             t.pane = None;
             t.started_at = None;
+            t.start = None;
             t.reason = Some(format!("retrying after: {}", out.reason));
             if let Some(p) = &pane {
                 let _ = r.call("pane.close", json!({ "target": p }));
@@ -1671,6 +1714,7 @@ fn start(r: &mut Runner, st: &mut PlanState, i: usize) {
             t.pane = Some(pane.clone());
             t.state = TaskState::Running;
             t.started_at = Some(now_f());
+            t.start = Some(lb_common::clock::now().into());
             t.since = Some(Instant::now());
             t.reason = None;
             let msg = format!("{} started in {pane} (attempt {})", t.spec.id, t.attempt);
@@ -1886,15 +1930,18 @@ fn dur(s: f64) -> String {
     }
 }
 
-pub fn render(st: &PlanState, now: f64) -> String {
+pub fn render(st: &PlanState, now: &Reading) -> String {
     let total = st.tasks.len();
     let ok = st.count(TaskState::Succeeded);
-    let end = st.finished_at.unwrap_or(now);
+    let took = match st.finished_at {
+        Some(f) => st.took_s.unwrap_or(f - st.created_at),
+        None => passed(st.start.as_ref(), st.created_at, now),
+    };
     let mut out = format!(
         "plan {}  {}  {ok}/{total} succeeded  {}\n",
         st.id,
         st.state.as_str(),
-        dur(end - st.created_at)
+        dur(took)
     );
     let w = st
         .tasks
@@ -1910,7 +1957,7 @@ pub fn render(st: &PlanState, now: f64) -> String {
     for t in &st.tasks {
         let time = match (t.started_at, t.finished_at) {
             (Some(s), Some(f)) => dur(t.ran_s.unwrap_or(f - s)),
-            (Some(s), None) => dur(now - s),
+            (Some(s), None) => dur(passed(t.start.as_ref(), s, now)),
             _ => "-".into(),
         };
         let deps = if t.spec.depends_on.is_empty() {
@@ -2083,6 +2130,14 @@ mod tests {
         assert_eq!(p.tasks[0].success.exit_code, Some(vec![2]));
     }
 
+    fn at(wall_s: f64) -> Reading {
+        Reading {
+            wall_ms: (wall_s * 1000.0) as u64,
+            up_ms: 5_000_000,
+            boot: "a".into(),
+        }
+    }
+
     /// A runner that takes over trusts the clock once; setting it later neither ends a task early
     /// nor lets it run forever.
     #[test]
@@ -2093,7 +2148,7 @@ mod tests {
             spec["state"] = json!("running");
             let mut t: Task = serde_json::from_value(spec).unwrap();
             t.started_at = started;
-            t.take_over(1000.0);
+            t.take_over(&at(1000.0));
             t
         };
         let ran = |t: &Task| t.since.unwrap().elapsed().as_secs_f64();
@@ -2103,6 +2158,13 @@ mod tests {
             assert!(ran(&task(Some(odd))) < 5.0, "{odd}");
         }
         assert!(task(None).since.is_none());
+        // A start saved with the other clock does not need it at all.
+        let mut t = task(Some(5000.0));
+        let mut then = at(0.0);
+        then.up_ms -= 40_000;
+        t.start = Some(then.into());
+        t.take_over(&at(1000.0));
+        assert!((40.0..45.0).contains(&ran(&t)));
     }
 
     #[test]
@@ -2115,6 +2177,8 @@ mod tests {
             file: None,
             state: PlanStateKind::Running,
             created_at: 100.0,
+            start: None,
+            took_s: None,
             finished_at: None,
             runner_pid: None,
             server: None,
@@ -2133,6 +2197,7 @@ mod tests {
                     attempt: 0,
                     pane: None,
                     started_at: None,
+                    start: None,
                     since: None,
                     ran_s: None,
                     finished_at: None,
@@ -2144,12 +2209,27 @@ mod tests {
                 })
                 .collect(),
         };
-        let s = render(&st, 165.0);
+        let s = render(&st, &at(165.0));
         assert!(s.contains("plan p  running  0/2 succeeded  1m05s"), "{s}");
         assert!(s.contains("alpha"));
         assert!(s.contains("b      pending"), "{s}");
         assert!(!s.contains('\u{1b}'));
         assert!(!s.contains("second"));
+        // The clock is set while it runs, and later once more.
+        let mut st = st;
+        st.start = Some(at(165.0).into());
+        st.tasks[0].started_at = Some(150.0);
+        st.tasks[0].start = st.start.clone();
+        for wall in [-9e4, 0.0, 9e9] {
+            let mut now = at(wall);
+            now.up_ms = at(165.0).up_ms + 65_000;
+            let s = render(&st, &now);
+            assert_eq!(s.matches("1m05s").count(), 2, "{wall}: {s}");
+        }
+        st.finished_at = Some(20.0);
+        st.took_s = Some(65.0);
+        assert!(render(&st, &at(9e9)).contains("succeeded  1m05s"));
+        st.tasks[0].started_at = None;
         // The state file round-trips.
         let back: PlanState = serde_json::from_value(json!(st)).unwrap();
         assert_eq!(back.tasks.len(), 2);

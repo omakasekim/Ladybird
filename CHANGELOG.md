@@ -2,6 +2,72 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.9.0 (2026-12-24)
+
+### Everyday work
+- **Find in all panes.** cmd+f finds in the pane, cmd+f again (or *All* in the find field) in every pane of every
+  connected server. The newest matches come first, grouped by pane; Enter or a click goes to the line.
+- **Move a pane** with cmd+alt+shift+arrows: it trades places with its neighbour. On Linux it is in the palette.
+- **Go to the agent that waits** with cmd+shift+j (Linux: ctrl+alt+shift+j), from tab to tab and server to server.
+- The find field searches the pane you go to, and the text it still has when you open it again. Enter goes up
+  from the newest match; before, it jumped to the oldest. Up and down arrows work too.
+- A new tab opens in the folder you are in, like a split. A new session is shown at once.
+- The picker shows the folder, so panes with the same name can be told apart.
+- Quieter: the sidebar's *Working* and *Done* list agents only (every shell is in the tree below), and the palette
+  shows the `lb.bind` name only on the chosen row.
+- Fixed: `lb search --jump` showed the wrong line after a reconnect, and nothing for a pane in another tab.
+- Fixed: on a slow connection the focus could jump back for a moment, and typed keys went to the pane before.
+- Fixed: closing a pane left "Request failed" in Activity.
+- Fixed: in a small pane the find field's text and buttons were drawn over each other.
+- Fixed: a list opened under the pointer had two highlighted rows.
+
+### Browser and sharing
+- **Answer a waiting agent from the phone.** The browser shows how many panes wait, what each one asks, and
+  buttons for its choices or a field to type in. An answer goes to the question you saw or nowhere.
+  The whole screen is there to read, and a warning when the question may begin above it.
+  View-only links see the questions and cannot answer.
+- **Agent fleets** in the browser's ⋯ menu, for the owner: attempts, states, checks and what was merged.
+- **Below a path**: `lb share host add mac.tail1234.ts.net/ladybird` for a proxy that serves several apps.
+- Programs that use left and right margins, protected cells or rectangles (tmux splits, some editors) are drawn
+  at once in the browser. Before, each change asked the server for a new picture, at most every 0.6 s.
+- A phone that vanished leaves the presence list after 40 seconds.
+- Fixed: a pane could still say *waiting* after its question was answered.
+- Fixed: selective erase removed half of a protected flag or emoji.
+- Fixed in the browser: images inside synchronized updates landed in the wrong place, combining marks were lost
+  after 65,535 of them on one line, and a copied line could miss its line break.
+
+### Server and command line
+- **Errors say what to do next.** Under an error `lb` prints the command or setting that helps; MCP clients get it too.
+- **A new program starts clean.** After a restart of the pane or the server, the mouse mode, scroll region, margins, colours
+  or alternate screen of the program that ended no longer disturb the next one. Text and scrollback stay.
+- **Fleets**: files whose conflicts you resolved by hand count as merged if they are in your commit, and
+  `lb fleet clean` removes an attempt whose files were all taken one by one. It names the commit to bring it back.
+- **Several versions on one home**: the state is copied to `backups/` before another version changes it, and an old
+  `lb` no longer starts its server on a newer version's sessions by accident (docs/sessions.md). The copies are private,
+  are deleted after 14 days, and lose the text of a pane when you close or clear it (docs/SECURITY.md).
+- Ages in `lb agent ls` and the times of `lb plan status` stay right when the computer's clock is set, and
+  with a server whose clock differs.
+- Fixed: `lb plan resume` right after a crash could say the plan was still running.
+- Fixed: after a crash while an agent's worktree was being made, the agent could get a second one, or its
+  attempt failed with "has changes already".
+- Fixed: a check that had ended was sometimes taken for one that still runs.
+- Fixed: the last output of a program that was being restarted could appear after the restart.
+- Fixed: `lb server status`, `lb tree`, `lb attention`, `lb agent ls` and `lb api` passed control characters from another
+  computer's server on to the terminal.
+
+### Speed
+- **Attaching and reconnecting**: a pane's picture with 10,000 lines of plain text is made in 3.0 ms instead of 15,
+  coloured text in 9.2 instead of 23.6. 0.8.0 had made this slower than 0.7.1.
+- **Search in the scrollback** is about 7 times faster for ordinary words (10.4 to 1.3 ms for 10,000 lines).
+- **Browser**: plain output is drawn into the terminal more than 3 times as fast, coloured output about a third faster.
+- New check for developers: `cargo run --release -p lb_limits` fails when the terminal needs more instructions or
+  memory than stored (docs/speed.md).
+- Fixed: a search within one command block could hang when the block ended next to a wide character that had
+  moved to the next row.
+- Fixed: a search with `^` found nothing below the first line.
+- Fixed: a control string cut off by CAN or SUB (a title, colour, link, sixel image or DECRQSS) is dropped, as in
+  xterm. Before, it was carried out.
+
 ## 0.8.0 (2026-12-24)
 
 ### Browser and sharing

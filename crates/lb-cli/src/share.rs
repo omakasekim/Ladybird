@@ -26,7 +26,7 @@ pub enum ShareCmd {
         /// Name shown in `lb share ls` and as the guest's default display name.
         #[arg(long)]
         label: Option<String>,
-        /// Also print a browser link, `https://host:port/app#token=…` (docs/web.md). The token
+        /// Also print a browser link, `https://host:port/app/#token=…` (docs/web.md). The token
         /// sits in the fragment, which browsers never send to the server.
         #[arg(long)]
         web: bool,
@@ -50,7 +50,8 @@ pub enum HostCmd {
     /// Let browsers open the web client at https://NAME. The proxy must serve https itself and
     /// forward to http://127.0.0.1:<port> with the `Host` header unchanged (docs/web.md).
     Add {
-        /// The exact name, with the port when it is not 443: mac.tail1234.ts.net:8443
+        /// The exact name, with the port when it is not 443 and the path when the proxy does not
+        /// serve Ladybird at the root: mac.tail1234.ts.net:8443, mac.tail1234.ts.net/ladybird
         name: String,
     },
     /// List the names (the default).
@@ -72,7 +73,7 @@ fn web_link(
     port: u64,
     token: &str,
 ) -> String {
-    format!("{}/app#token={token}", web_base(ctx, sf, host, port))
+    format!("{}/app/#token={token}", web_base(ctx, sf, host, port))
 }
 
 /// Origin of the server's web client as a browser reaches it (no path).
@@ -254,7 +255,7 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
             // from other machines.
             let proxy = res.pointer("/web_hosts/0").and_then(Value::as_str);
             let web_url = web.then(|| match proxy {
-                Some(h) => format!("https://{h}/app#token={token}"),
+                Some(h) => format!("https://{h}/app/#token={token}"),
                 None => web_link(ctx, sf.as_ref(), host, port, token),
             });
             if let Some(u) = &web_url {

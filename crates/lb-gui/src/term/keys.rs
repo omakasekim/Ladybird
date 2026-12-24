@@ -121,19 +121,32 @@ pub fn translate(
     text_all: Option<&str>,
     m: ModifiersState,
 ) -> Press {
-    let mods = mods_of(m);
     let action = match (ev.state, ev.repeat) {
         (ElementState::Released, _) => KeyAction::Release,
         (ElementState::Pressed, true) => KeyAction::Repeat,
         (ElementState::Pressed, false) => KeyAction::Press,
     };
+    let text = text_all.or(ev.text.as_deref());
+    press(action, &ev.logical_key, ev.location, base_key, text, m)
+}
+
+/// The same from its parts (a winit event cannot be made by hand).
+pub fn press(
+    action: KeyAction,
+    logical_key: &Key,
+    location: KeyLocation,
+    base_key: &Key,
+    text: Option<&str>,
+    m: ModifiersState,
+) -> Press {
+    let mods = mods_of(m);
     let mut p = Press {
         chord: None,
         alts: Vec::new(),
         key: None,
         mods,
         action,
-        text: text_all.or(ev.text.as_deref()).map(str::to_string),
+        text: text.map(str::to_string),
         base: None,
         shifted: None,
         ui: None,
@@ -147,7 +160,7 @@ pub fn translate(
     };
     match base_key {
         Key::Named(n) => {
-            if let Some((k, name)) = named(n, ev.location) {
+            if let Some((k, name)) = named(n, location) {
                 p.key = Some(k);
                 p.ui = ui_key(&k);
                 p.chord = Some(chord(name));
@@ -157,8 +170,7 @@ pub fn translate(
             let mut chars = s.chars();
             let c = chars.next().map(|c| c.to_lowercase().next().unwrap_or(c));
             if let Some(c) = c {
-                if ev.location == KeyLocation::Numpad
-                    && (c.is_ascii_digit() || ".+-*/=,".contains(c))
+                if location == KeyLocation::Numpad && (c.is_ascii_digit() || ".+-*/=,".contains(c))
                 {
                     p.key = Some(TKey::Keypad(c));
                 } else {
@@ -167,7 +179,7 @@ pub fn translate(
                 p.base = Some(c);
                 p.chord = Some(chord(&c.to_string()));
                 // What the key produces with shift (logical key), for "cmd++" style bindings.
-                if let Key::Character(l) = &ev.logical_key
+                if let Key::Character(l) = logical_key
                     && let Some(lc) = l.chars().next()
                     && lc != c
                 {

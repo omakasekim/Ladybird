@@ -40,6 +40,8 @@ pub enum Out {
     Snapshot(u32, Vec<u8>),
     /// The same, compressed (`conn.binary {"deflate": true}`).
     SnapshotZ(u32, Vec<u8>),
+    /// A WebSocket ping, for a page ([`ConnQueue::watch`]); the browser answers it by itself.
+    Ping,
 }
 
 #[derive(Default)]
@@ -147,6 +149,10 @@ pub struct ConnQueue {
     pub grant: std::sync::OnceLock<crate::share::Grant>,
     /// The proxy name this connection came in by (hosts.rs); None = straight to the listener.
     pub via: std::sync::OnceLock<String>,
+    /// A page: when something last came from it. None for every other client.
+    heard: Mutex<Option<std::time::Instant>>,
+    /// Nothing for so long that it no longer counts as present (`share::page_beat`).
+    pub away: AtomicBool,
 }
 
 pub const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
@@ -166,6 +172,8 @@ impl ConnQueue {
             resync_at: Mutex::new(std::collections::HashMap::new()),
             grant: std::sync::OnceLock::new(),
             via: std::sync::OnceLock::new(),
+            heard: Mutex::new(None),
+            away: AtomicBool::new(false),
         })
     }
 
@@ -183,6 +191,35 @@ impl ConnQueue {
     pub async fn gone(&self) {
         while !self.is_closed() {
             self.gone.notified().await;
+        }
+    }
+
+    /// This is a page. A phone that sleeps or loses its network does not say goodbye, so it is
+    /// pinged, and what comes back is noted.
+    pub fn watch(&self) {
+        *self.heard.lock() = Some(std::time::Instant::now());
+    }
+
+    /// Something came in. True when the client had counted as away.
+    pub fn hear(&self) -> bool {
+        match self.heard.lock().as_mut() {
+            Some(t) => {
+                *t = std::time::Instant::now();
+                self.away.swap(false, Ordering::Relaxed)
+            }
+            None => false,
+        }
+    }
+
+    /// How long a page has been silent; None for other clients.
+    pub fn silent(&self) -> Option<std::time::Duration> {
+        self.heard.lock().map(|t| t.elapsed())
+    }
+
+    pub fn ping(&self) {
+        if !self.is_closed() {
+            self.q.lock().items.push_back(Out::Ping);
+            self.notify.notify_one();
         }
     }
 
@@ -518,7 +555,7 @@ mod tests {
             .filter_map(|o| match o {
                 Out::Data(p, b) => Some((p, b.len(), false)),
                 Out::Snapshot(p, s) | Out::SnapshotZ(p, s) => Some((p, s.len(), true)),
-                Out::Json(_) => None,
+                Out::Json(_) | Out::Ping => None,
             })
             .collect();
         (v, resync)

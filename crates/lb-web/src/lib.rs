@@ -14,25 +14,23 @@ mod emoji;
 pub mod keys;
 pub mod mouse;
 pub mod pick;
+mod runs;
 
 use emu::Emu;
 use vte::ansi::{Processor, Timeout};
 use wasm_bindgen::prelude::*;
 
-/// Synchronized-update (DEC 2026) state. No clock here: the JS side flushes a stuck update
-/// after 150 ms with [`WebTerm::flush_sync`].
+/// Keeps the parser from holding synchronized updates (DEC 2026) back: images and the functions
+/// in [`ext`] run at their place in the stream, so the text around them must too. What is held
+/// back is the drawing ([`WebTerm::in_sync`]).
 #[derive(Default)]
-pub struct SyncFlag(bool);
+pub struct NoBuffer;
 
-impl Timeout for SyncFlag {
-    fn set_timeout(&mut self, _: std::time::Duration) {
-        self.0 = true;
-    }
-    fn clear_timeout(&mut self) {
-        self.0 = false;
-    }
+impl Timeout for NoBuffer {
+    fn set_timeout(&mut self, _: std::time::Duration) {}
+    fn clear_timeout(&mut self) {}
     fn pending_timeout(&self) -> bool {
-        self.0
+        false
     }
 }
 
@@ -43,8 +41,9 @@ const MAX_SNAPSHOT: usize = 256 << 20;
 #[wasm_bindgen]
 pub struct WebTerm {
     emu: Emu,
-    parser: Processor<SyncFlag>,
+    parser: Processor<NoBuffer>,
     tap: gfx::Tap,
+    runs: runs::Runs,
 }
 
 impl WebTerm {
@@ -61,6 +60,7 @@ impl WebTerm {
             emu: Emu::new(cols.into(), rows.into(), scrollback as usize),
             parser: Processor::new(),
             tap: gfx::Tap::default(),
+            runs: runs::Runs::default(),
         }
     }
 
@@ -74,32 +74,36 @@ impl WebTerm {
         while let Some(hit) = self.tap.scan(rest, &mut self.emu.gfx.resync) {
             let at = match hit {
                 gfx::Hit::Apc(at) => {
-                    self.parser.advance(&mut self.emu, &rest[..=at]);
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[..=at]);
                     let apc = self.tap.take_apc();
                     gfx::apc(&mut self.emu, &apc);
                     at
                 }
                 // The function's own meaning first, then its final byte for the parser.
                 gfx::Hit::Csi(at) | gfx::Hit::Esc(at) | gfx::Hit::National(at) => {
-                    self.parser.advance(&mut self.emu, &rest[..at]);
-                    // In a synchronized update the parser holds the bytes back.
-                    self.emu.gfx.resync |= self.parser.sync_timeout().pending_timeout();
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[..at]);
                     match hit {
                         gfx::Hit::Csi(_) => ext::csi(&mut self.emu, self.tap.head(), rest[at]),
                         gfx::Hit::Esc(_) => ext::esc(&mut self.emu, rest[at]),
-                        _ => self.emu.ext.national = true,
+                        _ => {
+                            self.emu.ext.national = true;
+                            self.emu.ext.update();
+                        }
                     }
-                    self.parser.advance(&mut self.emu, &rest[at..=at]);
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[at..=at]);
                     self.emu.ext.vpr = false;
+                    self.emu.ext.hpr = false;
                     self.emu.ext.slrm = false;
                     at
                 }
             };
             rest = &rest[at + 1..];
         }
-        self.parser.advance(&mut self.emu, rest);
-        let ext = self.emu.ext;
-        self.emu.gfx.resync |= !bytes.is_empty() && (ext.margins.is_some() || ext.lnm);
+        self.runs.advance(&mut self.parser, &mut self.emu, rest);
+        self.emu.gfx.resync |= !bytes.is_empty() && self.emu.ext.lnm;
         if !self.emu.gfx.placements.is_empty() {
             let (first, alt) = (self.emu.first_abs_line(), self.emu.alt_active());
             self.emu.gfx.prune(first, alt);
@@ -126,6 +130,7 @@ impl WebTerm {
         self.emu.hard_reset();
         self.parser = Processor::new();
         self.tap = gfx::Tap::default();
+        self.runs = runs::Runs::default();
     }
 
     /// The server terminal's cell size in pixels (`pane.attach` → `cell_px`); images are
@@ -230,12 +235,13 @@ impl WebTerm {
         self.emu.rows() as u16
     }
 
-    /// Inside a synchronized update: hold the frame (at most 150 ms, then `flush_sync`).
+    /// Inside a synchronized update: hold the frame. There is no clock here: after 150 ms the
+    /// client gives up on the update's end with `flush_sync`.
     pub fn in_sync(&self) -> bool {
-        self.parser.sync_timeout().pending_timeout()
+        self.emu.sync
     }
     pub fn flush_sync(&mut self) {
-        self.parser.stop_sync(&mut self.emu);
+        self.emu.sync = false;
     }
 
     /// Viewport rows that need a redraw since the last call (cursor moves included).
@@ -259,7 +265,12 @@ impl WebTerm {
         };
         let mut v = Vec::with_capacity(line.cells.len() * 4);
         for c in &line.cells {
-            v.extend_from_slice(&[c.ch as u32, c.fg, c.bg, u32::from(c.flags)]);
+            v.extend_from_slice(&[
+                c.ch as u32,
+                c.fg & !emu::PROTECTED,
+                c.bg,
+                u32::from(c.flags),
+            ]);
         }
         v
     }

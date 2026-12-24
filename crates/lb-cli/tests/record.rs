@@ -284,7 +284,7 @@ fn share_host_add_ls_rm() {
     );
     let v = srv.json(&create);
     let token = v["token"].as_str().unwrap();
-    assert_eq!(link(&v), format!("https://mac.ts.net/app#token={token}"));
+    assert_eq!(link(&v), format!("https://mac.ts.net/app/#token={token}"));
     let s = out(&["share", "host", "rm", "mac.ts.net"]);
     assert_eq!(s.trim(), "removed mac.ts.net; closed 0 connection(s)");
     assert!(

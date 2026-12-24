@@ -66,6 +66,8 @@ objc2-user-notifications = { version = "0.3", features = ["block2", "UNUserNotif
 # Tests compare GUI tables with lb-config (built-in actions, keymaps); the binary does not link
 # it (no mlua / vendored Lua in `ladybird`). The runbook parser lives in lb_common.
 lb_config = { path = "../lb-config" }
+# The window against a real server (src/app/drive.rs): the test binary starts itself as one.
+lb_server = { path = "../lb-server" }
 # Validates the accessibility tree the way the platform adapters read it (tests only).
 accesskit_consumer = "0.39"
 tempfile = "3"

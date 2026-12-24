@@ -621,7 +621,7 @@ fn share_link_of_a_tls_server_on_loopback() {
     assert_eq!(url, srv.wss_url());
     assert_eq!(
         v["web_url"],
-        format!("https://{}/app#token={token}", srv.host_port()).as_str()
+        format!("https://{}/app/#token={token}", srv.host_port()).as_str()
     );
     let o = run_lb(
         &client,
@@ -1144,7 +1144,7 @@ fn a_started_server_keeps_its_token_and_files_private() {
     assert_eq!(
         link.trim(),
         format!(
-            "http://127.0.0.1:{}/app#token={}",
+            "http://127.0.0.1:{}/app/#token={}",
             file["port"],
             file["token"].as_str().unwrap()
         )

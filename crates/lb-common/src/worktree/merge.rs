@@ -10,7 +10,7 @@ use super::{
     Entry, Error, Repo, Result, Untracked, Worktree, branch_exists, branch_tip, capture, command,
     fail, git, git_read, git_read_bytes, read_command, status,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -182,6 +182,131 @@ pub fn merge_files(
     }
     let r = git(dir, &["cherry-pick", &part]);
     settle(dir, r, "CHERRY_PICK_HEAD", "cherry-pick", found, on)
+}
+
+/// A [`merge_files`] that stopped at conflicts and was left to the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftPick {
+    /// The commit being picked.
+    pub commit: String,
+    /// The branch it goes to, and the commit that was at before.
+    pub into: String,
+    pub before: String,
+}
+
+/// What became of a [`LeftPick`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeftOutcome {
+    /// Still being resolved.
+    Open,
+    /// Finished as `commit`, which has these `files` of the pick. What the user left out, or
+    /// resolved to what was there before, is not among them.
+    Merged { commit: String, files: Vec<String> },
+    /// Undone, or skipped.
+    Dropped,
+}
+
+/// The pick that waits in the main checkout.
+pub fn left_pick(repo: &Repo, into: &str) -> Result<Option<LeftPick>> {
+    let dir = repo.path.as_path();
+    let Some(commit) = picking(dir)? else {
+        return Ok(None);
+    };
+    Ok(Some(LeftPick {
+        commit,
+        into: into.to_string(),
+        before: git_read(dir, &["rev-parse", "HEAD"])?,
+    }))
+}
+
+fn picking(dir: &Path) -> Result<Option<String>> {
+    let f = git_read(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+        ],
+    )?;
+    Ok(std::fs::read_to_string(f)
+        .ok()
+        .map(|c| c.trim().to_string()))
+}
+
+/// Look whether the user finished `left`, and what the commit really contains. Git gives the
+/// commit that ends a cherry-pick (`--continue`, or `git commit`) the author and author date of
+/// the picked one; those survive a changed message, `--amend` and a rebase too.
+pub fn left_outcome(dir: &Path, left: &LeftPick) -> Result<LeftOutcome> {
+    if picking(dir)?.as_deref() == Some(&left.commit) {
+        return Ok(LeftOutcome::Open);
+    }
+    // From here on an error means that a commit or the branch is gone, not the repository.
+    const AUTHOR: &str = "--format=%an%x00%ae%x00%at";
+    let Ok(author) = git_read(dir, &["show", "-s", AUTHOR, &left.commit, "--"]) else {
+        return Ok(LeftOutcome::Dropped);
+    };
+    let into = format!("refs/heads/{}", left.into);
+    let Ok(log) = git_read(
+        dir,
+        &[
+            "log",
+            "--format=%H%x00%an%x00%ae%x00%at",
+            &into,
+            &format!("^{}", left.before),
+            "--",
+        ],
+    ) else {
+        return Ok(LeftOutcome::Dropped);
+    };
+    let parent = format!("{}^", left.commit);
+    let picked = super::changes_between(dir, &parent, &left.commit)?.files;
+    for l in log.lines() {
+        let Some((commit, who)) = l.split_once('\0') else {
+            continue;
+        };
+        if who != author {
+            continue;
+        }
+        let has = touched(dir, commit)?;
+        // A renamed file was taken when the old name went and the new one came.
+        let files: Vec<String> = picked
+            .iter()
+            .map(|c| c.from.iter().chain([&c.path]))
+            .filter(|names| names.clone().all(|f| has.contains(f)))
+            .flatten()
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            return Ok(LeftOutcome::Merged {
+                commit: commit.to_string(),
+                files,
+            });
+        }
+    }
+    Ok(LeftOutcome::Dropped)
+}
+
+/// The names a commit adds, changes or deletes, a rename as both.
+fn touched(dir: &Path, commit: &str) -> Result<Vec<String>> {
+    let mut args = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+    args.extend(["--no-commit-id", commit, "--"]);
+    Ok(git_read(dir, &args)?
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+/// Whether `files`, as given to [`merge_files`], are all that `tip` changed since it parted from
+/// `into`.
+pub fn are_all_files(dir: &Path, into: &str, tip: &str, files: &[String]) -> Result<bool> {
+    let base = git_read(dir, &["merge-base", into, tip])?;
+    let changed = super::changes_between(dir, &base, tip)?.files;
+    let taken = select(dir, &base, tip, files, tip)?;
+    Ok(changed
+        .iter()
+        .all(|c| c.from.iter().chain([&c.path]).all(|f| taken.contains(f))))
 }
 
 /// After `git merge` / `git cherry-pick` ran: its outcome, with a stopped operation undone unless
@@ -451,7 +576,21 @@ fn partial_commit(
         let tree = String::from_utf8_lossy(&capture(with_index(), &["write-tree"])?)
             .trim()
             .to_string();
-        git(dir, &["commit-tree", &tree, "-p", base, "-m", message])
+        // Dated a second back: no commit made from now on has the same author date, so
+        // `left_outcome` cannot take another one for this.
+        let me = git(dir, &["var", "GIT_AUTHOR_IDENT"])?;
+        let mut c = command(dir);
+        if let [zone, time] = me.rsplitn(3, ' ').take(2).collect::<Vec<_>>()[..]
+            && let Ok(time) = time.parse::<u64>()
+        {
+            c.env(
+                "GIT_AUTHOR_DATE",
+                format!("@{} {zone}", time.saturating_sub(1)),
+            );
+        }
+        let args = ["commit-tree", &tree, "-p", base, "-m", message];
+        let id = capture(c, &args)?;
+        Ok(String::from_utf8_lossy(&id).trim().to_string())
     })();
     let _ = std::fs::remove_file(&index);
     let _ = std::fs::remove_file(index.with_file_name(format!(

@@ -91,8 +91,8 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
         Some(_) => {
             let base = crate::share::web_base(ctx, None, "", 0);
             match ctx.token() {
-                Some(t) => format!("{base}/app#token={t}"),
-                None => format!("{base}/app"),
+                Some(t) => format!("{base}/app/#token={t}"),
+                None => format!("{base}/app/"),
             }
         }
         None => {
@@ -102,7 +102,7 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
             home::connect_or_start(&home)?.call("server.info", json!({}))?;
             let sf = home::read_server_file(&home)
                 .ok_or_else(|| anyhow!("server.json missing in {}", home.display()))?;
-            format!("http://127.0.0.1:{}/app#token={}", sf.port, sf.token)
+            format!("http://127.0.0.1:{}/app/#token={}", sf.port, sf.token)
         }
     };
     if browser {

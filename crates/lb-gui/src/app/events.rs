@@ -181,14 +181,18 @@ impl App {
             Pending::ConfigSet(key) => self.chrome.settings.failed(&key, &msg),
             Pending::Layouts => self.layout_failed(None, &e.message),
             // One preview less; the list says what is wrong with a broken layout.
-            Pending::LayoutSpec(_) => {}
+            Pending::LayoutSpec(_) | Pending::Quiet | Pending::Focus(_) => {}
             Pending::FleetCompare => self.fleet_not_compared(msg),
             Pending::Fleet(_) => self.fleet_problem(msg),
             Pending::LayoutOp(op) => self.layout_failed(Some(&op), &e.message),
             Pending::Undo if e.code == lb_proto::ErrorCode::NotFound => {
                 self.notice(i18n::t(K::UndoGone).into());
             }
-            Pending::Close(_) | Pending::Undo | Pending::Reload | Pending::Told => {
+            Pending::Close(_)
+            | Pending::Undo
+            | Pending::Reload
+            | Pending::Told
+            | Pending::Opened => {
                 self.notice(msg);
             }
             other => return Some(other),
@@ -203,6 +207,8 @@ impl App {
                 history_failed(&mut self.state.history, &e.message);
                 self.redraw();
             }
+        } else if let Pending::FindAll(asked) = pending {
+            self.find_all_answer(server, asked, Err(e));
         } else if let Pending::Review(id) = pending {
             self.review_refused(server, id, e.message);
         } else if matches!(pending, Pending::Fleets) {
@@ -485,6 +491,8 @@ impl App {
                     self.redraw();
                 }
             }
+            Pending::FindAll(asked) => self.find_all_answer(server, asked, Ok(v)),
+            Pending::Opened => self.domain_ran(server, &v),
             Pending::Presence => {
                 if let Some(conn) = v.get("conn").and_then(|c| c.as_u64()) {
                     self.state
@@ -513,7 +521,11 @@ impl App {
                     self.notice(i18n::t(K::ConfigReloaded).into());
                 }
             }
-            Pending::ConfigSet(_) | Pending::Told | Pending::Ignore => {}
+            Pending::ConfigSet(_)
+            | Pending::Told
+            | Pending::Quiet
+            | Pending::Focus(_)
+            | Pending::Ignore => {}
         }
     }
 
@@ -543,11 +555,37 @@ impl App {
         }
     }
 
+    /// A state the server sent before it heard where the focus went does not take it back: on a slow
+    /// connection what was typed meanwhile would go to the pane before.
+    fn keep_focus(&mut self, server: &str) {
+        let asked = self.calls.iter().filter_map(|(id, p)| match p {
+            Pending::Focus(f) if f.server == server => Some((id, f)),
+            _ => None,
+        });
+        let Some((_, f)) = asked.max_by_key(|(id, _)| **id) else {
+            return;
+        };
+        let Some(sv) = self.state.servers.get_mut(server) else {
+            return;
+        };
+        let known = f.pane.is_empty() || sv.panes.contains_key(&f.pane);
+        if let Some(s) = sv.sessions.iter_mut().find(|s| s.id == f.session)
+            && let Some(t) = s.tabs.iter_mut().find(|t| t.id == f.tab)
+            && known
+        {
+            s.active_tab = Some(f.tab.clone());
+            if !f.pane.is_empty() {
+                t.active_pane = Some(f.pane.clone());
+            }
+        }
+    }
+
     pub(crate) fn apply_state(&mut self, server: &str, s: StateSnapshot) {
         if let Some(sv) = self.state.servers.get_mut(server) {
             sv.sessions = s.sessions;
             sv.panes = s.panes;
         }
+        self.keep_focus(server);
         self.fix_focus();
         self.update_badge();
         self.after_attention();
@@ -780,17 +818,13 @@ impl App {
             "pane.attention" => self.attention_event(server, &data),
             "fleet.changed" => self.load_fleets(server),
             "pane.reveal" => {
-                // After `lb search --jump` focused the pane: show the hit's absolute line.
+                // `lb search --jump` focused the pane: show the hit's line.
                 let pane = data
                     .get("pane")
                     .and_then(|p| p.as_str())
                     .unwrap_or_default();
-                if let Some(line) = data.get("line").and_then(|l| l.as_i64())
-                    && let Some(v) = self.panes.get_mut(&(server.to_string(), pane.to_string()))
-                {
-                    v.term.lock().scroll_to_abs_line(line);
-                    v.invalidate();
-                    self.redraw();
+                if let Some(line) = data.get("line").and_then(|l| l.as_i64()) {
+                    self.jump(server.to_string(), pane.to_string(), line, None);
                 }
             }
             "notify" => {
@@ -932,6 +966,12 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    fn write_system_clipboard(&mut self, text: &str) {
+        self.test_clipboard = Some(text.to_owned());
+    }
+
+    #[cfg(not(test))]
     fn write_system_clipboard(&mut self, text: &str) {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
@@ -956,6 +996,12 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn get_clipboard(&mut self) -> Option<String> {
+        self.test_clipboard.clone()
+    }
+
+    #[cfg(not(test))]
     pub(crate) fn get_clipboard(&mut self) -> Option<String> {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();

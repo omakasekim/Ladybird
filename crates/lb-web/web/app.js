@@ -25,8 +25,16 @@ const MB = { LEFT: 0, MIDDLE: 1, RIGHT: 2, NONE: 3, UP: 4, DOWN: 5, WLEFT: 6, WR
 const MA = { PRESS: 0, RELEASE: 1, MOVE: 2 };
 const ZOOM_MIN = 0.5, ZOOM_MAX = 3;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const store = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* private mode */ } };
-const load = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+// Where this page is: `/app/`, or `/some/path/app/` behind a reverse proxy. Two Ladybirds may share
+// an origin that way: each keeps its own link and settings.
+const BASE = new URL('./', location.href).pathname;
+const PREFIX = BASE.replace(/\/app\/$/, '');
+const at = (k) => (BASE === '/app/' ? k : `${k}@${BASE}`);
+const store = (k, v) => { try { if (v === null) localStorage.removeItem(at(k)); else localStorage.setItem(at(k), v); } catch { /* private mode */ } };
+const load = (k) => { try { return localStorage.getItem(at(k)); } catch { return null; } };
+// The same for this tab only.
+const tabStore = (k, v) => { if (v === null) sessionStorage.removeItem(at(k)); else sessionStorage.setItem(at(k), v); };
+const tabLoad = (k) => sessionStorage.getItem(at(k));
 
 const THEMES = {
   dark: { background: '#141518', foreground: '#d8dade', cursor: '#e5484d', selection: '#2c3039',
@@ -53,7 +61,7 @@ const KO = {
   'Not connected: what you type is not sent.': '연결되지 않아 입력한 내용이 전송되지 않습니다.',
   'Could not open a connection.': '연결을 열 수 없습니다.',
   'The link was refused: it is wrong, has expired or was revoked.': '링크가 거부되었습니다. 잘못되었거나 만료 또는 취소된 링크입니다.',
-  'The server does not allow the name {0}. On that computer, run: lb share host add {0}': '서버가 {0} 이름을 허용하지 않습니다. 해당 컴퓨터에서 실행하세요: lb share host add {0}',
+  'The server does not allow the name {0}. On that computer, run: lb share host add {1}': '서버가 {0} 이름을 허용하지 않습니다. 해당 컴퓨터에서 실행하세요: lb share host add {1}',
   'Paste a share link or token.': '공유 링크나 토큰을 붙여넣으세요.', 'Share link or token': '공유 링크 또는 토큰',
   'That does not look like a Ladybird token.': 'Ladybird 토큰이 아닌 것 같습니다.',
   'Remember on this device': '이 기기에 저장', 'Remember this link on this device': '이 링크를 이 기기에 저장', 'Connect': '연결',
@@ -74,6 +82,20 @@ const KO = {
   'Everything you type goes to the terminal, Tab too. Ctrl+Shift+F6 leaves it.': '입력한 모든 키(Tab 포함)가 터미널로 전달됩니다. Ctrl+Shift+F6을 누르면 벗어납니다.',
   'left': '왼쪽', 'right': '오른쪽', 'up': '위', 'down': '아래', 'Back to live output': '최신 출력으로', 'Selection': '선택 영역',
   'Open link': '링크 열기', 'Close': '닫기', '{0} lines of output': '출력 {0}줄',
+  '{0} waiting': '{0}개 대기', 'Panes that wait for you: {0}': '답을 기다리는 패널: {0}개', 'Waiting for you': '답을 기다리는 패널',
+  'Nothing waits for you.': '기다리는 패널이 없습니다.', 'Show': '보기', 'Send': '보내기', 'Your answer': '답변', 'Password': '비밀번호',
+  'Answer for {0}': '{0}에 보낼 답변', 'It rang the bell.': '벨이 울렸습니다.', 'Sent to {0}.': '{0}에 보냈습니다.',
+  'View only: this link cannot answer.': '보기 전용 링크로는 답할 수 없습니다.',
+  'Not sent: {0} does not ask that any more.': '보내지 않았습니다. {0}의 질문이 바뀌었거나 끝났습니다.', 'Not sent: {0}': '보내지 않았습니다: {0}',
+  'Yes': '예', 'No': '아니요', 'Press Enter': 'Enter 누르기', 'Type an answer first.': '먼저 답을 입력하세요.',
+  'Go to the start of the text': '글의 처음으로', 'Open the pane': '패널 열기',
+  'Not all of it is here: the text goes on above the screen, and the question may begin there.': '전부 보이지 않습니다. 화면 위로 글이 이어지고, 질문이 거기서 시작될 수 있습니다.',
+  'Not all of it is here: the text is too long.': '전부 보이지 않습니다. 글이 너무 깁니다.',
+  'Ladybird does not know these choices. Enter takes the marked one.': 'Ladybird가 알지 못하는 선택지입니다. Enter를 누르면 표시된 항목이 선택됩니다.',
+  'Agent fleets': '에이전트 플릿', 'No fleets.': '플릿이 없습니다.', 'check {0}': '검사 {0}', 'merged': '병합됨', 'chosen': '선택됨', 'cleaned': '정리됨',
+  'queued': '대기열', 'starting': '시작 중', 'running': '실행 중', 'checking': '검사 중', 'finished': '끝남', 'timed out': '시간 초과',
+  'stopped': '중지됨', 'interrupted': '중단됨', 'passed': '통과',
+  '{0} s': '{0}초', '{0} min': '{0}분', '{0} h': '{0}시간', '{0} d': '{0}일',
   'working': '작업 중', 'waiting': '대기 중', 'done': '완료', 'failed': '실패',
 };
 let lang = 'en';
@@ -136,14 +158,13 @@ function readToken() {
   const h = new URLSearchParams(location.hash.slice(1));
   const t = h.get('token');
   if (t) {
-    sessionStorage.setItem('lb.token', t);
-    if (h.get('pane')) sessionStorage.setItem('lb.pane', h.get('pane'));
-    // Keep the token out of history, bookmarks and screenshots of the address bar. `/app/`
-    // rather than `/app`: the service worker (scope /app/) serves reloads offline.
-    history.replaceState(null, '', location.pathname === '/app' ? '/app/' : location.pathname + location.search);
+    tabStore('lb.token', t);
+    if (h.get('pane')) tabStore('lb.pane', h.get('pane'));
+    // Keep the token out of history, bookmarks and screenshots of the address bar.
+    history.replaceState(null, '', location.pathname + location.search);
   }
   // A token remembered on this device (opt-in, menu) for the home-screen app.
-  return t || sessionStorage.getItem('lb.token') || load('lb.token');
+  return t || tabLoad('lb.token') || load('lb.token');
 }
 
 const validToken = (t) => typeof t === 'string' && /^[A-Za-z0-9_-]{16,200}$/.test(t);
@@ -190,7 +211,7 @@ function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let ws;
   try {
-    ws = new WebSocket(`${proto}//${location.host}/ws`, ['ladybird', 'lb.token.' + S.token]);
+    ws = new WebSocket(`${proto}//${location.host}${PREFIX}/ws`, ['ladybird', 'lb.token.' + S.token]);
   } catch (e) { showLogin(tr('Could not open a connection.')); return; }
   ws.binaryType = 'arraybuffer';
   S.ws = ws; S.opened = false; S.since = Date.now();
@@ -226,15 +247,17 @@ async function onOpen(ws) {
   S.role = info.role || 'owner';
   S.label = info.label || null;
   call('presence.set', { name: load('lb.name') || 'web' }).catch(() => {});
-  const kinds = ['state.changed', 'pane.status', 'pane.title', 'pane.exited', 'config.changed'];
+  const kinds = ['state.changed', 'pane.status', 'pane.title', 'pane.exited', 'pane.attention', 'config.changed'];
   // Program clipboard writes (OSC 52) are offered to the owner only; the server never sends
   // them to share guests either (share.rs scoped_event).
-  if (S.role === 'owner') kinds.push('clipboard');
+  // The same goes for the fleets.
+  if (S.role === 'owner') kinds.push('clipboard', 'fleet.changed');
   if (S.role === 'owner') loadTheme();
   const [, st] = await Promise.all([call('events.subscribe', { kinds }), call('state.get')]);
   updateChrome();
   for (const v of S.views.values()) v.attached = false;
   applyState(st);
+  sheetSoon(0);
   if (!TOUCH && (document.activeElement === document.body || !document.activeElement)) focusInput();
 }
 
@@ -254,12 +277,12 @@ async function onClose(ws) {
     if (ws !== S.ws) return;
     if (a === 'refused') {
       if (load('lb.token') === S.token) store('lb.token', null);
-      sessionStorage.removeItem('lb.token');
+      tabStore('lb.token', null);
       showLogin(tr('The link was refused: it is wrong, has expired or was revoked.'));
       return;
     }
     if (a === 'host') {
-      showLogin(tr('The server does not allow the name {0}. On that computer, run: lb share host add {0}', location.host));
+      showLogin(tr('The server does not allow the name {0}. On that computer, run: lb share host add {1}', location.host, location.host + PREFIX));
       return;
     }
     S.blocked = a === 'ok' ? S.blocked + 1 : 0;
@@ -280,7 +303,7 @@ async function askServer() {
   const timer = setTimeout(() => ctl.abort(), 8000);
   try {
     // Not a cached shell file, so the service worker lets it through.
-    const r = await fetch('/ws', { cache: 'no-store', redirect: 'manual', signal: ctl.signal,
+    const r = await fetch(PREFIX + '/ws', { cache: 'no-store', redirect: 'manual', signal: ctl.signal,
       headers: { Authorization: 'Bearer ' + S.token } });
     const text = (await r.text()).slice(0, 200);
     if (r.status === 401 && text.includes('"unauthorized"')) return 'refused';
@@ -396,6 +419,13 @@ function onEvent(kind, d) {
     if (d.title !== undefined) p.title = d.title;
     if (kind === 'pane.exited') p.exit_code = d.exit_code;
     renderTabs();
+  } else if (kind === 'pane.attention') {
+    const p = S.model?.panes?.[d.pane];
+    if (p) p.attention = d.attention;
+    updateAsk();
+    if (sheet === 'asks') sheetSoon();
+  } else if (kind === 'fleet.changed') {
+    if (sheet === 'fleets') sheetSoon();
   } else if (kind === 'config.changed' && S.role === 'owner') loadTheme();
 }
 
@@ -408,7 +438,7 @@ async function loadTheme() {
     if (th && Array.isArray(th.ansi) && th.ansi.length === 16) applyTheme(th);
     const loc = cfg.settings?.locale;
     const l = loc === 'ko' || loc === 'en' ? loc : browserLang();
-    if (l !== lang) { setLang(l); setConn(S.opened ? 'ok' : 'wait'); renderTabs(); updateChrome(); }
+    if (l !== lang) { setLang(l); setConn(S.opened ? 'ok' : 'wait'); renderTabs(); updateChrome(); updateAsk(); }
   } catch { /* keep the default */ }
 }
 
@@ -419,19 +449,20 @@ function applyState(st) {
   S.model = st;
   const sessions = st.sessions;
   if (!sessions.find((s) => s.id === S.session)) {
-    const want = sessionStorage.getItem('lb.pane');
+    const want = tabLoad('lb.pane');
     const withPane = want && sessions.find((s) => s.tabs.some((t) => paneIds(t.layout).includes(want)));
     S.session = (withPane || sessions[0])?.id ?? null;
   }
   const sess = sessions.find((s) => s.id === S.session);
   if (sess && !sess.tabs.find((t) => t.id === S.tab)) {
-    const want = sessionStorage.getItem('lb.pane');
+    const want = tabLoad('lb.pane');
     const t = (want && sess.tabs.find((t) => paneIds(t.layout).includes(want))) ||
       sess.tabs.find((t) => t.id === sess.active_tab) || sess.tabs[0];
     S.tab = t?.id ?? null;
     if (want && t && paneIds(t.layout).includes(want)) S.focus = want;
   }
   renderTabs();
+  updateAsk();
   layout();
 }
 
@@ -960,6 +991,8 @@ class View {
       this.mirrorTimer = null;
       this.mirrorAt = performance.now();
       if (!this.term || !this.attached) return;
+      // Half a drawing is not read out either.
+      if (this.term.in_sync()) { this.mirrorSoon(); return; }
       const m = this.mirror;
       while (m.childElementCount > this.rows) m.lastChild.remove();
       while (m.childElementCount < this.rows) m.append(el('div'));
@@ -1675,6 +1708,7 @@ ime.addEventListener('paste', (e) => {
 });
 
 document.addEventListener('copy', (e) => {
+  if (sheet) return;
   const v = focusView();
   const t = v?.selectionText();
   if (t) { e.clipboardData.setData('text/plain', t); e.preventDefault(); }
@@ -1780,7 +1814,7 @@ $('copy').addEventListener('click', copySelection);
 // session ("Always this session"), or always (menu setting). Default: ask.
 let clipPending = null;
 function clipPolicy() {
-  return sessionStorage.getItem('lb.osc52') || load('lb.osc52') || 'ask';
+  return tabLoad('lb.osc52') || load('lb.osc52') || 'ask';
 }
 function onClipboard(d) {
   if (S.role !== 'owner' || typeof d.text !== 'string' || !d.text) return;
@@ -1808,7 +1842,7 @@ function clipDone(write, always) {
   const t = clipPending;
   clipPending = null;
   $('clip').hidden = true;
-  if (always) sessionStorage.setItem('lb.osc52', 'allow');
+  if (always) tabStore('lb.osc52', 'allow');
   if (write && t) navigator.clipboard?.writeText(t).then(() => toast(tr('Copied')), () => toast(tr('Copy needs https or localhost')));
   if (!TOUCH) focusInput();
 }
@@ -1827,6 +1861,7 @@ function toggleMenu(open) {
   $('more').setAttribute('aria-expanded', String(!m.hidden));
   if (m.hidden) return;
   $('m-clip-row').hidden = S.role !== 'owner';
+  $('m-fleets').hidden = S.role !== 'owner';
   $('m-clip').value = load('lb.osc52') || 'ask';
   $('m-speak').checked = S.speak;
   $('m-remember').checked = load('lb.token') === S.token;
@@ -1839,7 +1874,7 @@ document.addEventListener('pointerdown', (e) => {
 });
 $('m-clip').addEventListener('change', (e) => {
   store('lb.osc52', e.target.value === 'ask' ? null : e.target.value);
-  sessionStorage.removeItem('lb.osc52');
+  tabStore('lb.osc52', null);
 });
 $('m-speak').addEventListener('change', (e) => {
   S.speak = e.target.checked;
@@ -1867,6 +1902,290 @@ $('m-install').addEventListener('click', async () => {
   toggleMenu(false);
 });
 $('reconn').addEventListener('click', wake);
+
+// ------------------------------------------------------------------ who waits, and the fleets
+
+// One dialog with two contents. `asks`: the panes that wait for an answer, for everybody who may
+// see them; answering is typing, and the server refuses it to view-only links. `fleets`: an
+// overview for the owner. What programs print is only ever set as text.
+let sheet = null, sheetTimer = null, sheetBusy = false, movedAt = 0;
+const cards = new Map(); // pane id -> { el, key, sent }
+// Taps this soon after the list changed were meant for what was there before.
+const SETTLE_MS = 500;
+const SHEET_MS = 2500;
+
+const waits = (p) => ['approval', 'input', 'bell'].includes(p?.attention?.need);
+function updateAsk() {
+  const n = Object.values(S.model?.panes || {}).filter(waits).length;
+  const b = $('ask');
+  if (!n && document.activeElement === b) $('more').focus();
+  b.hidden = !n;
+  const text = narrow() ? String(n) : tr('{0} waiting', n);
+  if (b.textContent === text) return;
+  b.textContent = text;
+  b.setAttribute('aria-label', tr('Panes that wait for you: {0}', n));
+  if (n) say(b.getAttribute('aria-label'));
+}
+
+function openSheet(kind) {
+  toggleMenu(false);
+  sheet = kind;
+  cards.clear();
+  $('sheet-list').replaceChildren();
+  $('sheet-msg').textContent = '';
+  $('sheet-title').textContent = tr(kind === 'asks' ? 'Waiting for you' : 'Agent fleets');
+  $('sheet').showModal();
+  $('sheet-title').focus();
+  sheetSoon(0);
+}
+$('ask').addEventListener('click', () => openSheet('asks'));
+$('m-fleets').addEventListener('click', () => openSheet('fleets'));
+$('sheet-close').addEventListener('click', () => $('sheet').close());
+$('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) $('sheet').close(); });
+$('sheet').addEventListener('close', () => {
+  sheet = null;
+  clearTimeout(sheetTimer);
+  cards.clear();
+  // Typed answers do not stay behind.
+  $('sheet-list').replaceChildren();
+  if (!TOUCH && $('login').hidden) focusInput();
+});
+
+// A question can be on its way to the screen when its event comes, and times go on: the open
+// sheet looks again now and then.
+function sheetSoon(ms = 120) {
+  clearTimeout(sheetTimer);
+  if (sheet) sheetTimer = setTimeout(refreshSheet, ms);
+}
+async function refreshSheet() {
+  const kind = sheet;
+  if (!kind || sheetBusy) return;
+  if (S.opened && !document.hidden) {
+    sheetBusy = true;
+    try {
+      const r = await call(kind === 'asks' ? 'attention.list' : 'fleet.list', kind === 'asks' ? { needs: true } : {});
+      if (sheet === kind) (kind === 'asks' ? showAsks : showFleets)(kind === 'asks' ? r.panes : r.fleets);
+    } catch (e) {
+      if (sheet === kind && S.opened) $('sheet-msg').textContent = String(e.message || e);
+    } finally { sheetBusy = false; }
+  }
+  sheetSoon(sheet === kind ? SHEET_MS : 0);
+}
+
+function ago(s) {
+  if (s < 60) return tr('{0} s', Math.floor(s));
+  if (s < 3600) return tr('{0} min', Math.floor(s / 60));
+  return s < 172800 ? tr('{0} h', Math.floor(s / 3600)) : tr('{0} d', Math.floor(s / 86400));
+}
+
+function button(cls, text, fn) {
+  const b = el('button', cls, text);
+  b.type = 'button';
+  b.onclick = fn;
+  return b;
+}
+
+// Go to a pane that this page can show.
+function showPane(id) {
+  for (const s of S.model?.sessions || []) for (const t of s.tabs) {
+    if (!paneIds(t.layout).includes(id)) continue;
+    $('sheet').close();
+    S.session = s.id; S.tab = t.id; S.focus = id;
+    renderTabs();
+    layout();
+    return;
+  }
+}
+
+function showAsks(rows) {
+  const list = $('sheet-list');
+  rows = rows.filter((r) => r.ask || waits(r)).sort((a, b) => !a.ask - !b.ask || a.since - b.since);
+  const live = new Set(rows.map((r) => r.pane));
+  let moved = false;
+  for (const [id, c] of cards) if (!live.has(id)) { c.el.remove(); cards.delete(id); moved = true; }
+  rows.forEach((r, i) => {
+    // A card stays as it is while the question does: somebody may be typing into it.
+    const key = JSON.stringify([r.ask?.id, r.ask?.cut, S.role, lang]);
+    let c = cards.get(r.pane);
+    if (c?.key !== key) {
+      const n = { key, el: askCard(r), sent: false };
+      const held = c?.el.contains(document.activeElement);
+      if (c) c.el.replaceWith(n.el);
+      cards.set(r.pane, n);
+      if (held) n.el.querySelector('h3').focus();
+      c = n;
+      moved = true;
+    }
+    if (list.children[i] !== c.el) { list.insertBefore(c.el, list.children[i] || null); moved = true; }
+    c.el.querySelector('.age').textContent = ago(r.elapsed_s);
+    if (r.ask && showQuestion(c.el, r.ask.lines.join('\n'))) moved = true;
+  });
+  if (moved) movedAt = performance.now();
+  list.querySelector('.none')?.remove();
+  if (!rows.length) list.append(el('li', 'none', tr('Nothing waits for you.')));
+}
+
+// The whole screen of the pane is in the card, the question at its end: that is in view first. Text
+// that is no part of the question may change; the reading place stays. Says whether the size changed.
+function showQuestion(li, text) {
+  const q = li.querySelector('pre');
+  const fresh = !q.dataset.shown;
+  if (!fresh && q.textContent === text) return false;
+  const height = q.offsetHeight, end = q.scrollTop + q.clientHeight >= q.scrollHeight - 2;
+  q.dataset.shown = '1';
+  q.textContent = text;
+  if (fresh || end) q.scrollTop = q.scrollHeight;
+  q.onscroll();
+  return q.offsetHeight !== height;
+}
+
+function askCard(r) {
+  const name = r.label || r.title || r.pane;
+  const li = el('li', 'card');
+  const head = el('div', 'head');
+  const h = el('h3', '', name);
+  h.tabIndex = -1;
+  head.append(el('i', 'dot waiting'), h);
+  if (r.agent) head.append(el('span', 'dim', r.agent));
+  head.append(el('span', 'age dim'), button('small', tr('Show'), () => showPane(r.pane)));
+  head.lastChild.setAttribute('aria-label', `${tr('Show')}: ${name}`);
+  li.append(head);
+  const ask = r.ask;
+  if (!ask) { li.append(el('p', 'dim', tr('It rang the bell.'))); return li; }
+  const q = el('pre');
+  // Scrolls by keyboard too.
+  q.tabIndex = 0;
+  q.setAttribute('role', 'group');
+  q.setAttribute('aria-label', name);
+  const up = button('up', '\u2191', () => { q.scrollTop = 0; q.focus(); });
+  up.title = tr('Go to the start of the text');
+  up.setAttribute('aria-label', up.title);
+  up.hidden = true;
+  q.onscroll = () => { up.hidden = q.scrollTop <= 2; };
+  const box = el('div', 'q');
+  box.append(q, up);
+  li.append(box);
+  // Next to the buttons, and part of what a screen reader says for each of them.
+  let note = null;
+  if (ask.cut) {
+    const p = el('p', 'note');
+    note = el('span', '', tr(ask.cut === 'size' ? 'Not all of it is here: the text is too long.'
+      : 'Not all of it is here: the text goes on above the screen, and the question may begin there.'));
+    note.id = 'cut-' + r.pane;
+    p.append(note, button('small', tr('Open the pane'), () => showPane(r.pane)));
+    li.append(p);
+  }
+  if (S.role === 'viewer') { li.append(el('p', 'dim', tr('View only: this link cannot answer.'))); return li; }
+  const send = async (what) => {
+    const c = cards.get(r.pane);
+    if (c?.el !== li || c.sent || performance.now() - movedAt < SETTLE_MS) return;
+    c.sent = true;
+    const set = (on) => { for (const b of li.querySelectorAll('.act button, .act input')) b.disabled = on; };
+    set(true);
+    h.focus();
+    let msg;
+    try {
+      await call('attention.answer', { target: r.pane, ask: ask.id, ...what });
+      msg = tr('Sent to {0}.', name);
+    } catch (e) {
+      msg = e.code === 'conflict' ? tr('Not sent: {0} does not ask that any more.', name) : tr('Not sent: {0}', e.message);
+      c.sent = false;
+      set(false);
+    }
+    $('sheet-msg').textContent = msg;
+    sheetSoon(300);
+  };
+  if (ask.choices.length) {
+    const box = el('div', 'act choices');
+    for (const c of ask.choices) {
+      const b = button('', '', () => send({ choice: c.key }));
+      b.append(el('kbd', '', c.key), el('span', '', ask.text ? tr(c.text) : c.text));
+      box.append(b);
+    }
+    li.append(box);
+  }
+  if (!ask.text && !ask.choices.length) li.append(el('p', 'dim', tr('Ladybird does not know these choices. Enter takes the marked one.')));
+  if (ask.text) {
+    const f = el('form', 'act line');
+    const i = el('input');
+    i.type = ask.secret ? 'password' : 'text';
+    i.autocomplete = 'off'; i.spellcheck = false;
+    i.setAttribute('autocapitalize', 'off');
+    i.placeholder = tr(ask.secret ? 'Password' : 'Your answer');
+    i.setAttribute('aria-label', tr('Answer for {0}', name));
+    const b = el('button', '', tr('Send'));
+    f.append(i, b);
+    f.onsubmit = (e) => {
+      e.preventDefault();
+      // Enter alone takes a default or what is marked: only the button that says so sends it.
+      if (i.value.trim()) send({ text: i.value });
+      else { $('sheet-msg').textContent = tr('Type an answer first.'); i.focus(); }
+    };
+    li.append(f);
+  }
+  if (ask.enter) {
+    const line = el('div', 'act');
+    line.append(button('enter', '\u23ce ' + tr('Press Enter'), () => send({ enter: true })));
+    li.append(line);
+  }
+  if (note) for (const e of li.querySelectorAll('.act button, .act input')) e.setAttribute('aria-describedby', note.id);
+  return li;
+}
+
+const FLEET_DOT = { queued: 'idle', starting: 'working', running: 'working', checking: 'working', done: 'done',
+  failed: 'failed', timed_out: 'failed', stopped: 'idle', interrupted: 'failed' };
+let fleetsShown = '';
+function showFleets(fleets) {
+  const list = $('sheet-list');
+  // Times aside, nothing is rebuilt while nothing changed: the focus and the reading place stay.
+  const now = JSON.stringify([lang, fleets.map((f) => [f, f.attempts.map((a) => a.state)])],
+    (k, v) => (k === 'elapsed_s' || k === 'tail' ? undefined : v));
+  if (now !== fleetsShown || !list.firstChild) {
+    fleetsShown = now;
+    const held = document.activeElement?.closest?.('#sheet-list [data-key]')?.dataset.key;
+    const top = list.scrollTop;
+    list.replaceChildren(...fleets.map(fleetCard));
+    if (!fleets.length) list.append(el('li', 'none', tr('No fleets.')));
+    list.scrollTop = top;
+    if (held) ([...list.querySelectorAll('[data-key]')].find((e) => e.dataset.key === held) || $('sheet-title')).focus();
+  }
+  for (const f of fleets) for (const a of f.attempts) {
+    const e = [...list.querySelectorAll('.age')].find((x) => x.dataset.of === a.id + f.id);
+    if (e) e.textContent = a.elapsed_s === null ? '' : ago(a.elapsed_s);
+  }
+}
+
+function fleetCard(f) {
+  const li = el('li', 'card');
+  const head = el('div', 'head');
+  head.append(el('h3', '', f.title || f.id), el('span', 'dim', tr(f.state)));
+  li.append(head, el('p', 'dim', `${f.id} · ${String(f.repo).split('/').pop()} · ${f.into || String(f.base).slice(0, 8)}`));
+  for (const w of f.warnings || []) li.append(el('p', 'dim', w));
+  const ul = el('ul', 'attempts');
+  for (const a of f.attempts) {
+    const row = el('li');
+    const state = a.waiting ? 'waiting' : a.state;
+    const words = [tr(state.replace('_', ' '))];
+    if (a.check) words.push(tr('check {0}', tr(a.check.state.replace('_', ' '))));
+    if (f.picked === a.id) words.push(tr('chosen'));
+    if (a.merged) words.push(tr('merged'));
+    if (a.cleaned) words.push(tr('cleaned'));
+    const name = el('span', 'name', a.label || a.kind);
+    if (a.reason) name.title = a.reason;
+    const age = el('span', 'age dim');
+    age.dataset.of = a.id + f.id;
+    row.append(el('i', 'dot ' + (a.waiting ? 'waiting' : FLEET_DOT[a.state] || 'idle')), name, el('span', 'dim', words.join(' · ')), age);
+    if (a.pane && S.model?.panes?.[a.pane]) {
+      const b = button('small', tr('Show'), () => showPane(a.pane));
+      b.dataset.key = a.id + f.id;
+      b.setAttribute('aria-label', `${tr('Show')}: ${a.label || a.kind}`);
+      row.append(b);
+    }
+    ul.append(row);
+  }
+  li.append(ul);
+  return li;
+}
 
 // The soft keyboard: iOS shrinks only the visual viewport, so size the page to it (the key
 // row then sits right above the keyboard), and drop the bottom safe-area inset meanwhile.
@@ -1949,6 +2268,8 @@ function showLogin(msg) {
   $('tail').hidden = true;
   hideSelBar();
   toggleMenu(false);
+  if (sheet) $('sheet').close();
+  $('ask').hidden = true;
   for (const v of S.views.values()) v.destroy();
   S.views.clear();
   $('login').hidden = false;
@@ -1964,7 +2285,7 @@ $('login').addEventListener('submit', (e) => {
   if (!validToken(t)) { $('login-msg').textContent = tr('That does not look like a Ladybird token.'); return; }
   $('token').value = '';
   S.token = t;
-  sessionStorage.setItem('lb.token', t);
+  tabStore('lb.token', t);
   store('lb.token', $('remember').checked ? t : null);
   S.attempt = 0; S.blocked = 0;
   connect();
@@ -1990,7 +2311,7 @@ async function main() {
   fitViewport();
   // The offline app shell (static files only). Needs a secure context: https or localhost.
   if ('serviceWorker' in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register('/app/sw.js', { scope: '/app/' }).catch(() => {});
+    navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   await init();
   measureFont();

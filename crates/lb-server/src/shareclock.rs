@@ -13,23 +13,12 @@
 //! What no program can notice without asking another computer: the clock was set back while the
 //! computer was off, by less than the time it was off.
 
+pub use lb_common::clock::{Reading, now};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
 
 /// How far the computer's clock may be behind after a restart before it counts as set back:
 /// hardware clocks drift until a time server corrects them.
 const DRIFT_MS: u64 = 120_000;
-
-/// Both clocks, read together.
-#[derive(Clone, Debug)]
-pub struct Reading {
-    /// The computer's clock, milliseconds since 1970.
-    pub wall_ms: u64,
-    /// Milliseconds since the computer started, time asleep included.
-    pub up_ms: u64,
-    /// Which start of the computer `up_ms` counts from.
-    pub boot: String,
-}
 
 /// What was left of a share at one moment. Stored in `shares.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,92 +72,6 @@ impl Mark {
         }
         m
     }
-}
-
-/// Read both clocks.
-pub fn now() -> Reading {
-    static BOOT: OnceLock<Option<String>> = OnceLock::new();
-    let wall_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    if let (Some(up_ms), Some(boot)) = (since_boot_ms(), BOOT.get_or_init(boot_id)) {
-        return Reading {
-            wall_ms,
-            up_ms,
-            boot: boot.clone(),
-        };
-    }
-    // No such clock here: count from the start of this server, as if it were a start of the
-    // computer. Still never more than what was left.
-    static START: OnceLock<(std::time::Instant, String)> = OnceLock::new();
-    let (start, id) =
-        START.get_or_init(|| (std::time::Instant::now(), format!("server-{wall_ms}")));
-    Reading {
-        wall_ms,
-        up_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-        boot: id.clone(),
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn since_boot_ms() -> Option<u64> {
-    // Both count time asleep and ignore changes to the computer's clock. `Instant` stops in sleep.
-    #[cfg(target_os = "macos")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
-    #[cfg(target_os = "linux")]
-    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-    let mut t = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `t` is a valid timespec to write to.
-    if unsafe { libc::clock_gettime(CLOCK, &mut t) } != 0 {
-        return None;
-    }
-    let s = u64::try_from(t.tv_sec).ok()?;
-    let ns = u64::try_from(t.tv_nsec).ok()?;
-    Some(s.saturating_mul(1000).saturating_add(ns / 1_000_000))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn since_boot_ms() -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn boot_id() -> Option<String> {
-    let mut buf = [0u8; 64];
-    let mut len = buf.len();
-    // SAFETY: the name is NUL-terminated, `buf` has `len` bytes, and nothing is set.
-    let r = unsafe {
-        libc::sysctlbyname(
-            c"kern.bootsessionuuid".as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if r != 0 {
-        return None;
-    }
-    let s = std::ffi::CStr::from_bytes_until_nul(&buf)
-        .ok()?
-        .to_str()
-        .ok()?;
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-#[cfg(target_os = "linux")]
-fn boot_id() -> Option<String> {
-    let s = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn boot_id() -> Option<String> {
-    None
 }
 
 #[cfg(test)]
@@ -236,6 +139,6 @@ mod tests {
         assert_eq!(a.boot, b.boot);
         assert!(b.up_ms >= a.up_ms);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        assert!(since_boot_ms().is_some() && boot_id().is_some());
+        assert!(!a.boot.starts_with("server-"));
     }
 }

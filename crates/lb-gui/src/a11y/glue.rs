@@ -93,7 +93,10 @@ impl App {
                 window: (size.width as f32, size.height as f32),
                 tab_rects,
                 panes: snaps,
-                finder: chrome.finder.a11y_view(state),
+                finder: chrome
+                    .finder
+                    .a11y_view(state)
+                    .or_else(|| chrome.find_all.a11y_view(state)),
                 runbook: chrome.runbook.a11y_view(),
                 ssh: chrome.ssh.a11y_view(),
                 settings: state
@@ -138,7 +141,11 @@ impl App {
                     self.chrome.layouts.set_text(&s);
                 }
                 if let Some(row) = e.finder_select {
-                    self.chrome.finder.a11y_select(row);
+                    if self.chrome.find_all.a11y_view(&self.state).is_some() {
+                        self.chrome.find_all.a11y_select(&self.state, row);
+                    } else {
+                        self.chrome.finder.a11y_select(row);
+                    }
                 }
                 if e.finder_choose {
                     // Choose through the normal keyboard path on the next frame.

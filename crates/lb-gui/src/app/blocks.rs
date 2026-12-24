@@ -99,9 +99,6 @@ pub fn import(view: &mut PaneView, result: &Value) -> usize {
         .take(IMPORT_MAX)
         .filter_map(|b| serde_json::from_value(b.clone()).ok())
         .collect();
-    if blocks.is_empty() {
-        return 0;
-    }
     let first = result.get("blocks_first_line").and_then(Value::as_i64);
     let bottom = result.get("blocks_bottom_line").and_then(Value::as_i64);
     let mut t = view.term.lock();
@@ -111,6 +108,7 @@ pub fn import(view: &mut PaneView, result: &Value) -> usize {
         (Some(f), None) => t.first_abs_line() - f,
         (None, None) => return 0,
     };
+    view.line_delta = delta;
     t.import_blocks(&blocks, delta)
 }
 
@@ -309,7 +307,9 @@ impl App {
                     pv.search = None;
                     pv.blocks.search_scope = (*pk == k).then_some(scope);
                 }
-                self.search_query = None;
+                // What the field still says is searched at once.
+                self.search_query = Some(self.chrome.search.query());
+                self.search_on = None;
                 self.state.search = Some(SearchView {
                     scoped: true,
                     ..Default::default()

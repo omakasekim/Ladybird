@@ -123,7 +123,7 @@ pub fn wait(
     let mut c = ctx.connect()?;
     if (until.is_some() || fresh)
         && let Some(v) = c.server_version()
-        && crate::conn::major_minor(&v).is_some_and(|v| v < (0, 6))
+        && lb_common::version::major_minor(&v).is_some_and(|v| v < (0, 6))
     {
         // It would ignore both options and answer for something else.
         anyhow::bail!(

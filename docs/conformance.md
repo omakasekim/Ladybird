@@ -2,7 +2,7 @@
 
 How closely `lb_term` (the pane emulator: alacritty_terminal 0.26 plus the forked vte parser
 in `crates/lb-term/src/vt/`) follows xterm and the DEC VT standards. The evidence is a suite of
-838 headless cases in `tests/conformance/` (crate `lb_conformance`).
+840 headless cases in `tests/conformance/` (crate `lb_conformance`).
 
 ```sh
 nice -n 15 cargo test -p lb_conformance                 # run everything, print the scoreboard
@@ -55,6 +55,7 @@ dispatch additions in the vte fork. Each one has cases in the suite.
 | DECRESET 6 | flag only | homes the cursor |
 | DECRESET 7 | kept a pending wrap | clears it |
 | LNM (mode 20) | LF/VT/FF never did CR | LF/VT/FF do CR+LF when set (fork) |
+| CAN / SUB in an OSC or DCS | ended the string, which was carried out | drop it (fork) |
 | SGR 21 | "not bold" | double underline |
 | DECSTR `CSI ! p` | ignored | soft reset (fork) |
 | SS2/SS3, LS2/LS3 (`ESC N/O/n/o`) | ignored | implemented (fork) |
@@ -92,7 +93,7 @@ dispatch additions in the vte fork. Each one has cases in the suite.
 The differential fuzz tests (`fast_tests.rs` and `fuzz/` target `term_feed`) compare the fork
 against upstream vte driving the same handler. Inputs that use one of the fork-only dispatch
 changes (LNM, DECSTR, SS2/SS3/LS2/LS3, `CSI 16 t`, `CSI 22/23;1 t`, and margins, protection,
-rectangles, national sets, saved modes and the colour specs above) are detected by
+rectangles, national sets, saved modes the colour specs above, cancelled strings and sixel images) are detected by
 `lb_term::fork_semantics` and only checked for panics. At least 80% of the cases must still be
 compared.
 
@@ -169,7 +170,7 @@ Checked against other terminals instead, with random programs on a small screen:
 | SGR (incl. underline styles, 58/59) | 35 | 0 | 0 | 3 | 38 |
 | DECSET / SM modes | 47 | 3 | 1 | 3 | 54 |
 | DECRQM | 36 | 4 | 0 | 28 | 68 |
-| Device reports (DA, DSR, CPR, XTVERSION, DECRQSS) | 52 | 1 | 0 | 2 | 55 |
+| Device reports (DA, DSR, CPR, XTVERSION, DECRQSS) | 54 | 1 | 0 | 2 | 57 |
 | OSC colour queries and sets | 53 | 3 | 0 | 8 | 64 |
 | XTWINOPS policy | 23 | 17 | 1 | 3 | 44 |
 | Paste, focus, mouse encodings | 20 | 1 | 0 | 2 | 23 |
@@ -179,7 +180,7 @@ Checked against other terminals instead, with random programs on a small screen:
 | RIS / DECSTR | 47 | 0 | 1 | 1 | 49 |
 | vttest-style screens | 16 | 0 | 0 | 0 | 16 |
 | Real PTY round trips | 11 | 1 | 0 | 0 | 12 |
-| **Total** | **744** | **33** | **5** | **56** | **838** |
+| **Total** | **746** | **33** | **5** | **56** | **840** |
 
 **Known failures**
 

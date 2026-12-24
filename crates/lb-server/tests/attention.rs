@@ -161,3 +161,65 @@ fn agent_approval_bell_and_list() {
         "{l}"
     );
 }
+
+/// `attention.answer` with a line of text: typed, then Enter on its own.
+#[test]
+fn a_question_is_answered_with_a_line() {
+    let home = Home::new("attnask");
+    std::fs::write(
+        home.dir.join("init.lua"),
+        "ladybird.set { attention = { input_after = 0.3 } }\n",
+    )
+    .unwrap();
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let r = c.call("session.create", json!({}));
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    wait_attn(&mut c, &id, "first prompt", |a| a["need"] == "prompt");
+    let ask = |c: &mut Client| {
+        // The question may be recognized by its words, or by its line that waits.
+        wait_attn(c, &id, "question", |a| {
+            a["need"] == "input" || a["need"] == "approval"
+        });
+        let l = c.call("attention.list", json!({ "needs": true }));
+        l["panes"][0]["ask"].clone()
+    };
+    // Nothing is asked at a shell's prompt.
+    let l = c.call("attention.list", json!({}));
+    assert!(l["panes"][0].get("ask").is_none(), "{l}");
+
+    c.call(
+        "pane.input",
+        json!({ "target": id, "data": "printf 'Overwrite? [y/N] '; read x; echo \"<$x>\"\n" }),
+    );
+    let a = ask(&mut c);
+    assert_eq!(a["choices"][0]["key"], "y", "{a}");
+    assert_eq!((&a["text"], &a["secret"]), (&json!(true), &json!(false)));
+    c.call(
+        "attention.answer",
+        json!({ "target": id, "ask": a["id"], "choice": "y" }),
+    );
+    c.wait_text(&id, "<y>", 10);
+    wait_attn(&mut c, &id, "answered", |a| a["need"] == "prompt");
+
+    c.call(
+        "pane.input",
+        json!({ "target": id, "data": "printf 'Password: '; stty -echo; read p; stty echo; echo \"<$p>\"\n" }),
+    );
+    let a = ask(&mut c);
+    assert_eq!(
+        (&a["secret"], &a["choices"]),
+        (&json!(true), &json!([])),
+        "{a}"
+    );
+    let e = c.call_raw(
+        "attention.answer",
+        json!({ "target": id, "ask": a["id"], "text": "x\u{1b}[A" }),
+    );
+    assert_eq!(e["error"]["code"], "bad_request", "{e}");
+    c.call(
+        "attention.answer",
+        json!({ "target": id, "ask": a["id"], "text": "열려라 참깨" }),
+    );
+    c.wait_text(&id, "<열려라 참깨>", 10);
+}

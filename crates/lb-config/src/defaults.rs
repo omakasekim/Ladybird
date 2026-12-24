@@ -38,6 +38,13 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("pane.resize.right", "Grow pane to the right"),
     ("pane.resize.up", "Grow pane upwards"),
     ("pane.resize.down", "Grow pane downwards"),
+    (
+        "pane.move.left",
+        "Move the pane left: it trades places with its neighbour",
+    ),
+    ("pane.move.right", "Move the pane right"),
+    ("pane.move.up", "Move the pane up"),
+    ("pane.move.down", "Move the pane down"),
     ("pane.fork", "Fork pane (same cwd, resume the agent)"),
     ("pane.restart", "Restart the pane's command"),
     ("tab.new", "New tab"),
@@ -74,7 +81,11 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ("font.smaller", "Smaller font"),
     ("font.reset", "Reset font size"),
     ("clear", "Clear screen and scrollback"),
-    ("search.open", "Search scrollback"),
+    (
+        "search.open",
+        "Search scrollback; again, while the field is open: in all panes",
+    ),
+    ("search.all", "Search the scrollback of all panes"),
     ("history.open", "Command history"),
     (
         "review.open",
@@ -139,6 +150,7 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
         "agents.overview",
         "Agents overview: every agent pane with its state, what it waits for, last line and time",
     ),
+    ("agents.next", "Go to the next agent that waits for you"),
 ];
 
 /// Built-in actions with no default key: reached from the palette and the block menu
@@ -158,6 +170,12 @@ pub const PALETTE_ONLY: &[&str] = &[
     "review.open",
     "domain.pick",
     "agents.overview",
+    "search.all",
+    // On Linux only.
+    "pane.move.left",
+    "pane.move.right",
+    "pane.move.up",
+    "pane.move.down",
     "fleet.open",
     "tab.rename",
     "session.rename",
@@ -219,6 +237,7 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
         b(&k("p"), "palette.open"),
         b(&ks("p"), "palette.open"),
         b(&k("j"), "activity.toggle"),
+        b(&ks("j"), "agents.next"),
         b(&k("b"), "sidebar.toggle"),
         b(&k(","), "settings.open"),
         ba(&k("r"), "mode.enter", json!({ "name": "resize" })),
@@ -262,6 +281,12 @@ pub fn default_keymap(platform: Platform) -> Vec<Binding> {
     for d in ["left", "right", "up", "down"] {
         v.push(b(&format!("{focus}{d}"), &format!("pane.focus.{d}")));
         v.push(b(&format!("{resize}{d}"), &format!("pane.resize.{d}")));
+    }
+    // Moving a pane: the shifted focus keys. On Linux those resize.
+    if mac {
+        for d in ["left", "right", "up", "down"] {
+            v.push(b(&format!("cmd+alt+shift+{d}"), &format!("pane.move.{d}")));
+        }
     }
     // Splits in the other two directions (less common): shifted focus prefix.
     let other = if mac { "cmd+alt+shift+" } else { "ctrl+alt+" };

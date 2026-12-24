@@ -1,0 +1,32 @@
+{
+  "macos-aarch64": {
+    "terminal": {
+      "browser colour": 103.4,
+      "browser plain": 55.21,
+      "browser tui": 95.65,
+      "compress": 12848.81,
+      "feed colour": 55.14,
+      "feed images": 17.84,
+      "feed osc": 124.12,
+      "feed plain": 39.61,
+      "feed small chunks": 1957.21,
+      "feed tui": 59.39,
+      "feed unicode": 94.87,
+      "pane, compressed": 4432.41,
+      "pane, empty": 92.29,
+      "pane, full": 47872.01,
+      "resize": 1949.05,
+      "restore colour": 15018.48,
+      "restore osc": 9864.7,
+      "restore plain": 5133.72,
+      "restore unicode": 15327.09,
+      "search": 3142.34,
+      "snapshot colour": 16702.09,
+      "snapshot compressed": 28452.79,
+      "snapshot osc": 8948.96,
+      "snapshot plain": 7664.32,
+      "snapshot unicode": 24265.31,
+      "text": 3736.6
+    }
+  }
+}

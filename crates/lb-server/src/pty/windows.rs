@@ -275,11 +275,14 @@ fn spawn_reader(io: &'static Io, e: &Entry, mut reader: Box<dyn Read + Send>) ->
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if shared.closed.load(Ordering::SeqCst) || rt.generation() != epoch {
+                        if shared.closed.load(Ordering::SeqCst) {
                             break;
                         }
-                        if rt.push_pty(Bytes::copy_from_slice(&buf[..n]), token) {
-                            shared.read.lock().0 = true;
+                        let chunk = Bytes::copy_from_slice(&buf[..n]);
+                        match rt.while_current(epoch, || rt.push_pty(chunk, token)) {
+                            None => break,
+                            Some(true) => shared.read.lock().0 = true,
+                            Some(false) => {}
                         }
                     }
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,

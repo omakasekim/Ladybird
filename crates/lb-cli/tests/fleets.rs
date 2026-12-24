@@ -568,6 +568,32 @@ fn a_server_killed_while_starting_makes_no_doubles() {
     assert_eq!(mine, 3, "one pane each");
 }
 
+/// The moment between running the agent and saving its pane, which the test above hits only now
+/// and then: the agent wrote something already.
+#[test]
+fn an_agent_whose_pane_was_never_saved_starts_again() {
+    let mut t = setup("fl-unsaved");
+    t.job("all", "echo again >> who\n");
+    t.run(&["-a", "claude", "--name", "u", "go"]);
+    let f = t.finished("u");
+    let pane = at(&f, "claude-1")["pane"].as_str().unwrap().to_string();
+    t.srv.call("pane.close", json!({ "target": pane }));
+    t.srv.kill9();
+    let file = t.srv.home.join("fleets/u.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let a = &mut v["attempts"][0];
+    assert_eq!(a["began"], true);
+    a["state"] = json!("starting");
+    a["pane"] = Value::Null;
+    std::fs::write(&file, v.to_string()).unwrap();
+    t.srv.spawn();
+    let f = t.finished("u");
+    let a = at(&f, "claude-1");
+    assert_eq!(a["state"], "done", "{a:#}");
+    let who = std::fs::read_to_string(dir(&f, "claude-1").join("who")).unwrap();
+    assert_eq!(who, "again\nagain\n");
+}
+
 #[test]
 fn conflicts_and_single_files() {
     let t = setup("fl-pick");
@@ -1204,6 +1230,179 @@ fn a_program_in_the_repositorys_config_is_not_run() {
     );
     let _ = t.out(&["clean", "c", "--force"]);
     assert!(!ran.exists(), "somebody else's program ran");
+}
+
+/// Files whose conflicts the user resolves count as merged once they are committed, and only then.
+#[test]
+fn files_resolved_by_hand_count_as_merged() {
+    let t = setup("fl-hand");
+    commit_file(&t.srv, &t.repo, "a.txt", "1\n");
+    commit_file(&t.srv, &t.repo, "b.txt", "1\n");
+    t.job(
+        "all",
+        &format!("echo $LB_ATTEMPT > a.txt; echo $LB_ATTEMPT > b.txt; {COMMIT}"),
+    );
+    t.run(&["-a", "claude*2", "--name", "h", "go"]);
+    t.finished("h");
+    commit_file(&t.srv, &t.repo, "a.txt", "ours\n");
+    commit_file(&t.srv, &t.repo, "b.txt", "ours\n");
+    let leave = |file: &str| {
+        let out = t.out(&["pick", "h", "1", "--file", file, "--conflicts", "leave"]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["left"], true, "{v}");
+    };
+    let merged = || {
+        let v = t.srv.call("fleet.get", json!({ "fleet": "h" }));
+        at(&v["fleet"], "claude-1")["merged"].clone()
+    };
+
+    // Given up: nothing was merged, whatever the user commits afterwards.
+    leave("a.txt");
+    assert_eq!(merged(), Value::Null, "still being resolved");
+    t.git(&["cherry-pick", "--abort"]);
+    commit_file(&t.srv, &t.repo, "a.txt", "ours again\n");
+    assert_eq!(merged(), Value::Null);
+
+    // Finished with `git commit`, under another message, and changed again after that.
+    leave("a.txt");
+    std::fs::write(t.repo.join("a.txt"), "both\n").unwrap();
+    t.git(&["add", "a.txt"]);
+    t.git(&["commit", "-q", "-m", "mine"]);
+    t.git(&["commit", "-q", "--amend", "-m", "mine, better"]);
+    let head = t.git(&["rev-parse", "HEAD"]);
+    commit_file(&t.srv, &t.repo, "c.txt", "later\n");
+    let m = merged();
+    assert_eq!(
+        (&m["files"], &m["into"]),
+        (&json!(["a.txt"]), &json!("main"))
+    );
+    assert_eq!(m["commit"], head.trim());
+    // The other file is not merged yet.
+    let out = t.raw(&["clean", "h", "claude-1"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("only a.txt was taken"), "{text}");
+
+    // Finished with `--continue`, and noticed by clean itself. Now everything was taken.
+    leave("b.txt");
+    std::fs::write(t.repo.join("b.txt"), "both\n").unwrap();
+    t.git(&["add", "b.txt"]);
+    t.git(&["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    let v = t.ok(&["clean", "h", "claude-1"]);
+    assert_eq!(v["removed"][0]["attempt"], "claude-1", "{v}");
+    assert!(v["removed"][0]["recover"].is_string(), "{v}");
+    assert_eq!(
+        at(&v["fleet"], "claude-1")["merged"]["files"],
+        json!(["a.txt", "b.txt"])
+    );
+    // Work that came after the files were taken is not lost.
+    let two = dir(&v["fleet"], "claude-2");
+    t.git(&["checkout", "-q", "HEAD"]);
+    for f in ["a.txt", "b.txt"] {
+        let out = t.out(&["pick", "h", "2", "--file", f, "--conflicts", "leave"]);
+        assert_eq!(out.status.code(), Some(1));
+        std::fs::write(t.repo.join(f), "all three\n").unwrap();
+        t.git(&["add", f]);
+        t.git(&["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    }
+    commit_file(&t.srv, &two, "a.txt", "more\n");
+    let out = t.raw(&["clean", "h", "claude-2"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(two.exists());
+}
+
+/// Only what the commit really contains counts: what the user left out is on the branch alone.
+#[test]
+fn files_left_out_of_a_resolved_pick_are_not_taken() {
+    let t = setup("fl-part");
+    let names = ["a.txt", "b.txt", "c.txt"];
+    for f in names {
+        commit_file(&t.srv, &t.repo, f, "1\n");
+    }
+    commit_file(&t.srv, &t.repo, "old.txt", "a\nb\nc\nd\n");
+    t.job(
+        "all",
+        &format!(
+            "for f in a b c; do echo $LB_ATTEMPT > $f.txt; done; \
+             [ $LB_ATTEMPT = claude-3 ] && git mv old.txt new.txt; {COMMIT}"
+        ),
+    );
+    t.run(&["-a", "claude*3", "--name", "p", "go"]);
+    t.finished("p");
+    for f in names {
+        commit_file(&t.srv, &t.repo, f, "ours\n");
+    }
+    let leave = |n: &str, files: &[&str]| {
+        let mut args = vec!["pick", "p", n, "--conflicts", "leave"];
+        for f in files {
+            args.extend(["--file", f]);
+        }
+        let out = t.out(&args);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["left"], true, "{v}");
+    };
+    let get = |n: &str| {
+        let v = t.srv.call("fleet.get", json!({ "fleet": "p" }));
+        at(&v["fleet"], n).clone()
+    };
+    let keeps = |n: &str| {
+        let a = get(n);
+        let branch = a["worktree"]["branch"].as_str().unwrap().to_string();
+        let tip = t.git(&["rev-parse", &branch]);
+        let out = t.raw(&["clean", "p", n]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("only a.txt"), "{text}");
+        assert_eq!(
+            t.git(&["rev-parse", &branch]),
+            tip,
+            "the branch is still there"
+        );
+        assert!(dir(&json!({ "attempts": [a] }), n).exists());
+        text
+    };
+
+    // One merged, one resolved to what was there, one not staged and put back.
+    leave("1", &names);
+    std::fs::write(t.repo.join("a.txt"), "both\n").unwrap();
+    std::fs::write(t.repo.join("b.txt"), "ours\n").unwrap();
+    t.git(&["add", "a.txt", "b.txt"]);
+    t.git(&["reset", "-q", "HEAD", "--", "c.txt"]);
+    t.git(&["commit", "-q", "-m", "a only"]);
+    assert_eq!(get("claude-1")["merged"]["files"], json!(["a.txt"]));
+    t.git(&["checkout", "-q", "--", "c.txt"]);
+    let text = keeps("claude-1");
+    assert!(!text.contains("b.txt") && !text.contains("c.txt"), "{text}");
+
+    // A renamed file goes by both names: without the new one it was not taken.
+    leave("3", &["a.txt", "old.txt"]);
+    std::fs::write(t.repo.join("a.txt"), "three\n").unwrap();
+    t.git(&["add", "a.txt"]);
+    t.git(&["rm", "-q", "--cached", "new.txt"]);
+    t.git(&["commit", "-q", "-m", "no new.txt"]);
+    assert_eq!(get("claude-3")["merged"]["files"], json!(["a.txt"]));
+    std::fs::remove_file(t.repo.join("new.txt")).unwrap();
+    keeps("claude-3");
+
+    // All three taken: clean needs no force, and names the commit the branch was at.
+    leave("2", &names);
+    for f in names {
+        std::fs::write(t.repo.join(f), "all\n").unwrap();
+        t.git(&["add", f]);
+    }
+    t.git(&["-c", "core.editor=true", "cherry-pick", "--continue"]);
+    assert_eq!(get("claude-2")["merged"]["files"], json!(names));
+    let branch = get("claude-2")["worktree"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tip = t.git(&["rev-parse", &branch]).trim().to_string();
+    let out = t.raw(&["clean", "p", "claude-2"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains(&format!("branch NAME {tip}")), "{text}");
+    // It can be brought back as it says.
+    t.git(&["branch", "back", &tip]);
+    assert_eq!(t.git(&["show", "back:c.txt"]).trim(), "claude-2");
 }
 
 /// What the panel of the window sends (`lb-gui/src/app/fleet.rs`, `requests_say_what_was_asked_for`),

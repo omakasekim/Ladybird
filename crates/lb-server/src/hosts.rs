@@ -3,7 +3,9 @@
 //!
 //! The list is empty until the owner adds a name (`lb share host add`), and an empty list means
 //! what it always meant: only a loopback `Host` is served. A name on it is one exact
-//! `host[:port]` that browsers reach over **https**; nothing the request says about itself
+//! `host[:port]` that browsers reach over **https**, with the path the proxy serves the client
+//! under when that is not the root (`host/ladybird`). The path opens nothing: who may connect is
+//! decided by the name alone ([`split`]). Nothing the request says about itself
 //! (`X-Forwarded-*`, `Forwarded`, `Tailscale-User-*`) is ever believed. Such headers have one
 //! effect, and it closes: a request that carries them and names loopback came through a proxy
 //! that hides the name it was asked for, and is refused.
@@ -11,6 +13,9 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Longest path of an entry.
+const MAX_PATH: usize = 128;
 
 /// More names than anyone's proxy has; keeps the check on every request short.
 pub const MAX_HOSTS: usize = 16;
@@ -39,7 +44,7 @@ impl Hosts {
                     for h in f.hosts {
                         match parse(&h) {
                             Ok(p) if p == h && list.len() < MAX_HOSTS => {
-                                if !list.contains(&p) {
+                                if !list.iter().any(|x| split(x).0 == split(&p).0) {
                                     list.push(p);
                                 }
                             }
@@ -80,15 +85,27 @@ impl Hosts {
             Some(n) if !n.contains(':') || n.ends_with(']') => n,
             _ => h,
         };
-        list.iter().find(|x| x.eq_ignore_ascii_case(h)).cloned()
+        list.iter()
+            .find(|x| split(x).0.eq_ignore_ascii_case(h))
+            .cloned()
     }
 
-    /// Add a name; returns it as stored. Adding it again is fine.
+    /// Is this entry, as [`Hosts::find`] returned it, still on the list?
+    pub fn has(&self, entry: &str) -> bool {
+        self.list.read().iter().any(|x| x == entry)
+    }
+
+    /// Add a name; returns it as stored. Adding it again is fine; one name has one path.
     pub fn add(&self, given: &str) -> Result<String, AddError> {
         let h = parse(given).map_err(AddError::Bad)?;
         let mut list = self.list.write();
         if list.contains(&h) {
             return Ok(h);
+        }
+        if let Some(old) = list.iter().find(|x| split(x).0 == split(&h).0) {
+            return Err(AddError::Bad(format!(
+                "that name is on the list as {old}; remove it first"
+            )));
         }
         if list.len() >= MAX_HOSTS {
             return Err(AddError::Bad(format!(
@@ -102,13 +119,15 @@ impl Hosts {
         Ok(h)
     }
 
-    /// Remove a name; None when it is not on the list. When the file cannot be written the
+    /// Remove a name (its path may be left out); None when it is not on the list. When the file cannot be written the
     /// name is off the list all the same (until a restart), and the error says so.
     pub fn remove(&self, given: &str) -> Option<(String, std::io::Result<()>)> {
         let h = parse(given).ok()?;
         let mut list = self.list.write();
-        let i = list.iter().position(|x| *x == h)?;
-        list.remove(i);
+        let i = list
+            .iter()
+            .position(|x| *x == h || split(x).0 == h.as_str())?;
+        let h = list.remove(i);
         let saved = self.save(&list);
         Some((h, saved))
     }
@@ -129,8 +148,56 @@ pub enum AddError {
     Io(std::io::Error),
 }
 
-/// `name`, `name:port`, `https://name[:port][/]` → `name[:port]` as a browser writes it in `Host`
-/// and `Origin`: lower case, without the port when it is 443.
+/// An entry's `host[:port]`, and its path (`""` or `/ladybird`).
+pub fn split(entry: &str) -> (&str, &str) {
+    entry.split_at(entry.find('/').unwrap_or(entry.len()))
+}
+
+/// A request's path without the path of the entry it came in by. Some proxies take that off
+/// themselves (`tailscale serve --set-path`, Caddy's `handle_path`), others leave it.
+pub fn inner_path<'a>(path: &'a str, prefix: &str) -> &'a str {
+    match path.strip_prefix(prefix) {
+        Some("") if !prefix.is_empty() => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => path,
+    }
+}
+
+/// The path of an entry: plain segments, so that it means the same to the browser, the proxy and
+/// us, and can be written into a `Location` header as it is.
+fn parse_path(given: &str) -> Result<String, String> {
+    let p = given.strip_suffix('/').unwrap_or(given);
+    if p.is_empty() {
+        return Ok(String::new());
+    }
+    if p.len() > MAX_PATH {
+        return Err(format!("the path is longer than {MAX_PATH} characters"));
+    }
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    };
+    // `p` starts with the slash.
+    let mut segments = p[1..].split('/');
+    if !segments.clone().all(ok) {
+        return Err(format!(
+            "{p:?}: a path here is letters, digits, `-`, `.`, `_` and `~` between slashes"
+        ));
+    }
+    if let Some(own @ ("app" | "ws" | "health")) = segments.next() {
+        return Err(format!(
+            "leave /{own} out: that is the server's own path. Give what the proxy puts in front of it, \
+             if anything (https://name/ladybird)"
+        ));
+    }
+    Ok(p.to_string())
+}
+
+/// `name`, `name:port`, `https://name[:port][/path][/]` → `name[:port][/path]`, the name as a
+/// browser writes it in `Host` and `Origin`: lower case, without the port when it is 443.
 pub fn parse(given: &str) -> Result<String, String> {
     let s = given.trim();
     let lower = s.to_ascii_lowercase();
@@ -139,17 +206,21 @@ pub fn parse(given: &str) -> Result<String, String> {
             "the proxy must serve https: over plain http the token could be read on the way".into(),
         );
     }
-    let rest = lower.strip_prefix("https://").unwrap_or(&lower);
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (rest, path) = match lower.strip_prefix("https://") {
+        // The case of a name does not matter; that of a path does.
+        Some(r) => (r, &s[s.len() - r.len()..]),
+        None => (lower.as_str(), s),
+    };
     if rest.contains('*') {
         return Err("wildcards are not supported: add each name".into());
     }
     if rest.contains("://") {
         return Err("only https is supported".into());
     }
-    if rest.contains(['/', '?', '#', '@']) {
-        return Err("give a host name only, without a path (the client needs the root)".into());
+    if rest.contains(['?', '#', '@']) {
+        return Err("give a name, and the path if there is one: https://name/path".into());
     }
+    let (rest, path) = (split(rest).0, parse_path(split(path).1)?);
     if !rest.is_ascii() {
         return Err("write the name in its ASCII form (xn--…)".into());
     }
@@ -193,9 +264,9 @@ pub fn parse(given: &str) -> Result<String, String> {
         return Err("that is not a name a browser can ask for".into());
     }
     Ok(if port == 443 {
-        name
+        name + &path
     } else {
-        format!("{name}:{port}")
+        format!("{name}:{port}{path}")
     })
 }
 
@@ -251,6 +322,11 @@ mod tests {
             ("xn--9d0b.example", "xn--9d0b.example"),
             ("192.168.1.5:8443", "192.168.1.5:8443"),
             ("[FD7A:115C:0:0::1]:8443", "[fd7a:115c::1]:8443"),
+            // With a path, whose case is kept.
+            ("https://Mac.ts.net/Lady-bird_1/", "mac.ts.net/Lady-bird_1"),
+            ("mac.ts.net:443/a/b.c~", "mac.ts.net/a/b.c~"),
+            ("mac.ts.net:8443/x", "mac.ts.net:8443/x"),
+            ("[fd7a::1]/x", "[fd7a::1]/x"),
         ] {
             assert_eq!(parse(given).as_deref(), Ok(want), "{given}");
         }
@@ -263,6 +339,23 @@ mod tests {
             "*",
             "*.ts.net",
             "mac.ts.net/app",
+            "mac.ts.net/app/",
+            "mac.ts.net/ws",
+            "mac.ts.net/health/x",
+            "mac.ts.net//",
+            "mac.ts.net/a//b",
+            "mac.ts.net/.",
+            "mac.ts.net/a/../b",
+            "mac.ts.net/%61pp",
+            "mac.ts.net/a b",
+            "mac.ts.net/a\r\nX: y",
+            "mac.ts.net/a;b",
+            "mac.ts.net/a\\b",
+            "mac.ts.net/a?b",
+            "mac.ts.net/\u{b9e5}",
+            "/ladybird",
+            "localhost/ladybird",
+            "127.0.0.1/x",
             "mac.ts.net#x",
             "user@mac.ts.net",
             "mac.ts.net:",
@@ -353,6 +446,64 @@ mod tests {
     }
 
     #[test]
+    fn a_path_belongs_to_its_name_and_opens_nothing_else() {
+        let d = temp("path");
+        let h = Hosts::load(&d);
+        assert_eq!(
+            h.add("https://mac.ts.net/Lady/").unwrap(),
+            "mac.ts.net/Lady"
+        );
+        assert_eq!(h.add("mac.ts.net/Lady").unwrap(), "mac.ts.net/Lady");
+        // One name, one path: which one a stripped request meant could not be told.
+        for other in ["mac.ts.net", "mac.ts.net/other", "mac.ts.net/lady"] {
+            assert!(matches!(h.add(other), Err(AddError::Bad(_))), "{other}");
+        }
+        let h = Hosts::load(&d);
+        assert_eq!(h.list(), ["mac.ts.net/Lady"]);
+        assert_eq!(
+            h.find(Some("MAC.ts.net:443")).as_deref(),
+            Some("mac.ts.net/Lady")
+        );
+        for no in [
+            "mac.ts.net/Lady",
+            "mac.ts.net/",
+            "mac.ts.net:8443",
+            "Lady",
+            "",
+        ] {
+            assert!(h.find(Some(no)).is_none(), "{no}");
+        }
+        assert!(h.has("mac.ts.net/Lady"));
+        assert!(!h.has("mac.ts.net"));
+        assert!(h.remove("mac.ts.net/other").is_none());
+        assert_eq!(h.remove("mac.ts.net").unwrap().0, "mac.ts.net/Lady");
+        assert!(h.list().is_empty());
+        assert!(parse(&format!("a.net/{}", "x".repeat(MAX_PATH - 1))).is_ok());
+        assert!(parse(&format!("a.net/{}", "x".repeat(MAX_PATH))).is_err());
+    }
+
+    #[test]
+    fn the_path_comes_off_once_or_not_at_all() {
+        for (path, prefix, want) in [
+            ("/app/", "", "/app/"),
+            ("/", "", "/"),
+            ("/lady/app/x.js", "/lady", "/app/x.js"),
+            ("/lady", "/lady", "/"),
+            ("/lady/", "/lady", "/"),
+            // The proxy took it off.
+            ("/app/x.js", "/lady", "/app/x.js"),
+            ("/ws", "/lady", "/ws"),
+            ("/ladybird/ws", "/lady", "/ladybird/ws"),
+            ("/Lady/ws", "/lady", "/Lady/ws"),
+            ("/lady/lady/ws", "/lady", "/lady/ws"),
+            ("//lady/ws", "/lady", "//lady/ws"),
+            ("http://x/lady/ws", "/lady", "http://x/lady/ws"),
+        ] {
+            assert_eq!(inner_path(path, prefix), want, "{path} {prefix}");
+        }
+    }
+
+    #[test]
     fn a_damaged_file_is_closed() {
         let d = temp("damaged");
         std::fs::write(d.join(FILE), b"{\"version\":1,\"hosts\":[\"a.net\"").unwrap();
@@ -360,7 +511,7 @@ mod tests {
         // Entries nobody could have added are not honoured either.
         std::fs::write(
             d.join(FILE),
-            br#"{"version":1,"hosts":["*","A.net","http://b.net","localhost","ok.net","ok.net"]}"#,
+            br#"{"version":1,"hosts":["*","A.net","http://b.net","localhost","ok.net/app","ok.net/a/","ok.net","ok.net","ok.net/b"]}"#,
         )
         .unwrap();
         assert_eq!(Hosts::load(&d).list(), ["ok.net"]);

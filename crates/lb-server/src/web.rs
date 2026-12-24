@@ -3,7 +3,7 @@
 //! strict CSP: everything from this origin, nothing third-party, no inline script or style.
 //!
 //! The page itself is public (it holds no secret). The token lives in the URL fragment
-//! (`/app#token=…`), which browsers never send to the server, and reaches `/ws` in the
+//! (`/app/#token=…`), which browsers never send to the server, and reaches `/ws` in the
 //! `Sec-WebSocket-Protocol` header, never in a URL, so it is not logged anywhere.
 //! See docs/web.md.
 
@@ -194,6 +194,16 @@ pub fn redirect_https(path: &str, host: Option<&str>) -> Option<Vec<u8>> {
         )
         .into_bytes(),
     )
+}
+
+/// Send the browser to the page. Its URLs are relative, so that they work under any path a proxy
+/// serves it at, and need the slash at the end of `/app/`. `prefix` is from the owner's list
+/// (hosts.rs), never from the request. The fragment with the token stays with the browser.
+pub fn redirect_app(prefix: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {prefix}/app/\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
 }
 
 /// Same-origin check for the web client's WebSocket: the page was served by this listener, so

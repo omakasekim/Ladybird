@@ -11,6 +11,7 @@ pub mod ai;
 pub mod data;
 pub mod dialogs;
 pub mod empty;
+pub mod find_all;
 pub mod finder;
 pub mod fleet;
 pub mod fuzzy;
@@ -136,6 +137,8 @@ enum Modal {
     Layouts,
     /// One task given to several agents (fleet.rs, v0.7).
     Fleet,
+    /// Find in all panes (find_all.rs, v0.9).
+    FindAll,
 }
 
 fn top_modal(state: &AppState) -> Option<Modal> {
@@ -158,6 +161,8 @@ fn top_modal(state: &AppState) -> Option<Modal> {
         Some(Modal::Palette)
     } else if o.history {
         Some(Modal::History)
+    } else if o.find_all {
+        Some(Modal::FindAll)
     } else if o.picker {
         Some(Modal::Picker)
     } else if o.layouts {
@@ -185,6 +190,7 @@ pub struct Chrome {
     pub tabbar: tabbar::TabBar,
     pub sidebar: sidebar::Sidebar,
     pub finder: finder::Finder,
+    pub find_all: find_all::FindAll,
     pub activity: activity::ActivityView,
     pub agents: agents::AgentsView,
     pub fleet: fleet::FleetView,
@@ -394,6 +400,7 @@ impl Chrome {
                 Modal::Palette => self.finder.draw_palette(&mut cx, opened),
                 Modal::Picker => self.finder.draw_picker(&mut cx, opened),
                 Modal::History => self.finder.draw_history(&mut cx, opened),
+                Modal::FindAll => self.find_all.draw(&mut cx, opened),
                 Modal::Settings => self.settings.draw(&mut cx, opened),
                 Modal::Activity => self.activity.draw(&mut cx, l, opened),
                 Modal::Agents => self.agents.draw(&mut cx, opened),

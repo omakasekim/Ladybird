@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/lb-common", "crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "crates/lb-web", "crates/lb-ai", "fuzz", "tests/conformance"]
+members = ["crates/lb-common", "crates/lb-proto", "crates/lb-term", "crates/lb-config", "crates/lb-server", "crates/lb-cli", "crates/lb-gui", "crates/lb-remote", "crates/lb-web", "crates/lb-ai", "fuzz", "tests/conformance", "bench/limits"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "LicenseRef-MITNC-1.0" # LICENSE: MIT + No Claude
 publish = false

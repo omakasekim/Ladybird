@@ -154,6 +154,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+p", "palette.open"),
     ("cmd+shift+p", "palette.open"),
     ("cmd+j", "activity.toggle"),
+    ("cmd+shift+j", "agents.next"),
     ("cmd+b", "sidebar.toggle"),
     ("cmd+,", "settings.open"),
     ("cmd+c", "copy"),
@@ -186,6 +187,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+ctrl+right", "pane.resize.right"),
     ("cmd+ctrl+up", "pane.resize.up"),
     ("cmd+ctrl+down", "pane.resize.down"),
+    ("cmd+alt+shift+left", "pane.move.left"),
+    ("cmd+alt+shift+right", "pane.move.right"),
+    ("cmd+alt+shift+up", "pane.move.up"),
+    ("cmd+alt+shift+down", "pane.move.down"),
     ("cmd+alt+shift+d", "split.left"),
     ("cmd+alt+shift+u", "split.above"),
 ];

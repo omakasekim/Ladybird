@@ -60,6 +60,18 @@ the token, but the server now refuses browsers outright, as a second layer:
     `?token=` is refused (proxies log URLs), and a request with two `Host`, `Origin`, `Authorization` or
     `Sec-WebSocket-Protocol` headers gets 400 everywhere. Removing a name closes the connections that came
     in by it. Tests: `lb-server/tests/proxy.rs`, `lb-web/e2e/v8.mjs`.
+  - **v0.9 (path behind a proxy):** an entry may have a path (`NAME/ladybird`, one for each name; letters,
+    digits, `-._~`, no `..`, no `%`). The guard still compares the name alone, exactly; the path opens
+    nothing. It is taken off a request when it is there, and it is what `/app` redirects to and links
+    start with. It always comes from the owner's list, never from a header, so a request cannot make
+    the server redirect elsewhere. The redirect carries no token (fragments are never sent) and has
+    `Referrer-Policy: no-referrer`.
+    **What it does not do:** all apps under one name are one origin to a browser. A script in another
+    app there can read this client's `localStorage` and `sessionStorage`, call `/ws` with a token it
+    found, or register a service worker for the whole name. `Origin` cannot tell them apart. Use a name
+    of its own unless you trust every app beside it. The client keeps its storage keys, cache and
+    service worker per path; that avoids mix-ups and is not a protection.
+    Tests: `hosts::tests`, `tests/proxy.rs::a_path_in_front_of_the_client`, `lb-web/e2e/v9.mjs`.
 - **Cross-site WebSocket hijacking (new).** `/ws` with any `Origin` header gets **403**. Browsers
   always send `Origin` on WebSocket handshakes; native clients (the GUI, `lb`, tungstenite) never
   do. The `Origin` check runs before the token check. `Origin: null` is never allowed. A future
@@ -100,9 +112,9 @@ Added in v0.3.0 (`lb-server/src/share.rs`, docs/sharing.md); reviewed adversaria
 - **Scope.** A share reaches every session, one session, or one pane. Every request of a share
   connection goes through an allowlist (`scoped_method`): `api.list`, `server.info`,
   `state.get` (filtered to the scope), `presence.*`, `conn.binary`, `conn.flow`,
-  `events.subscribe` (events filtered by `scoped_event`: state, status, title, cwd, exit, bell and
-  notify of panes in scope only), and, for panes in scope, `pane.attach/detach/capture/blocks`,
-  `wait`, and `pane.input` (controller only). `pane.resize` answers success without resizing.
+  `events.subscribe` (events filtered by `scoped_event`: state, status, title, cwd, exit, bell,
+  attention and notify of panes in scope only), `attention.list` (rows of panes in scope only), and, for panes in scope, `pane.attach/detach/capture/blocks`,
+  `wait`, and `pane.input` and `attention.answer` (controller only). `pane.resize` answers success without resizing.
   Everything else, including `history.*`, `search.scrollback`, `tcp.*`, `pane.tap`, `pane.feed`,
   clipboard, config, Lua and layout methods, is refused. A label is resolved once, checked, and
   the request is pinned to the resulting `pN`, so a label moved in between cannot redirect it.
@@ -111,6 +123,29 @@ Added in v0.3.0 (`lb-server/src/share.rs`, docs/sharing.md); reviewed adversaria
 - **`pane.feed`** (owner only, used by `lb replay`): bytes go through the session-import
   sanitizer with a per-pane carry that holds back an unfinished sequence or UTF-8 character
   (at most 64 KiB) until the next call, so a sequence split across calls is judged whole.
+- **Answering (v0.9).** `attention.answer` is typing by another name and goes through the same check as
+  `pane.input`: a view-only share is refused before its parameters are looked at, whatever the page
+  shows. It types a digit, `y`, `n`, `yes`, `no`, or one line without control characters (C0, DEL,
+  C1), or the Enter key when asked for by name (an empty text is refused), so an answer cannot carry
+  escape sequences or a second command line, and nobody picks a default by accident.
+  **Nobody approves what they were not shown:** the question comes with the whole screen, lines in
+  full, and `cut` says when its beginning may be above the screen or the text is over 64 KiB; the page
+  then warns at the buttons. How it is decided, and where that can be fooled (a command that prints a
+  box, in an agent that draws none around it), is in docs/attention.md, "Is that all of the question?".
+  The id is a hash of the question's rows in full; typing at the pane uses it up. The question's id is
+  checked again under the pane's lock: an answer that comes late, or twice, is refused with
+  `conflict` instead of answering the next question. The text and the choices come from the program
+  in the pane and are shown as text only. A program can draw a misleading question, as it can in the
+  terminal itself. An owner's or controller's link on a phone can now approve what an agent asks
+  with one tap: hand out view-only links to those who should only watch.
+  Tests: `share.rs::{only_who_may_type_can_answer, an_answer_is_for_the_question_it_was_given_to}`,
+  `tests/ask.rs`.
+- **The allowlist is pinned (v0.9).** `share.rs::guests_reach_only_the_listed_methods` calls every
+  method of `api.list` as a viewer and as a controller of all sessions; a method added later fails it
+  until somebody decides. `fleet.*` and the event `fleet.changed` stay the owner's
+  (`share.rs::guests_hear_nothing_of_a_fleet`); the browser's overview asks for them only as owner.
+- **Vanished pages (v0.9).** The server pings browser connections every 15 s. After 40 s of silence one
+  is off the presence list, after 5 minutes it is closed. Expiry and revocation do not depend on this.
 - **Presence** names are cleaned (`clean_text`, 64 chars). A guest only sees clients on panes in
   its scope.
 - Tests: `lb-server/tests/share.rs` and `tests/redteam.rs`.
@@ -789,6 +824,53 @@ five minutes since the last save.
 - **A changed clock** no longer ends a plan's task early or keeps it past its time limit, and the time a
   fleet attempt worked is right. Tested by moving the clock of one process
   (`crates/lb-server/tests/fixtures/clock.c`).
+
+## Review for v0.9
+
+### Copies of the state
+
+New in 0.9: `backups/<version>/` in the Ladybird home (docs/sessions.md, "Several versions on one home").
+A copy has `state.json`, `state.json.prev` and the journal (names, folders, titles and commands of the panes), the
+saved text of the panes, and the fleets with their prompts. The command history, tokens, keys, logs and
+uploads are not in it. What you remove on purpose is removed there too:
+
+| What you do | Saved text in the home | Saved text in all copies |
+|---|---|---|
+| Close a pane, tab or session | deleted at once | deleted at once |
+| Close it with an undo (the GUI) | deleted when the undo is over, or the server stops | the same |
+| Clear the scrollback (⌘K, `pane.clear`) | deleted at once; if it was just being saved, replaced at the next save | deleted at once |
+| A program clears it (`clear`, `CSI 3 J`, a reset) | replaced at the next save, seconds later | deleted at that save |
+| `lb history` deletion | not affected: the history is another file | the history is in no copy |
+
+There is no setting that turns the saving of scrollback off, so there is none for the copies to follow. A pane with
+private history has its screen saved, and copied, like any other.
+
+What remains, and for how long:
+
+- Names, folders, titles, commands and fleet prompts of what was closed stay in the copies. The one of the
+  version in use is replaced each time its server stops. The others (four at most) are deleted 14 days after they were
+  made; a running server looks at its start and every six hours. If no server runs, nothing is deleted.
+- If the server is killed while a closed pane can still be brought back, the next start deletes the text from the home,
+  from the copy of its own version and from one it makes at that start. The other copies keep it until their 14 days are over.
+- What was closed or cleared with a version before 0.9 stays in the copies made earlier for up to 14 days: that version does
+  not know them, and the next one cannot tell what was closed from what was lost. The same is true for a state
+  that was damaged or comes from a newer format.
+- After `--no-restore` pane numbers start again. Closing or clearing a pane then also deletes the text of an
+  earlier pane with that number from the copies.
+- Deleting a file does not wipe the disk. System backups such as Time Machine are not told to leave the Ladybird
+  home out, neither these copies nor the rest of it.
+
+To delete all copies at any time: remove the `backups` folder. Nothing needs it.
+
+Copies are private like the originals: folders 0700, files 0600, also when the original was not. `lb doctor`
+checks them and `lb doctor --fix` repairs them. Tests: `lb-server/tests/backups.rs`, `backup.rs`,
+`doctor_tests.rs::copies_of_the_state_are_as_private_as_the_state`.
+
+### Fleets
+
+`lb fleet clean` counted a file as taken when it was part of a pick with conflicts, even if you left it out of the commit
+or kept your own version, and could then remove its branch without `--force`. (Found in review, never released.)
+Now only what the commit really contains counts.
 
 ## Dependencies
 - (v0.8) No new crates. `lb-remote` now names `pkcs8`, `aes`, `cbc`, `des` and `md5` itself, for key files.

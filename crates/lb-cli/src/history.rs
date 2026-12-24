@@ -190,7 +190,9 @@ fn join_dir(here: &Path, dir: &str) -> PathBuf {
 /// `history.search` params from the flags.
 pub fn search_params(a: &HistoryArgs, now: f64) -> Result<Value> {
     let mut p = json!({ "limit": a.limit, "unique": a.unique, "regex": a.regex, "output": a.output, "under": a.under, "failed": a.failed });
-    let o = p.as_object_mut().ok_or_else(|| anyhow!("params"))?;
+    let o = p
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("internal: the search is not an object"))?;
     if !a.query.is_empty() {
         o.insert("query".into(), json!(a.query.join(" ")));
     }

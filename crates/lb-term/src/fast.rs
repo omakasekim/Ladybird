@@ -76,7 +76,7 @@ pub(crate) fn char_width(c: char) -> Option<usize> {
 
 /// The CJK blocks [`char_width`] answers inline (all width 2).
 #[inline(always)]
-fn is_common_wide(c: char) -> bool {
+pub(crate) fn is_common_wide(c: char) -> bool {
     let u = c as u32;
     (0xAC00..=0xD7A3).contains(&u)
         || (0x4E00..=0x9FFF).contains(&u)
@@ -342,6 +342,11 @@ impl RunHandler for Counting<'_> {
         if !crate::xterm::rqss_unhook(self) {
             crate::graphics::dcs_unhook(self);
         }
+    }
+
+    fn dcs_cancel(&mut self) {
+        self.mode.xt.rqss = None;
+        self.gfx.dcs_cancel();
     }
 
     fn soft_reset(&mut self) {

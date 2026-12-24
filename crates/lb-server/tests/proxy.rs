@@ -48,6 +48,11 @@ impl Proxy {
     /// `rewrite`: send the backend's own address as `Host`, as nginx's `proxy_pass` does unless
     /// told otherwise. Without it `Host` goes through unchanged, as with `tailscale serve`.
     fn start(backend: u16, rewrite: bool) -> Proxy {
+        Proxy::under(backend, rewrite, "")
+    }
+
+    /// `strip`: a path it takes off, as `tailscale serve --set-path` does.
+    fn under(backend: u16, rewrite: bool, strip: &'static str) -> Proxy {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
@@ -64,6 +69,11 @@ impl Proxy {
                     };
                     let head = String::from_utf8(head).unwrap();
                     let mut out = String::new();
+                    let head = match head.strip_prefix(&format!("GET {strip}")) {
+                        Some(rest) if rest.starts_with('/') => format!("GET {rest}"),
+                        Some(rest) if !strip.is_empty() => format!("GET /{rest}"),
+                        _ => head,
+                    };
                     for (i, l) in head.trim_end().split("\r\n").enumerate() {
                         let is_host = i > 0 && l.to_ascii_lowercase().starts_with("host:");
                         if is_host && rewrite {
@@ -174,7 +184,7 @@ fn a_proxied_name_is_closed_until_the_owner_adds_it() {
         json!({ "host": format!("https://{NAME}/") }),
     );
     assert_eq!(r["host"], NAME);
-    let (_, page) = ask(px.port, "/app", &host);
+    let (_, page) = ask(px.port, "/app/", &host);
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     // The page may talk to the name it was asked for, over TLS, and to nothing else.
     assert!(
@@ -198,7 +208,7 @@ fn a_proxied_name_is_closed_until_the_owner_adds_it() {
 
     // The listener's own names are what they were.
     let own = format!("Host: 127.0.0.1:{}\r\n", s.port);
-    assert_eq!(status(s.port, "/app", &own), 200);
+    assert_eq!(status(s.port, "/app/", &own), 200);
     let own_ws = format!(
         "{own}Origin: http://127.0.0.1:{}\r\n{}",
         s.port,
@@ -502,4 +512,102 @@ fn removing_a_name_cuts_its_connections_and_only_the_owner_edits_the_list() {
         "the direct connection stays"
     );
     assert_eq!(status(px.port, "/app", &format!("Host: {NAME}\r\n")), 403);
+}
+
+/// `https://NAME/lady/`: the client under a path, behind proxies that take the path off and ones
+/// that pass it on.
+#[test]
+fn a_path_in_front_of_the_client() {
+    let s = setup("pxpath");
+    let mut c = s.srv.client();
+    let r = c.call(
+        "share.host_add",
+        json!({ "host": format!("https://{NAME}/lady/") }),
+    );
+    assert_eq!(r["host"], format!("{NAME}/lady"));
+    let host = format!("Host: {NAME}\r\n");
+    let origin = format!("Origin: https://{NAME}\r\n");
+    for px in [
+        Proxy::start(s.port, false),
+        Proxy::under(s.port, false, "/lady"),
+    ] {
+        let (_, page) = ask(px.port, "/lady/app/", &host);
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        // The policy names the origin: a path has no place in it.
+        assert!(
+            page.contains(&format!("connect-src 'self' wss://{NAME};")),
+            "{page}"
+        );
+        assert_eq!(status(px.port, "/lady/app/app.js", &host), 200);
+        assert_eq!(status(px.port, "/lady/health", &host), 200);
+        // Without its slash the page's relative URLs would miss; the token stays in the browser.
+        for short in ["/lady/app", "/lady/", "/lady"] {
+            let (_, r) = ask(px.port, short, &host);
+            assert!(
+                r.starts_with("HTTP/1.1 307") && r.contains("\r\nLocation: /lady/app/\r\n"),
+                "{short}: {r}"
+            );
+        }
+        let ws = |t: &str| format!("{host}{origin}{}", proto(t));
+        assert_eq!(status(px.port, "/lady/ws", &ws(&s.token)), 101);
+        assert_eq!(status(px.port, "/lady/ws", &ws(&s.share)), 101);
+        assert_eq!(status(px.port, "/lady/ws", &ws("lbs_no")), 401);
+        let url = format!("/lady/ws?token={}", s.token);
+        assert_eq!(
+            status(px.port, &url, &format!("{host}{WS}")),
+            400,
+            "no token in a URL"
+        );
+
+        // The path is no key: every other name and origin stays out under it.
+        let evil = format!("Host: evil.example\r\n{origin}{}", proto(&s.token));
+        assert_eq!(status(px.port, "/lady/ws", &evil), 403);
+        assert_eq!(status(px.port, "/lady/app/", "Host: evil.example\r\n"), 403);
+        for o in [
+            format!("https://{NAME}/lady"),
+            format!("http://{NAME}"),
+            "https://evil.example".into(),
+            "null".into(),
+        ] {
+            let h = format!("{host}Origin: {o}\r\n{}", proto(&s.token));
+            assert_eq!(status(px.port, "/lady/ws", &h), 403, "{o}");
+        }
+        // What the request says about a path is not evidence.
+        let claim = format!("{host}X-Forwarded-Prefix: //evil.example\r\n");
+        let (_, r) = ask(px.port, "/lady/app", &claim);
+        assert!(!r.contains("evil"), "{r}");
+        for odd in [
+            "/lady/../app/",
+            "/ladybird/app/",
+            "/Lady/app/",
+            "//lady/app/",
+        ] {
+            assert_ne!(status(px.port, odd, &host), 200, "{odd}");
+        }
+    }
+    // On the listener itself there is no such path, and no redirect from its root.
+    let own = format!("Host: 127.0.0.1:{}\r\n", s.port);
+    assert_eq!(status(s.port, "/lady/app/", &own), 404);
+    assert_eq!(status(s.port, "/", &own), 404);
+
+    let share = c.call("share.create", json!({ "read_only": true }));
+    assert_eq!(share["web_hosts"], json!([format!("{NAME}/lady")]));
+
+    // Another path for the name is another entry: the old one has to go first, and whoever came
+    // in by it goes with it.
+    let e = c.call_raw("share.host_add", json!({ "host": NAME }));
+    assert_eq!(e["error"]["code"], "bad_request", "{e}");
+    let px = Proxy::start(s.port, false);
+    let (via, r) = ask(
+        px.port,
+        "/lady/ws",
+        &format!("{host}{origin}{}", proto(&s.token)),
+    );
+    assert!(r.starts_with("HTTP/1.1 101"), "{r}");
+    std::thread::sleep(Duration::from_millis(300));
+    c.call("share.host_remove", json!({ "host": NAME }));
+    c.call("share.host_add", json!({ "host": NAME }));
+    assert!(ends(via), "the connection by the old path is closed");
+    assert_eq!(status(px.port, "/lady/app/", &host), 404);
+    assert_eq!(status(px.port, "/app/", &host), 200);
 }

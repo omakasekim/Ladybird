@@ -75,6 +75,29 @@ pub fn pane_name(p: &Pane) -> &str {
         .unwrap_or("shell")
 }
 
+/// The folder a pane is in, by its last part: what tells one "zsh" from the next.
+pub fn folder(p: &Pane) -> Option<&str> {
+    let cwd = p.cwd.trim_end_matches('/');
+    if cwd.is_empty() {
+        return None;
+    }
+    if std::env::var("HOME").is_ok_and(|h| h.trim_end_matches('/') == cwd) {
+        return Some("~");
+    }
+    cwd.rsplit('/').next()
+}
+
+/// Where a pane is, to tell it from others of the same name: "api · build · main · devbox"
+/// (folder, tab, session, and the server when there are several).
+pub fn place(sv: &ServerView, p: &Pane, s: &Session, t: &Tab, servers: bool) -> String {
+    let name = pane_name(p);
+    let title = Some(tab_title(t, sv)).filter(|x| *x != name);
+    let server = servers.then_some(sv.name.as_str());
+    let folder = folder(p).filter(|x| *x != name && Some(*x) != title);
+    let parts = [folder, title, Some(s.name.as_str()), server];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
 pub fn is_local(sv: &ServerView) -> bool {
     sv.url.starts_with("unix:")
 }

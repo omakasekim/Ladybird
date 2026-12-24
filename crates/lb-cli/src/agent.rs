@@ -752,7 +752,11 @@ fn ls(ctx: &Ctx, all: bool) -> Result<i32> {
             "git": p.get("git").cloned().unwrap_or(Value::Null),
         }));
     }
-    let now = now_unix_s();
+    // The server's clock, which is the one the times are from; before 0.9 it did not say.
+    let now = st
+        .get("now")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(now_unix_s);
     let payload = json!({ "agents": rows });
     ctx.out(&payload, || render_ls_table(&rows, now, all))?;
     Ok(0)

@@ -1,13 +1,13 @@
-//! What lb_term does and this emulator does not mirror: left and right margins, protected cells,
-//! rectangles, column functions, national character sets, reverse wraparound, saved modes, soft
-//! reset, LNM, single and locking shifts of G2/G3.
+//! Functions `vte` drops or takes for something else, and what this emulator leaves to the server.
 //!
-//! `vte` drops these or takes them for something else. [`crate::gfx::Tap`] finds them in the
-//! stream, [`Ext`] remembers the modes they leave on, and as soon as one of them could make the
-//! picture differ from the server's, the client asks for a snapshot (`gfx.resync`). A mode that
-//! is on but changes nothing costs nothing. VPR and the homing of DECSLRM are done here.
+//! [`crate::gfx::Tap`] finds them in the stream. Left and right margins, protected cells,
+//! rectangles and column functions are carried out here (`emu/margins.rs`, `emu/rect.rs`).
+//! National character sets, single and locking shifts of G2/G3, saved modes, the soft reset and
+//! LNM are not mirrored: [`Ext`] remembers the modes they leave on, and as soon as one of them could
+//! make the picture differ from the server's, the client asks for a snapshot (`gfx.resync`). A
+//! mode that is on but changes nothing costs nothing.
 
-use vte::ansi::Handler;
+use vte::ansi::{ClearMode, Handler, LineClearMode};
 
 use crate::emu::Emu;
 
@@ -18,7 +18,7 @@ const NATIONAL: &str = "#@[\\]^_`{|}~";
 pub struct Ext {
     /// DECLRMM (mode 69): `CSI s` is DECSLRM.
     pub lrmm: bool,
-    /// Margins (0-based, inclusive) narrower than the screen: any output may land elsewhere.
+    /// Margins (0-based, inclusive) narrower than the screen.
     pub margins: Option<(usize, usize)>,
     /// Reverse wraparound (mode 45) and the extended one (mode 1045).
     pub rev_wrap: bool,
@@ -33,13 +33,23 @@ pub struct Ext {
     pub shifted: bool,
     /// It was at some point, so a DECRC may bring it back.
     pub was_shifted: bool,
+    /// A printed char needs a closer look: a set may replace it, or there are margins
+    /// ([`Ext::update`]).
+    pub special: bool,
     /// The next CUD is a VPR.
     pub vpr: bool,
+    /// The next CUF is an HPR.
+    pub hpr: bool,
     /// The next SCOSC is a DECSLRM that has been dealt with.
     pub slrm: bool,
 }
 
 impl Ext {
+    /// After a change of the margins or the sets.
+    pub fn update(&mut self) {
+        self.special = self.national || self.shifted || self.margins.is_some();
+    }
+
     /// Would the server print `c` as something else?
     #[inline]
     pub fn translates(&self, c: char) -> bool {
@@ -60,73 +70,94 @@ fn numbers(params: &[u8]) -> impl Iterator<Item = u16> + '_ {
     })
 }
 
+/// `?` and the intermediate byte of a CSI's `head`. `None` when no function here has its form:
+/// another private marker, two intermediates, or parameters after one.
+fn form(head: &[u8]) -> Option<(bool, Option<u8>)> {
+    let mut bytes = head.iter().copied().filter(|b| *b >= 0x20).peekable();
+    let private = bytes.next_if_eq(&b'?').is_some();
+    let mut inter = None;
+    for b in bytes {
+        match b {
+            0x20..=0x2f if inter.is_none() => inter = Some(b),
+            b'0'..=b';' if inter.is_none() => {}
+            0x20..=0x3f => return None,
+            _ => {}
+        }
+    }
+    Some((private, inter))
+}
+
 /// Is this CSI (`head`: what is between `CSI` and the final byte) one for [`csi`]?
 #[inline]
 pub fn wants_csi(head: &[u8], last: u8) -> bool {
     match last {
-        b'e' | b's' | b'v' | b'x' | b'z' | b'{' | b'}' | b'~' | b'q' | b'p' => {
-            last != b'~' || head.last() == Some(&b'\'')
-        }
+        b'a' | b'e' | b's' | b'v' | b'x' | b'z' | b'{' | b'}' | b'q' | b'p' => true,
+        b'~' => head.last() == Some(&b'\''),
         b'J' | b'K' | b'r' => head.first() == Some(&b'?'),
-        b'h' | b'l' if head.first() == Some(&b'?') => {
-            numbers(&head[1..]).any(|n| matches!(n, 42 | 45 | 69 | 1045))
-        }
-        b'h' | b'l' => numbers(head).any(|n| n == 20),
         _ => false,
     }
 }
 
 /// Such a CSI; the parser has everything before its final byte and gets that one next.
 pub fn csi(e: &mut Emu, head: &[u8], last: u8) {
-    let private = head.first() == Some(&b'?');
-    let inter = head.iter().copied().find(|b| (0x20..0x30).contains(b));
-    let on = last == b'h';
+    let Some((private, inter)) = form(head) else {
+        return;
+    };
+    let mut n = numbers(head);
+    let mut next = || n.next().unwrap_or(0);
     match (last, private, inter) {
         (b'e', false, None) => e.ext.vpr = true,
+        (b'a', false, None) => e.ext.hpr = true,
         (b's', false, None) if e.ext.lrmm => {
             e.ext.slrm = true;
-            let mut n = numbers(head);
             let cols = e.cols() as u16;
-            let left = n.next().unwrap_or(0).max(1);
-            let right = match n.next().unwrap_or(0) {
+            let left = next().max(1);
+            let right = match next() {
                 0 => cols,
                 r => r.min(cols),
             };
             if left < right {
                 let narrow = left > 1 || right < cols;
-                e.ext.margins = narrow.then(|| (usize::from(left) - 1, usize::from(right) - 1));
-                e.gfx.resync |= narrow;
+                e.set_margins(narrow.then(|| (usize::from(left) - 1, usize::from(right) - 1)));
                 e.goto(0, 0);
             }
         }
-        (b'h' | b'l', true, None) => {
-            for n in numbers(&head[1..]) {
-                match n {
-                    45 => e.ext.rev_wrap = on,
-                    1045 => e.ext.rev_wrap_ext = on,
-                    // Whether a set applies now is the server's business.
-                    42 => e.gfx.resync |= e.ext.national,
-                    69 => {
-                        e.ext.lrmm = on;
-                        e.ext.margins = e.ext.margins.filter(|_| on);
-                        e.goto(0, 0);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (b'h' | b'l', false, None) => e.ext.lnm = on,
         // DECSTR.
         (b'p', false, Some(b'!')) => {
             e.ext = Ext::default();
             e.gfx.resync = true;
         }
-        // DECSCA: alone it changes nothing, and it ends the ISO way.
-        (b'q', false, Some(b'"')) => e.ext.iso = false,
-        // DECSED and DECSEL, XTSAVE and XTRESTORE, rectangles, columns.
-        (b'J' | b'K' | b's' | b'r', true, None)
-        | (b'v' | b'x' | b'z' | b'{', false, Some(b'$'))
-        | (b'}' | b'~', false, Some(b'\'')) => e.gfx.resync = true,
+        (b'q', false, Some(b'"')) => e.decsca(next()),
+        // DECSED and DECSEL.
+        (b'J', true, None) => e.erase_display(match next() {
+            0 => ClearMode::Below,
+            1 => ClearMode::Above,
+            2 => ClearMode::All,
+            3 => ClearMode::Saved,
+            _ => return,
+        }),
+        (b'K', true, None) => e.erase_line(&match next() {
+            0 => LineClearMode::Right,
+            1 => LineClearMode::Left,
+            2 => LineClearMode::All,
+            _ => return,
+        }),
+        // XTSAVE and XTRESTORE.
+        (b's' | b'r', true, None) => e.gfx.resync = true,
+        // DECERA, DECSERA, DECFRA, DECCRA.
+        (b'z', false, Some(b'$')) => e.erase_rect(std::array::from_fn(|_| next())),
+        (b'{', false, Some(b'$')) => e.selective_erase_rect(std::array::from_fn(|_| next())),
+        (b'x', false, Some(b'$')) => {
+            let ch = next();
+            e.fill_rect(ch, std::array::from_fn(|_| next()));
+        }
+        (b'v', false, Some(b'$')) => {
+            let from = std::array::from_fn(|_| next());
+            let _page = next();
+            e.copy_rect(from, [next(), next()]);
+        }
+        // DECIC and DECDC.
+        (b'}' | b'~', false, Some(b'\'')) => e.shift_columns_here(next().into(), last == b'}'),
         _ => {}
     }
 }
@@ -134,12 +165,15 @@ pub fn csi(e: &mut Emu, head: &[u8], last: u8) {
 /// `ESC b` for the bytes [`crate::gfx::Tap`] reports.
 pub fn esc(e: &mut Emu, b: u8) {
     match b {
-        b'V' | b'W' => e.ext.iso = true,
+        b'V' | b'W' => e.guard(b == b'V'),
+        b'6' => e.back_index(),
+        b'9' => e.forward_index(),
         b'n' | b'o' => {
             e.ext.shifted = true;
             e.ext.was_shifted = true;
+            e.ext.update();
         }
-        // SS2 and SS3 (one char), DECBI and DECFI.
+        // SS2 and SS3 (one char).
         _ => e.gfx.resync = true,
     }
 }

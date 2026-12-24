@@ -63,6 +63,7 @@ Fleets run on the server's machine. With `--server`, `--cwd` is a directory ther
 
 `done` means that the agent stopped working, not that the work is good: that is what the check and
 the diff are for. How a status is found out is in docs/attention.md.
+The browser client shows the owner an overview of the fleets, in its ⋯ menu (docs/web.md).
 
 If you type into an agent that was done, it is `running` again, and it is checked again when it
 stops if its files changed. The time limit counts only the first run.
@@ -97,7 +98,8 @@ changed since the fleet started in a way that runs programs.
 
 **Conflicts.** By default nothing is merged: the conflicting files are listed and the exit code is 1.
 Take other files with `--file`, or use `--conflicts leave` to start the merge and resolve it in your
-checkout; the answer says how to go back. Nothing is ever force-pushed, or pushed at all.
+checkout; the answer says how to go back. The fleet notices when you have committed the result, and counts the files that are really in that
+commit: one you left out, or resolved to your own version, was not taken. Nothing is ever force-pushed, or pushed at all.
 
 `lb agent finish` works on an attempt too, for instance for a pull request; the fleet notices.
 
@@ -106,7 +108,9 @@ checkout; the answer says how to go back. Nothing is ever force-pushed, or pushe
 Attempts you did not pick stay until you say so. `lb fleet clean [FLEET] [ATTEMPT…]` closes the pane
 and removes the worktree and branch of every attempt that is merged or changed nothing. An attempt
 that is running, has commits that are not merged, or has uncommitted files is kept, with the reason,
-and the exit code is 1.
+and the exit code is 1. Files taken one by one count too: once they are all there is, and no commit came
+after them, the attempt can go. Its commits are on no other branch then, so the answer says how to get them
+back.
 
 `--force` removes those too. Uncommitted files are saved in a commit first, and the answer names a
 command such as `git branch NAME 1a2b3c4` that brings the work back until git collects it.
@@ -159,9 +163,8 @@ and which command takes them.
 
 **Conflicts.** When files conflict nothing is merged, and the panel asks whether to start the merge and
 leave the conflicts to you, as `--conflicts leave` does. The keyboard starts on *Cancel*. If you start it,
-the panel and the activity list say where the merge waits, which files to resolve and how to undo it. The
-attempt is not marked as merged when you then finish it by hand with single files, so *Clean up* keeps it
-and says why.
+the panel and the activity list say where the merge waits, which files to resolve and how to undo it. Once
+you have committed the result (`git cherry-pick --continue`, or `git commit`), those files count as merged.
 
 **Fleets on another server** are reviewed like those on this machine: the overlay says which server it is,
 and approving, asking for changes and discarding happen there. It uses the connection that is open and

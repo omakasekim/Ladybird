@@ -760,6 +760,36 @@ fn an_interrupted_add_is_finished_or_undone() {
     assert!(Path::new(&w.path).join("mine").exists());
 }
 
+/// lb was killed right after it started a git that is slow to begin: that git holds the lock.
+#[cfg(unix)]
+#[test]
+fn a_git_that_outlived_lb_is_waited_for() {
+    let t = Tmp::new("orphan");
+    let r = t.repo("r");
+    let repo = Repo::of(&r).unwrap();
+    let base = g(&r, &["rev-parse", "HEAD"]);
+    let w = planned(&repo, &repo.root(None).unwrap(), "slow", &base).unwrap();
+    let lock = RepoLock::new(&repo.common);
+    std::fs::create_dir(&w.path).unwrap();
+    lock.git(&r, &["update-ref", &w.branch_ref(), &base, ""])
+        .unwrap();
+    // An alias is the simplest git that takes its time.
+    let late = format!(
+        "alias.late=!sleep 0.4; exec git worktree add --quiet -- '{}' {}",
+        w.path, w.branch
+    );
+    let mut orphan = lock
+        .command(&r)
+        .args(["-c", &late, "late"])
+        .spawn()
+        .unwrap();
+    // The kernel does this to a killed lb.
+    drop(lock);
+    assert_eq!(resume_add(&w), Ok(true), "it was finished by then");
+    assert!(orphan.wait().unwrap().success());
+    assert!(Path::new(&w.path).join("README").exists());
+}
+
 #[test]
 fn discard_keeps_or_can_bring_back_everything() {
     let t = Tmp::new("discard");

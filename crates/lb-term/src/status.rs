@@ -134,6 +134,8 @@ pub struct StatusTracker {
     ended_since_input: bool,
     /// Waiting because of a prompt/bell: needs input before output means work again.
     waiting_for_input: bool,
+    /// It waits because of a question on the screen, not a bell or a notification.
+    asked: bool,
     /// The program speaks OSC 7711.
     protocol: bool,
     /// The shell speaks OSC 133 and a command is running.
@@ -163,6 +165,7 @@ impl StatusTracker {
             last_input: None,
             ended_since_input: false,
             waiting_for_input: false,
+            asked: false,
             protocol: false,
             command_running: false,
             shell_integration: false,
@@ -216,6 +219,7 @@ impl StatusTracker {
         }
         self.ended_since_input |= matches!(self.state, StatusState::Working | StatusState::Waiting)
             && matches!(s, StatusState::Done | StatusState::Failed);
+        self.asked &= s == StatusState::Waiting;
         self.state = s;
         self.reason = reason;
         true
@@ -265,7 +269,8 @@ impl StatusTracker {
             .is_some_and(|t| now.saturating_duration_since(t) <= self.timings.echo_window);
         if echo || self.waiting_for_input {
             // Echo, or redraws while a prompt is showing: not work.
-            if self.state == StatusState::Working {
+            // After an answer, the screen is looked at when this settles: is the question gone?
+            if self.state == StatusState::Working || (self.asked && !self.waiting_for_input) {
                 self.last_output = Some(now);
             }
             return false;
@@ -439,12 +444,18 @@ impl StatusTracker {
                     .collect()
             });
             self.waiting_for_input = true;
-            return self.set(
+            let changed = self.set(
                 StatusState::Waiting,
                 question.or_else(|| Some("permission".into())),
             );
+            self.asked = true;
+            return changed;
         }
         if busy && self.is_agent && !self.waiting_for_input {
+            return self.set(StatusState::Working, None);
+        }
+        // Answered, and the question is gone.
+        if self.asked && !self.waiting_for_input {
             return self.set(StatusState::Working, None);
         }
         false
@@ -679,5 +690,44 @@ mod tests {
         assert!(s.ended_since_input() && s.last_input() == Some(t0));
         s.on_input(t0);
         assert!(!s.ended_since_input());
+    }
+
+    /// What follows an answer at once comes within the time that counts as its echo.
+    #[test]
+    fn a_question_that_is_gone_after_the_answer_waits_no_more() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut term = Terminal::new(40, 5, 100);
+        let mut st = StatusTracker::new(true);
+        let show = |st: &mut StatusTracker, term: &mut Terminal, ms: u64, b: &[u8]| {
+            term.feed(b);
+            st.on_output(at(ms), b);
+        };
+        show(&mut st, &mut term, 0, b"Overwrite? [y/N] ");
+        st.tick_with_screen(at(5_000), &term);
+        assert_eq!(st.state(), StatusState::Waiting);
+        // The echo alone answers nothing yet.
+        st.on_input(at(6_000));
+        show(&mut st, &mut term, 6_001, b"y");
+        assert!(st.next_deadline().is_some());
+        st.tick_with_screen(at(8_000), &term);
+        assert_eq!(st.state(), StatusState::Waiting);
+        // Moving in a menu redraws it: the question never went away.
+        st.on_input(at(9_000));
+        show(&mut st, &mut term, 9_001, b"\x1b[2J\x1b[H");
+        st.tick_with_screen(at(9_002), &term);
+        assert_eq!(st.state(), StatusState::Waiting, "half a redraw");
+        show(&mut st, &mut term, 9_003, b"Overwrite? [y/N] ");
+        st.tick_with_screen(at(11_000), &term);
+        assert_eq!(st.state(), StatusState::Waiting);
+        // The answer, and the last output there is.
+        st.on_input(at(12_000));
+        show(&mut st, &mut term, 12_001, b"\x1b[2J\x1b[Hall done\r\n");
+        let due = st.next_deadline().expect("looked at again");
+        st.tick_with_screen(due, &term);
+        assert_eq!(st.state(), StatusState::Working);
+        let due = st.next_deadline().expect("and once more");
+        st.tick_with_screen(due, &term);
+        assert_eq!((st.state(), st.reason()), (StatusState::Done, None));
     }
 }

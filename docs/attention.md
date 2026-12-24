@@ -65,6 +65,70 @@ ladybird.set { notifications = true }
 Tests and headless runs never post one either way: `LADYBIRD_NO_OSASCRIPT=1` and
 `LADYBIRD_NO_NOTIFY=1` still switch it off, and so does `cfg(test)` on Linux.
 
+## Answering
+
+A pane whose `need` is `approval` or `input` has an `ask` in `attention.list`:
+
+```jsonc
+"ask": {
+  "id": "5b0c…",                       // stands for this question, this time
+  "lines": ["Bash command", "  rm -rf build", "Do you want to proceed?", "❯ 1. Yes", "  2. No"],
+  "choices": [{ "key": "1", "text": "Yes" }, { "key": "2", "text": "No" }],
+  "text": false,                       // a typed line is an answer too
+  "enter": false,                      // so is the Enter key alone
+  "secret": false,                     // it asks for a password
+  "cut": "above"                       // only when something may be missing: "above" or "size"
+}
+```
+
+`lines` is the whole screen of the pane, every row in full, without the border of a box. Two blank
+rows in a row become one. At most 64 KiB, counted from the end, are passed on.
+
+`attention.answer { target, ask, choice | text | enter }` types the answer:
+
+- A **menu** (items 1 to 9, one marked by a cursor) takes the digit, without Enter. It takes no text,
+  because the first digit in it would choose. The text of a choice has all of its rows.
+- A **menu that is not understood** (a marked row without a number next to others, or more than nine
+  items) takes `enter: true` only. Letters do nothing in such a menu, and the Enter after them would
+  pick what is marked: "no" could mean yes.
+- **`[y/n]`** and **`(yes/no)`** in the last line take `y`, `n`, `yes` or `no` and Enter, or a line of text.
+- Anything else takes one line of text, without control characters, at most 4,000 characters. Enter
+  follows 60 ms later: agents take a burst that ends in one for a paste. An empty text is refused:
+  the Enter key alone picks a default, so it has to be asked for by its name, `enter: true`.
+
+The answer is typed only while the pane still asks what the `id` stands for; otherwise the call fails
+with `conflict` and nothing is typed. An id answers once, and typing at the pane uses it up too. A view-only share gets the questions of its
+panes and is refused when it answers; a controller may answer in the panes it may type in.
+
+### Is that all of the question?
+
+Nobody should approve what they were not shown. `cut` is `size` when a part of the question did not fit
+into the 64 KiB, and `above` when it may begin above the top of the screen. An agent's conversation
+has nearly always scrolled, so "there is text above" would warn every time, and nobody would read it.
+The server therefore looks for the place where the question begins, going up from its end:
+
+| On the screen | Begins |
+|---|---|
+| The question is in a box, and the top of the box is there | at the top: complete |
+| The sides of the box reach the first row | above: `cut` |
+| A rule across the whole width with at least three rows of text below it | at the rule: complete |
+| A box above the question (the command, a diff) with its top there | at that top: complete |
+| A command that runs in a shell with OSC 133, and its output begins on the screen | there: complete |
+| None of these, and the screen is not full, or nothing was above it | all of it is there: complete |
+| None of these, and text went off the top of a full screen | unknown: `cut` |
+
+A rule right above the question does not count: a diff ends with one, and the diff may be cut. In
+doubt the answer is `cut`. So an agent that draws neither boxes nor rules (Aider, for one) gets the
+warning whenever its conversation is longer than the screen. That is meant: there Ladybird cannot
+know. The browser shows it next to the buttons, with a button that opens the pane, where one can
+scroll up.
+
+The id covers the same rows, in full: from where the question begins to the end of its menu. What is
+above, or below the menu, may change. When the beginning is unknown every row above counts, except rows
+that tick: a clock alone in its row, and an agent's spinner line. Above two blank rows, digits and
+symbols do not count. If something else keeps changing there, answers fail with `conflict`, which is
+the safe side; answer in the pane then.
+
 ## Settings
 
 ```lua
@@ -83,7 +147,8 @@ settled (350 ms of quiet), never per byte.
 
 | Method | Result |
 |---|---|
-| `attention.list { agents?, needs? }` | `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd, session, tab }] }`. With `agents`, only agent panes. With `needs`, only panes with a badge (an idle `prompt` does not count) |
+| `attention.list { agents?, needs? }` | `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd, session, tab, ask? }] }`. With `agents`, only agent panes. With `needs`, only panes with a badge (an idle `prompt` does not count) |
+| `attention.answer { target, ask, choice \| text \| enter }` | `{ pane }`. See "Answering" |
 | `attention.ack { target }` | `{}`. Clears unread, bell and finished |
 | `wait { target, until?, fresh?, timeout_s? }` | `{ exit_code, status, attention }`. `until`: `done` (default: exit, or done/failed), `exit`, `idle` (not working), `prompt` (approval, input, bell or a shell prompt). With `fresh`, only a command end or exit after the last `pane.input` to the pane (within a minute, used once) or after the call counts |
 
@@ -133,6 +198,12 @@ times only the attention calls:
 
 ## Limits
 
+- The choices are read off the screen. The menus of Claude Code, Codex and Gemini take digits as far as
+  is known; the tests use programs that draw such menus, not the agents themselves.
+- What an agent shows can contain a drawn box or a rule. In a box of its own that is harmless; an agent
+  that draws no box around a command can be made to look complete by a command that prints one.
+- A program on the alternate screen that scrolls inside itself does not say that there is more.
+- An agent's question that matches no pattern is not listed. Add its words to `attention.patterns`.
 - `input` and `stalled` need shell integration (OSC 133). A program started directly with
   `lb run -- prog` that waits on stdin is only seen through its screen patterns.
 - The input-prompt heuristic can misread a progress line that ends in `:` while the command is

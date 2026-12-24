@@ -1,6 +1,7 @@
 //! `lb`: the Ladybird command line. Talks to `ladybirdd` over its Unix socket (or `--server ws://...`).
 //! Fully synchronous: one connect, one request, one response for most commands.
 
+mod advice;
 mod agent;
 mod ask;
 mod attach;
@@ -501,16 +502,16 @@ fn main() {
         Ok(code) => code,
         Err(e) if is_broken_pipe(&e) => 0,
         Err(e) => {
-            if let Some(se) = e.downcast_ref::<ServerError>() {
-                eprintln!("lb: {se}");
-                if se.code == "conflict" && se.message.contains("timeout") {
-                    let _ = std::io::stdout().flush();
-                    std::process::exit(124);
-                }
-            } else {
-                eprintln!("lb: {e:#}");
+            let (text, step) = advice::explain(&e);
+            // It may quote what another computer sent.
+            eprintln!("lb: {}", text::clean(&text));
+            if let Some(step) = step {
+                eprintln!("    {step}");
             }
-            1
+            match e.downcast_ref::<ServerError>() {
+                Some(se) if se.code == "conflict" && se.message.contains("timeout") => 124,
+                _ => 1,
+            }
         }
     };
     let _ = std::io::stdout().flush();
@@ -585,7 +586,7 @@ impl Ctx {
             serde_json::to_writer(&mut o, v)?;
             o.write_all(b"\n")?;
         } else {
-            let s = human();
+            let s = text::only_colours(&human());
             if !s.is_empty() {
                 o.write_all(s.as_bytes())?;
                 if !s.ends_with('\n') {
@@ -1090,10 +1091,11 @@ fn api_list(ctx: &Ctx, method: Option<String>) -> Result<i32> {
                 .map(|x| str_of(x, "name").len())
                 .max()
                 .unwrap_or(0);
-            methods
+            let list: String = methods
                 .iter()
                 .map(|x| format!("{:<w$}  {}\n", str_of(x, "name"), str_of(x, "summary")))
-                .collect()
+                .collect();
+            text::clean(&list)
         })?,
     }
     Ok(0)

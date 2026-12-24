@@ -139,8 +139,15 @@ fn turn(rt: &Arc<PaneRt>) -> bool {
     {
         let b = produce(item.data);
         // Checked again: the pane may have been restarted during a long read.
-        if item.epoch.is_none_or(|e| e == rt.generation()) && !b.is_empty() {
-            rt.push_output(b, None);
+        if !b.is_empty() {
+            match item.epoch {
+                Some(e) => {
+                    rt.while_current(e, || rt.push_output(b, None));
+                }
+                None => {
+                    rt.push_output(b, None);
+                }
+            }
         }
     }
     let resume = {

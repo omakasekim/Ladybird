@@ -395,7 +395,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         match byte {
             0x00..=0x17 | 0x19 | 0x1C..=0x7E => performer.put(byte),
             0x18 | 0x1A => {
-                performer.unhook();
+                // Fork: cancelled, not ended (xterm drops the string).
+                performer.cancel();
                 performer.execute(byte);
                 self.state = State::Ground
             }
@@ -499,7 +500,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::Ground
             }
             0x18 | 0x1A => {
-                self.osc_end(performer, byte);
+                // Fork: cancelled, not ended (xterm drops the string).
+                self.osc_clear();
                 performer.execute(byte);
                 self.state = State::Ground
             }
@@ -714,6 +716,10 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if !self.osc_overflow {
             self.osc_dispatch(performer, byte);
         }
+        self.osc_clear();
+    }
+
+    fn osc_clear(&mut self) {
         self.osc_raw.clear();
         if self.osc_raw.capacity() > KEEP_BUF {
             self.osc_raw = Vec::new();
@@ -1033,6 +1039,9 @@ pub trait Perform {
     /// The previously selected handler should be notified that the DCS has
     /// terminated.
     fn unhook(&mut self) {}
+
+    /// Fork addition: CAN or SUB cut the DCS off, so nothing of it counts.
+    fn cancel(&mut self) {}
 
     /// Dispatch an operating system command.
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}

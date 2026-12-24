@@ -158,6 +158,8 @@ pub struct Shares {
     /// A share-token connection authenticated: the reaper starts ticking (footprint: no
     /// idle wakeups while nobody is connected with a share token).
     pub reaper_kick: Notify,
+    /// A page connected: [`page_beat`] starts.
+    pub beat_kick: Notify,
     /// A share that ends was made: [`keep_time`] starts.
     timed_kick: Notify,
     taps: Mutex<HashMap<u32, Vec<Weak<ConnQueue>>>>,
@@ -224,6 +226,7 @@ impl Shares {
             presence: Mutex::new(HashMap::new()),
             presence_dirty: Notify::new(),
             reaper_kick: Notify::new(),
+            beat_kick: Notify::new(),
             timed_kick: Notify::new(),
             taps: Mutex::new(HashMap::new()),
             any_taps: AtomicBool::new(false),
@@ -486,7 +489,8 @@ pub fn scoped_event(srv: &Server, g: &Grant, kind: &str, data: &Value) -> Option
             let f = filter_snapshot(g, snap);
             Some(json!({ "event": kind, "data": f }).to_string().into())
         }
-        "pane.status" | "pane.title" | "pane.cwd" | "pane.exited" | "pane.bell" | "notify" => {
+        "pane.status" | "pane.title" | "pane.cwd" | "pane.exited" | "pane.bell"
+        | "pane.attention" | "notify" => {
             let num = data
                 .get("pane")
                 .and_then(Value::as_str)
@@ -503,11 +507,14 @@ pub fn scoped_event(srv: &Server, g: &Grant, kind: &str, data: &Value) -> Option
 fn scoped_method(method: &str) -> Option<&'static str> {
     Some(match method {
         "api.list" => "free",
-        "server.info" | "state.get" | "presence.list" | "presence.set" => "local",
+        "server.info" | "state.get" | "presence.list" | "presence.set" | "attention.list" => {
+            "local"
+        }
         "conn.binary" | "conn.flow" | "events.subscribe" => "free",
         "pane.attach" | "pane.detach" | "pane.capture" | "pane.blocks" | "wait" => "read",
         "pane.resize" => "resize",
-        "pane.input" => "input",
+        // Typing, by another name.
+        "pane.input" | "attention.answer" => "input",
         _ => return None,
     })
 }
@@ -592,9 +599,13 @@ pub async fn handle_scoped(srv: &Arc<Server>, conn: &Arc<ConnQueue>, g: &Grant, 
                 "label": g.label,
             })),
             "state.get" => {
+                srv.redate();
                 let snap = srv.model.lock().snapshot();
-                Ok(json!(filter_snapshot(g, snap)))
+                let mut v = json!(filter_snapshot(g, snap));
+                v["now"] = json!(crate::server::now_s());
+                Ok(v)
             }
+            "attention.list" => Ok(crate::attention::list(srv, &req.params, Some(g))),
             m => call(srv, Some(conn), m, &req.params).await,
         };
         respond(conn, id, r);
@@ -784,9 +795,7 @@ pub async fn call(
                 _ => return Err(ApiErr::bad("missing `data` or `data_b64`")),
             };
             let flush = p.get("flush").and_then(Value::as_bool).unwrap_or(false);
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             let clean = {
                 let mut carry = srv.shares.carry.lock();
                 let mut held = carry.remove(&num).unwrap_or_default();
@@ -810,6 +819,7 @@ fn share_json(srv: &Server, r: &ShareRec) -> Value {
         .conns
         .lock()
         .iter()
+        .filter(|c| !c.away.load(Ordering::Relaxed))
         .filter(|c| c.grant.get().is_some_and(|g| g.id == r.id))
         .count();
     json!({
@@ -896,13 +906,14 @@ fn role_of(c: &ConnQueue) -> &'static str {
     c.grant.get().map_or("owner", |g| g.role.as_str())
 }
 
-/// Clients that called `presence.set` or have panes attached. Filtered for a scoped viewer.
+/// Clients that called `presence.set` or have panes attached, without the pages that went silent
+/// ([`page_beat`]). Filtered for a scoped viewer.
 fn presence_list(srv: &Server, view: Option<&Grant>) -> Vec<Value> {
     let conns: Vec<Arc<ConnQueue>> = srv.conns.lock().clone();
     let pr = srv.shares.presence.lock().clone();
     let mut out = Vec::new();
     for c in conns {
-        if c.is_closed() {
+        if c.is_closed() || c.away.load(Ordering::Relaxed) {
             continue;
         }
         let mut panes: Vec<u32> = c.attached.lock().iter().copied().collect();
@@ -1011,11 +1022,7 @@ pub fn close_gone_hosts(srv: &Server) -> usize {
         .conns
         .lock()
         .iter()
-        .filter(|c| {
-            c.via
-                .get()
-                .is_some_and(|h| srv.hosts.find(Some(h)).is_none())
-        })
+        .filter(|c| c.via.get().is_some_and(|h| !srv.hosts.has(h)))
         .cloned()
         .collect();
     for c in &gone {
@@ -1040,6 +1047,44 @@ pub async fn reaper(srv: Arc<Server>) {
                 "share: closed {n} connection(s) with an expired token"
             ));
         }
+    }
+}
+
+/// How often a page is pinged.
+const PING: Duration = Duration::from_secs(15);
+
+/// A phone that sleeps, or walks out of its network, leaves its connection open: TCP notices after
+/// a quarter of an hour at best, and until then it stood in the presence list. So pages are pinged
+/// while there are any. After 40 s without a sign of life one is taken off the list, and is back
+/// with its next one; after five minutes its connection is closed (the page makes a new one).
+pub async fn page_beat(srv: Arc<Server>) {
+    // For tests; the other times go with it.
+    let ping = std::env::var("LADYBIRD_PAGE_PING_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(PING, |ms: u64| Duration::from_millis(ms.max(10)));
+    loop {
+        let pages: Vec<(Arc<ConnQueue>, Duration)> = srv
+            .conns
+            .lock()
+            .iter()
+            .filter_map(|c| Some((c.clone(), c.silent()?)))
+            .collect();
+        if pages.is_empty() {
+            srv.shares.beat_kick.notified().await;
+        }
+        for (c, silent) in pages {
+            if silent > ping * 20 {
+                crate::log(&format!("client {}: closed, the page is gone", c.id));
+                srv.drop_conn(&c);
+                continue;
+            }
+            if silent > ping * 8 / 3 && !c.away.swap(true, Ordering::Relaxed) {
+                srv.shares.presence_dirty.notify_one();
+            }
+            c.ping();
+        }
+        tokio::time::sleep(ping).await;
     }
 }
 

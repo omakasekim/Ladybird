@@ -53,24 +53,52 @@ impl GfxHooks<'static> {
 const SPACERS: Flags = Flags::WIDE_CHAR_SPACER.union(Flags::LEADING_WIDE_CHAR_SPACER);
 
 pub(crate) fn push_row_text(row: &[Cell], out: &mut String) {
-    for c in row {
-        if c.flags.intersects(SPACERS) {
+    const N: usize = 32;
+    for part in row.chunks(N) {
+        // Nearly always plain ASCII: copied as bytes.
+        let mut bytes = [0u8; N];
+        let mut plain = true;
+        for (b, c) in bytes.iter_mut().zip(part) {
+            *b = c.c as u8;
+            plain &= c.c.is_ascii() & c.extra.is_none() & !c.flags.intersects(SPACERS);
+        }
+        if plain && let Ok(s) = std::str::from_utf8(&bytes[..part.len()]) {
+            out.push_str(s);
             continue;
         }
-        out.push(c.c);
-        if c.extra.is_some()
-            && let Some(z) = c.zerowidth()
-        {
-            out.extend(z.iter());
+        for c in part {
+            if c.flags.intersects(SPACERS) {
+                continue;
+            }
+            out.push(c.c);
+            if c.extra.is_some()
+                && let Some(z) = c.zerowidth()
+            {
+                out.extend(z.iter());
+            }
         }
     }
+}
+
+/// Could `c` join a char without zero-width chars? What [`crate::emoji::join_rule`] can say yes to
+/// then: half a flag, a skin tone, an emoji presentation selector.
+#[inline]
+fn joins_bare(c: char) -> bool {
+    c >= '\u{fe0f}'
+        && (c == '\u{fe0f}'
+            || crate::emoji::is_regional_indicator(c)
+            || crate::emoji::is_emoji_modifier(c))
 }
 
 /// Printed right after the cluster in `a`, would `b` be added to it (`grapheme::join`) instead of
 /// starting a cell of its own? Two halves of flags, a skin tone after an emoji, an emoji after a
 /// joiner: neighbours like that are left by overwriting, or by printing with autowrap off.
 fn joins(a: &Cell, b: &Cell) -> bool {
-    if b.c.is_ascii() || a.flags.intersects(SPACERS) || b.flags.intersects(SPACERS) {
+    if (a.extra.is_none() && !joins_bare(b.c))
+        || b.c.is_ascii()
+        || a.flags.intersects(SPACERS)
+        || b.flags.intersects(SPACERS)
+    {
         return false;
     }
     let zw = a.zerowidth().unwrap_or(&[]);
@@ -119,14 +147,14 @@ pub(crate) fn wraps(row: &[Cell]) -> bool {
         .is_some_and(|c| c.flags.contains(Flags::WRAPLINE))
 }
 
-/// Written left to right on a blank row, do these cells come back exactly as they are? `after_wrap`:
-/// the row above wraps into this one. `next`: first cell of the row below. False is always safe:
-/// the snapshot is then checked by replaying it (`exact.rs`).
-fn replays(row: &[Cell], after_wrap: bool, next: Option<&Cell>) -> bool {
+/// Written left to right on a blank row, do the cells from column `i` on come back exactly as they
+/// are? Those before it do, and those from `end` on are blank. `after_wrap`: the row above wraps
+/// into this one. `next`: first cell of the row below. False is always safe: the snapshot is then
+/// checked by replaying it (`exact.rs`).
+fn replays(row: &[Cell], mut i: usize, end: usize, after_wrap: bool, next: Option<&Cell>) -> bool {
     let cols = row.len();
     let wrapped = wraps(row);
-    let mut i = 0;
-    while i < cols {
+    while i < end {
         let c = &row[i];
         let last = i + 1 == cols;
         if c.flags.contains(Flags::WRAPLINE) && !last {
@@ -381,35 +409,46 @@ impl Pen {
     }
 }
 
+/// `n` in decimal, without the formatting machinery.
+fn put_num(out: &mut Vec<u8>, n: u8) {
+    if n >= 100 {
+        out.push(b'0' + n / 100);
+    }
+    if n >= 10 {
+        out.push(b'0' + n / 10 % 10);
+    }
+    out.push(b'0' + n % 10);
+}
+
 fn color_sgr(out: &mut Vec<u8>, c: VColor, base: u8) {
     // base: 30 fg, 40 bg, 50 underline (58/59).
     match c {
         VColor::Named(n) => {
             let i = n as usize;
             if i < 8 {
-                let _ = write!(out, "{}", base as usize + i);
+                put_num(out, base + i as u8);
             } else if i < 16 && base != 50 {
-                let _ = write!(out, "{}", base as usize + 60 + i - 8);
+                put_num(out, base + 60 + i as u8 - 8);
             } else if i < 16 {
-                let _ = write!(out, "58;5;{i}");
+                out.extend_from_slice(b"58;5;");
+                put_num(out, i as u8);
             } else {
-                match (n, base) {
-                    (NamedColor::Foreground, 30) | (NamedColor::Background, 40) => {
-                        let _ = write!(out, "{}", base + 9);
-                    }
-                    (_, 50) => out.extend_from_slice(b"59"),
-                    // Odd combinations (fg = Background colour etc.): closest is default.
-                    _ => {
-                        let _ = write!(out, "{}", base + 9);
-                    }
-                }
+                // Odd combinations (fg = Background colour etc.): closest is default.
+                put_num(out, base + 9);
             }
         }
         VColor::Indexed(i) => {
-            let _ = write!(out, "{};5;{i}", base + 8);
+            put_num(out, base + 8);
+            out.extend_from_slice(b";5;");
+            put_num(out, i);
         }
         VColor::Spec(rgb) => {
-            let _ = write!(out, "{};2;{};{};{}", base + 8, rgb.r, rgb.g, rgb.b);
+            put_num(out, base + 8);
+            out.extend_from_slice(b";2");
+            for v in [rgb.r, rgb.g, rgb.b] {
+                out.push(b';');
+                put_num(out, v);
+            }
         }
     }
 }
@@ -499,12 +538,62 @@ fn set_pen(out: &mut Vec<u8>, cur: &mut Pen, want: &Pen) {
     *cur = base;
 }
 
+/// Default colours, no attributes.
+#[inline]
+fn cell_is_default(c: &Cell) -> bool {
+    c.flags.is_empty()
+        && matches!(c.fg, VColor::Named(NamedColor::Foreground))
+        && matches!(c.bg, VColor::Named(NamedColor::Background))
+}
+
+#[inline]
 fn cell_is_blank(c: &Cell) -> bool {
-    c.c == ' '
-        && crate::exact::no_extra(c)
-        && c.flags.is_empty()
-        && c.fg == VColor::Named(NamedColor::Foreground)
-        && c.bg == VColor::Named(NamedColor::Background)
+    c.c == ' ' && cell_is_default(c) && crate::exact::no_extra(c)
+}
+
+/// Columns of a cell that is written as its one char, whatever is around it: printable ASCII, box
+/// drawing, or a CJK char with its spacer. 0: look closer.
+#[inline]
+fn plain_width(row: &[Cell], i: usize) -> usize {
+    let c = &row[i];
+    if ATTR_FLAGS.contains(c.flags) && matches!(c.c, ' '..='~' | '\u{2500}'..='\u{259f}') {
+        return 1;
+    }
+    let wide = ATTR_FLAGS.contains(c.flags - Flags::WIDE_CHAR)
+        && c.flags.contains(Flags::WIDE_CHAR)
+        && crate::fast::is_common_wide(c.c)
+        && row.get(i + 1).is_some_and(|s| {
+            s.c == ' '
+                && s.flags == (c.flags - Flags::WIDE_CHAR) | Flags::WIDE_CHAR_SPACER
+                && s.fg == c.fg
+                && s.bg == c.bg
+                && same_extra(s, c)
+        });
+    if wide { 2 } else { 0 }
+}
+
+/// How many of the first `cells` are printable ASCII and look like `first`.
+fn ascii_run(cells: &[Cell], first: &Cell) -> usize {
+    let is = |c: &&Cell| {
+        matches!(c.c, ' '..='~') && ATTR_FLAGS.contains(c.flags) && c.flags == first.flags
+    };
+    if first.extra.is_none() && cell_is_default(first) {
+        // The common case, with constant patterns (single compares).
+        let same = |c: &&Cell| c.extra.is_none() && cell_is_default(c);
+        return cells.iter().take_while(|c| is(c) && same(c)).count();
+    }
+    let same = |c: &&Cell| c.fg == first.fg && c.bg == first.bg && same_extra(c, first);
+    cells.iter().take_while(|c| is(c) && same(c)).count()
+}
+
+/// The same underline colour, link and zero-width chars, by the pointer. False is always safe.
+#[inline]
+fn same_extra(a: &Cell, b: &Cell) -> bool {
+    match (&a.extra, &b.extra) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
 }
 
 struct Emitter {
@@ -588,6 +677,19 @@ impl Emitter {
         }
     }
 
+    /// [`set_link`](Self::set_link) to the link of `c`, copied only when it is another one.
+    fn set_cell_link(&mut self, c: &Cell) {
+        let want = c.extra.as_ref().and_then(|_| c.hyperlink());
+        let same = match (&self.link, &want) {
+            (None, None) => true,
+            (Some((id, uri)), Some(h)) => id == h.id() && uri == h.uri(),
+            _ => false,
+        };
+        if !same {
+            self.set_link(want.map(|h| (h.id().to_owned(), h.uri().to_owned())));
+        }
+    }
+
     fn cell_link(c: &Cell) -> Option<(String, String)> {
         c.extra.as_ref()?;
         c.hyperlink()
@@ -596,7 +698,7 @@ impl Emitter {
 
     fn put_cell(&mut self, c: &Cell) {
         set_pen(&mut self.out, &mut self.pen, &Pen::of(c));
-        self.set_link(Self::cell_link(c));
+        self.set_cell_link(c);
         let mut b = [0u8; 4];
         self.out
             .extend_from_slice(c.c.encode_utf8(&mut b).as_bytes());
@@ -658,12 +760,20 @@ impl Emitter {
     /// character must be written at column 0 without moving the cursor (that write performs the
     /// wrap). `next`: first cell of the row below (a wide char there explains a leading spacer).
     fn row(&mut self, row: &[Cell], mut pending: bool, next: Option<&Cell>) {
-        self.unsure |= self.deferred_tab || !replays(row, pending, next);
-        let next_starts_wide = next.is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
         let cols = row.len();
+        let wrapped = wraps(row);
+        // Last significant column.
+        let mut end = cols;
+        if !wrapped {
+            while end > 0 && cell_is_blank(&row[end - 1]) {
+                end -= 1;
+            }
+        }
+        self.unsure |= self.deferred_tab;
+        let mut checked = false;
+        let next_starts_wide = next.is_some_and(|c| c.flags.contains(Flags::WIDE_CHAR));
         // A tab mark deferred by the previous row, put back after this row's first write.
         let mut carry_tab = std::mem::take(&mut self.deferred_tab);
-        let wrapped = wraps(row);
         let carry = self.carry.take();
         let parked = std::mem::take(&mut self.parked);
         let text = match row.split_last() {
@@ -674,16 +784,20 @@ impl Emitter {
             .get(last_cluster(text))
             .filter(|c| wrapped && !c.c.is_ascii())
             .cloned();
-        // Last significant column.
-        let mut end = cols;
-        if !wrapped {
-            while end > 0 && cell_is_blank(&row[end - 1]) {
-                end -= 1;
-            }
-        }
         let mut col = 0; // our cursor column (usize::MAX = unknown)
         let mut i = 0;
         while i < end {
+            if !(pending && i == 0) {
+                (i, col) = self.plain_cells(row, i, end, col);
+                if i == end {
+                    break;
+                }
+            }
+            if !checked {
+                // The plain cells before this one come back in any case.
+                checked = true;
+                self.unsure |= !replays(row, i, end, pending, next);
+            }
             let c = &row[i];
             if pending
                 && i == 0
@@ -819,7 +933,7 @@ impl Emitter {
             } else if orphan_wide && i + 1 == cols && !wrapped && Self::wide_at_end_ok(row) {
                 self.wide_at_end(row);
                 col = usize::MAX;
-            } else if i + 1 < cols && !first_after_wrap && squeezed(c) {
+            } else if c.extra.is_some() && i + 1 < cols && !first_after_wrap && squeezed(c) {
                 self.put_by_shifting(c, i, cols);
                 col = usize::MAX;
             } else if c.flags.intersects(SPACERS) || (orphan_wide && i + 1 == cols) {
@@ -892,6 +1006,95 @@ impl Emitter {
             // No write wrapped into this row (should not happen): keep the mark for later.
             self.deferred_tab = true;
         }
+    }
+
+    /// Write the plain cells from column `i` on, up to the first one that needs a closer look,
+    /// the last column or `end`. `col`: the cursor column. Returns the column after them, and the
+    /// cursor's. This is most of every snapshot; the bytes are those the general code writes.
+    fn plain_cells(
+        &mut self,
+        row: &[Cell],
+        mut i: usize,
+        end: usize,
+        mut col: usize,
+    ) -> (usize, usize) {
+        // The last column is for the general code, with whatever waits there.
+        let stop = end.min(row.len().saturating_sub(1));
+        while i < stop {
+            let first = &row[i];
+            if first.zerowidth().is_some_and(|z| !z.is_empty()) {
+                break;
+            }
+            let attrs = first.flags & ATTR_FLAGS;
+            // The cells like it, and the last one's start.
+            let (mut to, mut last) = (i, i);
+            while to < stop {
+                let n = ascii_run(&row[to..stop], first);
+                if n > 0 {
+                    to += n;
+                    last = to - 1;
+                    continue;
+                }
+                let c = &row[to];
+                let w = plain_width(row, to);
+                if w == 0
+                    || c.flags & ATTR_FLAGS != attrs
+                    || c.fg != first.fg
+                    || c.bg != first.bg
+                    || !same_extra(c, first)
+                {
+                    break;
+                }
+                last = to;
+                to += w;
+            }
+            // Its right neighbour must not join it.
+            if to > stop || (to > i && joins_bare(row[to].c)) {
+                to = last;
+            }
+            if to == i {
+                break;
+            }
+            let pen = Pen::of(first);
+            // Default blanks are passed over, in short gaps by writing them.
+            let skip = pen.is_default() && (first.extra.is_none() || first.hyperlink().is_none());
+            let mut writing = false;
+            while i < to {
+                let c = &row[i];
+                if skip && c.c == ' ' {
+                    writing = false;
+                    i += 1;
+                    continue;
+                }
+                if !writing {
+                    writing = true;
+                    if col != i {
+                        self.move_to(col, i);
+                    }
+                    set_pen(&mut self.out, &mut self.pen, &pen);
+                    self.set_cell_link(first);
+                }
+                let ascii = row[i..to]
+                    .iter()
+                    .take_while(|c| c.c.is_ascii() && !(skip && c.c == ' '))
+                    .count();
+                if ascii > 0 {
+                    self.out.extend(row[i..i + ascii].iter().map(|c| c.c as u8));
+                    i += ascii;
+                } else {
+                    let mut b = [0u8; 4];
+                    self.out
+                        .extend_from_slice(c.c.encode_utf8(&mut b).as_bytes());
+                    i += if c.flags.contains(Flags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                col = i;
+            }
+        }
+        (i, col)
     }
 
     /// Mark cell `i` (already written as a blank) with a tab. On the last cell of a soft-wrapped

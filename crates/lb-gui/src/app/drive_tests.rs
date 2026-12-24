@@ -1,0 +1,463 @@
+//! Everyday tasks through the window's own input (docs/agents/daily-v9.md has the list), each on a
+//! real server in a folder of its own. `LB_DRIVE_OUT=dir` also writes what was on screen.
+
+use super::*;
+use crate::chrome::data;
+use crate::i18n::{self, K};
+
+const EN: &str = "ladybird.set { locale = 'en' }\n";
+const KO: &str = "ladybird.set { locale = 'ko' }\n";
+const SIZE: (u32, u32) = (1100, 700);
+
+impl Drive {
+    fn split(&mut self, chord: &str) -> Focus {
+        let (n, before) = (self.app.layout.panes.len(), self.focus());
+        self.key(chord);
+        self.until("the split", |a| {
+            a.layout.panes.len() == n + 1
+                && a.focused_key()
+                    .is_some_and(|k| k.1 != before.pane && a.panes.contains_key(&k))
+        });
+        self.prompt();
+        self.focus()
+    }
+
+    fn prompt(&mut self) {
+        self.until("a prompt", |a| pane_text(a).trim_end().ends_with('$'));
+    }
+
+    fn new_tab(&mut self) -> Focus {
+        let before = self.focus();
+        self.key("cmd+t");
+        self.until("the new tab", |a| {
+            a.state.focus.as_ref().is_some_and(|f| f.tab != before.tab)
+                && pane_text(a).contains('$')
+        });
+        self.focus()
+    }
+
+    /// Current and total of the find field.
+    fn found(&mut self, current: usize, total: usize) {
+        self.until(&format!("{current}/{total}"), |a| {
+            let s = a.state.search.as_ref();
+            s.is_some_and(|s| !s.busy && (s.current, s.total) == (current, total))
+        });
+    }
+
+    /// Lines found in all panes, by pane.
+    fn all_found(&mut self, want: &[(&str, usize)]) {
+        self.until(&format!("{want:?} in all panes"), |a| {
+            let v = &a.state.find_all;
+            let got: Vec<_> = v
+                .groups
+                .iter()
+                .map(|g| (g.pane.as_str(), g.total))
+                .collect();
+            !v.busy && got == want
+        });
+    }
+
+    /// Text of the line the find field is on.
+    fn current_line(&mut self) -> String {
+        let k = self.app.focused_key().unwrap();
+        let v = self.app.panes.get_mut(&k).unwrap();
+        let s = v.search.as_mut().unwrap();
+        let m = s.search.matches()[s.current.unwrap()];
+        v.term.lock().text_abs(m.start.0, m.start.0)
+    }
+
+    fn complaints(&self) -> Vec<&str> {
+        let failed = i18n::t(K::RequestFailed);
+        let items = self.app.state.activity.iter();
+        items
+            .filter(|a| a.title == failed)
+            .map(|a| a.body.as_str())
+            .collect()
+    }
+
+    fn pos(&self, pane: &str) -> (f32, f32) {
+        let ps = &self.app.layout.panes;
+        let r = ps.iter().find(|p| p.pane == pane).expect("on screen").rect;
+        (r.x, r.y)
+    }
+}
+
+#[test]
+fn find_in_the_pane() {
+    let Some(mut d) = Drive::new("find", SIZE, EN) else {
+        return;
+    };
+    d.run("seq 1 200 | sed 's/^/row needle /'", "\nrow needle 200");
+    let left = d.focus();
+    d.split("cmd+d");
+    d.run("for i in 1 2 3; do echo needle $i; done", "\nneedle 3");
+    d.key("cmd+alt+left");
+    assert_eq!(d.focus(), left);
+    // It starts at the newest; Enter goes on to the older ones, Shift+Enter back.
+    d.key("cmd+f");
+    d.typed("needle 1");
+    d.found(111, 111);
+    assert_eq!(d.current_line(), "row needle 199");
+    d.shot("find-typed");
+    d.key("enter");
+    d.found(110, 111);
+    d.key("up");
+    d.found(109, 111);
+    d.key("shift+enter");
+    d.key("down");
+    d.found(111, 111);
+    // The other pane has the field now: it is searched, and Enter works there.
+    d.key("cmd+alt+right");
+    d.found(1, 1);
+    assert_eq!(d.current_line(), "needle 1");
+    d.shot("find-other-pane");
+    d.key("cmd+alt+left");
+    d.found(111, 111);
+    // Closed and opened again: the old text is selected and found.
+    d.key("escape");
+    assert!(d.app.state.search.is_none());
+    d.key("cmd+f");
+    d.found(111, 111);
+    d.shot("find-again");
+    d.typed("hello");
+    d.found(0, 0);
+    d.key("escape");
+    // Hangul, composed as an input method does.
+    d.app.test_clipboard = Some("echo '한글 검색'".into());
+    d.key("cmd+v");
+    d.key("enter");
+    d.until("the echo", |a| pane_text(a).contains("\n한글 검색"));
+    d.key("cmd+f");
+    d.hangul("한글");
+    d.found(2, 2);
+    d.key("escape");
+    assert_eq!(d.complaints(), [""; 0]);
+}
+
+#[test]
+fn find_in_all_panes() {
+    let Some(mut d) = Drive::new("findall", SIZE, KO) else {
+        return;
+    };
+    let p1 = d.focus().pane;
+    // One noisy pane, one with a single line far up, in another tab.
+    d.run("seq 1 300 | sed 's/^/noisy marker /'", "\nnoisy marker 300");
+    let p2 = d.split("cmd+d").pane;
+    d.app.test_clipboard = Some("printf 'x\\n%.0s' $(seq 500); echo 여기 marker; seq 1 400".into());
+    d.key("cmd+v");
+    d.key("enter");
+    d.until("400", |a| pane_text(a).trim_end().ends_with("400\n$"));
+    let t2 = d.new_tab();
+    d.run("echo third marker", "\nthird marker");
+    // ⌘F twice: the text comes along.
+    d.key("cmd+f");
+    d.typed("marker");
+    d.found(2, 2);
+    d.key("cmd+f");
+    assert!(d.app.state.search.is_none() && d.app.state.overlays.find_all);
+    // The focused pane first. Every pane gives its newest, however much another one has.
+    d.all_found(&[(&t2.pane, 2), (&p1, 301), (&p2, 2)]);
+    let g = &d.app.state.find_all.groups;
+    assert_eq!(g[1].hits.len(), 50);
+    assert_eq!(g[1].hits[0].text, "noisy marker 300");
+    d.shot("all-ko");
+    // Narrowed with Hangul; Enter goes there, in the other tab, where the find field is on it.
+    d.key("cmd+a");
+    d.hangul("여기");
+    d.typed(" marker");
+    d.all_found(&[(&p2, 2)]);
+    d.key("enter");
+    let there = p2.clone();
+    d.until("the jump", move |a| {
+        a.focused_key().is_some_and(|k| k.1 == there)
+            && a.panes.values().any(|v| v.term.lock().display_offset() > 0)
+    });
+    d.found(2, 2);
+    assert_eq!(d.current_line(), "여기 marker");
+    assert!(d.screen().contains("\n여기 marker\n"), "{}", d.screen());
+    d.shot("all-jumped");
+    // Back in the list: the same text and the same line. ⌘F there is the field on this pane.
+    d.key("cmd+f");
+    d.all_found(&[(&p2, 2)]);
+    d.key("cmd+f");
+    assert!(!d.app.state.overlays.find_all);
+    d.found(2, 2);
+    // The button of the field, then a click on a line of another pane.
+    d.key("cmd+f");
+    d.key("cmd+a");
+    d.typed("noisy marker 29");
+    d.all_found(&[(&p1, 11)]);
+    d.shot("all-one");
+    d.click(550.0, 190.0);
+    let there = p1.clone();
+    d.until("the clicked pane", move |a| {
+        a.focused_key().is_some_and(|k| k.1 == there) && a.state.search.is_some()
+    });
+    d.until("a match", |a| a.state.search.as_ref().unwrap().current > 0);
+    assert_eq!(d.current_line(), "noisy marker 298");
+    // The palette opens it too, and Escape leaves the keyboard to the pane.
+    d.key("escape");
+    d.key("cmd+p");
+    d.typed("find in all");
+    d.key("enter");
+    assert!(d.app.state.overlays.find_all, "from the palette");
+    d.key("escape");
+    assert!(!d.app.chrome.wants_keyboard(&d.app.state));
+    assert_eq!(d.complaints(), [""; 0]);
+}
+
+/// `lb search --jump` to a pane in a tab that was not shown yet.
+#[test]
+fn reveal_a_line_of_another_tab() {
+    let Some(mut d) = Drive::new("reveal", SIZE, EN) else {
+        return;
+    };
+    let first = d.focus();
+    d.run("clear; seq 1 2000", "\n2000");
+    d.key("cmd+k");
+    d.run("echo look here; seq 1 900", "\n900");
+    d.new_tab();
+    d.until("the first to be left", |a| a.panes.len() == 1);
+    d.key("cmd+f");
+    d.key("cmd+f");
+    d.app.intent(crate::model::Intent::FindAll {
+        query: "^look".into(),
+        regex: true,
+        case: false,
+    });
+    d.all_found(&[(&first.pane, 1)]);
+    let line = d.app.state.find_all.groups[0].hits[0].line;
+    d.key("escape");
+    d.call("pane.reveal", json!({ "target": first.pane, "line": line }));
+    d.until("the line", |a| {
+        a.focused_key().is_some_and(|k| {
+            a.panes.get(&k).is_some_and(|v| {
+                let t = v.term.lock();
+                let top = t.viewport_to_abs(0);
+                t.text_abs(top, top + 60).contains("look here\n1\n")
+            })
+        })
+    });
+}
+
+#[test]
+fn panes_and_tabs() {
+    let Some(mut d) = Drive::new("panes", SIZE, EN) else {
+        return;
+    };
+    // A split and a tab open where you are.
+    d.run("cd /usr/share && pwd", "\n/usr/share");
+    let here = |a: &App| {
+        let f = a.state.focus.as_ref().unwrap();
+        a.state.servers[LOCAL].panes[&f.pane].cwd == "/usr/share"
+    };
+    d.until("the folder", here);
+    let p1 = d.focus().pane;
+    let p2 = d.split("cmd+d").pane;
+    d.until("the folder in the split", here);
+    // Moved: they trade places, the focus stays on the pane.
+    assert!(d.pos(&p1).0 < d.pos(&p2).0);
+    d.key("cmd+alt+shift+left");
+    let (a, b) = (p1.clone(), p2.clone());
+    d.until("the move", move |app| {
+        let ps = &app.layout.panes;
+        ps.first().is_some_and(|p| p.pane == b) && ps.last().is_some_and(|p| p.pane == a)
+    });
+    assert!(d.pos(&p2).0 < d.pos(&p1).0);
+    assert_eq!(d.focus().pane, p2);
+    // Zoom and back.
+    d.key("cmd+shift+enter");
+    d.until("the zoom", |a| a.layout.panes.len() == 1);
+    d.key("cmd+shift+enter");
+    d.until("both", |a| a.layout.panes.len() == 2);
+    let tab = d.new_tab();
+    d.until("the folder in the tab", here);
+    // Renamed in Korean from the palette.
+    d.key("cmd+p");
+    d.typed("rename tab");
+    d.key("enter");
+    d.hangul("작업");
+    d.key("enter");
+    let name = |a: &App| {
+        let sv = &a.state.servers[LOCAL];
+        let f = a.state.focus.as_ref().unwrap();
+        data::locate(sv, &f.pane).map(|(_, t)| t.title.clone())
+    };
+    d.until("the name", move |a| name(a).as_deref() == Some("작업"));
+    // Closed and brought back.
+    d.key("cmd+shift+w");
+    d.until("the close", |a| a.state.servers[LOCAL].panes.len() == 2);
+    d.key("cmd+shift+t");
+    d.until("the tab again", move |a| {
+        a.state.focus.as_ref() == Some(&tab)
+    });
+    // A new session is where you land.
+    let old = d.focus().session;
+    d.key("cmd+n");
+    d.until("the new session", move |a| {
+        a.state.focus.as_ref().is_some_and(|f| f.session != old) && pane_text(a).contains('$')
+    });
+    d.key("cmd+w");
+    d.until("the old session", |a| {
+        a.state.servers[LOCAL].sessions.len() == 1 && a.focused_key().is_some()
+    });
+    d.rest(300);
+    assert_eq!(d.complaints(), [""; 0], "closing is no failure");
+}
+
+#[test]
+fn an_agent_waits() {
+    let Some(mut d) = Drive::new("agent", SIZE, EN) else {
+        return;
+    };
+    let first = d.focus();
+    d.key("cmd+shift+j");
+    assert!(d.focus() == first, "nobody waits");
+    d.new_tab();
+    let ask = "printf 'Do you want to proceed?\\n 1. Yes\\n'; read x; echo got $x; sleep 60";
+    let p = d.split_running(ask, json!({ "agent": "claude", "label": "claude" }));
+    let waiting = json!({ "target": p, "state": "waiting", "reason": "needs approval" });
+    d.call("status.set", waiting);
+    d.key("cmd+1");
+    let one = first.clone();
+    d.until("the first tab", move |a| {
+        a.state.focus.as_ref() == Some(&one)
+    });
+    let id = p.clone();
+    d.until("the badge", move |a| {
+        crate::chrome::sidebar::next_waiting(&a.state).is_some_and(|f| f.pane == id)
+    });
+    d.shot("agent-waits");
+    // One key goes there, and the answer goes in.
+    d.key("cmd+shift+j");
+    d.until("the question", |a| pane_text(a).contains("proceed?"));
+    assert_eq!(d.focus().pane, p);
+    d.run("1", "got 1");
+    // The list of what happened leads there too.
+    d.key("cmd+1");
+    d.key("cmd+j");
+    assert!(d.app.state.overlays.activity);
+    d.key("enter");
+    let id = p.clone();
+    d.until("the agent", move |a| {
+        a.focused_key().is_some_and(|k| k.1 == id)
+    });
+}
+
+#[test]
+fn copy_scroll_look_and_reconnect() {
+    let Some(mut d) = Drive::new("misc", SIZE, EN) else {
+        return;
+    };
+    d.run("echo first; seq 1 200; echo last word", "\nlast word");
+    let k = d.app.focused_key().unwrap();
+    let offset = |d: &Drive| d.app.panes[&k].term.lock().display_offset();
+    // Scrolled back; typing returns to the end.
+    d.mouse(300.0, 300.0);
+    d.wheel(5.0);
+    d.rest(300);
+    assert!(offset(&d) > 0);
+    d.key("x");
+    assert_eq!(offset(&d), 0);
+    d.key("backspace");
+    // Selected with the mouse, copied, pasted.
+    let y = {
+        let r = d.app.layout.panes[0].rect;
+        let row = d.screen().lines().position(|l| l == "last word").unwrap();
+        let (_, h) = d.app.cell_px().unwrap();
+        r.y + 8.0 + (row as f32 + 0.5) * h as f32
+    };
+    d.drag((9.0, y), (400.0, y));
+    d.key("cmd+c");
+    assert_eq!(d.app.test_clipboard.as_deref(), Some("last word"));
+    d.typed("echo ");
+    d.key("cmd+v");
+    d.key("enter");
+    d.until("the paste", |a| {
+        pane_text(a).contains("$ echo last word\nlast word")
+    });
+    // Copy mode: the line above, with the keyboard.
+    d.key("cmd+shift+x");
+    d.typed("kVy");
+    assert_eq!(
+        d.app.test_clipboard.as_deref().map(str::trim_end),
+        Some("last word")
+    );
+    assert!(d.app.copy.is_none());
+    // The output of the last command.
+    d.key("cmd+=");
+    assert_eq!(d.app.state.font_size, 14.0);
+    d.key("cmd+0");
+    assert_eq!(d.app.state.font_size, 13.0);
+    // Another theme from the palette: shown while it is chosen, kept with Enter.
+    let night = d.app.state.theme.name.clone();
+    d.key("cmd+p");
+    d.typed("theme nord");
+    d.key("enter");
+    d.rest(100);
+    assert_ne!(d.app.state.theme.name, night);
+    // A command from the history.
+    d.key("cmd+y");
+    d.until("the history", |a| !a.state.history.rows.is_empty());
+    d.typed("first");
+    d.key("enter");
+    d.until("the command", |a| {
+        pane_text(a).ends_with("; echo last word")
+    });
+    d.key("ctrl+c");
+    // The server goes and comes back.
+    d.stop_server();
+    d.until("the loss", |a| !a.server_online(LOCAL));
+    d.shot("lost");
+    d.start_server();
+    d.until("the way back", |a| {
+        a.server_online(LOCAL) && pane_text(a).contains('$')
+    });
+    d.run("echo and on", "\nand on");
+}
+
+/// The server sent its state before it heard of the new focus: the focus stays. After its answer
+/// it is followed again, as when another window moves the focus.
+#[test]
+fn an_old_state_does_not_take_the_focus_back() {
+    let Some(mut d) = Drive::new("focus", SIZE, EN) else {
+        return;
+    };
+    let left = d.focus();
+    let right = d.split("cmd+d");
+    let (sessions, panes) = {
+        let sv = &d.app.state.servers[LOCAL];
+        (sv.sessions.clone(), sv.panes.clone())
+    };
+    let old = || lb_proto::StateSnapshot {
+        sessions: sessions.clone(),
+        panes: panes.clone(),
+    };
+    d.app.intent(Intent::Focus(left.clone()));
+    d.app.apply_state(LOCAL, old());
+    assert_eq!(d.focus(), left);
+    d.until("the answer", |a| {
+        !a.calls.values().any(|p| matches!(p, Pending::Focus(_)))
+    });
+    d.app.apply_state(LOCAL, old());
+    assert_eq!(d.focus(), right);
+}
+
+/// Two panes in a small window: everything that is drawn has room.
+#[test]
+fn a_small_window() {
+    let Some(mut d) = Drive::new("small", (440, 300), KO) else {
+        return;
+    };
+    d.split("cmd+d");
+    d.key("cmd+f");
+    d.typed("abcdefgh");
+    d.found(0, 0);
+    d.shot("small-find");
+    d.key("cmd+f");
+    d.all_found(&[]);
+    d.shot("small-all");
+    d.key("escape");
+    d.key("cmd+p");
+    d.shot("small-palette");
+}

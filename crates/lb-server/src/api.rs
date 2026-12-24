@@ -85,6 +85,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         r#"{"target":"pane","direction?":"left|right|up|down"}"#,
     ),
     (
+        "pane.swap",
+        "Trade places with the neighbour in a direction; the splits keep their sizes",
+        r#"{"target":"pane","direction":"left|right|up|down"}"#,
+    ),
+    (
         "pane.zoom",
         "Zoom a pane (toggle when `on` is absent)",
         r#"{"target":"pane","on?":"bool"}"#,
@@ -161,13 +166,18 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "attention.list",
-        "Panes with their attention state (need, unread, bell, finished), status, last line and elapsed time",
+        "Panes with their attention state (need, unread, bell, finished), status, last line and elapsed time; a pane that asks something has `ask` {id, lines, choices, text, enter, secret, cut?}",
         r#"{"agents?":"bool (only agent panes)","needs?":"bool (only panes that need you)"}"#,
     ),
     (
         "attention.ack",
         "Mark a pane seen: clears unread, bell and finished",
         r#"{"target":"pane"}"#,
+    ),
+    (
+        "attention.answer",
+        "Answer the question a pane waits with, if it still asks the same (`ask`: its id from attention.list)",
+        r#"{"target":"pane","ask":"id","choice?":"key of a choice","text?":"one line, Enter is added","enter?":"true: the Enter key alone"}"#,
     ),
     (
         "status.set",
@@ -329,7 +339,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "search.scrollback",
         "Regex search over the live scrollback of every pane (off the I/O loop)",
-        r#"{"pattern":"regex","literal?":"bool","case_sensitive?":"bool","panes?":"[pane]","session?":"id|name","limit?":"int (200, max 10000)"}"#,
+        r#"{"pattern":"regex","literal?":"bool","case_sensitive?":"bool","panes?":"[pane]","session?":"id|name","limit?":"int (200, max 10000)","per_pane?":"int (the newest hits of each pane, instead of limit)"}"#,
     ),
     (
         "pane.reveal",
@@ -495,9 +505,7 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
 /// `pane.input` with `data_b64`, streamed (see net.rs fast path).
 pub async fn input_b64(srv: &Arc<Server>, target: &str, b64: &str) -> ApiResult<Value> {
     let num = srv.resolve(target)?;
-    let rt = srv
-        .pane_rt(num)
-        .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+    let rt = srv.terminal(num)?;
     rt.inner.lock().tracker.on_input(std::time::Instant::now());
     crate::attention::on_input(srv, &rt);
     srv.shares.tap_b64(num, b64);
@@ -524,28 +532,26 @@ fn respond_durable(
     } else {
         0
     };
-    let msg = match r {
-        Ok(v) => json!({ "id": id, "result": v }),
-        Err(e) => json!({ "id": id, "error": e.to_rpc() }),
-    };
-    srv.journal.reply(conn, seq, msg.to_string().into());
+    srv.journal.reply(conn, seq, answer(id, r).into());
 }
 
 pub fn respond(conn: &ConnQueue, id: u64, r: ApiResult<Value>) {
-    let msg = match r {
+    conn.push_json(answer(id, r).into());
+}
+
+fn answer(id: u64, r: ApiResult<Value>) -> String {
+    match r {
         Ok(v) => json!({ "id": id, "result": v }),
         Err(e) => json!({ "id": id, "error": e.to_rpc() }),
-    };
-    conn.push_json(msg.to_string().into());
+    }
+    .to_string()
 }
 
 /// Attach: snapshot + subscribe atomically under the pane lock, and queue the response there
 /// too, so no output can arrive before it.
 fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiResult<()> {
     let num = srv.resolve(s(p, "target")?)?;
-    let rt = srv
-        .pane_rt(num)
-        .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+    let rt = srv.terminal(num)?;
     let pane = pane_json(srv, num);
     rt.attach(conn, |snap, term| {
         // Command blocks ride along (the snapshot has no OSC 133 marks), with the lines that
@@ -585,7 +591,7 @@ pub async fn call(
         | "tab.close" | "tab.focus" | "tab.move" | "session.tree" | "session.export"
         | "session.import" => session_call(srv, conn, method, p).await,
         "pane.split" | "pane.close" | "pane.focus" | "pane.zoom" | "pane.resize_split"
-        | "pane.set_ratios" | "pane.label" | "pane.resize" | "pane.reveal" => {
+        | "pane.set_ratios" | "pane.label" | "pane.resize" | "pane.reveal" | "pane.swap" => {
             pane_layout_call(srv, conn, method, p).await
         }
         "pane.input" | "pane.detach" | "pane.capture" | "pane.blocks" | "pane.clear"
@@ -593,6 +599,7 @@ pub async fn call(
         "run" | "wait" | "status.set" | "notify" | "events.subscribe" => {
             job_call(srv, conn, method, p).await
         }
+        "attention.answer" => crate::ask::answer(srv, &p).await,
         "attention.list" | "attention.ack" => crate::attention::call(srv, method, &p),
         "config.get" | "config.reload" | "config.set" | "action.run" | "lua.exec"
         | "config.error" | "ui.respond" | "clipboard.set" | "themes.list" => {
@@ -650,7 +657,13 @@ async fn server_call(
             srv.shutdown.notify_one();
             Ok(json!({}))
         }
-        "state.get" => Ok(json!(srv.model.lock().snapshot())),
+        "state.get" => {
+            srv.redate();
+            let mut v = json!(srv.model.lock().snapshot());
+            // Another computer's clock may differ: ages are against this one.
+            v["now"] = json!(crate::server::now_s());
+            Ok(v)
+        }
         "conn.binary" => {
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
             c.binary.store(true, Ordering::Relaxed);
@@ -898,6 +911,23 @@ async fn pane_layout_call(
             srv.changed();
             Ok(json!({ "pane": id, "moved": true }))
         }
+        "pane.swap" => {
+            let id = format!("p{}", srv.resolve(s(&p, "target")?)?);
+            let d = Dir4::parse(s(&p, "direction")?)
+                .ok_or_else(|| ApiErr::bad("direction must be left|right|up|down"))?;
+            let mut m = srv.model.lock();
+            let (si, ti) = m
+                .locate(&id)
+                .ok_or_else(|| ApiErr::not_found("pane not in a layout"))?;
+            let tab = &mut m.sessions[si].tabs[ti];
+            let Some(other) = layout::neighbor(&tab.layout, &id, d) else {
+                return Ok(json!({ "moved": false }));
+            };
+            layout::swap(&mut tab.layout, &id, &other);
+            drop(m);
+            srv.changed();
+            Ok(json!({ "moved": true, "with": other }))
+        }
         "pane.zoom" => {
             let num = srv.resolve(s(&p, "target")?)?;
             let id = format!("p{num}");
@@ -1068,9 +1098,7 @@ async fn pane_io_call(
                 (None, Some(b)) => B64.decode(b).map_err(|_| ApiErr::bad("bad base64"))?,
                 _ => return Err(ApiErr::bad("missing `data` or `data_b64`")),
             };
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             rt.inner.lock().tracker.on_input(std::time::Instant::now());
             crate::attention::on_input(srv, &rt);
             srv.shares.tap(num, &data);
@@ -1090,9 +1118,7 @@ async fn pane_io_call(
         }
         "pane.capture" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             let inner = rt.inner.lock();
             if let Some(b) = p.get("block") {
                 let blocks = inner.term.blocks();
@@ -1131,9 +1157,7 @@ async fn pane_io_call(
         }
         "pane.blocks" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             let blocks = rt.inner.lock().term.blocks();
             let last = p
                 .get("last")
@@ -1158,10 +1182,9 @@ async fn pane_io_call(
         }
         "pane.clear" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             rt.clear();
+            srv.forget_text(num);
             Ok(json!({}))
         }
         "pane.restart" => {
@@ -1364,9 +1387,7 @@ async fn job_call(
         }
         "wait" => {
             let num = srv.resolve(s(&p, "target")?)?;
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             let timeout = p
                 .get("timeout_s")
                 .and_then(Value::as_f64)
@@ -1422,9 +1443,7 @@ async fn job_call(
                 serde_json::from_value(p.get("state").cloned().unwrap_or(Value::Null))
                     .map_err(|_| ApiErr::bad("bad `state`"))?;
             let reason = os(&p, "reason");
-            let rt = srv
-                .pane_rt(num)
-                .ok_or_else(|| ApiErr::not_found("pane has no terminal"))?;
+            let rt = srv.terminal(num)?;
             srv.set_status(&rt, state, reason);
             Ok(json!({}))
         }

@@ -38,6 +38,7 @@ The scenes are in `goldens/scenes.rs`:
 | `narrow-*` | a 440x300 window: overflowing tabs, the AI and review overlays squeezed |
 | `*-ko` | Korean UI strings |
 | `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, picker, history, settings pages, layouts, questions, notices, empty window, first run; each in one theme and one language |
+| `ui-find-all*`, `ui-search-*` | find in all panes: matches, matches of an older server, none; the find field in a small pane |
 | `ui-contrast` | `increase_contrast` with the sidebar and a list open |
 
 Every scene except `narrow-*`, `*-ko`, `ui-*` and `ssh-changed` comes in `-dark` (Ladybird Night) and `-light`

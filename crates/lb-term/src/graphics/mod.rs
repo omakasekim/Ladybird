@@ -706,6 +706,11 @@ impl Graphics {
         }
     }
 
+    /// The sixel image was cut off: nothing of it is shown.
+    pub(crate) fn dcs_cancel(&mut self) {
+        self.sixel = None;
+    }
+
     pub(crate) fn dcs_put(&mut self, bytes: &[u8]) {
         if let Some(s) = self.sixel.as_mut() {
             s.dec.feed(bytes);

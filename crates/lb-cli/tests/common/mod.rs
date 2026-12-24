@@ -67,7 +67,7 @@ impl Server {
         s
     }
 
-    fn spawn(&mut self) {
+    pub fn spawn(&mut self) {
         let _ = std::fs::remove_file(self.home.join("server.json"));
         let child = Command::new(std::env::current_exe().unwrap())
             .args([

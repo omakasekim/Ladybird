@@ -90,14 +90,18 @@ fn alt_screen_and_modes() {
     assert_eq!(text(&t, 0), "shell");
 }
 
+/// The grid takes a synchronized update in at once (images and what follows them need the
+/// right cursor); `in_sync` keeps the page from drawing it, and nothing of it is lost for later.
 #[wasm_bindgen_test]
-fn synchronized_update_holds_until_end() {
+fn synchronized_update_holds_the_drawing_until_its_end() {
     let mut t = WebTerm::new(8, 2, 0);
+    t.damaged_rows();
     t.feed(b"\x1b[?2026hpartial");
     assert!(t.in_sync());
-    assert_eq!(text(&t, 0), "", "held while the update is open");
+    assert_eq!(text(&t, 0), "partial");
     t.feed(b"\x1b[?2026l");
     assert!(!t.in_sync());
+    assert_eq!(t.damaged_rows(), [0], "drawn now");
     assert_eq!(text(&t, 0), "partial");
     t.feed(b"\x1b[?2026hstuck");
     t.flush_sync();

@@ -518,14 +518,17 @@ fn a_runner_killed_while_starting_makes_no_doubles() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "#!/bin/sh\nsleep 0.4\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // The agents work longer than all the kills below take, or there is no runner left to kill.
+    // The agents work until all the kills below are over: on a busy machine no fixed time was
+    // long enough, the plan was done and there was no runner left to kill.
     let bin = srv.script("fake-agent", FAKE_AGENT_DONE);
+    let over = srv.user.join("over");
     let mine = srv.call("run", json!({ "command": ["sleep", "600"] }));
     let task_toml = |id: &str| {
         format!(
-            "[[task]]\nid = \"{id}\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\nworktree = true\ncwd = \"{}\"\nenv = {{ FAKE_WORK = \"6\" }}\n",
+            "[[task]]\nid = \"{id}\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\nworktree = true\ncwd = \"{}\"\nenv = {{ FAKE_HOLD = \"{}\" }}\n",
             bin.display(),
-            repo.display()
+            repo.display(),
+            over.display()
         )
     };
     let plan = write_plan(
@@ -560,6 +563,7 @@ fn a_runner_killed_while_starting_makes_no_doubles() {
             }
         });
     }
+    std::fs::write(&over, "").unwrap();
     let st = plan_until(&srv, &id, 40, "the plan is done", |s| {
         s["state"] != "running"
     });
@@ -580,6 +584,44 @@ fn a_runner_killed_while_starting_makes_no_doubles() {
     let s = &s["sessions"][0];
     assert_eq!(s["active_tab"], s["tabs"][0]["id"]);
     assert_eq!(s["tabs"][0]["layout"]["pane"], mine["pane"]["id"]);
+}
+
+/// A program that the killed runner was just starting still has a copy of its lock.
+#[test]
+fn a_lock_that_outlives_the_runner_for_a_moment_does_not_stop_a_resume() {
+    let srv = Server::start("plan-lock");
+    let go = srv.user.join("go");
+    let plan = write_plan(
+        &srv,
+        "lk",
+        &format!(
+            "name = \"lk\"\n[[task]]\nid = \"a\"\ncommand = \"while [ ! -e {} ]; do sleep 0.1; done\"\n",
+            go.display()
+        ),
+    );
+    let id = run_detached(&srv, &plan);
+    let pid = srv.until(15, "a runner", || {
+        let st = plan_status(&srv, &id);
+        (task(&st, "a")["state"] == "running")
+            .then(|| st["runner_pid"].as_u64())
+            .flatten()
+    });
+    kill9(pid);
+    srv.until(10, "runner dead", || (!pid_alive(pid)).then_some(()));
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(srv.home.join("plans").join(format!("{id}.lock")))
+        .unwrap();
+    lock.lock().unwrap();
+    std::fs::write(&go, "").unwrap();
+    let out = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(lock);
+        });
+        lb_in(&srv, &srv.user, &["plan", "resume", &id], &[])
+    });
+    assert!(out.status.success(), "{out:?}");
 }
 
 /// An agent that never says anything about its state (no OSC 7711). Cut off by a restart it only

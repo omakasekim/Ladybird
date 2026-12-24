@@ -257,7 +257,9 @@ pub(crate) fn copy_rect(h: &mut Counting<'_>, raw: Raw, to: [u16; 2]) {
             c.flags.remove(ROW_FLAGS);
             if half {
                 let (bg, fg) = (c.bg, c.fg);
-                let flags = c.flags & !(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
+                let flags = c
+                    .flags
+                    .difference(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
                 *c = Cell {
                     fg,
                     bg,

@@ -10,12 +10,14 @@
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::{Config, Term};
 
 use crate::Terminal;
+use crate::needles::Needles;
 
 /// Escape `s` so [`Search::new`] matches it literally (the GUI's plain-text search fallback).
 ///
@@ -44,6 +46,8 @@ pub struct SearchMatch {
 
 pub struct Search {
     regex: RegexSearch,
+    /// Finds the lines worth the engine's time.
+    needles: Needles,
     matches: Vec<SearchMatch>,
     sorted: bool,
     /// Next grid line (exclusive upper bound, absolute) still to scan, going upwards.
@@ -57,6 +61,15 @@ pub struct Search {
     scratch: Option<Term<VoidListener>>,
 }
 
+/// Is there, at the end of this last row of a range, the blank left by a wide char that went to the
+/// next row? The engine steps over it together with the two cells after it, so also over the end of
+/// the range, and then goes round the whole grid without ever stopping.
+pub(crate) fn ends_in_a_spacer(row: &[Cell]) -> bool {
+    row[row.len().saturating_sub(2)..]
+        .iter()
+        .any(|c| c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER))
+}
+
 impl Search {
     /// `case_sensitive`: `None` = smart case (case-insensitive unless the pattern has capitals).
     pub fn new(pattern: &str, case_sensitive: Option<bool>) -> Result<Search, String> {
@@ -68,6 +81,7 @@ impl Search {
         let regex = RegexSearch::new(&pat).map_err(|e| e.to_string())?;
         Ok(Search {
             regex,
+            needles: Needles::new(&pat),
             matches: Vec::new(),
             sorted: true,
             next_abs: None,
@@ -123,14 +137,22 @@ impl Search {
         while start_line > first_line && crate::snapshot::wraps(rows.row(start_line - 1)) {
             start_line -= 1;
         }
+        let ranges = self.needles.candidates(&mut rows, start_line, end_line);
         let last_column = term.grid().last_column();
-        if start_line >= -(term.grid().history_size() as i32) {
-            let start = Point::new(Line(start_line), Column(0));
-            let end = Point::new(Line(end_line), last_column);
-            self.collect(term, start, end, top_abs);
-        } else {
-            // Some of these lines are compressed: search a copy of the chunk.
-            let n = (end_line - start_line + 1) as usize;
+        let hot = -(term.grid().history_size() as i32);
+        for (from, to) in ranges {
+            if self.done {
+                break;
+            }
+            if from >= hot && !ends_in_a_spacer(rows.row(to)) {
+                let start = Point::new(Line(from), Column(0));
+                let end = Point::new(Line(to), last_column);
+                self.collect(term, start, end, top_abs);
+                continue;
+            }
+            // Some of these lines are compressed, or the engine would run past the last one: search
+            // a copy of them.
+            let n = (to - from + 1) as usize;
             let cols = last_column.0 + 1;
             let mut scratch = self
                 .scratch
@@ -145,12 +167,14 @@ impl Search {
                     Term::new(config, &size, VoidListener)
                 });
             for i in 0..n {
-                scratch.grid_mut()[Line(i as i32)][..]
-                    .clone_from_slice(rows.row(start_line + i as i32));
+                scratch.grid_mut()[Line(i as i32)][..].clone_from_slice(rows.row(from + i as i32));
+            }
+            for cell in &mut scratch.grid_mut()[Line(n as i32 - 1)][..] {
+                cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
             }
             let start = Point::new(Line(0), Column(0));
             let end = Point::new(Line(n as i32 - 1), last_column);
-            self.collect(&scratch, start, end, top_abs + i64::from(start_line));
+            self.collect(&scratch, start, end, top_abs + i64::from(from));
             self.scratch = Some(scratch);
         }
         self.next_abs = Some(top_abs + i64::from(start_line));
@@ -174,6 +198,10 @@ impl Search {
             self.sorted = false;
             if self.matches.len() >= self.limit {
                 self.done = true;
+                break;
+            }
+            // The engine takes the end of a match for the start of a line.
+            if self.needles.line_start {
                 break;
             }
         }
@@ -323,5 +351,119 @@ mod tests {
         let mut v = Vec::new();
         s.visible(&t, &mut v);
         assert_eq!(v, vec![(0, 4, 6), (1, 0, 2)]);
+    }
+
+    /// `^` is the start of every line, and only that.
+    #[test]
+    fn matches_at_the_start_of_lines() {
+        let mut t = Terminal::new(10, 4, 100);
+        t.feed(b"xx\r\nerror 1\r\nyy\r\nerrorerror and error\r\n^error\r\nerr\r\nerror");
+        let find = |p: &str| {
+            let mut s = Search::new(p, None).unwrap();
+            s.run(&t);
+            s.matches().iter().map(|m| m.start).collect::<Vec<_>>()
+        };
+        assert_eq!(find("^error"), [(1, 0), (3, 0), (7, 0)]);
+        assert_eq!(find("^e"), [(1, 0), (3, 0), (6, 0), (7, 0)]);
+        // The blanks up to the last column are part of the line.
+        assert_eq!(find("^(xx|yy) +$"), [(0, 0), (2, 0)]);
+    }
+
+    /// Skipping the lines that cannot match changes no result: whole, in small steps, within a
+    /// few lines, and in compressed scrollback.
+    #[test]
+    fn skipping_lines_loses_no_match() {
+        const PARTS: [&str; 26] = [
+            "ab",
+            "error",
+            "ERROR 42",
+            "b",
+            " ",
+            "    ",
+            "한글",
+            "가",
+            "漢字かな",
+            "👩\u{200d}💻",
+            "e\u{301}",
+            "K",
+            "\u{212a}",
+            "\r\n",
+            "\r\n",
+            "\r\n",
+            "\t",
+            "\x08",
+            "\x1b[P",
+            "\x1b[2@",
+            "\x1b[K",
+            "\x1b[A",
+            "\x1b[3G",
+            "\x1b[H",
+            "\x1b[?7l",
+            "\x1b[?7h",
+        ];
+        const PATTERNS: [&str; 12] = [
+            "error",
+            "ERROR",
+            "error|한글",
+            "ok|rk",
+            "b +e",
+            "^ab",
+            "ab$",
+            "가漢",
+            "ab한*",
+            "or[ -]4",
+            "글가|字か",
+            "  e",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut found = 0;
+        for case in 0..80 {
+            let (cols, rows) = ([2, 3, 5, 9, 20][below(5)], [1, 2, 6][below(3)]);
+            let mut t = Terminal::new(cols, rows, 60);
+            let mut data = String::new();
+            for _ in 0..below(150) {
+                data.push_str(PARTS[below(PARTS.len())]);
+            }
+            t.feed(data.as_bytes());
+            let (from, len) = (below(8) as i64, below(8) as i64);
+            for cold in [false, true] {
+                if cold {
+                    t.compact();
+                }
+                for p in PATTERNS {
+                    for step in [3, 10_000] {
+                        for part in [false, true] {
+                            let run = |skip: bool| {
+                                let mut s = Search::new(p, None).unwrap();
+                                assert!(!s.needles.finders.is_empty(), "{p}");
+                                if !skip {
+                                    s.needles.finders.clear();
+                                }
+                                if part {
+                                    s = s.within(from, from + len);
+                                }
+                                while !s.step(&t, step) {}
+                                s.matches().to_vec()
+                            };
+                            let all = run(false);
+                            found += all.len();
+                            assert_eq!(
+                                run(true),
+                                all,
+                                "case {case} {cols}x{rows} cold {cold} step {step} part {part} \
+                                 pattern {p:?} data {data:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 2_000, "{found}");
     }
 }

@@ -319,6 +319,8 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
         let binary = conn.binary.load(Ordering::Relaxed);
         while let Some(o) = items.pop_front() {
             match o {
+                // Pages only, and they come by WebSocket.
+                Out::Ping => {}
                 Out::Json(s) => frame::encode_frame(FRAME_JSON, s.as_bytes(), &mut buf),
                 Out::Data(pane, b) => {
                     if binary {
@@ -623,17 +625,26 @@ where
         .await;
         return;
     }
-    // The origin the browser sees: the proxy's, always https, or this listener's own.
-    let (host, secure) = match &proxied {
-        Some(h) => (Some(h.as_str()), true),
-        None => (head.header("host"), secure),
+    // The origin the browser sees: the proxy's, always https, or this listener's own; and the path
+    // the proxy serves us under.
+    let (host, prefix, secure) = match &proxied {
+        Some(entry) => {
+            let (host, prefix) = crate::hosts::split(entry);
+            (Some(host), prefix, true)
+        }
+        None => (head.header("host"), "", secure),
     };
-    if crate::web::is_app_path(&head.path) && crate::web::enabled() {
-        let resp = if may_auth {
+    let path = crate::hosts::inner_path(&head.path, prefix);
+    // `https://name` or `https://name/ladybird` is what one types.
+    let front = proxied.is_some() && path == "/";
+    if (front || crate::web::is_app_path(path)) && crate::web::enabled() {
+        let resp = if may_auth && (front || path == "/app") {
+            crate::web::redirect_app(prefix)
+        } else if may_auth {
             let gz = crate::web::accepts_gzip(head.header("accept-encoding"));
-            crate::web::response(&head.path, host, secure, gz)
+            crate::web::response(path, host, secure, gz)
         } else {
-            match crate::web::redirect_https(&head.path, host) {
+            match crate::web::redirect_https(path, host) {
                 Some(r) => r,
                 None => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_vec(),
@@ -643,7 +654,7 @@ where
         let _ = stream.shutdown().await;
         return;
     }
-    match head.path.as_str() {
+    match path {
         "/health" => {
             let body = json!({ "ok": true, "version": lb_proto::VERSION }).to_string();
             reply(&mut stream, "200 OK", "application/json", &body).await;
@@ -744,7 +755,7 @@ where
             let ws =
                 WebSocketStream::from_partially_read(stream, head.rest, Role::Server, Some(cfg))
                     .await;
-            ws_conn(srv, ws, grant, proxied).await;
+            ws_conn(srv, ws, grant, proxied, proto_offered).await;
         }
         _ => reply(&mut stream, "404 Not Found", "text/plain", "not found\n").await,
     }
@@ -752,6 +763,7 @@ where
 
 fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
     match o {
+        Out::Ping => Message::Ping(Default::default()),
         Out::Json(s) => Message::text(s.as_ref()),
         Out::Data(pane, b) => {
             if binary {
@@ -789,10 +801,15 @@ async fn ws_conn<S>(
     ws: WebSocketStream<S>,
     grant: Option<crate::share::Grant>,
     via: Option<String>,
+    page: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let conn = srv.new_conn();
+    if page {
+        conn.watch();
+        srv.shares.beat_kick.notify_one();
+    }
     if let Some(g) = grant {
         let _ = conn.grant.set(g);
         srv.shares.reaper_kick.notify_one();
@@ -857,6 +874,10 @@ async fn ws_conn<S>(
             m = stream.next() => m,
         };
         let Some(msg) = msg else { break };
+        // Pongs too.
+        if msg.is_ok() && conn.hear() {
+            srv.shares.presence_dirty.notify_one();
+        }
         match msg {
             Ok(Message::Text(t)) => handle_text(&srv, &conn, &mux, t.as_bytes()).await,
             Ok(Message::Binary(b)) => handle_binary(&srv, &conn, &mux, &b).await,

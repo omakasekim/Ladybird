@@ -103,6 +103,49 @@ pub struct Overlays {
     pub layouts: bool,
     /// Fleets (`fleet.open`, chrome/fleet.rs, v0.7).
     pub fleet: bool,
+    /// Find in all panes (`search.all`, chrome/find_all.rs, v0.9).
+    pub find_all: bool,
+}
+
+/// What the search over all panes has found (app/find_all.rs, v0.9).
+#[derive(Clone, Debug, Default)]
+pub struct FindAllView {
+    /// By pane, the focused one first.
+    pub groups: Vec<FindGroup>,
+    pub busy: bool,
+    /// Bad regex.
+    pub error: Option<String>,
+    /// Servers that could not search, and why.
+    pub notes: Vec<String>,
+    /// Bumped whenever the groups change.
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FindGroup {
+    pub server: ServerId,
+    pub pane: String,
+    /// Matching lines in the pane; `hits` has the newest of them.
+    pub total: usize,
+    pub hits: Vec<FindHit>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FindHit {
+    /// Absolute line in the server's terminal.
+    pub line: i64,
+    pub text: String,
+    /// The match, in bytes of `text`.
+    pub span: (usize, usize),
+}
+
+/// A line to go to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FindTarget {
+    pub server: ServerId,
+    pub pane: String,
+    pub line: i64,
+    pub text: String,
 }
 
 /// A yes/no question (chrome/dialogs.rs, v0.7).
@@ -406,6 +449,7 @@ pub struct AppState {
     pub presence: BTreeMap<ServerId, Presence>,
     /// Command history for the history finder (`history.search`).
     pub history: HistoryView,
+    pub find_all: FindAllView,
     /// The focused pane's latest command block (status bar), None without shell integration.
     pub block_info: Option<BlockInfo>,
     /// "Explain last failure" overlay (`ai.explain`, chrome/ai.rs), Some while open.
@@ -572,8 +616,15 @@ pub enum Intent {
         regex: bool,
         case: bool,
     },
-    /// +1 next (enter), -1 previous (shift+enter).
+    /// -1 the match above, older (enter), +1 the one below (shift+enter).
     SearchStep(i32),
+    /// Find in all panes: the text changed, and the line that was chosen.
+    FindAll {
+        query: String,
+        regex: bool,
+        case: bool,
+    },
+    FindAllGo(FindTarget),
     SearchClose,
     PasteConfirm(bool),
     /// Answer to `AppState::confirm`.
@@ -644,4 +695,6 @@ pub enum Overlay {
     Layouts,
     /// Fleets of agents (v0.7).
     Fleet,
+    /// Find in all panes (v0.9).
+    FindAll,
 }

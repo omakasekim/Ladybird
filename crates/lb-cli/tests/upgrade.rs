@@ -41,3 +41,37 @@ fn what_an_older_lb_kept_is_still_read() {
         assert!(out.status.success(), "{version}: {out:?}");
     }
 }
+
+/// An `lb` that finds a newer version's home does not start its own server there by accident.
+#[test]
+fn an_older_lb_starts_no_server_on_a_newer_home() {
+    let mut s = Server::start("newer");
+    s.json(&["new", "kept"]);
+    s.stop();
+    let file = s.home.join("state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(v["saved_by"], lb_proto::VERSION);
+    v["saved_by"] = "99.2.0".into();
+    let newer = v.to_string();
+    std::fs::write(&file, &newer).unwrap();
+
+    let out = s
+        .lb_cmd()
+        .arg("ls")
+        .env_remove("LADYBIRD_NO_AUTOSTART")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for part in ["last used by Ladybird 99.2.0", "--home", "lb server start"] {
+        assert!(err.contains(part), "{err}");
+    }
+    assert!(!s.home.join("server.json").exists());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), newer, "untouched");
+
+    // On purpose: what was there is kept.
+    s.spawn();
+    assert!(s.json(&["ls"]).to_string().contains("kept"));
+    let copy = s.home.join("backups/99.2.0/state.json");
+    assert_eq!(std::fs::read_to_string(copy).unwrap(), newer);
+}

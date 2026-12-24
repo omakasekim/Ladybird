@@ -94,10 +94,12 @@ fn korean_surfaces_show_korean() {
                 K::ActReloadConfig,
             ],
         ),
-        ("sidebar", &[K::NeedsYou, K::Working, K::Done, K::Sessions]),
+        ("sidebar", &[K::NeedsYou, K::Working, K::Sessions]),
         ("activity", &[K::Activity, K::MarkAllRead]),
         ("paste", &[K::PasteBody, K::Cancel, K::Paste]),
         ("search", &[K::InvalidRegex]),
+        ("find-all-new", &[K::ActFindAll, K::FindAllHint]),
+        ("find-all-none", &[K::NoResults]),
         ("context", &[K::ActCopyContext, K::CtxLastOutput, K::CtxCwd]),
     ];
     let surf = surfaces::all();

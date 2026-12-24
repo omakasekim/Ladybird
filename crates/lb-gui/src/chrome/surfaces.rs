@@ -6,7 +6,8 @@ use super::fleet::{Ask as FleetAsk, Btn as FleetBtn};
 use super::testing::{fixture, fleets, layouts};
 use crate::i18n::{self, K};
 use crate::model::{
-    AiView, AppState, Confirm, Conn, ContextPick, HistoryRow, PasteConfirm, SearchView, UiRequest,
+    AiView, AppState, Confirm, Conn, ContextPick, FindGroup, FindHit, HistoryRow, PasteConfirm,
+    SearchView, UiRequest,
 };
 use crate::ui::{Input, Key};
 use serde_json::json;
@@ -125,6 +126,47 @@ fn with_layouts(name: &'static str) -> Surface {
         st.layouts = layouts();
         st.overlays.layouts = true;
     })
+}
+
+/// "importer" in three panes, one of them with more lines than are listed.
+fn found(name: &'static str, change: fn(&mut AppState)) -> Surface {
+    surface(name, |st| {
+        let group = |server: &str, pane: &str, total, lines: &[&str]| FindGroup {
+            server: server.into(),
+            pane: pane.into(),
+            total,
+            hits: lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let a = l.find("importer").unwrap_or(0);
+                    FindHit {
+                        line: 900 - 7 * i as i64,
+                        text: (*l).into(),
+                        span: (a, a + "importer".len()),
+                    }
+                })
+                .collect(),
+        };
+        st.find_all.groups = vec![
+            group("local", "p1", 2, &[
+                "● The importer now skips the rows that it cannot read.",
+                "> make the importer skip bad rows",
+            ]),
+            group("local", "p3", 212, &[
+                "test importer::skips_bad_rows ... ok",
+                "test importer::counts_what_it_skipped ... ok",
+                "   Compiling importer v0.3.1 (/Users/me/code/ladybird/importer)",
+                "error[E0308]: mismatched types in the function that reads one row of the table: --> crates/importer/src/rows.rs:118:9",
+            ]),
+            group("local", "p4", 1, &["2026-12-24 09:14 가져오기: importer 행 3개를 건너뜀"]),
+        ];
+        st.find_all.generation = 1;
+        st.overlays.find_all = true;
+        change(st);
+    })
+    .with(|c| c.find_all.start(Some(("importer".into(), false, false))))
+    .key(Key::Down)
 }
 
 fn ask_layouts(c: &mut Chrome, b: super::layouts::Btn) {
@@ -310,6 +352,22 @@ pub fn all() -> Vec<Surface> {
                 ..Default::default()
             });
         }),
+        found("find-all", |_| {}),
+        found("find-all-older", |st| {
+            // A server that has the method but no share for each pane, and one without it.
+            for h in st.find_all.groups.iter_mut().flat_map(|g| &mut g.hits) {
+                h.span = (0, 0);
+            }
+            let why = "unknown method search.scrollback";
+            st.find_all.notes = vec![crate::app::find_all::find_all_note("devbox", why)];
+        }),
+        surface("find-all-new", |st| st.overlays.find_all = true),
+        surface("find-all-none", |st| st.overlays.find_all = true).typing("nowhere"),
+        surface("find-all-error", |st| {
+            st.overlays.find_all = true;
+            st.find_all.error = Some("bad regex".into());
+        })
+        .with(|c| c.find_all.start(Some(("(".into(), true, false)))),
         surface("context", |st| st.context = Some(ContextPick::Copy)),
         surface("context-send", |st| st.context = Some(ContextPick::Send)).key(Key::Enter),
         surface("ai-error", |st| {

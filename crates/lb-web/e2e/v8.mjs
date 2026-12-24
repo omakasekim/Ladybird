@@ -58,17 +58,17 @@ export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
     const until = async (fn, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await fn()) return Date.now() - t; await sleep(50); } return null; };
     const text = (pg) => pg.evaluate(() => window.__lb.text() || '');
     const token = () => JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token;
-    const direct = () => `http://127.0.0.1:${port}/app#token=${token()}`;
+    const direct = () => `http://127.0.0.1:${port}/app/#token=${token()}`;
 
     // ---- behind a reverse proxy ------------------------------------------------------------
     await section('proxy', async () => {
-      const closed = await page(`https://${NAME}/app#token=${token()}`, { ready: false });
+      const closed = await page(`https://${NAME}/app/#token=${token()}`, { ready: false });
       ok('proxy: a name nobody allowed gets nothing', (await closed.evaluate(() => document.body.innerText)).startsWith('forbidden host') && await closed.evaluate(() => !window.__lb));
       await closed.close();
 
       lb('share', 'host', 'add', NAME);
       const link = lb('share', 'create', '--pane', 'main', '--label', 'phone', '--web').match(/browser: (\S+)/)?.[1];
-      ok('proxy: lb share create --web prints the https name', link?.startsWith(`https://${NAME}/app#token=lbs_`), link);
+      ok('proxy: lb share create --web prints the https name', link?.startsWith(`https://${NAME}/app/#token=lbs_`), link);
       const pg = await page(link);
       ok('proxy: the page is a secure context at the public name', await pg.evaluate(() => isSecureContext && location.origin) === `https://${NAME}`);
       await pg.focus('#ime');
@@ -130,7 +130,7 @@ export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
 
     // ---- sleep and bad links ---------------------------------------------------------------
     await section('link', async () => {
-      const pg = await page(`https://${NAME}/app#token=${token()}`);
+      const pg = await page(`https://${NAME}/app/#token=${token()}`);
       const wake = () => pg.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
       const n = proxy.sockets.size;
       await wake();

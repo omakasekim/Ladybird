@@ -211,6 +211,16 @@ pub fn remove(root: Node, target: &str) -> Option<Node> {
     }
 }
 
+/// Two panes change places; the splits and their ratios stay.
+pub fn swap(root: &mut Node, a: &str, b: &str) {
+    match root {
+        Node::Pane { pane } if pane == a => *pane = b.to_owned(),
+        Node::Pane { pane } if pane == b => *pane = a.to_owned(),
+        Node::Pane { .. } => {}
+        Node::Split { children, .. } => children.iter_mut().for_each(|c| swap(c, a, b)),
+    }
+}
+
 /// Rectangles of every leaf in the unit square.
 pub fn rects(root: &Node) -> Vec<(String, Rect)> {
     let mut out = Vec::new();
@@ -457,6 +467,18 @@ mod tests {
                     && children.iter().all(sum_ok)
             }
         }
+    }
+
+    #[test]
+    fn swap_keeps_the_shape() {
+        let mut t = leaf("p1");
+        assert!(split(&mut t, "p1", "p2", Direction::Right, 0.3));
+        assert!(split(&mut t, "p2", "p3", Direction::Below, 0.5));
+        let before = rects(&t);
+        swap(&mut t, "p1", "p3");
+        assert_eq!(ids(&t), ["p3", "p2", "p1"]);
+        let shape = |v: Vec<(String, Rect)>| v.into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(shape(rects(&t)), shape(before));
     }
 
     #[test]

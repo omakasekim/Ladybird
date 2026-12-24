@@ -77,6 +77,7 @@ keys! {
     // Palette: built-in actions.
     ActSplitRight, ActSplitDown, ActSplitLeft, ActSplitUp, ActClosePane, ActZoomPane,
     ActFocusLeft, ActFocusRight, ActFocusUp, ActFocusDown,
+    ActMoveLeft, ActMoveRight, ActMoveUp, ActMoveDown, ActNextAgent, NoAgentWaits,
     ActResizeLeft, ActResizeRight, ActResizeUp, ActResizeDown,
     ActForkPane, ActRestartPane, ActNewTab, ActCloseTab, ActNextTab, ActPrevTab,
     ActNewSession, ActGoToSession, ActFind, ActPrevCommand, ActNextCommand, ActCopyOutput,
@@ -94,6 +95,8 @@ keys! {
     PasteTitle, PasteBody, Bytes, Cancel, Paste,
     // Search field.
     Find, InvalidRegex, NoResults,
+    // Find in all panes.
+    ActFindAll, FindAllShort, FindAllHint, FindAllCount, FindAllOne, FindAllNewest, FindAllOld, FindAllFailed,
     // Settings.
     Settings, Theme, FontSize,
     OptFollowSystem, OptLigatures, OptStatusBar, Language, LanguageAuto, Servers, Remove, Add,
@@ -351,6 +354,12 @@ pub fn action(name: &str) -> Option<&'static str> {
         "session.new" => ActNewSession,
         "session.picker" => ActGoToSession,
         "search.open" => ActFind,
+        "search.all" => ActFindAll,
+        "pane.move.left" => ActMoveLeft,
+        "pane.move.right" => ActMoveRight,
+        "pane.move.up" => ActMoveUp,
+        "pane.move.down" => ActMoveDown,
+        "agents.next" => ActNextAgent,
         "block.prev" => ActPrevCommand,
         "block.next" => ActNextCommand,
         "block.copy_output" => ActCopyOutput,

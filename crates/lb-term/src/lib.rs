@@ -28,6 +28,7 @@ pub mod input;
 pub mod links;
 mod margins;
 mod modestate;
+mod needles;
 mod osc;
 pub mod palette;
 pub mod process;
@@ -730,6 +731,7 @@ impl Terminal {
     #[inline]
     fn after_parse(&mut self) {
         if std::mem::take(&mut self.extra.history_cleared) {
+            self.extra.clears += 1;
             self.cold.clear();
             self.slack.changed();
             self.drop_cleared_blocks();
@@ -1210,6 +1212,11 @@ impl Terminal {
     /// Oldest absolute line in alacritty's grid (lines before it are compressed).
     pub fn hot_first_line(&self) -> i64 {
         self.top_abs() - self.term.grid().history_size() as i64
+    }
+
+    /// How often the scrollback was cleared (ED 3, RIS, [`clear_history`](Self::clear_history)).
+    pub fn times_cleared(&self) -> u64 {
+        self.extra.clears
     }
 
     /// Clear the screen and scrollback (like ⌘K).

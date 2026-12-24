@@ -35,6 +35,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("pane.resize.right", "Resize pane right"),
     ("pane.resize.up", "Resize pane up"),
     ("pane.resize.down", "Resize pane down"),
+    ("pane.move.left", "Move pane left"),
+    ("pane.move.right", "Move pane right"),
+    ("pane.move.up", "Move pane up"),
+    ("pane.move.down", "Move pane down"),
     ("pane.fork", "Fork pane"),
     ("pane.restart", "Restart pane"),
     ("tab.new", "New tab"),
@@ -51,6 +55,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("layouts.save", "Save session as layout…"),
     ("domain.pick", "New tab on host…"),
     ("search.open", "Find in scrollback"),
+    ("search.all", "Find in all panes"),
     ("history.open", "Command history"),
     ("review.open", "Review agent worktrees"),
     ("block.prev", "Previous command"),
@@ -78,6 +83,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("clear", "Clear screen"),
     ("activity.toggle", "Activity"),
     ("agents.overview", "Agents overview"),
+    ("agents.next", "Go to waiting agent"),
     ("sidebar.toggle", "Toggle sidebar"),
     ("settings.open", "Settings"),
     ("font.bigger", "Bigger font"),
@@ -194,6 +200,8 @@ pub struct Finder {
     kind: Option<Kind>,
     field: TextInput,
     list: ListState,
+    /// Where the pointer was when the list opened.
+    resting: Option<(f32, f32)>,
     matcher: Matcher,
     items: Vec<Item>,
     ranked: Vec<(u32, i32)>,
@@ -239,6 +247,7 @@ fn picker_sig(cx: &Ctx) -> u64 {
             p.id.hash(&mut h);
             p.title.hash(&mut h);
             p.label.hash(&mut h);
+            p.cwd.hash(&mut h);
             data::rank(p.status.state).hash(&mut h);
         }
     }
@@ -331,6 +340,7 @@ impl Finder {
     }
 
     fn open(&mut self, kind: Kind) {
+        self.resting = None;
         self.kind = Some(kind);
         self.field.clear();
         self.list.reset();
@@ -687,6 +697,10 @@ impl Finder {
                         detail.push_str(" · ");
                         detail.push_str(&sv.name);
                     }
+                    let pane = t.active_pane.as_ref().and_then(|p| sv.panes.get(p));
+                    if let Some(d) = pane.and_then(data::folder).filter(|d| *d != title) {
+                        detail = format!("{d} · {detail}");
+                    }
                     if let Some(f) = data::focus_tab(sv, s, t) {
                         let mut it = Item::new(title, detail.clone(), Act::Focus(f));
                         it.status = Some(data::tab_status(t, sv));
@@ -704,11 +718,8 @@ impl Finder {
                             let Some(f) = data::focus_pane(sv, id) else {
                                 return;
                             };
-                            let mut it = Item::new(
-                                data::pane_name(p),
-                                format!("{title} · {detail}"),
-                                Act::Focus(f),
-                            );
+                            let place = data::place(sv, p, s, t, multi);
+                            let mut it = Item::new(data::pane_name(p), place, Act::Focus(f));
                             if let Some(l) = &p.label {
                                 it.hay.push(' ');
                                 it.hay.push_str(l);
@@ -1066,6 +1077,8 @@ impl Finder {
         let win = cx.window;
         let is_palette = matches!(self.kind, Some(Kind::Palette));
         let is_picker = matches!(self.kind, Some(Kind::Picker));
+        // A list that opens under a resting pointer has one highlight: the chosen row.
+        let resting = *self.resting.get_or_insert(input.mouse);
         // Keys.
         let mut out = Outcome::None;
         let mut changed = false;
@@ -1260,7 +1273,7 @@ impl Finder {
             let hh = hit(input, r);
             if is_selected {
                 cx.p.rect(r, RADIUS_SM, t.selected);
-            } else if hh.hover {
+            } else if hh.hover && input.mouse != resting {
                 cx.p.rect(r, RADIUS_SM, t.hover);
             }
             if hh.clicked {
@@ -1302,7 +1315,9 @@ impl Finder {
                 t.text,
                 avail,
             );
-            if !item.detail.is_empty() && avail - tw > 40.0 {
+            // An action's name in init.lua, only where you are: 80 of them are noise.
+            let name = matches!(&item.act, Act::Action(n, _) if *n == item.detail);
+            if (is_selected || !name) && !item.detail.is_empty() && avail - tw > 40.0 {
                 cx.m.draw_fit(
                     cx.p,
                     x + tw + 12.0,
@@ -1800,6 +1815,59 @@ mod tests {
                 .any(|i| matches!(i, Intent::Focus(f) if f.server == "build" && f.pane == "p1")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn the_picker_says_where() {
+        let mut st = fixture();
+        let mut h = H::new();
+        let (p, _) = h.frame(&st, S::Picker, &Input::default());
+        assert!(
+            p.has_text("ladybird · agents · main · this Mac"),
+            "{:?}",
+            p.texts()
+        );
+        // One server has no need to be named.
+        st.servers.retain(|id, _| id == "local");
+        let (p, _) = H::new().frame(&st, S::Picker, &Input::default());
+        assert!(p.has_text("ladybird · agents · main"), "{:?}", p.texts());
+    }
+
+    #[test]
+    fn only_the_chosen_row_shows_its_action_name() {
+        let st = fixture();
+        let mut h = H::new();
+        let (p, _) = h.frame(&st, S::Palette, &Input::default());
+        assert!(p.has_text("split.right") && !p.has_text("split.below"));
+        let (p, _) = h.frame(&st, S::Palette, &key(Key::Down));
+        let (p2, _) = h.frame(&st, S::Palette, &Input::default());
+        let texts = [p.texts(), p2.texts()].concat();
+        assert!(texts.contains(&"split.below"), "{texts:?}");
+        assert!(!p2.has_text("split.right"));
+        // What tells rows apart stays on all of them.
+        let (p, _) = H::new().frame(&st, S::Palette, &typed("language"));
+        assert!(p.has_text("Setting · Appearance"), "{:?}", p.texts());
+    }
+
+    #[test]
+    fn a_resting_pointer_highlights_nothing() {
+        let st = fixture();
+        let mut h = H::new();
+        let (p, _) = h.frame(&st, S::Palette, &Input::default());
+        let (x, y) = p.text_pos("Split left").unwrap();
+        let at = |dx: f32| Input {
+            mouse: (x + dx, y + 5.0),
+            ..Default::default()
+        };
+        let mut h = H::new();
+        let color = h.t.hover;
+        let hover = |p: &Recorder| {
+            let hovered = |o: &&Op| matches!(o, Op::Rect(_, _, c) if *c == color);
+            p.ops.iter().filter(hovered).count()
+        };
+        assert_eq!(hover(&h.frame(&st, S::Palette, &at(0.0)).0), 0);
+        assert_eq!(hover(&h.frame(&st, S::Palette, &at(0.0)).0), 0);
+        assert_eq!(hover(&h.frame(&st, S::Palette, &at(3.0)).0), 1);
     }
 
     #[test]

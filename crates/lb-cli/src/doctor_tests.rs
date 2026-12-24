@@ -141,6 +141,51 @@ fn fixes_permissions_stale_files_and_big_logs() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn copies_of_the_state_are_as_private_as_the_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = tmp("bkperm");
+    let mode = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(&h, 0o700);
+    let version = h.join("backups/0.9.0");
+    let text = version.join("scrollback");
+    std::fs::create_dir_all(&text).unwrap();
+    // A link leads out of the home: what is there is left alone.
+    let outside = tmp("bkperm-out");
+    std::fs::write(outside.join("theirs"), "x").unwrap();
+    mode(&outside.join("theirs"), 0o644);
+    std::os::unix::fs::symlink(&*outside, h.join("backups/link")).unwrap();
+    let files = [version.join("state.json"), text.join("p1.bin")];
+    let dirs = [h.join("backups"), version, text];
+    for f in &files {
+        std::fs::write(f, "x").unwrap();
+        mode(f, 0o644);
+    }
+    for d in &dirs {
+        mode(d, 0o755);
+    }
+    let check = || {
+        let r = diagnose(&h, false);
+        r.checks
+            .into_iter()
+            .find(|c| c.id == "permissions")
+            .unwrap()
+    };
+    let c = check();
+    assert_eq!(c.level, Level::Warn, "{}", c.summary);
+    assert_eq!(c.safe_fixes.len(), 5, "{}", c.summary);
+    for f in &c.safe_fixes {
+        apply(f).unwrap();
+    }
+    assert_eq!(check().level, Level::Ok, "{}", check().summary);
+    let is = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert!(files.iter().all(|f| is(f) == 0o600) && dirs.iter().all(|d| is(d) == 0o700));
+    assert_eq!(is(&outside.join("theirs")), 0o644);
+}
+
 #[test]
 fn journal_and_crash_reports_are_reported() {
     let h = tmp("journal");

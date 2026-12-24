@@ -931,6 +931,61 @@ impl Exec for PaneExec {
     }
 }
 
+/// Where to begin; `None` when `--resume` finds nothing left.
+fn first_step(b: &rb::Runbook, prior: Option<&Sidecar>, opts: &RunOpts) -> Result<Option<usize>> {
+    if let Some(f) = &opts.from {
+        let found = b.find(f).ok_or_else(|| {
+            anyhow!(
+                "no step {f:?} (steps: {})",
+                b.steps
+                    .iter()
+                    .map(|s| format!("{} {}", s.index, s.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        return Ok(Some(found));
+    }
+    Ok(match prior.filter(|_| opts.resume) {
+        Some(p) => p.next_pending().filter(|i| *i < b.steps.len()),
+        None => Some(0),
+    })
+}
+
+/// The steps before `start`: the last run's results when it was the same list of steps.
+fn keep_earlier(sc: &mut Sidecar, prior: Option<&Sidecar>, start: usize) {
+    for i in 0..start {
+        let same = prior.and_then(|p| {
+            p.steps
+                .get(i)
+                .filter(|r| r.name == sc.steps[i].name && p.steps.len() == sc.steps.len())
+        });
+        match same {
+            Some(r) => sc.steps[i] = r.clone(),
+            None if sc.steps[i].state == StepState::Pending => {
+                sc.steps[i].state = StepState::Skipped;
+                sc.steps[i].reason = Some("before --from".into());
+            }
+            None => {}
+        }
+    }
+}
+
+/// Whether a step that ended went well, and if not, why.
+fn judge(step: &rb::Step, ended: &Ended) -> (bool, Option<String>) {
+    if ended.reason.is_some() {
+        return (false, ended.reason.clone());
+    }
+    match ended.exit {
+        Some(c) if step.expect_exit.contains(&c) => (true, None),
+        Some(_) => {
+            let codes: Vec<String> = step.expect_exit.iter().map(ToString::to_string).collect();
+            (false, Some(format!("expected exit {}", codes.join(" or "))))
+        }
+        None => (false, Some("no exit code".into())),
+    }
+}
+
 fn run_file(ctx: &Ctx, file: &Path, opts: RunOpts) -> Result<i32> {
     let home = ctx.home()?;
     let l = load(&home, file)?;
@@ -941,28 +996,9 @@ fn run_file(ctx: &Ctx, file: &Path, opts: RunOpts) -> Result<i32> {
         );
     }
     let prior = rb::load_sidecar(&home, &l.path);
-    let start = if let Some(f) = &opts.from {
-        l.rb.find(f).ok_or_else(|| {
-            anyhow!(
-                "no step {f:?} (steps: {})",
-                l.rb.steps
-                    .iter()
-                    .map(|s| format!("{} {}", s.index, s.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        })?
-    } else if opts.resume {
-        match prior.as_ref().and_then(Sidecar::next_pending) {
-            Some(i) if i < l.rb.steps.len() => i,
-            Some(_) | None if prior.is_some() => {
-                eprintln!("lb: nothing left to run");
-                return Ok(0);
-            }
-            _ => 0,
-        }
-    } else {
-        0
+    let Some(start) = first_step(&l.rb, prior.as_ref(), &opts)? else {
+        eprintln!("lb: nothing left to run");
+        return Ok(0);
     };
     if opts.dry_run {
         return dry_run(ctx, &l, start);
@@ -1001,23 +1037,7 @@ fn run_file(ctx: &Ctx, file: &Path, opts: RunOpts) -> Result<i32> {
         .filter(|(k, _)| !rb::is_secret(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    // Earlier steps: keep the last run's results when it was the same list of steps.
-    for i in 0..start {
-        let same = prior.as_ref().and_then(|p| {
-            p.steps
-                .get(i)
-                .filter(|r| r.name == sc.steps[i].name && p.steps.len() == sc.steps.len())
-        });
-        match same {
-            Some(r) => sc.steps[i] = r.clone(),
-            None => {
-                if sc.steps[i].state == StepState::Pending {
-                    sc.steps[i].state = StepState::Skipped;
-                    sc.steps[i].reason = Some("before --from".into());
-                }
-            }
-        }
-    }
+    keep_earlier(&mut sc, prior.as_ref(), start);
     save_sidecar(&home, &sc)?;
     push_recent(&home, &l.path);
 
@@ -1170,21 +1190,7 @@ fn run_file(ctx: &Ctx, file: &Path, opts: RunOpts) -> Result<i32> {
                 return Err(e);
             }
         };
-        let ok =
-            ended.reason.is_none() && ended.exit.is_some_and(|c| step.expect_exit.contains(&c));
-        let reason = ended.reason.or_else(|| {
-            (!ok).then(|| match ended.exit {
-                Some(_) => format!(
-                    "expected exit {}",
-                    step.expect_exit
-                        .iter()
-                        .map(|c| c.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" or ")
-                ),
-                None => "no exit code".into(),
-            })
-        });
+        let (ok, reason) = judge(step, &ended);
         if stop.load(Ordering::Relaxed) {
             cancelled = true;
         }

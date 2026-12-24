@@ -2,7 +2,8 @@
 //!
 //! Files in `$LADYBIRD_HOME`:
 //! - `state.json`: the snapshot. The [`Model`] as JSON plus `"journal_gen": G` (older files have
-//!   no `journal_gen` and read as generation 0, so pre-journal homes load unchanged).
+//!   no `journal_gen` and read as generation 0, so pre-journal homes load unchanged), and
+//!   `"saved_by"`: the version of the server.
 //! - `state.journal`: header `b"LBJRNL01"` + `u64 LE` generation, then records:
 //!   `u32 LE len`, `u32 LE crc32(payload)`, `payload` (one JSON [`Batch`] of [`Op`]s).
 //!
@@ -610,6 +611,8 @@ impl Journal {
             let mut v = serde_json::to_value(&*m).map_err(std::io::Error::other)?;
             if let Value::Object(o) = &mut v {
                 o.insert("journal_gen".into(), Value::from(generation));
+                // For `backup` and for an `lb` that would start another server here.
+                o.insert("saved_by".into(), Value::from(lb_proto::VERSION));
             }
             (
                 m.clone(),
@@ -747,6 +750,7 @@ pub fn read_only(method: &str) -> bool {
             | "pane.get"
             | "pane.blocks"
             | "pane.input"
+            | "attention.answer"
             | "pane.tap"
             | "pane.feed"
             | "presence.set"

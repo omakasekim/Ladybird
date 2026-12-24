@@ -4,6 +4,9 @@
 //! the grid semantics it needs, following alacritty's behaviour closely enough that an lb_term
 //! `snapshot()` replays to the same screen (checked by `tests/oracle.rs`).
 
+mod margins;
+mod rect;
+
 use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 use vte::ansi::{
@@ -40,6 +43,9 @@ pub mod flags {
 /// Colour encoding: 0 = default, `INDEXED | i` = palette index, `RGB | 0xRRGGBB` = true colour.
 pub const INDEXED: u32 = 0x0100_0000;
 pub const RGB: u32 = 0x0200_0000;
+/// Set in a cell's `fg`, whose flags are all taken: protected from erasing (`rect.rs`). Not part
+/// of the colour.
+pub(crate) const PROTECTED: u32 = 0x8000_0000;
 
 /// Mode bits (wire format of [`crate::WebTerm::modes`]).
 pub mod modes {
@@ -100,7 +106,7 @@ impl Cell {
             | flags::LEADING_SPACER;
         (self.ch == ' ' || self.ch == '\t')
             && self.bg == 0
-            && self.fg == 0
+            && self.fg & !PROTECTED == 0
             && self.flags & VISIBLE == 0
     }
 }
@@ -130,6 +136,23 @@ impl Line {
     }
     fn is_blank(&self) -> bool {
         self.cells.iter().all(Cell::is_empty)
+    }
+    /// Keep a cell's zero-width marks; returns their [`Cell::extra`]. Marks whose cells are gone
+    /// are dropped when enough of them have come together.
+    fn add_marks(&mut self, marks: String) -> u16 {
+        if self.extra.len() >= (2 * self.cells.len()).max(64) {
+            let old = std::mem::take(&mut self.extra);
+            for c in &mut self.cells {
+                if c.extra != 0
+                    && let Some(m) = old.get(usize::from(c.extra) - 1)
+                {
+                    self.extra.push(m.clone());
+                    c.extra = self.extra.len() as u16;
+                }
+            }
+        }
+        self.extra.push(marks);
+        self.extra.len() as u16
     }
     /// Text of the line, wide spacers skipped, trailing blanks trimmed.
     pub fn text(&self) -> String {
@@ -229,6 +252,20 @@ fn encode_color(c: Color) -> u32 {
     }
 }
 
+/// Columns of the chars most text outside ASCII is made of: Hangul, Han, kana, box drawing. None of
+/// them is an emoji, so none joins a cluster.
+#[inline]
+fn common_width(c: char) -> Option<usize> {
+    match c {
+        '\u{ac00}'..='\u{d7a3}'
+        | '\u{4e00}'..='\u{9fff}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30a1}'..='\u{30fa}' => Some(2),
+        '\u{2500}'..='\u{259f}' => Some(1),
+        _ => None,
+    }
+}
+
 /// Cursor shape codes for the wire: 0 block, 1 underline, 2 beam, 3 hollow block.
 fn shape_code(s: CursorShape) -> u8 {
     match s {
@@ -278,6 +315,8 @@ pub struct Emu {
     pub gfx: crate::gfx::Gfx,
     /// Modes of functions that only the server has (see `ext.rs`).
     pub ext: crate::ext::Ext,
+    /// Inside a synchronized update (DEC 2026): the client holds the drawing back.
+    pub sync: bool,
 }
 
 impl Emu {
@@ -312,6 +351,7 @@ impl Emu {
             evicted: 0,
             gfx: crate::gfx::Gfx::default(),
             ext: crate::ext::Ext::default(),
+            sync: false,
         }
     }
 
@@ -597,6 +637,7 @@ impl Emu {
         self.top = 0;
         self.bottom = rows;
         self.tabs = Self::default_tabs(cols);
+        self.set_margins(None);
         self.dirty = vec![true; rows];
         self.display_offset = self.display_offset.min(self.history_len());
         self.drawn_cursor = None;
@@ -726,6 +767,8 @@ impl Emu {
             }
         }
         let line = self.line_mut(row);
+        // alacritty keeps WRAPLINE on the last cell.
+        line.wrapped &= col + 1 != cols;
         line.cells[col] = Cell {
             ch,
             fg: pen.fg,
@@ -734,6 +777,97 @@ impl Emu {
             extra: 0,
         };
         self.damage_row(row);
+    }
+
+    /// Printing ASCII is nothing but filling cells: no margins, insert mode or character set.
+    pub(crate) fn plain_printing(&self) -> bool {
+        !self.ext.special
+            && !self.has(modes::INSERT)
+            && self.scr().cursor.charsets[self.active_charset] == StandardCharset::Ascii
+    }
+
+    /// Print as much of `run` (printable ASCII) as fits into the cursor's row; see
+    /// [`plain_printing`](Self::plain_printing). Returns how many chars that were: 0 when there
+    /// are wide chars in the way, which [`write_at_cursor`](Self::write_at_cursor) takes apart.
+    pub(crate) fn print_ascii_in_row(&mut self, run: &[u8]) -> usize {
+        if self.scr().cursor.needs_wrap {
+            self.wrapline();
+        }
+        let cols = self.cols;
+        let Cursor { row, col, pen, .. } = self.scr().cursor;
+        let col = col.min(cols - 1);
+        let n = run.len().min(cols - col);
+        let line = self.line_mut(row);
+        let cells = &mut line.cells[col..col + n];
+        if cells
+            .iter()
+            .any(|c| c.flags & (flags::WIDE | flags::SPACER) != 0)
+        {
+            return 0;
+        }
+        for (cell, b) in cells.iter_mut().zip(run) {
+            *cell = Cell {
+                ch: char::from(*b),
+                fg: pen.fg,
+                bg: pen.bg,
+                flags: pen.flags,
+                extra: 0,
+            };
+        }
+        // alacritty keeps WRAPLINE on the last cell.
+        line.wrapped &= col + n != cols;
+        let cur = self.cur();
+        cur.needs_wrap = col + n == cols;
+        cur.col = (col + n).min(cols - 1);
+        self.damage_row(row);
+        n
+    }
+
+    /// [`print`](Self::print) for a char of [`common_width`], when that is only filling cells.
+    /// False, and nothing done, when it is not.
+    fn print_common(&mut self, ch: char, width: usize) -> bool {
+        let Cursor {
+            row,
+            col,
+            pen,
+            needs_wrap,
+            ..
+        } = self.scr().cursor;
+        let (end, cols) = (col + width, self.cols);
+        if needs_wrap || end > cols || !self.plain_printing() {
+            return false;
+        }
+        let line = self.line_mut(row);
+        let cells = &mut line.cells[col..end];
+        if cells
+            .iter()
+            .any(|c| c.flags & (flags::WIDE | flags::SPACER) != 0)
+        {
+            return false;
+        }
+        let cell = Cell {
+            ch,
+            fg: pen.fg,
+            bg: pen.bg,
+            flags: pen.flags,
+            extra: 0,
+        };
+        cells[0] = cell;
+        if let Some(second) = cells.get_mut(1) {
+            *second = Cell {
+                ch: ' ',
+                flags: pen.flags | flags::SPACER,
+                ..cell
+            };
+            cells[0].flags |= flags::WIDE;
+        }
+        // alacritty keeps WRAPLINE on the last cell.
+        line.wrapped &= end != cols;
+        let cur = self.cur();
+        cur.needs_wrap = end == cols;
+        cur.col = end.min(cols - 1);
+        self.damage_row(row);
+        true
     }
 
     fn goto_abs(&mut self, row: i64, col: usize) {
@@ -795,8 +929,13 @@ impl Handler for Emu {
     }
 
     fn input(&mut self, c: char) {
-        if self.ext.translates(c) {
-            self.gfx.resync = true;
+        if self.ext.special {
+            if self.ext.translates(c) {
+                self.gfx.resync = true;
+            }
+            if self.ext.margins.is_some() {
+                return self.margin_input(c);
+            }
         }
         if self.has(modes::INSERT) && !self.irm_busy {
             // lb_term `xterm::insert_input`: print, then repair wide chars the shift split.
@@ -809,74 +948,24 @@ impl Handler for Emu {
             self.repair_wide();
             return;
         }
-        if self.join(c) {
+        // ASCII never joins a cluster (`emoji::join_rule`).
+        if matches!(c, ' '..='~') {
+            return self.print(c, 1);
+        }
+        // Nor do these, and their width needs no table.
+        if let Some(width) = common_width(c) {
+            if !self.print_common(c, width) {
+                self.print(c, width);
+            }
             return;
         }
-        let Some(width) = c.width() else { return };
-        let cols = self.cols;
-        if width == 0 {
-            let cur = self.scr().cursor;
-            let mut col = cur.col.min(cols - 1);
-            if !cur.needs_wrap {
-                col = col.saturating_sub(1);
-            }
-            let row = cur.row;
-            if self.scr().lines[row].cells[col].flags & flags::SPACER != 0 {
-                col = col.saturating_sub(1);
-            }
-            let line = self.line_mut(row);
-            let cell = line.cells[col];
-            if cell.extra == 0 {
-                if line.extra.len() < u16::MAX as usize {
-                    line.extra.push(c.to_string());
-                    let idx = line.extra.len() as u16;
-                    let cell = &mut line.cells[col];
-                    cell.extra = idx;
-                    cell.flags |= flags::EXTRA;
-                }
-            } else if let Some(s) = line.extra.get_mut(cell.extra as usize - 1)
-                && s.len() < 64
-            {
-                s.push(c);
-            }
-            self.damage_row(row);
+        if self.join(c, None) {
             return;
         }
-        if self.scr().cursor.needs_wrap {
-            self.wrapline();
-        }
-        if self.has(modes::INSERT) {
-            let cur = self.scr().cursor;
-            if cur.col + width < cols {
-                // alacritty's swap loop, verbatim (with width 2 it is not a plain rotation).
-                let line = self.line_mut(cur.row);
-                for i in (cur.col..cols - width).rev() {
-                    line.cells.swap(i + width, i);
-                }
-                line.wrapped = false; // the WRAPLINE cell ends under the cursor
-            }
-        }
-        if width == 1 {
-            self.write_at_cursor(c, 0);
-        } else {
-            if self.scr().cursor.col + 1 >= cols {
-                if self.has(modes::LINE_WRAP) {
-                    self.write_at_cursor(' ', flags::LEADING_SPACER);
-                    self.wrapline();
-                } else {
-                    self.cur().needs_wrap = true;
-                    return;
-                }
-            }
-            self.write_at_cursor(c, flags::WIDE);
-            self.cur().col += 1;
-            self.write_at_cursor(' ', flags::SPACER);
-        }
-        let cur = self.cur();
-        if cur.col + 1 < cols {
-            cur.col += 1;
-        } else {
-            cur.needs_wrap = true;
+        match c.width() {
+            None => {}
+            Some(0) => self.zero_width(c),
+            Some(width) => self.print(c, width),
         }
     }
 
@@ -888,8 +977,10 @@ impl Handler for Emu {
                 ..Cell::BLANK
             });
             line.extra.clear();
+            line.wrapped = false;
         }
         self.damage_all();
+        self.set_margins(None);
         // DEC STD 070 (lb_term): DECALN also resets the margins and homes the cursor.
         self.set_scrolling_region(1, None);
     }
@@ -900,7 +991,13 @@ impl Handler for Emu {
     }
 
     fn goto_line(&mut self, line: i32) {
-        let col = self.scr().cursor.col;
+        let mut col = self.scr().cursor.col;
+        // In DECOM the cursor comes back between the margins.
+        if let Some((l, r)) = self.ext.margins
+            && self.has(modes::ORIGIN)
+        {
+            col = col.clamp(l, r);
+        }
         self.goto_abs(i64::from(line), col);
     }
 
@@ -913,6 +1010,9 @@ impl Handler for Emu {
     }
 
     fn insert_blank(&mut self, count: usize) {
+        if self.ext.margins.is_some() {
+            return self.shift_chars(count, true);
+        }
         let cols = self.cols;
         let c0 = self.scr().cursor.col;
         self.split_at(c0);
@@ -953,6 +1053,13 @@ impl Handler for Emu {
     }
 
     fn move_forward(&mut self, n: usize) {
+        if self.ext.margins.is_some() {
+            return if self.ext.hpr {
+                self.column_relative(n)
+            } else {
+                self.margin_forward(n)
+            };
+        }
         let cols = self.cols;
         let c = self.cur();
         c.col = (c.col + n).min(cols - 1);
@@ -960,7 +1067,9 @@ impl Handler for Emu {
     }
 
     fn move_backward(&mut self, n: usize) {
-        self.back_past_edge(n);
+        if self.moves_back_specially() {
+            return self.margin_backward(n);
+        }
         let c = self.cur();
         c.col = c.col.saturating_sub(n);
         c.needs_wrap = false;
@@ -979,7 +1088,7 @@ impl Handler for Emu {
         if self.scr().cursor.needs_wrap {
             return;
         }
-        let cols = self.cols;
+        let (cols, from) = (self.cols, self.scr().cursor.col);
         while self.scr().cursor.col < cols && count != 0 {
             count -= 1;
             let c = self.scr().cursor;
@@ -1000,10 +1109,13 @@ impl Handler for Emu {
                 }
             }
         }
+        self.stop_tab(from);
     }
 
     fn backspace(&mut self) {
-        self.back_past_edge(1);
+        if self.moves_back_specially() {
+            return self.margin_backward(1);
+        }
         let c = self.cur();
         if c.col > 0 {
             c.col -= 1;
@@ -1012,12 +1124,16 @@ impl Handler for Emu {
     }
 
     fn carriage_return(&mut self) {
+        let col = self.return_col();
         let c = self.cur();
-        c.col = 0;
+        c.col = col;
         c.needs_wrap = false;
     }
 
     fn linefeed(&mut self) {
+        if self.ext.margins.is_some() {
+            return self.margin_index();
+        }
         let row = self.scr().cursor.row;
         let next = row + 1;
         if next == self.bottom {
@@ -1044,14 +1160,23 @@ impl Handler for Emu {
     }
 
     fn scroll_up(&mut self, n: usize) {
+        if self.ext.margins.is_some() {
+            return self.margin_scroll(n, true);
+        }
         self.scroll_up_from(self.top, n);
     }
 
     fn scroll_down(&mut self, n: usize) {
+        if self.ext.margins.is_some() {
+            return self.margin_scroll(n, false);
+        }
         self.scroll_down_from(self.top, n);
     }
 
     fn insert_blank_lines(&mut self, n: usize) {
+        if self.ext.margins.is_some() {
+            return self.margin_lines(n, true);
+        }
         let row = self.scr().cursor.row;
         if (self.top..self.bottom).contains(&row) {
             self.scroll_down_from(row, n);
@@ -1060,6 +1185,9 @@ impl Handler for Emu {
     }
 
     fn delete_lines(&mut self, n: usize) {
+        if self.ext.margins.is_some() {
+            return self.margin_lines(n, false);
+        }
         let row = self.scr().cursor.row;
         let n = n.min(self.rows - row);
         if n > 0 && (self.top..self.bottom).contains(&row) {
@@ -1069,7 +1197,9 @@ impl Handler for Emu {
     }
 
     fn erase_chars(&mut self, count: usize) {
-        self.gfx.resync |= self.ext.iso;
+        if self.ext.iso {
+            return self.erase_unprotected(count);
+        }
         let c = self.scr().cursor;
         self.split_at(c.col);
         self.split_at(c.col.saturating_add(count.max(1)));
@@ -1079,6 +1209,9 @@ impl Handler for Emu {
     }
 
     fn delete_chars(&mut self, count: usize) {
+        if self.ext.margins.is_some() {
+            return self.shift_chars(count, false);
+        }
         let cols = self.cols;
         let c = self.scr().cursor;
         // xterm: at most the cells right of the cursor (lb_term `xterm::delete_chars`).
@@ -1129,7 +1262,7 @@ impl Handler for Emu {
     }
 
     fn move_forward_tabs(&mut self, count: u16) {
-        let cols = self.cols;
+        let (cols, from) = (self.cols, self.scr().cursor.col);
         for _ in 0..count {
             let mut col = self.scr().cursor.col;
             if col == cols - 1 {
@@ -1139,6 +1272,7 @@ impl Handler for Emu {
             col = (col + 1..cols).find(|&i| self.tabs[i]).unwrap_or(cols - 1);
             self.cur().col = col;
         }
+        self.stop_tab(from);
     }
 
     fn save_cursor_position(&mut self) {
@@ -1162,10 +1296,13 @@ impl Handler for Emu {
         let c = self.cur();
         c.row = c.row.min(rows - 1);
         c.col = c.col.min(cols - 1);
+        self.fix_pending_wrap();
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
-        self.gfx.resync |= self.ext.iso;
+        if self.ext.iso {
+            return self.erase_line(&mode);
+        }
         // xterm (lb_term `xterm::clear_line`): EL drops a pending wrap first, so EL 0 then
         // erases the last column too; partial erases repair split wide chars.
         self.cur().needs_wrap = false;
@@ -1204,11 +1341,15 @@ impl Handler for Emu {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
-        self.gfx.resync |= self.ext.iso;
+        // Before the images go: neither depends on the other.
+        let guarded = self.ext.iso && !matches!(mode, ClearMode::Saved) && self.any_protected();
         if matches!(mode, ClearMode::All) && !self.gfx.placements.is_empty() {
             // ED 2 clears the images on the screen first (lb_term `graphics::on_clear_screen`).
             let (top, rows, alt) = (self.screen_top(), self.rows as i64, self.alt_active);
             self.gfx.clear_screen(top, rows, alt);
+        }
+        if guarded {
+            return self.erase_display(mode);
         }
         let c = self.scr().cursor;
         match mode {
@@ -1293,6 +1434,9 @@ impl Handler for Emu {
     }
 
     fn reverse_index(&mut self) {
+        if self.ext.margins.is_some() {
+            return self.margin_reverse_index();
+        }
         let row = self.scr().cursor.row;
         if row == self.top {
             self.scroll_down_from(self.top, 1);
@@ -1305,10 +1449,11 @@ impl Handler for Emu {
         use flags::*;
         let p = &mut self.cur().pen;
         match attr {
-            Attr::Foreground(c) => p.fg = encode_color(c),
+            // The pen keeps its protection: only DECSCA, SPA and EPA change that.
+            Attr::Foreground(c) => p.fg = encode_color(c) | p.fg & PROTECTED,
             Attr::Background(c) => p.bg = encode_color(c),
             Attr::Reset => {
-                p.fg = 0;
+                p.fg &= PROTECTED;
                 p.bg = 0;
                 p.flags = 0;
             }
@@ -1338,7 +1483,10 @@ impl Handler for Emu {
     fn set_mode(&mut self, mode: Mode) {
         match mode {
             Mode::Named(NamedMode::Insert) => self.mode |= modes::INSERT,
-            Mode::Named(NamedMode::LineFeedNewLine) => self.mode |= modes::LNM,
+            Mode::Named(NamedMode::LineFeedNewLine) => {
+                self.mode |= modes::LNM;
+                self.ext.lnm = true;
+            }
             _ => {}
         }
     }
@@ -1346,7 +1494,10 @@ impl Handler for Emu {
     fn unset_mode(&mut self, mode: Mode) {
         match mode {
             Mode::Named(NamedMode::Insert) => self.mode &= !modes::INSERT,
-            Mode::Named(NamedMode::LineFeedNewLine) => self.mode &= !modes::LNM,
+            Mode::Named(NamedMode::LineFeedNewLine) => {
+                self.mode &= !modes::LNM;
+                self.ext.lnm = false;
+            }
             _ => {}
         }
     }
@@ -1384,6 +1535,7 @@ impl Handler for Emu {
                 self.goto(0, 0);
             }
             P::ColumnMode => self.deccolm(),
+            P::SyncUpdate => self.sync = true,
             _ => {}
         }
     }
@@ -1423,6 +1575,7 @@ impl Handler for Emu {
                 c.needs_wrap = false;
             }
             P::ColumnMode => self.deccolm(),
+            P::SyncUpdate => self.sync = false,
             _ => {}
         }
     }
@@ -1451,6 +1604,7 @@ impl Handler for Emu {
 
     fn set_active_charset(&mut self, index: CharsetIndex) {
         self.ext.shifted = false;
+        self.ext.update();
         self.active_charset = index as usize;
     }
 
@@ -1468,10 +1622,68 @@ impl Handler for Emu {
 }
 
 impl Emu {
-    /// lb_term `xterm::repair_wide`, on the cursor row: blank a wide char without its spacer
-    /// and a spacer without its wide char.
+    /// A zero-width char goes to the cell before the cursor.
+    fn zero_width(&mut self, c: char) {
+        let cur = self.scr().cursor;
+        let mut col = cur.col.min(self.cols - 1);
+        if !cur.needs_wrap {
+            col = col.saturating_sub(1);
+        }
+        if self.scr().lines[cur.row].cells[col].flags & flags::SPACER != 0 {
+            col = col.saturating_sub(1);
+        }
+        self.push_zerowidth(cur.row, col, c);
+        self.damage_row(cur.row);
+    }
+
+    /// Print a char of width 1 or 2 at the cursor, over the whole width of the screen.
+    fn print(&mut self, c: char, width: usize) {
+        let cols = self.cols;
+        if self.scr().cursor.needs_wrap {
+            self.wrapline();
+        }
+        if self.has(modes::INSERT) {
+            let cur = self.scr().cursor;
+            if cur.col + width < cols {
+                // alacritty's swap loop, verbatim (with width 2 it is not a plain rotation).
+                let line = self.line_mut(cur.row);
+                for i in (cur.col..cols - width).rev() {
+                    line.cells.swap(i + width, i);
+                }
+                line.wrapped = false; // the WRAPLINE cell ends under the cursor
+            }
+        }
+        if width == 1 {
+            self.write_at_cursor(c, 0);
+        } else {
+            if self.scr().cursor.col + 1 >= cols {
+                if self.has(modes::LINE_WRAP) {
+                    self.write_at_cursor(' ', flags::LEADING_SPACER);
+                    self.wrapline();
+                } else {
+                    self.cur().needs_wrap = true;
+                    return;
+                }
+            }
+            self.write_at_cursor(c, flags::WIDE);
+            self.cur().col += 1;
+            self.write_at_cursor(' ', flags::SPACER);
+        }
+        let cur = self.cur();
+        if cur.col + 1 < cols {
+            cur.col += 1;
+        } else {
+            cur.needs_wrap = true;
+        }
+    }
+
+    /// lb_term `xterm::repair_wide`, on the cursor row.
     fn repair_wide(&mut self) {
-        let row = self.scr().cursor.row;
+        self.repair_row(self.scr().cursor.row);
+    }
+
+    /// Blank a wide char without its spacer and a spacer without its wide char.
+    fn repair_row(&mut self, row: usize) {
         let bg = self.scr().cursor.pen.bg;
         let cols = self.cols;
         let line = self.line_mut(row);
@@ -1481,11 +1693,13 @@ impl Emu {
             let wide = f & flags::WIDE != 0;
             if f & flags::SPACER != 0 && !prev_wide {
                 line.cells[i] = Cell::blank(bg);
+                line.wrapped &= i + 1 != cols;
             }
             if wide {
                 let ok = i + 1 < cols && line.cells[i + 1].flags & flags::SPACER != 0;
                 if !ok {
                     line.cells[i] = Cell::blank(bg);
+                    line.wrapped &= i + 1 != cols;
                 }
                 prev_wide = ok;
             } else {
@@ -1514,16 +1728,21 @@ impl Emu {
     /// lb_term `xterm::split_at`: an edit boundary at column `x` that falls on a wide char's
     /// spacer would cut the glyph in half: blank both halves first.
     fn split_at(&mut self, x: usize) {
+        self.split_row(self.scr().cursor.row, x);
+    }
+
+    /// The same for screen row `row`.
+    fn split_row(&mut self, row: usize, x: usize) {
         let cols = self.cols;
         if x == 0 || x >= cols {
             return;
         }
-        let row = self.scr().cursor.row;
         let bg = self.scr().cursor.pen.bg;
         let line = self.line_mut(row);
         if line.cells[x].flags & flags::SPACER != 0 && line.cells[x - 1].flags & flags::WIDE != 0 {
             line.cells[x - 1] = Cell::blank(bg);
             line.cells[x] = Cell::blank(bg);
+            line.wrapped &= x + 1 != cols;
         }
     }
 
@@ -1541,6 +1760,7 @@ impl Emu {
     /// inside them, at the screen edge otherwise; no DECOM offset.
     fn vertical(&mut self, up: bool, n: usize, cr: bool) {
         let (top, bottom, rows) = (self.top, self.bottom, self.rows);
+        let col = self.return_col();
         let c = self.cur();
         let cur = c.row;
         let n = n.max(1);
@@ -1556,7 +1776,7 @@ impl Emu {
             cur.saturating_add(n).min(hi)
         };
         if cr {
-            c.col = 0;
+            c.col = col;
         }
         c.needs_wrap = false;
     }
@@ -1566,14 +1786,6 @@ impl Emu {
         match self.ext.margins {
             Some((l, r)) if self.has(modes::ORIGIN) => l.saturating_add(col).min(r),
             _ => col.min(self.cols - 1),
-        }
-    }
-
-    /// Reverse wraparound would go on in the row above.
-    fn back_past_edge(&mut self, n: usize) {
-        if self.ext.rev_wrap || self.ext.rev_wrap_ext {
-            let c = self.scr().cursor;
-            self.gfx.resync |= c.needs_wrap || n.max(1) > c.col;
         }
     }
 
@@ -1593,6 +1805,28 @@ impl Emu {
     /// lb_term `xterm::private_mode`: 47/1047/1048, DECCOLM ignored, 1049 with DECOM.
     fn xterm_private_mode(&mut self, mode: PrivateMode, on: bool) -> bool {
         match mode {
+            // Whether a national set applies now is the server's business.
+            PrivateMode::Unknown(42) => {
+                self.gfx.resync |= self.ext.national;
+                true
+            }
+            PrivateMode::Unknown(45) => {
+                self.ext.rev_wrap = on;
+                true
+            }
+            PrivateMode::Unknown(1045) => {
+                self.ext.rev_wrap_ext = on;
+                true
+            }
+            // DECLRMM: off drops the margins; either way the cursor goes home.
+            PrivateMode::Unknown(69) => {
+                self.ext.lrmm = on;
+                if !on {
+                    self.set_margins(None);
+                }
+                self.goto(0, 0);
+                true
+            }
             PrivateMode::Unknown(1048) => {
                 if on {
                     self.save_cursor_position();
@@ -1637,6 +1871,7 @@ impl Emu {
                     let c = self.cur();
                     c.row = p.row;
                     c.col = p.col;
+                    self.fix_pending_wrap();
                     return true;
                 }
                 false
@@ -1664,10 +1899,14 @@ impl Emu {
 
     /// lb_term's grapheme join (`lb-term/src/grapheme.rs`), on this grid: returns true when
     /// `c` joined the previous cell's cluster. The rule itself is shared: `emoji::join_rule`.
-    fn join(&mut self, c: char) -> bool {
+    /// `bounds`: the left margin, which nothing joins across, and the column after the last one.
+    fn join(&mut self, c: char, bounds: Option<(usize, usize)>) -> bool {
         use crate::emoji::join_rule;
         let cur = self.scr().cursor;
         let cols = self.cols;
+        if bounds.is_some_and(|(l, _)| cur.col == l && !cur.needs_wrap) {
+            return false;
+        }
         let col = if cur.needs_wrap {
             cur.col.min(cols - 1)
         } else {
@@ -1706,7 +1945,14 @@ impl Emu {
         };
         self.push_zerowidth(row, prev, c);
         if widen {
-            self.widen(row, prev);
+            match bounds {
+                Some((_, end)) if prev + 1 >= end => {
+                    if self.has(modes::LINE_WRAP) {
+                        self.carry_cluster(row, prev);
+                    }
+                }
+                _ => self.widen(row, prev, bounds.map_or(cols, |(_, end)| end)),
+            }
         }
         self.damage_row(row);
         true
@@ -1716,13 +1962,10 @@ impl Emu {
         let line = self.line_mut(row);
         let cell = line.cells[col];
         if cell.extra == 0 {
-            if line.extra.len() < u16::MAX as usize {
-                line.extra.push(c.to_string());
-                let idx = line.extra.len() as u16;
-                let cell = &mut line.cells[col];
-                cell.extra = idx;
-                cell.flags |= flags::EXTRA;
-            }
+            let idx = line.add_marks(c.to_string());
+            let cell = &mut line.cells[col];
+            cell.extra = idx;
+            cell.flags |= flags::EXTRA;
         } else if let Some(s) = line.extra.get_mut(cell.extra as usize - 1)
             && s.len() < 64
         {
@@ -1730,14 +1973,15 @@ impl Emu {
         }
     }
 
-    /// Widen the narrow cell at (row, x) to two columns (lb_term `grapheme::widen`).
-    fn widen(&mut self, row: usize, x: usize) {
+    /// Widen the narrow cell at (row, x) to two columns (lb_term `grapheme::widen`). Text ends
+    /// before column `end`.
+    fn widen(&mut self, row: usize, x: usize, end: usize) {
         let cols = self.cols;
         if cols < 2 {
             return;
         }
         const CLEAR: u16 = flags::WIDE | flags::SPACER | flags::LEADING_SPACER;
-        if x + 1 < cols {
+        if x + 1 < end {
             let mut clear_prev_leading = false;
             {
                 let line = self.line_mut(row);
@@ -1761,16 +2005,17 @@ impl Emu {
                 };
                 line.cells[x] = wide;
                 line.cells[x + 1] = spacer;
+                line.wrapped &= x + 2 != cols;
             }
             if clear_prev_leading && let Some(prev) = self.prev_line_mut(row) {
                 prev.cells[cols - 1].flags &= !flags::LEADING_SPACER;
             }
             let c = self.cur();
-            if x + 2 < cols {
+            if x + 2 < end {
                 c.col = x + 2;
                 c.needs_wrap = false;
             } else {
-                c.col = cols - 1;
+                c.col = end - 1;
                 c.needs_wrap = true;
             }
             return;
@@ -1817,6 +2062,7 @@ impl Emu {
             cluster.flags &= !flags::EXTRA;
             line.cells[0] = cluster;
             line.cells[1] = spacer;
+            line.wrapped &= cols > 2;
         }
         if let Some(z) = zw {
             for ch in z.chars() {
@@ -1856,5 +2102,25 @@ impl Emu {
 
     pub fn history_text(&self, i: usize) -> Option<String> {
         self.history.get(i).map(Line::text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_widths_match_the_tables() {
+        let mut n = 0;
+        for c in '\0'..=char::MAX {
+            if let Some(w) = common_width(c) {
+                n += 1;
+                assert_eq!(c.width(), Some(w), "{c:?}");
+                assert!(!crate::emoji::is_extended_pictographic(c), "{c:?}");
+                assert!(!crate::emoji::is_emoji_modifier(c), "{c:?}");
+                assert!(!crate::emoji::is_regional_indicator(c), "{c:?}");
+            }
+        }
+        assert_eq!(n, 11_172 + 20_992 + 86 + 90 + 160);
     }
 }

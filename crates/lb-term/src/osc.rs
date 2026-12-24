@@ -71,6 +71,13 @@ fn osc_finder() -> &'static memchr::memmem::Finder<'static> {
     F.get_or_init(|| memchr::memmem::Finder::new(b"\x1b]"))
 }
 
+/// Where the OSC body in `b` ends: BEL, ESC, or CAN and SUB, which cancel it.
+#[inline]
+fn string_end(b: &[u8]) -> Option<usize> {
+    let p = memchr::memchr3(0x07, 0x1b, 0x18, b);
+    memchr::memchr(0x1a, &b[..p.unwrap_or(b.len())]).or(p)
+}
+
 fn interesting(num: u32) -> bool {
     matches!(num, 7 | 9 | 133 | 777 | 7711)
 }
@@ -131,7 +138,7 @@ impl OscScanner {
                 }
                 State::Body => {
                     // Find the terminator quickly.
-                    match memchr::memchr3(0x07, 0x1b, 0x18, &bytes[i..]) {
+                    match string_end(&bytes[i..]) {
                         Some(p) => {
                             self.push_payload(&bytes[i..i + p]);
                             let b = bytes[i + p];
@@ -166,7 +173,7 @@ impl OscScanner {
                         self.state = State::Ground;
                     }
                 }
-                State::Skip => match memchr::memchr3(0x07, 0x1b, 0x18, &bytes[i..]) {
+                State::Skip => match string_end(&bytes[i..]) {
                     Some(p) => {
                         let b = bytes[i + p];
                         i += p + 1;
@@ -502,6 +509,22 @@ mod tests {
             s.scan(c, &mut out, &mut marks);
         }
         out
+    }
+
+    #[test]
+    fn a_cancelled_string_is_dropped() {
+        for cut in ["\x18", "\x1a"] {
+            let s = format!("\x1b]7711;status=working{cut}\x07\x1b]7711;status=idle\x07");
+            let ev = scan_all(&[s.as_bytes()]);
+            assert_eq!(ev.len(), 1, "{cut:?} {ev:?}");
+            assert!(matches!(
+                ev[0],
+                TermEvent::Status {
+                    state: StatusState::Idle,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

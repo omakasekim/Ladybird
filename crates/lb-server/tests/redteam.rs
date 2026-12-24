@@ -125,6 +125,8 @@ fn share_guests_cannot_reach_out_of_scope_through_any_method() {
         "state.get",
         "presence.list",
         "presence.set",
+        // Rows of the shared panes only; `attention.answer` on B has to fail.
+        "attention.list",
         "conn.binary",
         "conn.flow",
         "events.subscribe",

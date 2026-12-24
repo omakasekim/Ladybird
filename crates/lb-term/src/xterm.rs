@@ -1094,15 +1094,25 @@ fn sgr_report(t: &Cell) -> String {
 /// (see `vt/ansi.rs`)? LNM set (`CSI 20 h`: LF then also returns), DECSTR (`CSI ! p`),
 /// SS2/SS3/LS2/LS3 (`ESC N`/`O`/`n`/`o`), left and right margins, protection, rectangles,
 /// column functions, reverse wraparound, saved modes, VPR, national sets and the colour specs
-/// vte reads differently. An OSC that `input` leaves unfinished counts as if it ended there.
+/// vte reads differently, an OSC cancelled by CAN or SUB, sixel images (they move the cursor). An OSC that `input` leaves unfinished counts as if it ended there.
 /// Differential tests that compare against upstream vte only check such inputs for panics.
 /// Replies (XTVERSION, DEC DSR) don't change the grid and are not counted.
 #[doc(hidden)]
 pub fn fork_semantics(input: &[u8]) -> bool {
     use alacritty_terminal::vte::{Params, Parser, Perform};
-    struct Detect(bool);
+    /// Found one; the last thing was an OSC that no BEL ended.
+    struct Detect(bool, bool);
     impl Perform for Detect {
+        fn print(&mut self, _: char) {
+            self.1 = false;
+        }
+        fn execute(&mut self, byte: u8) {
+            // vte carries out the OSC, then executes the byte that cancelled it.
+            self.0 |= self.1 && matches!(byte, 0x18 | 0x1a);
+            self.1 = false;
+        }
         fn csi_dispatch(&mut self, params: &Params, inter: &[u8], ignore: bool, action: char) {
+            self.1 = false;
             if ignore {
                 return;
             }
@@ -1139,7 +1149,12 @@ pub fn fork_semantics(input: &[u8]) -> bool {
                 _ => {}
             }
         }
+        fn hook(&mut self, _: &Params, inter: &[u8], ignore: bool, action: char) {
+            self.1 = false;
+            self.0 |= !ignore && inter.is_empty() && action == 'q';
+        }
         fn esc_dispatch(&mut self, inter: &[u8], _ignore: bool, byte: u8) {
+            self.1 = false;
             if inter.is_empty()
                 && matches!(byte, b'N' | b'O' | b'n' | b'o' | b'6' | b'9' | b'V' | b'W')
             {
@@ -1151,7 +1166,8 @@ pub fn fork_semantics(input: &[u8]) -> bool {
                 self.0 = true;
             }
         }
-        fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
+        fn osc_dispatch(&mut self, params: &[&[u8]], bell: bool) {
+            self.1 = !bell;
             // vte drops the parameters after the sixteenth.
             self.0 |= params.len() >= 16;
             if matches!(params.first(), Some(&(b"4" | b"10" | b"11" | b"12"))) {
@@ -1159,7 +1175,7 @@ pub fn fork_semantics(input: &[u8]) -> bool {
             }
         }
     }
-    let mut d = Detect(false);
+    let mut d = Detect(false, false);
     let mut parser: Parser = Parser::new();
     parser.advance(&mut d, input);
     parser.advance(&mut d, b"\x1b\\");

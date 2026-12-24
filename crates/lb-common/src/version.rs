@@ -1,0 +1,32 @@
+//! Comparing versions of Ladybird.
+
+/// (major, minor) of a version like `0.6.0`.
+pub fn major_minor(v: &str) -> Option<(u32, u32)> {
+    let mut it = v.split(['.', '-', '+']);
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
+/// Whether `a` can have things in its files and its protocol that `b` does not know: a later
+/// 0.X. The last number only counts fixes. False when one is no version.
+///
+/// ```
+/// use lb_common::version::newer;
+/// assert!(newer("0.10.0", "0.9.3"));
+/// assert!(!newer("0.9.3", "0.9.0") && !newer("dev", "0.9.0"));
+/// ```
+pub fn newer(a: &str, b: &str) -> bool {
+    matches!((major_minor(a), major_minor(b)), (Some(a), Some(b)) if a > b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert_eq!(major_minor("0.6.0"), Some((0, 6)));
+        assert_eq!(major_minor("1.10-rc1"), Some((1, 10)));
+        assert!(newer("1.0.0", "0.99.0"));
+        assert_eq!(major_minor("dev"), None);
+    }
+}

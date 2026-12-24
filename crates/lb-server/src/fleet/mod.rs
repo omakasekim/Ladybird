@@ -129,7 +129,18 @@ pub struct Merged {
     /// Only these files; empty: everything.
     #[serde(default)]
     pub files: Vec<String>,
+    /// Where its branch was when `files` were taken, if that was the same commit every time.
+    #[serde(default)]
+    tip: Option<String>,
     pub at: u64,
+}
+
+/// Files that conflicted and were left to the user to resolve.
+#[derive(Clone, Serialize, Deserialize)]
+struct Left {
+    #[serde(flatten)]
+    pick: wt::LeftPick,
+    tip: Option<String>,
 }
 
 /// Not saved: what only this server process knows.
@@ -172,6 +183,9 @@ pub struct Attempt {
     pub worktree: Option<Worktree>,
     #[serde(default)]
     pub pane: Option<String>,
+    /// Saved before its agent is run: from then on what is in the worktree may be its work.
+    #[serde(default)]
+    began: bool,
     #[serde(default)]
     pub started_at: Option<u64>,
     #[serde(default)]
@@ -195,6 +209,8 @@ pub struct Attempt {
     head: Option<String>,
     #[serde(default)]
     pub merged: Option<Merged>,
+    #[serde(default)]
+    left: Option<Left>,
     /// Worktree, branch and pane are gone.
     #[serde(default)]
     pub cleaned: bool,
@@ -544,6 +560,7 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
         "fleet.run" => run(srv, p),
         "fleet.list" => {
             let all = flag(p, "all")?;
+            ops::notice_left(srv, None);
             let map = fleets.map.lock();
             let mut v: Vec<&Fleet> = map.values().filter(|f| all || !f.cleaned()).collect();
             v.sort_by_key(|f| std::cmp::Reverse((f.created_at, f.id.len(), f.id.clone())));
@@ -551,6 +568,7 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
         }
         "fleet.get" => {
             let id = fleets.pick_id(p)?;
+            ops::notice_left(srv, Some(&id));
             Ok(json!({ "fleet": view(srv, &fleets.get(&id)?) }))
         }
         "fleet.compare" => ops::compare(srv, &fleets.pick_id(p)?),
@@ -683,6 +701,7 @@ fn attempts(p: &Value) -> ApiResult<Vec<Attempt>> {
             reason: None,
             worktree: None,
             pane: None,
+            began: false,
             started_at: None,
             finished_at: None,
             ran_ms: 0,
@@ -692,6 +711,7 @@ fn attempts(p: &Value) -> ApiResult<Vec<Attempt>> {
             check: None,
             head: None,
             merged: None,
+            left: None,
             cleaned: false,
             live: Live::default(),
         });

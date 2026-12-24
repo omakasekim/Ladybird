@@ -198,3 +198,31 @@ fn a_protected_wide_char_is_not_cut() {
         assert!(t.text(false, None).contains('가'), "{erase:?}");
     }
 }
+
+/// A char that joins a cluster and makes it wide: the second half is protected like the first.
+#[test]
+fn a_protected_cluster_stays_whole() {
+    // A flag, and a heart that its VS16 widens; in place, and carried to the next line from the
+    // last column and from the right margin.
+    for cluster in ["\u{1f1f0}\u{1f1f7}", "\u{2764}\u{fe0f}"] {
+        for (before, want) in [
+            ("", format!("{cluster}|||")),
+            ("\x1b[1;8H", format!("|{cluster}||")),
+            ("\x1b[?69h\x1b[1;4s\x1b[1;4H", format!("|{cluster}||")),
+        ] {
+            assert_eq!(
+                after(&format!("{before}\x1b[1\"q{cluster}\x1b[\"q\x1b[?2J")),
+                want,
+                "{before:?}"
+            );
+        }
+    }
+    // Half of a protected wide char, copied, is a protected blank.
+    let mut t = term("\x1b[1\"q\x1b[44m\u{d55c}\x1b[\"q\x1b[m\x1b[1;1;1;1;1;3;1;1$v\x1b[?2J");
+    assert_eq!(
+        t.row(2).next().map(|c| c.bg),
+        Some(crate::Color::Indexed(4))
+    );
+    t.feed(b"\x1b[2J");
+    assert_eq!(t.row(2).next().map(|c| c.bg), Some(crate::Color::Bg));
+}

@@ -111,6 +111,18 @@ mod tests {
         parse_hex(s).unwrap().0
     }
 
+    /// A match in the list of all panes: text over its mark, on a plain and on the chosen row.
+    #[test]
+    fn a_marked_match_reads() {
+        for theme in crate::theme::builtin() {
+            let t = crate::theme::Resolved::from_theme(&theme);
+            for row in [t.surface.0, over(t.selected.0, t.surface.0)] {
+                let r = ratio(t.text.0, over(t.search_match.0, row));
+                assert!(r >= MIN_TEXT, "{}: {r:.2}", theme.name);
+            }
+        }
+    }
+
     #[test]
     fn known_ratios() {
         assert!((ratio(hex("#ffffff"), hex("#000000")) - 21.0).abs() < 1e-3);
