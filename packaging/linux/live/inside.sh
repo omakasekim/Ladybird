@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs inside the ladybird-live container (see run.sh): Xvfb :99, then one scenario that
 # drives the real GUI with xdotool and saves frames to /out/<scenario>-NN-<name>.png.
+# The scenario `wayland` has a compositor and devices of its own.
 #
 #   inside.sh SCENARIO      (see run.sh)
 #
@@ -458,12 +459,154 @@ sc_fleet() {
     lb kill-server >/dev/null 2>&1
 }
 
+# A notification of the desktop and the hint that the window wants attention, both only while somebody looks at
+# another window and has switched notifications on.
+sc_notify() {
+    local said=$out/notify-said.txt
+    dunst -print >"$said" 2>/dev/null &
+    local dunst=$!
+    wait_for 10 gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+        -m org.freedesktop.DBus.NameHasOwner org.freedesktop.Notifications
+    INIT_LUA="ladybird.set { notifications = true }" start_gui -u LADYBIRD_NO_NOTIFY -u LADYBIRD_NO_OSASCRIPT || return 1
+    focus
+    line 'echo waiting for news'
+    xev >/dev/null 2>&1 &
+    local other=$!
+    xdotool windowfocus --sync "$(timeout 10 xdotool search --sync --onlyvisible --name 'Event Tester' | head -1)"
+    sleep 0.5
+    lb notify 'Build finished' 'All 12 tests passed'
+    check notification_shown wait_for 10 grep -q 'All 12 tests passed' "$said"
+    check title_shown grep -q 'Build finished' "$said"
+    check urgency_hint wait_for 5 sh -c "xprop -id $W WM_HINTS | grep -qi urgency"
+    shot notification
+    kill "$other"
+    # Looked at again: nothing asks for attention any more.
+    focus
+    check hint_gone wait_for 5 sh -c "! xprop -id $W WM_HINTS | grep -qi urgency"
+    check no_panic sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    stop_gui
+    kill "$dunst"
+}
+
+# The window under Wayland, as most Linux desktops have it: sway without a screen, a keyboard and a mouse from
+# fixtures/wayland.py, the clipboard of other programs, and a screen of higher density.
+sc_wayland() { wayland || fail=1; }
+wayland() (
+    fail=0
+    unset DISPLAY
+    export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XDG_SESSION_TYPE=wayland
+    printf '%s\n' 'output HEADLESS-1 resolution 1280x800 scale 1' 'default_border none' >/tmp/sway.conf
+    sway -c /tmp/sway.conf >"$out/wayland-sway.log" 2>&1 &
+    wait_for 15 sh -c 'ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock "$XDG_RUNTIME_DIR"/wayland-[0-9]'
+    SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)
+    WAYLAND_DISPLAY=$(basename "$(ls -d "$XDG_RUNTIME_DIR"/wayland-[0-9] | head -1)")
+    export SWAYSOCK WAYLAND_DISPLAY
+    mkfifo /tmp/do /tmp/done
+    python3 -I "$fixtures/wayland.py" 1280x800 </tmp/do >/tmp/done &
+    exec 8>/tmp/do 9</tmp/done
+    # Without a command it waits until both devices are there.
+    input() { [ $# = 0 ] || echo "$*" >&8; read -r -t 60 <&9; }
+    input && check keyboard_and_mouse true || { check keyboard_and_mouse false; cat "$out/wayland-sway.log"; exit 1; }
+    key() { input key "$@"; }
+    typ() { input type "$1"; }
+    shot() {
+        n=$((n + 1))
+        sleep "${SETTLE:-0.6}"
+        grim "$(printf '%s/%s-%02d-%s.png' "$out" "$scenario" "$n" "$1")" && log "frame $1"
+    }
+    window_is() { # window_is EXPR: a Python expression over sway's node of the window, `w`
+        swaymsg -t get_tree | python3 -c 'import json,sys
+def nodes(n):
+    yield n
+    for c in n["nodes"] + n["floating_nodes"]: yield from nodes(c)
+w=[n for n in nodes(json.load(sys.stdin)) if n.get("app_id")=="dev.ladybird.Ladybird"]
+sys.exit(not (w and eval(sys.argv[1], {"w": w[0]})))' "$1"
+    }
+    size_is() { # size_is EXPR: over the columns and rows of the pane, `c` and `r`
+        lb call state.get | python3 -c 'import json,sys
+p=json.load(sys.stdin)["panes"]["p1"]
+sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
+    }
+    says() { wait_for 10 sh -c "lb capture p1 | grep -q '$1'"; }
+    start() { # start [ENV=VAL ...]
+        H=$(mktemp -d /tmp/lbhome.XXXX); export LADYBIRD_HOME=$H
+        echo 'ladybird.set { notifications = true }' >"$H/init.lua"
+        env LADYBIRD_TRACE=1 "$@" ladybird >"$out/$scenario-ladybird.log" 2>&1 &
+        GUI_PID=$!
+        wait_for 30 window_is 'w["rect"]["width"] == 1280' && wait_for 10 lb ls && sleep 1.5
+    }
+
+    start WGPU_BACKEND=gl; check window_gl test $? = 0
+    check adapter_gl grep -q 'gpu.adapter Gl' "$out/$scenario-ladybird.log"
+    line 'echo hello from gl'
+    check typing_gl says '^hello from gl'
+    shot gl
+    check no_panic_gl sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    stop_gui
+
+    start; check window test $? = 0
+    check adapter_vulkan grep -q 'gpu.adapter Vulkan' "$out/$scenario-ladybird.log"
+    check fills_the_screen window_is 'w["rect"]["height"] == 800 and w["focused"]'
+    line 'echo hello from wayland'
+    check typing says '^hello from wayland'
+    shot window
+    key ctrl+shift+d; sleep 0.8
+    check split test "$(panes)" = 2
+    shot split
+    key ctrl+shift+w; sleep 0.8
+
+    # The clipboard, both ways.
+    printf pasted-from-wayland | wl-copy
+    typ 'echo '; key ctrl+shift+v Return
+    check paste says '^pasted-from-wayland'
+    line 'clear; echo COPYME-12345'
+    sleep 0.5
+    input move 12 40; input down; input move 60 41; input move 120 40; input up
+    shot selection
+    key ctrl+shift+c
+    sleep 0.3
+    timeout 5 wl-paste >"$out/wayland-copied.txt" 2>/dev/null
+    check copy grep -q COPYME "$out/wayland-copied.txt"
+
+    # Every wheel step scrolls back; typing goes to the end again.
+    line 'clear; seq 500'
+    sleep 0.5
+    input wheel -5
+    shot scrolled
+    key ctrl+shift+k
+
+    # Twice the density, then one and a half: fewer columns, and sharp letters.
+    cols=$(lb call state.get | python3 -c 'import json,sys; print(json.load(sys.stdin)["panes"]["p1"]["cols"])')
+    swaymsg -q output HEADLESS-1 scale 2
+    check scale_2 wait_for 10 size_is "abs(c - $cols / 2) <= 3"
+    line 'echo twice the density'
+    check typing_at_2 says '^twice the density'
+    shot scale-2
+    swaymsg -q output HEADLESS-1 scale 1.5
+    check scale_1_5 wait_for 10 size_is "abs(c - $cols / 1.5) <= 3"
+    line 'echo one and a half'
+    check typing_at_1_5 says '^one and a half'
+    shot scale-1.5
+    swaymsg -q output HEADLESS-1 scale 1
+    check scale_1 wait_for 10 size_is "c == $cols"
+
+    # Out of sight, it asks for attention.
+    swaymsg -q workspace 2
+    lb notify 'Build finished' 'All 12 tests passed'
+    check urgent wait_for 5 window_is 'w["urgent"]'
+    swaymsg -q workspace 1
+    check no_panic sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    stop_gui
+    swaymsg -q exit
+    exit $fail
+)
+
 convert -size 240x120 gradient:'#e0405a'-'#3060e0' -gravity center -pointsize 28 \
     -fill white -annotate 0 'kitty/sixel' /tmp/img.png 2>/dev/null
 
 case "$scenario" in
-    all) for s in smoke backends text chrome korean clipboard ime images bidi faults fleet; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
-    smoke|backends|text|chrome|korean|clipboard|ime|images|bidi|faults|fleet) "sc_$scenario" ;;
+    all) for s in smoke backends text chrome korean clipboard ime images bidi faults fleet notify wayland; do scenario=$s; n=0; "sc_$s"; done; scenario=all ;;
+    smoke|backends|text|chrome|korean|clipboard|ime|images|bidi|faults|fleet|notify|wayland) "sc_$scenario" ;;
     *) echo "unknown scenario: $scenario" >&2; exit 2 ;;
 esac
 exit $fail

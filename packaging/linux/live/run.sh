@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run the real Ladybird GUI inside a Linux container on a virtual display (Xvfb :99,
-# 1280x800, Mesa llvmpipe/lavapipe), drive it with xdotool and save frames as PNG files.
+# Run the real Ladybird GUI inside a Linux container on a virtual display (Xvfb :99 or sway,
+# 1280x800, Mesa llvmpipe/lavapipe), drive it with keys and mouse and save frames as PNG files.
 # Nothing appears on the host's screen.
 #
 #   packaging/linux/live/run.sh [SCENARIO] [--skip-build] [--rebuild-image] [--target TRIPLE]
 #
 # SCENARIO: all (default), smoke, backends, text, chrome, korean, clipboard, ime, images, bidi,
-# faults (server killed, full disk), fleet (needs git in the image: --rebuild-image if it is older).
+# faults (server killed, full disk), fleet, notify, wayland (an older image needs --rebuild-image).
 # Frames and logs: .scratch/linux-live/<SCENARIO>/ (results.txt has PASS/FAIL lines).
 # Needs a running Docker daemon (it never starts Docker Desktop; exits 77 without one).
 # The image build needs the network once; the run itself uses --network none.
