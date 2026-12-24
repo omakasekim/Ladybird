@@ -216,13 +216,33 @@ if status is-interactive
         return $__lb_status
     end
 
+    # The jobs that are stopped, by process group. `jobs` says so in the user's language.
+    function __lb_stopped
+        for __lb_job in (jobs)
+            set -l __lb_part (string split \t -- "$__lb_job")
+            test "$__lb_part[-2]" = (_ stopped); and echo $__lb_part[2]
+        end
+    end
+
     function __lb_preexec --on-event fish_preexec
+        set -g __lb_jobs (jobs -g)
         printf '\033]133;C\007'
     end
 
     function __lb_postexec --on-event fish_postexec
         set -l __lb_status $status
-        printf '\033]133;D;%d\007' $__lb_status
+        # Other shells give a command that was stopped (ctrl+z) 128 + the signal; fish keeps the status of the
+        # one before. What was stopped is a new job, or after `fg` there are as many jobs as before.
+        set -l __lb_code $__lb_status
+        set -l __lb_now (jobs -g)
+        for __lb_job in (__lb_stopped)
+            if not contains -- $__lb_job $__lb_jobs
+                set __lb_code 148
+            else if string match -qr '^\s*fg\b' -- "$argv[1]"; and test (count $__lb_now) -ge (count $__lb_jobs)
+                set __lb_code 148
+            end
+        end
+        printf '\033]133;D;%d\007' $__lb_code
         return $__lb_status
     end
 end
