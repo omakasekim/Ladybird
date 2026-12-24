@@ -281,7 +281,12 @@ mod tests {
             assert!(matches!(next(&events), Event::Came(..)));
             link.shown(1024);
         }
-        assert!(server.write(&kib[sent % kib.len()..]).is_ok());
+        // As soon as the thread that reads has got to it.
+        let t = Instant::now();
+        while server.write(&kib[sent % kib.len()..]).is_err() {
+            assert!(t.elapsed() < Duration::from_secs(20), "no room again");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Every frame goes out by itself, whoever sends it, and whenever.

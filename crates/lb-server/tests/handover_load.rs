@@ -208,6 +208,14 @@ fn on_that_disk(home: &Home) -> (Server, PathBuf) {
     (Server::start_env(home, &[], &env), disk)
 }
 
+/// A program in a new tab of a server on that disk; its pane. The disk is that of the server alone: where macOS does
+/// not protect its own programs, as on GitHub's computers, they do not start with such a library.
+fn run_there(c: &mut Client, command: &str) -> String {
+    let env = json!({ "DYLD_INSERT_LIBRARIES": "", "LD_PRELOAD": "" });
+    let p = json!({ "command": ["/bin/sh", "-c", command], "env": env });
+    c.call("run", p)["pane"]["id"].as_str().unwrap().to_string()
+}
+
 /// The tab of a pane.
 fn tab(c: &mut Client, pane: &str) -> Value {
     let state = c.call("state.get", json!({}));
@@ -226,9 +234,9 @@ fn a_slow_disk_is_not_waited_for() {
     let (mut srv, disk) = on_that_disk(&home);
     let mut c = srv.client();
     let stop = home.dir.join("stop");
-    let pane = run(&mut c, &counts("sleep 0.005", &stop));
+    let pane = run_there(&mut c, &counts("sleep 0.005", &stop));
     let id = tab(&mut c, &pane)["id"].clone();
-    let types = run(&mut c, "cat");
+    let types = run_there(&mut c, "cat");
     // How long somebody who types has waited for a letter, at worst.
     let worst = Arc::new(AtomicU64::new(0));
     let typing = {

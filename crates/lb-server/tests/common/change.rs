@@ -50,12 +50,19 @@ pub fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// The numbers in the lines `n<number>` of a text, which must follow each other: the first and the last.
+/// The numbers in the lines `n<number>` of a text, which must follow each other: the first and the last. The program
+/// may be in the middle of printing one: that does not count.
 pub fn numbers(text: &str) -> (u64, u64) {
-    let all: Vec<u64> = text
+    let mut all: Vec<u64> = text
         .lines()
         .filter_map(|l| l.trim_end().strip_prefix('n')?.parse().ok())
         .collect();
+    if let [.., before, last] = all[..]
+        && last <= before
+        && (before + 1).to_string().starts_with(&last.to_string())
+    {
+        all.pop();
+    }
     for w in all.windows(2) {
         assert_eq!(w[0] + 1, w[1], "of {} to {}", all[0], all[all.len() - 1]);
     }
@@ -190,7 +197,13 @@ impl Window {
         loop {
             let f = match self.c.backlog.pop_front() {
                 Some(f) => f,
-                None => self.c.try_read_frame().expect("the end of the output"),
+                None => self.c.try_read_frame().unwrap_or_else(|| {
+                    let seen = String::from_utf8_lossy(&self.seen);
+                    let from = seen.len().saturating_sub(2000);
+                    let last = seen.get(from..).unwrap_or(&seen);
+                    let (anew, text) = (self.anew, self.text());
+                    panic!("no {end:?} in {last:?}, drawn anew {anew} times, on the screen: {text}")
+                }),
             };
             let (kind, data) = match f {
                 Frame::Bin(b) => {

@@ -561,8 +561,7 @@ fn what_happens_beside_a_question_does_not_change_its_id() {
 fn beside(name: &str, draws: &str) {
     // `read` comes back once a second, so that the shell gets to its trap. What a terminal reports is
     // no key for this program either.
-    let script = "i=1; draw() { printf '\\033[H\\033[2JBash command\\n\\n  make step%s and then put everything in its place\\n\\n' $i; \
-         printf 'Do you want to proceed?\\n%s 1. Yes\\n%s 2. No\\n' \"$one\" \"$two\"; }; \
+    let script = "i=1; draw() { printf '\\033[H\\033[2JBash command\\n\\n  make step%s and then put everything in its place\\n\\nDo you want to proceed?\\n%s 1. Yes\\n%s 2. No\\n' $i \"$one\" \"$two\"; }; \
          one=❯; two=' '; stty -echo; [ -z \"$DRAWS\" ] || trap draw WINCH; draw; \
          (while [ ! -e \"$LOG.go\" ]; do sleep 0.05; done; printf '\\a'; sleep 0.5; \
           printf '\\033]0;it waits\\a'; sleep 0.5; printf '\\033]9;needs your permission\\a'; sleep 0.5; printf '\\a'; \

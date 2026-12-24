@@ -61,7 +61,11 @@ impl Old {
     fn frame(&mut self, kind: u8, payload: &[u8]) {
         let mut f = Vec::new();
         encode_frame(kind, payload, &mut f);
-        self.stream.write_all(&f).unwrap();
+        match self.stream.write_all(&f) {
+            // It has all it needs, and does not wait for more.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            r => r.unwrap(),
+        }
     }
 
     fn binary(&mut self, kind: u8, pane: u32, data: &[u8]) {
