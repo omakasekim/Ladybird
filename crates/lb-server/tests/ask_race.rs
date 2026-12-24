@@ -167,7 +167,8 @@ fn a_question_that_changes_by_itself_gets_no_answer_of_another() {
     let mut sent: Vec<(u32, u32, SystemTime)> = Vec::new();
     let mut late = 0;
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(10) {
+    // On a slow computer hardly one of them is in time: it goes on until there are some of both.
+    while t.elapsed() < Duration::from_secs(if sent.is_empty() || late == 0 { 60 } else { 10 }) {
         let l = p.c.call("attention.list", json!({ "needs": true }));
         let a = l["panes"][0]["ask"].clone();
         let Some(n) = step(&a) else {
