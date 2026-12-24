@@ -3,6 +3,65 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 1.1.0 (2026-12-25)
+
+### Agents
+- **An agent that you type into a shell is recognised within a second**, with the right state from then on: at work, asking, done
+  after every turn, and a shell again when it has ended. It does not matter how it is started: by name or path, behind an alias or a
+  function, with `npx`, a version manager, or a script that starts it. Until now such a pane stayed *working* until the agent had
+  asked something and had its answer, its turns never ended, and it still counted as an agent after it was gone; started by a
+  script or `npx` it was not recognised at all. This was so in every version.
+- An agent that only gives one answer (`claude -p`, `codex exec`) works until it ends, however long it is quiet.
+- An agent that was only started and has nothing to do yet is no longer reported as something new to look at.
+- Fixed: a command that was put aside with ctrl+z counted as failed. It is idle now, and `fg` brings an agent back.
+- Fixed: when an agent took a moment to end, its pane was *working* for four more seconds and then *idle*, not *done*.
+- Fixed: after a restart of the server a shell in which an agent had been typed still counted as that agent.
+- Fixed: `lb agent watch` did not say when an agent that was typed into a shell began to work, or when one that gives a single
+  answer was done.
+- Fixed: `npm install @anthropic-ai/claude-code`, or a tool in a folder whose name contains `claude-code` or `gemini-cli`, counted as
+  the agent.
+
+### Window
+- **A first start without a manual.** The card in the very first window loses a row with every step you take, never covers
+  text, and comes back only when you ask for it (*Getting started* in the palette and in the Help menu). The palette begins
+  with what most people need, and the macOS menu bar has *Agents*, the keyboard shortcuts, the command history and new tabs
+  on other machines.
+- **Buttons with only a sign say what they do**, and their key, when the pointer rests on them. A tab says its whole title when
+  that is cut, what its dot stands for, and its uncommitted changes.
+- **Light and dark with the system**, until you choose a theme; a theme you have chosen stays. The window has its colours from
+  the first frame, where a light one used to start dark. `follow_system_appearance` is therefore true by default and turns
+  itself off once `theme` is set.
+- New actions for `lb.bind`: `palette.keys` (the list of all shortcuts) and `welcome.open`.
+- Fixed: Korean sentences with a name in them showed two particles to choose from ("api을(를)"). They read as Korean now,
+  whatever the name is.
+- Fixed: an answer of the local model opened at its end, in a low window with an empty first line. It opens at its start,
+  has more room in low windows, and fades where there is more to scroll to.
+- Fixed: in Settings the labels stood beside the edge of the search field, and in a fleet the row of an attempt that waits
+  had an empty line. The row now says what it waits for.
+- The question before closing says what closes: a pane, a tab or a session.
+- Fixed: "undo" right after a close found nothing to bring back when the server's disk or the connection was slow, and there
+  the answer to a new tab took the focus back from whoever had gone on meanwhile.
+- Fixed: on Linux no window opened under Wayland without a Vulkan driver. It starts under X11 then, which `LADYBIRD_X11=1`
+  also asks for; without that either it says which package is missing.
+- Fixed: under X11 the window asked for attention for ever. Now it does so until somebody looks.
+
+### Text and browser
+- Fixed: on Linux the second accent of a letter (`ạ̈`) stood in the next cell with DejaVu Sans Mono, the font of many desktops.
+
+### Reliability
+- Fixed: a server that was killed while a fleet started could come back without the pane of an attempt ("its pane is gone").
+- Fixed: `lb run -- bash --norc`, `--noprofile --norc` or `--posix` ended at once with bash's usage message. The same was true of
+  a `shell` setting with such an option.
+
+### Checked and made by GitHub
+- **Every change is tested in the open**, on macOS, on Linux x86_64 and arm64, and in a browser:
+  [Actions](https://github.com/omakasekim/Ladybird/actions). At night come the fuzz targets, programs of older versions, and the
+  real window on Linux.
+- **The packages are built by GitHub from the tagged source** and tried on computers that never had Ladybird. They are published only
+  when that has worked.
+- `scripts/gate.sh` runs on Linux too, and with `--keep-going` it shows all failing tests at once.
+- Fixed: the check of the real window on Linux (`packaging/linux/live/run.sh`) passed when there was no window.
+
 ## 1.0.0 (2026-12-25)
 
 The first version with a public repository.

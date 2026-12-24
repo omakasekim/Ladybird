@@ -105,3 +105,9 @@ What clients of versions up to 0.7.0 have to know is summed up in docs/contract-
 - [move] lb-cli: new herdr.rs and import.rs (`lb import herdr`). `init::Prompter` and `tree::read_capped` are `pub(crate)` for it.
 - [move] A pane made by it has `lineage.origin` `herdr` (`herdr/NAME` for a named session of herdr) and `lineage.parent` `w1:p1 claude 0d6b1c9e2f11`: the pane there, its agent, the end of the conversation's id. A second import recognises it by that.
 - [move] lb-config: recipe `herdr-keys`. It is the only recipe that binds keys by itself.
+
+## v1.1.0
+- [talk] lb-server server.rs, procinfo.rs, lb-term status.rs: `pane.agent` follows the foreground of a shell from the start of a command on, also when the agent is a child of the foreground's leader, and is null again when it has ended. / it was only looked at when a command started, which is before there is a program.
+- [talk] An agent that goes quiet for the first time without having been given anything (no words in its command line, no key since) is `done` without `attention.unread`. / nothing has finished.
+- [talk] A command whose exit code says that it was stopped (145 to 150) leaves `idle` without `finished` and `unread`. / ctrl+z is no failure.
+- [talk] `lb_common::standins` (hidden from the docs): a home in whose shells `claude` and `codex` are stand-ins, for tests that type these names. / a login shell puts the system's folders first, and the real program would start.
