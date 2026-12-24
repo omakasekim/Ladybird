@@ -8,7 +8,7 @@ Ladybird is all Rust. The platform-specific code is small, lives behind `cfg`, a
 | macOS 13 or newer, Apple silicon | released | Every push: all tests, on macOS 15. A release: the app is unpacked and used in a new home, and after it is published it is downloaded and used once more. |
 | Linux x86_64 and arm64, glibc 2.28 or newer | released | Every push: all tests, on Ubuntu 24.04, with bash, zsh, fish and an SSH server. A release: the archives are built with glibc 2.28, installed and used in Debian 10 and Fedora 43, and after they are published in Ubuntu 22.04. Every night: the window, driven with keys and mouse under X11 and Wayland, with Vulkan and OpenGL. |
 | macOS, Intel | from source | Nothing. |
-| FreeBSD x86_64, Windows x86_64 | type-checks | Nothing has run there. |
+| FreeBSD x86_64, Windows x86_64 | type-checks | Every night: server, commands and window type-check. Nothing has run there. |
 
 GitHub does all of this in the open: [Actions](https://github.com/omakasekim/Ladybird/actions), described in
 [packaging/README.md](../packaging/README.md#what-github-does). The same checks run on your own computer:
@@ -101,15 +101,13 @@ Nothing has run on Windows. What there is type-checks for `x86_64-pc-windows-gnu
 
 ## Checking another system
 
-From macOS or Linux, with rustup's standard library for the target, and `zig cc` and `zig ar` as `CC_<target>`, `AR_<target>`
-and linker (`packaging/linux/make-tarball.sh` shows how):
+From macOS or Linux, with rustup and [zig](https://ziglang.org), whose C compiler has the headers of both systems:
 
 ```sh
-export CARGO_TARGET_DIR=target/xc
-cargo check -p lb_server -p lb_cli -p lb_gui --target x86_64-unknown-freebsd
-cargo check -p lb_server -p lb_cli -p lb_gui --target x86_64-pc-windows-gnu
+scripts/check-systems.sh                            # Windows and FreeBSD
+scripts/check-systems.sh x86_64-unknown-freebsd     # one of them
 ```
 
-- They have a folder of their own because the compilers of Homebrew and rustup cannot share one (E0514, "compiled by an
+- It builds in `target/xc`, because the compilers of Homebrew and rustup cannot share a folder (E0514, "compiled by an
   incompatible version of rustc").
 - `x86_64-pc-windows-msvc` needs a Windows SDK for the C code of `ring`; zig has only the headers of MinGW.

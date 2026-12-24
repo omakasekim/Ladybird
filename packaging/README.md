@@ -10,7 +10,7 @@ container are described in [docs/platforms.md](../docs/platforms.md), the Homebr
 | `ci.yml` | a push to `main`, a pull request | the parts of `scripts/gate.sh`: format and scans, clippy and all tests on macOS and on Linux x86_64 and arm64, the browser tests |
 | `release.yml` | a tag `v1.2.3` | makes `Ladybird.app` and both Linux archives, installs and uses each in a new home, keeps them for `publish.sh` |
 | `released.yml` | a release is published | downloads it on three systems that have never seen Ladybird, and uses it |
-| `nightly.yml` | every night | fuzz targets, programs of older versions with those of today, the real window on Linux, the table of docs/conformance.md |
+| `nightly.yml` | every night | fuzz targets, programs of older versions with those of today, the real window on Linux, whether Ladybird type-checks for Windows and FreeBSD, the table of docs/conformance.md |
 | `again.yml` | one of the first three has ended | starts the jobs again that got no computer: GitHub has few Macs |
 
 `.github/actions/setup` has what they share: the version of Rust that releases are built with, the crates, and the shells,
