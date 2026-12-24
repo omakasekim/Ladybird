@@ -1185,6 +1185,9 @@ impl Server {
                 inner.attn.on_idle_agent();
             }
             let attention = crate::attention::refresh(inner, now, &self.attn.get());
+            // Both at once: the output that made somebody look here is published after this look, and until
+            // then the pane would be at the prompt with the state of the agent.
+            let status = status || attention.is_some();
             (turned, status.then(|| tracked(inner)), attention)
         };
         if status.is_some() || attention.is_some() {

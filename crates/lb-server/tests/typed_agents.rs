@@ -274,9 +274,18 @@ fn an_agent_that_is_put_aside_comes_back() {
         });
         for aside in ["\x1a", "/stop\r"] {
             c.call("pane.input", json!({ "target": id, "data": aside }));
-            let p = until(&mut c, &id, "at the prompt", |p| {
-                p["agent"].is_null() && p["attention"]["need"] == "prompt"
-            });
+            // The very first look that shows the prompt shows the rest as well: no pause between looks.
+            let t = Instant::now();
+            let p = loop {
+                let p = pane_of(&mut c, &id);
+                if p["agent"].is_null() && p["attention"]["need"] == "prompt" {
+                    break p;
+                }
+                assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "{shell} {aside:?}: {p}"
+                );
+            };
             assert_eq!(state(&p), "idle", "{shell} {aside:?}: {p}");
             assert!(p["attention"].get("finished").is_none(), "{shell}: {p}");
             assert!(p["attention"].get("unread").is_none(), "{shell}: {p}");
