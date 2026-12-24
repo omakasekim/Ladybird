@@ -322,8 +322,10 @@ sc_ime() {
         shot "$name"
     }
     after hangul_after_sequence seq-안녕 ctrl+b g
-    after hangul_after_copy_mode 안녕 ctrl+shift+x k k Escape
-    after hangul_after_labels 안녕 ctrl+shift+space Escape
+    # Escape is for ibus-hangul the key that goes back to Latin letters (its setting off-keys), whatever window is in
+    # front, so Hangul is switched on again here.
+    after hangul_after_copy_mode 안녕 ctrl+shift+x k k Escape Hangul
+    after hangul_after_labels 안녕 ctrl+shift+space Escape Hangul
     lb capture p1 >>"$out/ime-capture.txt" 2>/dev/null
 
     # Hangul stays on from here on. n is ㅜ to the input method, which puts it together with the next letter.

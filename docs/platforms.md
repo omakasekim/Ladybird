@@ -42,7 +42,8 @@ leaves to its programs. If you do, [say how it went](https://github.com/omakasek
   sequence, copy mode, labels, key modes) the input method is switched off under Wayland. Under X11 that is not possible
   for a moment only, so it stays on, and Ladybird takes the letters from what it shows. This is made for Hangul. With other
   input methods, and with those that do not show each letter at once, a command can come late: switch to Latin letters
-  before copy mode then.
+  before copy mode then. Escape reaches the input method under X11 too, and ibus-hangul goes back to Latin letters with it,
+  as in every other program (its setting `off-keys`).
 - **Notifications** go to the desktop over D-Bus, if you have switched them on (`notifications = true`). A window that is not
   in front also asks for attention then. `LADYBIRD_NO_NOTIFY=1` silences both.
 - **No badge** with the number of waiting panes: desktops have no common way to show one.
