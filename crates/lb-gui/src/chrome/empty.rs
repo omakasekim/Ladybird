@@ -489,11 +489,17 @@ mod tests {
 
     #[test]
     fn a_long_key_widens_the_card_instead_of_cutting_its_words() {
+        // Too long for the usual width, but not for the widest card. Elsewhere than on a Mac keys are words.
+        let keys = if cfg!(target_os = "macos") {
+            "ctrl+a ctrl+alt+shift+cmd+,"
+        } else {
+            "ctrl+alt+shift+f12"
+        };
         let mut st = fixture();
         let keymap = &mut st.config.as_mut().unwrap().keymap;
         keymap.retain(|b| b.action != "settings.open");
         keymap.push(lb_proto::Binding {
-            keys: "ctrl+a ctrl+alt+shift+cmd+,".into(),
+            keys: keys.into(),
             action: "settings.open".into(),
             args: Value::Null,
         });
