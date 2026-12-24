@@ -293,10 +293,10 @@ fn an_agent_that_answers_once_works_until_it_ends() {
     loop {
         let p = pane_of(&mut c, &id);
         if p["agent"].is_null() {
-            assert_eq!(
-                (state(&p), &p["attention"]["finished"]),
-                ("done", &json!(0))
-            );
+            // The shell says a moment later that its command has ended.
+            until(&mut c, &id, "done", |p| {
+                state(p) == "done" && p["attention"]["finished"] == 0
+            });
             break;
         }
         assert!(

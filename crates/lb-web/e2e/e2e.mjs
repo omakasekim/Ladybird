@@ -576,6 +576,8 @@ async function v6(base, sf, open) {
     await sleep(300);
     const pj = await ownerOn('jpeg');
     await pj.waitForFunction(() => window.__lb.placements().length === 2 && window.__lb.images().filter((i) => i.state === 'ok').length === 2, { timeout: 8000 }).catch(() => {});
+    // They are read. The next frame shows them.
+    await pj.waitForFunction(() => window.__lb.placements().every((p) => (window.__lb.cellPixel(null, p.row, p.col) || [0])[0] > 150), { timeout: 8000 }).catch(() => {});
     const pls = (await pj.evaluate(() => window.__lb.placements())).sort((x, y) => x.row - y.row);
     const cells = [];
     for (const p of pls) for (const c of [p.col, p.col + p.cols - 1]) cells.push(await pj.evaluate((r, k) => window.__lb.cellPixel(null, r, k), p.row, c));

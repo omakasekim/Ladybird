@@ -669,8 +669,8 @@ fn nobody_gets_more_than_they_take() {
     // Now there is room for a quarter, and again the last piece may go beyond that.
     w.c.send_ack(num(&pane), all - WINDOW + WINDOW / 4);
     let quarter = comes(&mut w);
-    let most = WINDOW / 2;
-    assert!((WINDOW / 4..most).contains(&quarter), "{quarter} bytes");
+    let most = WINDOW / 4 + (16 << 10);
+    assert!((WINDOW / 4..=most).contains(&quarter), "{quarter} bytes");
     // And in the end it has everything, once.
     let seen = w.until("end16000");
     assert_eq!(numbers(seen), (1, 16_000));

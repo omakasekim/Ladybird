@@ -400,14 +400,20 @@ fn a_connection_that_broke() {
 /// read stays. Back at the end they see how it is now.
 #[test]
 fn a_reader_keeps_their_place() {
-    let Some(mut d) = Drive::logs("farread") else {
+    let slow = Speed::new(100, Duration::from_millis(50));
+    let Some(mut d) = Drive::far("farread", SIZE, EN, slow, three_logs) else {
         return;
     };
+    d.at_last("both panes", |a| prompt(a, "p1") && prompt(a, "p2"));
+    d.quiet();
     d.view("p1").term.lock().scroll(150);
     d.app.redraw();
     d.rest(50);
     let view = d.screen();
-    let flood = "yes a flood | head -n 400000; echo it is over\r";
+    // More than the pane keeps, and nothing that packs well: however slow the computer is, the connection is slower.
+    // A window that got all of it would have lost what somebody reads there, like any other pane.
+    let flood =
+        "LC_ALL=C tr -dc 'a-z \\n' </dev/urandom | head -c 3000000; echo; echo it is over\r";
     d.elsewhere("p1", flood, "\nit is over\n$");
     d.quiet();
     assert_eq!(d.screen(), view, "after a flood");

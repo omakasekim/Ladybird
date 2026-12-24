@@ -1045,8 +1045,13 @@ mod next_server {
             drop(c);
             let mut c = w.restart();
             let t = Instant::now();
+            // Each time a little later, so in every part of the start. A prompt of bash has to stand still for a fifth
+            // of a second before something is typed there, and every server begins to count anew.
+            let mut pause = Duration::ZERO;
             while w.diary().len() < 2 {
                 change(&mut c);
+                std::thread::sleep(pause);
+                pause += Duration::from_millis(60);
                 let so_far = w.diary();
                 assert!(t.elapsed() < Duration::from_secs(30), "{shell}: {so_far:?}");
             }

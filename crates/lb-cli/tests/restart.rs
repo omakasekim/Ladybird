@@ -9,7 +9,7 @@ mod tty;
 
 use lb_common::testdir;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -47,8 +47,8 @@ impl Installed {
     }
 
     fn serve(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Child {
-        Command::new(dir.join("bin/ladybirdd"))
-            .arg("--home")
+        let mut cmd = Command::new(dir.join("bin/ladybirdd"));
+        cmd.arg("--home")
             .arg(dir.join("home"))
             .args(["--port", "0"])
             .args(args)
@@ -60,9 +60,21 @@ impl Installed {
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::inherit());
+        // Linux starts no file that somebody can still write to. A program that another test has just started has
+        // the copy open for writing, for the moment between its fork and its exec.
+        let since = Instant::now();
+        loop {
+            match cmd.spawn() {
+                Err(e)
+                    if e.kind() == ErrorKind::ExecutableFileBusy
+                        && since.elapsed().as_secs() < 5 =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                started => return started.unwrap(),
+            }
+        }
     }
 
     /// Wait until the server can be asked something.

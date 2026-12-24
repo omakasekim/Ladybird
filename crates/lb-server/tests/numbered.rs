@@ -296,6 +296,10 @@ fn only_what_is_new_for_one_that_was_here() {
     let srv = Server::start(&home);
     let mut c = srv.client();
     c.wait_text(&p, "\ntwo", 20);
+    // Nothing comes behind that any more, so what the window gets is all there is.
+    let data = "exec sh -c 'echo three; exec sleep 100'\n";
+    c.call("pane.input", json!({ "target": p, "data": data }));
+    c.wait_text(&p, "\nthree", 20);
     let mut w = Window::open(&srv, true);
     let (m, joined) = again(&mut w, &mut old.t, &held, 1000);
     assert!(joined);
