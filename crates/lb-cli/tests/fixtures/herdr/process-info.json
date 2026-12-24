@@ -1,0 +1,7 @@
+{
+ "id": "cli:pane:process_info",
+ "result": {
+  "process_info": {"foreground_process_group_id": 79665, "foreground_processes": [{"argv": ["cat", "-u"], "argv0": "cat", "cmdline": "cat -u", "cwd": "/Users/demo/code/api/web", "name": "cat", "pid": 79665}], "pane_id": "w1:p3", "shell_pid": 79631},
+  "type": "pane_process_info"
+ }
+}

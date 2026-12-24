@@ -56,16 +56,19 @@ fn vs(v: VIn) -> VOut {
     let corner = vec2<f32>(f32(v.vi & 1u), f32(v.vi >> 1u));
     let kind = u32(v.p.z);
     var r = v.rect;
+    var base = v.rect;
     if (kind == SHADOW) {
+        // It falls a little below what casts it.
         let e = v.p.y * 1.5;
-        r = vec4<f32>(r.x - e, r.y - e, r.z + 2.0 * e, r.w + 2.0 * e);
+        base.y += v.p.y * 0.25;
+        r = vec4<f32>(base.x - e, base.y - e, base.z + 2.0 * e, base.w + 2.0 * e);
     }
     let px = r.xy + corner * r.zw;
     o.px = px;
     o.tc = v.uv.xy + corner * v.uv.zw;
     o.pos = vec4<f32>(px.x / g.size.x * 2.0 - 1.0, 1.0 - px.y / g.size.y * 2.0, 0.0, 1.0);
     o.color = vec4<f32>(out_rgb(v.color.rgb), v.color.a);
-    o.rect = v.rect;
+    o.rect = base;
     o.p = v.p;
     o.clip = v.clip;
     o.seg = v.uv;
@@ -177,9 +180,12 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             let w = i.p.y;
             a = clamp(0.5 - d, 0.0, 1.0) * clamp(0.5 + d + w, 0.0, 1.0);
         } else {
+            // Close to a gaussian of sigma blur / 2 over the shape: half at the edge, and gone
+            // before the quad ends. Its corners are rounder than the shape's.
             let blur = max(i.p.y, 0.5);
-            a = 1.0 - smoothstep(-blur * 0.6, blur, d);
-            a = a * a;
+            let round = min(i.p.x + blur * 0.5, min(half.x, half.y));
+            let far = sd_round_rect(i.px - c, half, round);
+            a = clamp(1.012 / (1.0 + exp(3.4 * far / blur)) - 0.006, 0.0, 1.0);
         }
         return vec4<f32>(i.color.rgb * i.color.a * a, i.color.a * a);
     }

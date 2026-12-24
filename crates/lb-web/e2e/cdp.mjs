@@ -5,8 +5,26 @@
 // `userDataDir`, and is killed in `close()`. It never opens a window.
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A port for a program that has to be told one. Not one that the system chose (`listen(0)`): it gives the same one
+// to the next who asks, or to a connection that goes out, while the program is still starting. Neither
+// macOS (from 49152 on) nor Linux (from 32768 on) chooses one of these.
+export async function freePort() {
+  let why;
+  for (let i = 0; i < 100; i++) {
+    const port = 20000 + Math.floor(Math.random() * 12000);
+    why = await new Promise((res) => {
+      const s = createServer();
+      s.once('error', res);
+      s.listen(port, '127.0.0.1', () => s.close(() => res(null)));
+    });
+    if (!why) return port;
+  }
+  throw new Error(`no free port: ${why.message}`);
+}
 
 const KEYS = {
   Enter: { code: 'Enter', vk: 13, text: '\r' },
@@ -195,22 +213,29 @@ export async function launch({ executablePath, userDataDir, port, args = [] }) {
     '--password-store=basic', '--use-mock-keychain', '--ignore-certificate-errors',
     '--no-pings', '--disable-domain-reliability', '--disable-client-side-phishing-detection',
     '--safebrowsing-disable-auto-update', '--metrics-recording-only',
-    '--disable-features=Translate,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading',
+    // MacAppCodeSignClone: without it a killed Chrome leaves a copy of its app in the temp folder.
+    '--disable-features=Translate,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,MacAppCodeSignClone',
     // No traffic leaves the machine: every non-loopback request goes to a dead proxy
     // (loopback always bypasses a proxy, so ladybirdd on 127.0.0.1 is reached directly).
     '--proxy-server=http://127.0.0.1:9',
     ...args, 'about:blank',
-  ], { stdio: 'ignore' });
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  // What it says is only for the case that it does not start.
+  let said = '';
+  proc.stderr.on('data', (d) => { said = (said + d).slice(0, 20_000); });
+  proc.stderr.unref();
+  const why = () => said.split('\n').filter((l) => /ERROR|FATAL/.test(l)).join('\n') || said.slice(-500);
   let wsUrl;
-  for (let i = 0; i < 600 && !wsUrl; i++) {
+  for (const start = Date.now(); Date.now() - start < 30_000 && !wsUrl;) {
     await sleep(50);
-    if (proc.exitCode !== null) throw new Error('chrome exited: ' + proc.exitCode);
+    const end = proc.exitCode ?? proc.signalCode;
+    if (end !== null) throw new Error(`chrome exited: ${end}: ${why()}`);
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+      const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5000) });
       wsUrl = (await r.json()).webSocketDebuggerUrl;
-    } catch { /* not listening yet */ }
+    } catch { /* not listening yet, or it is another program */ }
   }
-  if (!wsUrl) { proc.kill('SIGKILL'); throw new Error('chrome did not start'); }
+  if (!wsUrl) { proc.kill('SIGKILL'); throw new Error(`chrome did not start on port ${port}: ${why()}`); }
   const ws = new WebSocket(wsUrl);
   await new Promise((ok, err) => { ws.addEventListener('open', ok); ws.addEventListener('error', err); });
   const conn = new Conn(ws);

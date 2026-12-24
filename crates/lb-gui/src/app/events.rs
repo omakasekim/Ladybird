@@ -342,6 +342,9 @@ impl App {
         let mut evs = std::mem::take(&mut self.term_events);
         evs.clear();
         v.term.lock().feed_into(data, &mut evs);
+        if let Some(s) = &mut v.search {
+            s.touch(reset);
+        }
         super::parse::ensure_ack(&self.net, server, pane, &v.term);
         v.term.ack(data.len(), true);
         for e in evs.drain(..) {
@@ -1075,7 +1078,7 @@ mod preview_tests {
             body.contains("0.7.0") && body.contains("lb kill-server"),
             "{body}"
         );
-        assert!(note("0.10.0", "0.9.1").unwrap().0.contains("newer"));
+        assert!(note("1.0.0", "0.9.1").unwrap().0.contains("newer"));
         // Patch releases speak the same protocol; test servers have no version.
         assert_eq!(note("0.7.3", "0.7.0"), None);
         assert_eq!(note("mock", "0.7.0"), None);

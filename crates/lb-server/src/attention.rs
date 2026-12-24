@@ -11,13 +11,20 @@
 //!   its OSC 133 prompt).
 //! - `unread`: the pane went quiet after work, or a command ended; `bell`; `finished` (exit
 //!   code). Cleared by `attention.ack` or input.
+//!
+//! Which question it is that a pane waits with, is seen by the ticker ([`tick`]) once the screen has settled,
+//! and kept in [`Standing`].
 
+use crate::ask::{Keys, Look, Screen, Standing, cursor_asks};
 use crate::pty::{PaneInner, PaneRt};
-use crate::server::{Server, now_s};
+use crate::server::{Server, Tracked, now_s, tracked};
 use crate::term::{StatusTracker, TermEvent, Terminal};
-use lb_proto::model::{Attention, Need, StatusState};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use lb_proto::model::{Agent, Attention, Need, StatusState};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -123,6 +130,9 @@ pub struct Attn {
     quiet: Quiet,
     /// The cursor line looked like an input prompt at the `input_after` check.
     input_line: bool,
+    /// Something was printed at that prompt, and nobody has typed: whether the program still waits there is
+    /// seen a moment after this time.
+    doubt: Option<Instant>,
     /// Something happened that may change `cur` (checked after the parse turn).
     dirty: bool,
     prev_state: Option<StatusState>,
@@ -132,8 +142,10 @@ pub struct Attn {
     /// Commands ended + process exits; `wait { fresh }` compares it.
     ends: u64,
     published_ends: u64,
-    /// Questions so far, and answers given to them (`ask.rs`): part of a question's id.
-    asked: u64,
+    /// What the pane asks.
+    pub question: Standing,
+    /// There is news of that question which `cur` does not show.
+    tell: bool,
     cfg_gen: u64,
 }
 
@@ -146,21 +158,21 @@ impl Attn {
         self.ends
     }
 
-    pub fn asked(&self) -> u64 {
-        self.asked
+    /// The pane waits for an answer, not only for somebody to look.
+    pub fn asks(&self) -> bool {
+        takes_answer(self.cur.need)
     }
 
-    /// The question on the screen was answered, by `attention.answer` or by somebody at the pane:
-    /// its id is used up, also while the program has not taken the question off the screen yet.
-    pub fn answered(&mut self) {
-        self.asked += 1;
-    }
-
-    /// Hot path: one store and one compare per chunk.
+    /// Hot path: a few stores and compares per chunk.
     #[inline]
-    pub fn on_output(&mut self, now: Instant) {
+    pub fn on_output(&mut self, now: Instant, bytes: &[u8]) {
         self.last_output = Some(now);
+        self.question.on_output(now, bytes);
         if self.quiet != Quiet::Fresh {
+            if self.cur.need == Some(Need::Input) && self.question.stands() {
+                self.doubt.get_or_insert(now);
+                return;
+            }
             self.quiet = Quiet::Fresh;
             self.input_line = false;
             self.dirty |= matches!(self.cur.need, Some(Need::Input | Need::Stalled));
@@ -174,9 +186,12 @@ impl Attn {
                 self.replayed = false;
                 self.cur.finished = None;
                 self.quiet = Quiet::Fresh;
+                self.question.clear();
                 self.dirty = true;
             }
+            TermEvent::Prompt => self.question.clear(),
             TermEvent::CommandEnd { exit_code, .. } => {
+                self.question.clear();
                 self.cur.finished = Some(exit_code.unwrap_or(0));
                 self.cur.unread = true;
                 self.ends += 1;
@@ -186,14 +201,29 @@ impl Attn {
                 self.cur.bell = true;
                 self.dirty = true;
             }
-            TermEvent::Notify { .. } | TermEvent::Status { .. } => self.dirty = true,
+            TermEvent::Notify { .. } => self.dirty = true,
+            TermEvent::Status { state, .. } => self.on_status(*state),
             _ => {}
         }
+    }
+
+    /// The program said what it does (OSC 7711, `status.set`).
+    pub fn on_status(&mut self, state: StatusState) {
+        if state != StatusState::Waiting {
+            self.question.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// The screen gets another size, and a program that knows it draws itself anew. `screen` is as it was.
+    pub fn on_resize(&mut self, now: Instant, screen: impl FnOnce() -> Screen) {
+        self.question.on_resize(now, screen);
     }
 
     /// The pane's process exited.
     pub fn on_exit(&mut self, code: i32) {
         self.exited = true;
+        self.question.gone();
         self.cur.finished = Some(code);
         self.cur.unread = true;
         self.ends += 1;
@@ -202,10 +232,11 @@ impl Attn {
 
     /// Process restarted in the same pane: start over (the counter keeps counting).
     pub fn on_restart(&mut self) {
-        let (ends, asked) = (self.ends, self.asked);
+        let mut question = std::mem::take(&mut self.question);
+        question.gone();
         *self = Attn {
-            ends,
-            asked,
+            ends: self.ends,
+            question,
             published_ends: self.published_ends,
             published: std::mem::take(&mut self.published),
             dirty: true,
@@ -253,6 +284,55 @@ impl Attn {
         term: &Terminal,
         cfg: &Cfg,
     ) -> Option<Attention> {
+        self.derive(now, tracker, term, cfg);
+        self.news().map(|(state, _)| state)
+    }
+
+    /// What is different from what was published last, and whether that is so only for the question.
+    fn news(&mut self) -> Option<(Attention, bool)> {
+        let tell = std::mem::take(&mut self.tell);
+        let ends_moved = self.ends != self.published_ends;
+        self.published_ends = self.ends;
+        if self.cur == self.published && !ends_moved && !tell {
+            return None;
+        }
+        self.published = self.cur.clone();
+        Some((self.cur.clone(), tell))
+    }
+
+    /// Look for the question once the screen has settled, after the tracker had its look. Returns whether one
+    /// question took the place of another.
+    fn look(
+        &mut self,
+        now: Instant,
+        tracker: &StatusTracker,
+        term: &Terminal,
+        agent: Option<Agent>,
+    ) -> bool {
+        if self.question.due(tracker.settle()).is_none_or(|t| now < t) {
+            return false;
+        }
+        if !self.asks() {
+            // Nothing is known yet of a command that may wait at the end of its line.
+            if !self.fresh(tracker) {
+                self.question.away();
+            }
+            return false;
+        }
+        let found = self.question.look(now, &Screen::of(term, agent));
+        self.tell |= found != Look::Same;
+        if found == Look::Next {
+            self.cur.since = now_s();
+        }
+        found == Look::Next
+    }
+
+    /// A command runs whose line was not looked at since its last output.
+    fn fresh(&self, tracker: &StatusTracker) -> bool {
+        self.quiet == Quiet::Fresh && tracker.command_running() && !tracker.is_agent()
+    }
+
+    fn derive(&mut self, now: Instant, tracker: &StatusTracker, term: &Terminal, cfg: &Cfg) {
         self.dirty = false;
         let state = tracker.state();
         if self.prev_state == Some(StatusState::Working) && state != StatusState::Working {
@@ -261,25 +341,32 @@ impl Attn {
         self.prev_state = Some(state);
         let quiet = self.last_output.map(|t| now.saturating_duration_since(t));
         let running = tracker.command_running() && !tracker.is_agent() && !self.exited;
-        if running && let Some(q) = quiet {
-            if self.quiet < Quiet::Input && q >= cfg.input_after {
-                self.quiet = Quiet::Input;
-                self.input_line = cursor_line_asks(term);
+        let drawn = |t: Instant| now.saturating_duration_since(t) >= tracker.settle();
+        if self.doubt.is_some_and(drawn) {
+            self.doubt = None;
+            if !cursor_asks(term) {
+                self.quiet = Quiet::Fresh;
+                self.input_line = false;
             }
-            if self.quiet < Quiet::Stalled && q >= cfg.stall_after {
+        }
+        if running && let Some(q) = quiet {
+            let stalled = q >= cfg.stall_after;
+            if self.quiet < Quiet::Input && (stalled || q >= input_after(tracker, cfg)) {
+                self.quiet = Quiet::Input;
+                self.input_line = cursor_asks(term);
+            }
+            if stalled {
                 self.quiet = Quiet::Stalled;
             }
         }
+        let input = running && self.input_line && self.quiet >= Quiet::Input;
+        let bell = state == StatusState::Waiting && tracker.reason() == Some("bell");
         let need = if self.exited {
             None
-        } else if state == StatusState::Waiting {
-            Some(if tracker.reason() == Some("bell") {
-                Need::Bell
-            } else {
-                Need::Approval
-            })
+        } else if state == StatusState::Waiting && !(bell && input) {
+            Some(if bell { Need::Bell } else { Need::Approval })
         } else if running {
-            if self.input_line && self.quiet >= Quiet::Input {
+            if input {
                 Some(Need::Input)
             } else if self.quiet >= Quiet::Stalled {
                 Some(Need::Stalled)
@@ -293,30 +380,50 @@ impl Attn {
             None
         };
         if need != self.cur.need {
-            self.asked += u64::from(need.is_some_and(Need::asks));
+            // Between the two kinds of asking it is the same wait.
+            if !(self.asks() && takes_answer(need)) {
+                self.cur.since = if need.is_some() { now_s() } else { 0 };
+            }
             self.cur.need = need;
-            self.cur.since = if need.is_some() { now_s() } else { 0 };
+            if self.asks() {
+                // The screen may have been drawn long before the program said that it waits.
+                self.question
+                    .on_need(now.checked_sub(tracker.settle()).unwrap_or(now));
+            }
         }
-        let ends_moved = self.ends != self.published_ends;
-        self.published_ends = self.ends;
-        if self.cur == self.published && !ends_moved {
-            return None;
-        }
-        self.published = self.cur.clone();
-        Some(self.cur.clone())
     }
 
-    /// When the quiet checks of a running command are due (None: nothing pending).
-    pub fn next_deadline(&self, tracker: &StatusTracker, cfg: &Cfg) -> Option<Instant> {
-        if self.exited || !tracker.command_running() || tracker.is_agent() {
+    /// When the screen is to be looked at for the question (None: it does not have to be).
+    pub fn look_due(&self, tracker: &StatusTracker) -> Option<Instant> {
+        if self.exited {
             return None;
         }
-        let last = self.last_output?;
-        match self.quiet {
-            Quiet::Fresh => Some(last + cfg.input_after.min(cfg.stall_after)),
-            Quiet::Input => Some(last + cfg.stall_after),
-            Quiet::Stalled => None,
-        }
+        let settle = tracker.settle();
+        let known = self.question.stands() || self.question.answered();
+        let look = self.question.due(settle);
+        let look = look.filter(|_| self.asks() || known && !self.fresh(tracker));
+        let doubt = self.doubt.map(|t| t + settle);
+        [look, doubt].into_iter().flatten().min()
+    }
+
+    /// When something is due by itself: a look at the question, or the quiet checks of a running
+    /// command (None: nothing pending).
+    pub fn next_deadline(&self, tracker: &StatusTracker, cfg: &Cfg) -> Option<Instant> {
+        let quiet = || {
+            if self.exited || !tracker.command_running() || tracker.is_agent() {
+                return None;
+            }
+            let last = self.last_output?;
+            match self.quiet {
+                Quiet::Fresh => Some(last + input_after(tracker, cfg).min(cfg.stall_after)),
+                Quiet::Input => Some(last + cfg.stall_after),
+                Quiet::Stalled => None,
+            }
+        };
+        [self.look_due(tracker), quiet()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Whether the parse turn has to call [`refresh`].
@@ -326,26 +433,60 @@ impl Attn {
     }
 }
 
+/// Not before the screen has settled: whoever sees that a command waits can see what for.
+fn input_after(tracker: &StatusTracker, cfg: &Cfg) -> Duration {
+    cfg.input_after.max(tracker.settle())
+}
+
+/// Whether somebody can answer. A bell only calls.
+fn takes_answer(need: Option<Need>) -> bool {
+    matches!(need, Some(Need::Approval | Need::Input))
+}
+
 /// A changed attention state, to be published after the pane lock is let go.
 pub struct Change {
     pub state: Attention,
     /// [`Attn::ends`] at that moment.
     pub ends: u64,
     pub stamp: u64,
+    /// The question is news, also when the state is the same: `attention.list` has it.
+    pub tell: bool,
 }
 
-/// Apply the settings to a pane (patterns) and re-derive its state.
-pub fn refresh(inner: &mut PaneInner, now: Instant, cfg: &Cfg) -> Option<Change> {
-    if inner.attn.cfg_gen != cfg.generation {
-        inner.attn.cfg_gen = cfg.generation;
-        inner.tracker.set_extra_waiting(cfg.patterns.clone());
-    }
-    let state = inner.attn.update(now, &inner.tracker, &inner.term, cfg)?;
+fn change(inner: &mut PaneInner) -> Option<Change> {
+    let (state, tell) = inner.attn.news()?;
     Some(Change {
         state,
         ends: inner.attn.ends(),
         stamp: inner.stamp(),
+        tell,
     })
+}
+
+fn derive(inner: &mut PaneInner, now: Instant, cfg: &Cfg) {
+    if inner.attn.cfg_gen != cfg.generation {
+        inner.attn.cfg_gen = cfg.generation;
+        inner.tracker.set_extra_waiting(cfg.patterns.clone());
+    }
+    let (tracker, term) = (&inner.tracker, &inner.term);
+    inner.attn.derive(now, tracker, term, cfg);
+}
+
+/// Apply the settings to a pane (patterns) and re-derive its state.
+pub fn refresh(inner: &mut PaneInner, now: Instant, cfg: &Cfg) -> Option<Change> {
+    derive(inner, now, cfg);
+    change(inner)
+}
+
+/// What is due in a pane at `now`: its status first, then what it needs, then its question. Only here
+/// a question is read, so nobody is offered one that the status does not know yet.
+pub fn tick(inner: &mut PaneInner, now: Instant, cfg: &Cfg) -> (Option<Tracked>, Option<Change>) {
+    let changed = inner.tracker.tick_with_screen(now, &inner.term).is_some();
+    derive(inner, now, cfg);
+    let (tracker, term, agent) = (&inner.tracker, &inner.term, inner.agent);
+    let next = inner.attn.look(now, tracker, term, agent);
+    let status = (changed || next).then(|| tracked(inner));
+    (status, change(inner))
 }
 
 /// The attention state a pane has now, changed or not.
@@ -354,6 +495,7 @@ pub fn current(inner: &mut PaneInner) -> Change {
         state: inner.attn.current().clone(),
         ends: inner.attn.ends(),
         stamp: inner.stamp(),
+        tell: false,
     }
 }
 
@@ -370,61 +512,85 @@ pub fn with(srv: &Server, rt: &Arc<PaneRt>, f: impl FnOnce(&mut Attn)) {
     }
 }
 
-/// Input reached the pane (keys, paste, `lb send`).
-pub fn on_input(srv: &Server, rt: &Arc<PaneRt>) {
-    let busy = {
-        let mut g = rt.inner.lock();
-        // Whoever has the question on a phone answers what was there before these keys.
-        if g.attn.cur.need.is_some_and(Need::asks) {
-            g.attn.answered();
-        }
-        let c = g.attn.current();
-        c.unread || c.bell || c.need == Some(Need::Bell)
-    };
-    if busy {
-        with(srv, rt, Attn::on_input);
-    }
-}
+/// What [`input`] changed, and when the screen is to be looked at because of it.
+pub type Told = (Option<Change>, Option<Instant>);
 
-/// Characters that end an input prompt on the cursor line (`Password:`, `Continue? `,
-/// `[y/N]`, `(yes/no)`, `> `).
-fn cursor_line_asks(term: &Terminal) -> bool {
-    let c = term.cursor();
-    let Some(row) = c.row else { return false };
-    let text = term.row_text(row);
-    let before: String = text.chars().take(c.col).collect();
-    line_asks(&before)
-}
-
-/// Whether the text left of the cursor looks like a question waiting for an answer.
+/// `data` goes into a pane now. Whoever has its question on a phone answers what was there before, so
+/// an answer uses it up under the same lock.
 ///
-/// ```
-/// use lb_server::attention::line_asks;
-/// assert!(line_asks("Password: "));
-/// assert!(line_asks("Overwrite file? [y/N] "));
-/// assert!(line_asks("Enter passphrase for key '/x/id_ed25519':"));
-/// assert!(!line_asks("Compiling foo v0.1.0"));
-/// assert!(!line_asks(""));
-/// ```
-pub fn line_asks(before_cursor: &str) -> bool {
-    let t = before_cursor.trim_end();
-    if t.is_empty() {
-        return false;
+/// Every key waits for this on its way to the program, so nothing here reads a whole screen, and the
+/// settings, which a flood asks for all the time, are only taken when something has changed.
+pub fn input<C: Deref<Target = Cfg>>(
+    inner: &mut PaneInner,
+    keys: Keys,
+    data: &[u8],
+    now: Instant,
+    cfg: impl FnOnce() -> C,
+) -> Told {
+    match keys {
+        Keys::Report => inner.tracker.on_report(now),
+        Keys::Steer => {
+            inner.tracker.on_input(now);
+            inner.attn.question.on_steer(now);
+        }
+        Keys::Type | Keys::Answer => {
+            inner.tracker.on_input(now);
+            // No program waits at a shell's prompt.
+            if inner.attn.cur.need != Some(Need::Prompt) {
+                let seen = keys == Keys::Answer;
+                inner.attn.tell |= inner.attn.question.on_type(now, data, seen);
+            }
+        }
     }
-    let lower = t.to_lowercase();
-    if lower.contains("password") || lower.contains("passphrase") {
-        return true;
+    let c = &inner.attn.cur;
+    if c.unread || c.bell || c.need == Some(Need::Bell) {
+        inner.attn.on_input();
     }
-    t.ends_with(':')
-        || t.ends_with('?')
-        || t.ends_with("]")
-            && (lower.contains("y/n") || lower.contains("yes/no") || lower.contains("[y]"))
-        || t.ends_with(')') && (lower.contains("y/n") || lower.contains("yes/no"))
-        || t.ends_with('>') && t.chars().count() <= 3
+    let news = inner.attn.dirty || inner.attn.tell;
+    let change = news.then(|| refresh(inner, now, &cfg())).flatten();
+    (change, inner.attn.look_due(&inner.tracker))
 }
 
-/// The line the agents overview shows: the waiting question when there is one, else the last
-/// screen line with text in it (box drawing and padding trimmed, controls removed).
+/// Publish what [`input`] changed, after the lock is let go.
+pub fn tell(srv: &Server, rt: &Arc<PaneRt>, (change, due): Told) {
+    if due.is_some() {
+        srv.look_by(due);
+    }
+    if change.is_some() {
+        srv.publish(rt, None, change);
+    }
+}
+
+/// Input is about to reach the pane: keys, a paste, `lb send`, or what a terminal reports.
+pub fn on_input(srv: &Server, rt: &Arc<PaneRt>, data: &[u8]) {
+    let keys = Keys::of(data);
+    // The time counts from when it has the lock, like that of the output.
+    let mut inner = rt.inner.lock();
+    let told = input(&mut inner, keys, data, Instant::now(), || srv.attn.get());
+    drop(inner);
+    tell(srv, rt, told);
+}
+
+/// The same for base64 of any length. The beginning of a paste says enough about it.
+pub fn on_input_b64(srv: &Server, rt: &Arc<PaneRt>, b64: &str) {
+    const HEAD: usize = 4 * 1024;
+    let head = b64.get(..HEAD).unwrap_or(b64);
+    let data = B64.decode(head).unwrap_or_default();
+    // No terminal reports that much.
+    let keys = if head.len() < b64.len() {
+        Keys::Type
+    } else {
+        Keys::of(&data)
+    };
+    let mut inner = rt.inner.lock();
+    let told = input(&mut inner, keys, &data, Instant::now(), || srv.attn.get());
+    drop(inner);
+    tell(srv, rt, told);
+}
+
+/// The line the agents overview shows: the waiting question when there is one, else what an agent
+/// said last (above its input box and hints), else the last screen line with text in it (box
+/// drawing and padding trimmed, controls removed).
 pub fn last_line(term: &Terminal, tracker: &StatusTracker) -> Option<String> {
     if tracker.state() == StatusState::Waiting
         && let Some(r) = tracker
@@ -432,6 +598,15 @@ pub fn last_line(term: &Terminal, tracker: &StatusTracker) -> Option<String> {
             .filter(|r| *r != "bell" && *r != "permission")
     {
         return Some(r.to_string());
+    }
+    if tracker.is_agent() && tracker.state() != StatusState::Waiting {
+        let mut rows = Vec::new();
+        term.screen_tail(usize::from(term.rows()), &mut rows);
+        let said = lb_term::question::last_words(&rows, usize::from(term.cols()));
+        if let Some(l) = said {
+            let l = l.trim_start_matches(|c: char| c.is_whitespace() || is_frame(c) || c == '⏺');
+            return Some(l.chars().take(160).collect());
+        }
     }
     let mut lines = Vec::new();
     term.screen_tail(8, &mut lines);
@@ -455,7 +630,7 @@ pub fn last_line(term: &Terminal, tracker: &StatusTracker) -> Option<String> {
 }
 
 fn is_frame(c: char) -> bool {
-    ('\u{2500}'..='\u{259f}').contains(&c) || "|>❯›•·*".contains(c)
+    ('\u{2500}'..='\u{259f}').contains(&c) || "|>❯›•·*●".contains(c)
 }
 
 /// (pane number, pane, (session, tab)) gathered under the model lock.
@@ -489,10 +664,6 @@ pub fn list(srv: &Server, p: &Value, guest: Option<&crate::share::Grant>) -> Val
         .into_iter()
         .filter(|(n, ..)| guest.is_none_or(|g| crate::share::pane_allowed(srv, g, *n)))
         .map(|(n, p, place)| {
-            let (last, ask) = srv.pane_rt(n).map_or((None, None), |rt| {
-                let g = rt.inner.lock();
-                (last_line(&g.term, &g.tracker), crate::ask::list_entry(&g))
-            });
             let mut row = json!({
                 "pane": p.id,
                 "label": p.label,
@@ -504,13 +675,15 @@ pub fn list(srv: &Server, p: &Value, guest: Option<&crate::share::Grant>) -> Val
                 "elapsed_s": now.saturating_sub(p.status.since),
                 "attention": p.attention,
                 "exit_code": p.exit_code,
-                "last_line": last,
+                "last_line": null,
                 "cwd": p.cwd,
                 "session": place.as_ref().map(|x| x.0.clone()),
                 "tab": place.map(|x| x.1),
             });
-            if let Some(a) = ask {
-                row["ask"] = a;
+            if let Some(rt) = srv.pane_rt(n) {
+                let mut g = rt.inner.lock();
+                row["last_line"] = json!(last_line(&g.term, &g.tracker));
+                crate::ask::list_entry(&mut g, &mut row);
             }
             row
         })
@@ -563,7 +736,7 @@ mod tests {
             }
         }
         tr.on_output(now, b);
-        a.on_output(now);
+        a.on_output(now, b);
     }
 
     #[test]
@@ -656,7 +829,9 @@ mod tests {
             last_line(&t, &tr).as_deref(),
             Some("Do you want to proceed?")
         );
-        // Agents are never "stalled" or "prompt".
+        // Its question is read then. Agents are never "stalled" or "prompt".
+        assert_eq!(a.next_deadline(&tr, &cfg), Some(ms(360)));
+        assert!(!a.look(ms(400), &tr, &t, None) && a.question.stands());
         assert_eq!(a.next_deadline(&tr, &cfg), None);
 
         let mut tr = StatusTracker::new(true);
@@ -694,6 +869,461 @@ mod tests {
             b"\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ",
         );
         assert!(a.update(ms(90), &tr, &t, &cfg).unwrap().unread);
+    }
+
+    /// A pane whose clock the test turns.
+    struct Lab {
+        rt: Arc<PaneRt>,
+        cfg: Cfg,
+        now: Instant,
+    }
+
+    impl Lab {
+        fn new(agent: bool) -> Lab {
+            Lab {
+                rt: PaneRt::new(1, 60, 12, agent),
+                cfg: Cfg::default(),
+                now: Instant::now(),
+            }
+        }
+
+        /// The program prints: what the parse turn does.
+        fn prints(&self, text: &str) -> Option<Change> {
+            let mut g = self.rt.inner.lock();
+            let inner = &mut *g;
+            let (term, attn, tracker) = (&mut inner.term, &mut inner.attn, &mut inner.tracker);
+            for e in term.feed(text.as_bytes()) {
+                attn.on_event(&e);
+                match e {
+                    TermEvent::Prompt => tracker.on_prompt(),
+                    TermEvent::CommandStart { .. } => tracker.on_command_start(self.now),
+                    TermEvent::CommandEnd { exit_code, .. } => {
+                        tracker.on_command_end(self.now, exit_code)
+                    }
+                    TermEvent::Bell => tracker.on_bell(self.now),
+                    TermEvent::Notify { body, .. } => tracker.on_notify(self.now, &body),
+                    TermEvent::Status { state, reason } => tracker.on_protocol(state, reason),
+                    _ => false,
+                };
+            }
+            tracker.on_output(self.now, text.as_bytes());
+            attn.on_output(self.now, text.as_bytes());
+            refresh(inner, self.now, &self.cfg)
+        }
+
+        /// Time passes, and the ticker wakes up whenever it wants to.
+        fn passes(&mut self, ms: u64) -> Vec<Change> {
+            let until = self.now + Duration::from_millis(ms);
+            let mut out = Vec::new();
+            loop {
+                let mut g = self.rt.inner.lock();
+                let inner = &mut *g;
+                let due = [
+                    inner.tracker.next_deadline(),
+                    inner.attn.next_deadline(&inner.tracker, &self.cfg),
+                ];
+                let due = due.into_iter().flatten().min().filter(|d| *d <= until);
+                let Some(d) = due else { break };
+                self.now = self.now.max(d);
+                out.extend(tick(inner, self.now, &self.cfg).1);
+                let next = inner.attn.next_deadline(&inner.tracker, &self.cfg);
+                assert!(next.is_none_or(|n| n > self.now), "it would never sleep");
+            }
+            self.now = until;
+            out
+        }
+
+        fn types(&self, keys: &str) -> Option<Change> {
+            let mut g = self.rt.inner.lock();
+            let (keys, data) = (Keys::of(keys.as_bytes()), keys.as_bytes());
+            input(&mut g, keys, data, self.now, || &self.cfg).0
+        }
+
+        fn need(&self) -> Option<Need> {
+            self.rt.inner.lock().attn.current().need
+        }
+
+        /// What `attention.list` says about the question.
+        fn row(&self) -> Value {
+            let mut row = json!({});
+            crate::ask::list_entry(&mut self.rt.inner.lock(), &mut row);
+            row
+        }
+
+        fn id(&self) -> Option<String> {
+            self.row()["ask"]["id"].as_str().map(String::from)
+        }
+    }
+
+    const ASKS: &str = "\x1b[H\x1b[2JDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n";
+
+    #[test]
+    fn a_question_is_out_once_it_has_settled_and_stays() {
+        let mut l = Lab::new(true);
+        l.prints("working on it\r\n");
+        l.passes(1000);
+        assert!(l.prints(ASKS).is_none());
+        assert_eq!((l.need(), l.row()), (None, json!({})));
+        let news = l.passes(400);
+        assert_eq!(news.len(), 1);
+        assert!(news[0].tell && news[0].state.need == Some(Need::Approval));
+        let id = l.id();
+        assert!(id.is_some());
+        // It rings for its question, changes its title, sends a notification. The pane is resized.
+        for more in [
+            "\x07",
+            "\x1b]0;waits\x07",
+            "\x1b]9;needs your permission\x07",
+            "\x07",
+            "\x1b7\x1b[12;1H12:01\x1b8",
+        ] {
+            l.prints(more);
+            assert_eq!(
+                (l.need(), l.id()),
+                (Some(Need::Approval), id.clone()),
+                "{more:?}"
+            );
+            assert!(l.passes(500).iter().all(|c| !c.tell), "{more:?}");
+            assert_eq!(
+                (l.need(), l.id()),
+                (Some(Need::Approval), id.clone()),
+                "{more:?}"
+            );
+        }
+        assert!(l.rt.inner.lock().attn.current().bell);
+        l.rt.resize(30, 20);
+        assert_eq!(l.id(), id);
+        // `resize` takes the time from the clock.
+        l.now = Instant::now().max(l.now);
+        l.passes(500);
+        assert_eq!((l.need(), l.id()), (Some(Need::Approval), id));
+    }
+
+    #[test]
+    fn an_answer_is_told_and_nothing_is_offered_after_it() {
+        let mut l = Lab::new(true);
+        l.prints(ASKS);
+        l.passes(400);
+        let first = l.id();
+        // Another window, the mouse: nobody typed.
+        let seen = l.types("\x1b[O\x1b[<35;4;4M").unwrap();
+        assert!(!seen.tell && !seen.state.unread);
+        assert_eq!(l.id(), first);
+        let told = l.types("1").expect("other phones have to know");
+        assert!(told.tell && told.state.need == Some(Need::Approval));
+        assert_eq!(l.row(), json!({ "answered": true }));
+        assert!(l.types("1").is_none(), "that is no news");
+        // The program is slow, and then it draws it once more because of the next key. Until that has settled it
+        // seems to work.
+        assert!(l.passes(3000).is_empty());
+        assert!(l.types("1").is_none() && l.passes(400).is_empty());
+        l.prints(ASKS);
+        assert_eq!((l.need(), l.row()), (None, json!({})));
+        assert!(l.passes(1500).iter().all(|c| !c.tell));
+        assert_eq!(l.row(), json!({ "answered": true }));
+        // It leaves it there: the same is asked again. That is told, without another word from the program.
+        let news = l.passes(200);
+        assert!(news.len() == 1 && news[0].tell && news[0].state.need == Some(Need::Approval));
+        assert!(l.id().is_some() && l.id() != first);
+        // The next one, though the pane never stopped waiting: it waits since now.
+        l.rt.inner.lock().attn.cur.since = 5;
+        let before = l.rt.inner.lock().attn.question.followed();
+        l.types("1");
+        l.prints(&ASKS.replace("proceed", "delete it"));
+        assert_eq!(l.row(), json!({ "answered": true }));
+        let news = l.passes(400);
+        assert!(news.len() == 1 && news[0].tell && news[0].state.since > 5);
+        assert_eq!(l.rt.inner.lock().attn.question.followed(), before + 1);
+        assert!(l.id().is_some() && l.id() != first);
+        // Gone, and back: that is another one.
+        let second = l.id();
+        l.types("1");
+        l.prints("\x1b[H\x1b[2Jworking on it\r\n");
+        l.passes(400);
+        assert_eq!((l.need(), l.row()), (None, json!({})));
+        l.prints(&ASKS.replace("proceed", "delete it"));
+        l.passes(400);
+        assert!(l.id().is_some() && l.id() != second);
+    }
+
+    /// The first rows of the last question stand there alone for a while, and the pane seems to work. That is no
+    /// new beginning, but nothing gets lost either.
+    #[test]
+    fn half_of_an_answered_question_does_not_bring_it_back() {
+        let asks = ASKS.replace("Do you", "Bash command\r\n\r\n  make\r\n\r\nDo you");
+        let (head, tail) = asks.split_at(asks.find("Do you").unwrap());
+        for goes_on in [true, false] {
+            let mut l = Lab::new(true);
+            l.prints(&asks);
+            l.passes(400);
+            let first = l.id().expect("it asks");
+            assert!(l.types("1").is_some());
+            l.passes(100);
+            l.prints(head);
+            l.passes(500);
+            assert_eq!((l.need(), l.row()), (None, json!({})));
+            l.prints(tail);
+            l.passes(1300);
+            assert_eq!(l.need(), Some(Need::Approval));
+            assert_eq!(l.row(), json!({ "drawing": true }));
+            if goes_on {
+                l.prints("\x1b[H\x1b[2Jworking on it\r\n");
+                assert!(l.passes(3000).iter().all(|c| c.state.need.is_none()));
+                assert_eq!((l.need(), l.row()), (None, json!({})));
+            } else {
+                // 2 s after the key, without another word from the program.
+                let news = l.passes(200);
+                assert!(news.len() == 1 && news[0].tell, "{}", news.len());
+                assert!(l.id().is_some_and(|id| id != first));
+            }
+        }
+    }
+
+    /// Counts how often a thread asks for memory.
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ASKED: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn count() {
+            // Not while the thread ends.
+            let _ = ASKED.try_with(|n| n.set(n.get() + 1));
+        }
+
+        struct Counting;
+
+        // SAFETY: the system's allocator does it all.
+        unsafe impl GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                count();
+                // SAFETY: as the caller promised.
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                count();
+                // SAFETY: as the caller promised.
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                count();
+                // SAFETY: as the caller promised, and `ptr` came from there.
+                unsafe { System.realloc(ptr, layout, size) }
+            }
+
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: as the caller promised, and `ptr` came from there.
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static ALLOCATOR: Counting = Counting;
+
+        pub fn so_far() -> usize {
+            ASKED.get()
+        }
+    }
+
+    /// Whoever types makes the program print, so the screen has always changed since the last look. No key
+    /// waits for another look, and where no question stands it costs no memory either.
+    #[test]
+    fn a_typed_key_makes_nobody_read_the_screen() {
+        const KEYS: usize = 20;
+        const WORKS: &str = "\x1b[H\x1b[2JWorking on it\r\n";
+        let reads = || crate::ask::READS.get();
+        // How often the screen was read for them, and how often they asked for memory on their way.
+        let mut seen = Vec::new();
+        // A command that echoes, an agent that draws its input box anew each time, and one that has got its
+        // answer a moment ago.
+        for (what, agent, first, row) in [
+            ("a command", false, "\x1b]133;C\x07Hello!\r\n", json!({})),
+            ("an agent", true, "Hello!\r\n", json!({})),
+            ("an answer", true, ASKS, json!({ "answered": true })),
+        ] {
+            let mut l = Lab::new(agent);
+            l.prints(first);
+            l.passes(1000);
+            if l.id().is_some() {
+                l.types("1");
+                l.prints(WORKS);
+            }
+            let (mut read, mut memory) = (0, 0);
+            for n in 1..=KEYS {
+                l.passes(50);
+                let before = (reads(), counting::so_far());
+                l.types("x");
+                memory += counting::so_far() - before.1;
+                l.prints(&if agent {
+                    let typed = "x".repeat(n);
+                    format!("\x1b[2;1H\x1b[J╭────╮\r\n│ > {typed}\r\n╰────╯")
+                } else {
+                    "x".into()
+                });
+                read += reads() - before.0;
+            }
+            assert_eq!(l.row(), row, "{what}");
+            seen.push((what, read, memory));
+        }
+        // A question stands, and there may be something beside it that moves.
+        for (what, beside) in [
+            ("a question", ""),
+            ("a question and a clock", "\x1b7\x1b[12;1H12:01\x1b8"),
+        ] {
+            let mut l = Lab::new(true);
+            let (mut read, mut memory) = (0, 0);
+            for n in 0..KEYS {
+                l.prints(&ASKS.replace("proceed", &format!("delete file {n}")));
+                l.passes(5000);
+                l.prints(beside);
+                assert!(l.id().is_some(), "{what} {n}");
+                let before = (reads(), counting::so_far());
+                assert!(l.types("1").is_some_and(|c| c.tell), "{what} {n}");
+                memory += counting::so_far() - before.1;
+                l.prints(WORKS);
+                read += reads() - before.0;
+            }
+            seen.push((what, read, memory));
+        }
+        let what = format!("{KEYS} keys (into, screens read, memory asked for): {seen:?}");
+        assert!(seen.iter().all(|(_, read, _)| *read == 0), "{what}");
+        // The keys after an answer are kept, which takes a little more room now and then.
+        let free = |i: usize| seen[i].2;
+        assert!(free(0) == 0 && free(1) == 0 && free(2) < 5, "{what}");
+    }
+
+    /// `attention.answer` types right after it has seen the question on the screen. So its keys were for that
+    /// one, and the next question is new for certain, also where something else keeps the screen moving.
+    #[test]
+    fn an_answer_is_for_the_question_that_was_just_seen() {
+        let home = lb_common::testdir::TestDir::new("answer");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.to_path_buf(), "t".into(), tokio.handle().clone());
+        let srv = Arc::new(srv);
+        let mut l = Lab::new(true);
+        let spec = crate::server::NewPane::default();
+        srv.meta_pane(&mut srv.model.lock(), &spec, 1).ok().unwrap();
+        srv.panes.lock().insert(1, l.rt.clone());
+        // `answer` looks at the real clock, and by that this screen has settled.
+        l.now = l.now.checked_sub(Duration::from_secs(9)).unwrap();
+        l.prints(ASKS);
+        l.passes(400);
+        l.prints("\x1b7\x1b[12;1H12:01\x1b8");
+        let answer = json!({ "target": "p1", "ask": l.id(), "choice": "1" });
+        let r = tokio.block_on(crate::ask::answer(&srv, &answer));
+        assert_eq!(r.unwrap_err().message, "pane process is not running");
+        assert_eq!(l.row(), json!({ "answered": true }));
+        l.now = Instant::now();
+        l.prints(&ASKS.replace("proceed", "delete it"));
+        let due = |l: &Lab| {
+            let g = l.rt.inner.lock();
+            (g.attn.look_due(&g.tracker), g.tracker.settle())
+        };
+        let (look, settle) = due(&l);
+        assert_eq!(look, Some(l.now + settle));
+        l.passes(400);
+        assert!(l.id().is_some());
+        // Whoever types at the pane may have seen something newer: that takes longer.
+        l.prints("\x1b7\x1b[12;1H12:02\x1b8");
+        l.types("1");
+        l.prints(&ASKS.replace("proceed", "delete all of it"));
+        assert!(due(&l).0 > Some(l.now + settle));
+    }
+
+    /// The program says itself that it waits (OSC 7711), or a notification does, before its question is
+    /// drawn.
+    #[test]
+    fn a_pane_can_wait_before_there_is_something_to_answer() {
+        for says in ["\x1b]7711;status=waiting\x07", "\x1b]9;look here\x07"] {
+            let mut l = Lab::new(true);
+            let now = l.prints(says).expect("it waits at once");
+            assert!(
+                !now.tell && now.state.need == Some(Need::Approval),
+                "{says:?}"
+            );
+            assert_eq!(l.row(), json!({ "drawing": true }), "{says:?}");
+            l.passes(200);
+            l.prints("Which colour do you like?\r\n");
+            l.passes(200);
+            assert_eq!(l.row(), json!({ "drawing": true }), "{says:?}");
+            let news = l.passes(200);
+            assert!(news.len() == 1 && news[0].tell, "{says:?}");
+            let id = l.id();
+            assert!(id.is_some());
+            // The bell is no reason to forget what it waits for.
+            l.prints("\x07");
+            l.passes(400);
+            assert_eq!((l.need(), l.id()), (Some(Need::Approval), id), "{says:?}");
+        }
+        // Said about a screen that has been there for long: at once.
+        let mut l = Lab::new(true);
+        l.prints("Which colour do you like?\r\n");
+        l.passes(5000);
+        l.prints("\x1b]7711;status=waiting\x07");
+        let news = l.passes(400);
+        assert!(news.iter().any(|c| c.tell) && l.id().is_some());
+        // It goes on by itself.
+        let gone = l.prints("\x1b]7711;status=working\x07").unwrap();
+        assert_eq!((gone.state.need, l.row()), (None, json!({})));
+    }
+
+    #[test]
+    fn a_prompt_goes_on_waiting_while_something_else_moves() {
+        let mut l = Lab::new(false);
+        l.prints("\x1b]133;A\x07$ \x1b]133;B\x07sudo x\r\n\x1b]133;C\x07Password: ");
+        l.passes(1900);
+        assert_eq!((l.need(), l.row()), (None, json!({})));
+        let news = l.passes(200);
+        assert!(news.len() == 1 && news[0].tell);
+        assert_eq!(l.need(), Some(Need::Input));
+        let id = l.id();
+        assert!(id.is_some());
+        for i in 0..20 {
+            l.prints(&format!("\x1b7\x1b[12;1H{i} files copied\x1b8"));
+            assert_eq!((l.need(), l.id()), (Some(Need::Input), id.clone()), "{i}");
+            assert!(l.passes(100).is_empty(), "{i}");
+            assert_eq!((l.need(), l.id()), (Some(Need::Input), id.clone()), "{i}");
+        }
+        // Settled in between, too.
+        for i in 0..3 {
+            l.passes(500);
+            assert_eq!((l.need(), l.id()), (Some(Need::Input), id.clone()), "{i}");
+            l.prints(&format!(
+                "\x1b7\x1b[12;1HCopying to disk {i}: all done\x1b8"
+            ));
+        }
+        // It went on by itself: that is seen as soon as it has settled.
+        l.prints("\r\nToo late.\r\n");
+        l.passes(400);
+        assert_eq!((l.need(), l.row()), (None, json!({})));
+        // Asked again, and answered with something wrong.
+        l.prints("Password: ");
+        l.passes(2100);
+        let second = l.id();
+        assert!(second.is_some() && second != id);
+        assert!(l.types("hunter2\r").is_some_and(|c| c.tell));
+        assert_eq!(l.row(), json!({ "answered": true }));
+        let now = l.prints("\r\nSorry, try again.\r\nPassword: ").unwrap();
+        assert_eq!(now.state.need, None, "somebody typed, so it works again");
+        l.passes(2100);
+        assert!(l.id().is_some() && l.id() != second);
+        // A bell calls for the prompt that is there, and goes on when that is gone.
+        let third = l.id();
+        l.prints("\x07");
+        l.passes(500);
+        assert_eq!((l.need(), l.id()), (Some(Need::Input), third));
+        l.prints("\r\nToo late.\r\n");
+        l.passes(400);
+        assert_eq!((l.need(), l.row()), (Some(Need::Bell), json!({})));
+        // The command is over.
+        l.prints("\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!((l.need(), l.row()), (Some(Need::Prompt), json!({})));
+        l.passes(500);
+        assert_eq!(l.row(), json!({}));
     }
 
     #[test]
@@ -794,7 +1424,7 @@ mod tests {
                     for e in &evs {
                         a.on_event(e);
                     }
-                    a.on_output(now);
+                    a.on_output(now, c);
                     if changed || a.dirty() {
                         std::hint::black_box(a.update(now, &tr, &t, &cfg));
                     }
@@ -818,11 +1448,39 @@ mod tests {
         let t0 = Instant::now();
         let k = 10_000_000u32;
         for _ in 0..k {
-            a.on_output(std::hint::black_box(t0));
+            a.on_output(std::hint::black_box(t0), b"x");
         }
         eprintln!(
             "Attn::on_output: {:.2} ns/call",
             t0.elapsed().as_secs_f64() * 1e9 / f64::from(k)
         );
+    }
+
+    /// What one typed key costs in a program that fills the screen and printed since the last key. Run like
+    /// [`feed_cost`].
+    #[test]
+    #[ignore]
+    fn key_cost() {
+        for (cols, rows) in [(80, 24), (200, 60)] {
+            let rt = PaneRt::new(1, cols, rows, false);
+            let mut g = rt.inner.lock();
+            let inner = &mut *g;
+            let text = "let answer = compute(41) + 1; // the rest of it is said below. ".repeat(4);
+            for row in 1..=rows {
+                let line = format!("\x1b[{row};1H{}", &text[..usize::from(cols)]);
+                inner.term.feed(line.as_bytes());
+            }
+            let cfg = Cfg::default();
+            let now = Instant::now();
+            let n = 50_000;
+            for _ in 0..n {
+                inner.attn.on_output(now, b"x");
+                std::hint::black_box(input(inner, Keys::Type, b"x", now, || &cfg));
+            }
+            eprintln!(
+                "a key on {cols}x{rows}: {:.1} ns",
+                now.elapsed().as_secs_f64() * 1e9 / f64::from(n)
+            );
+        }
     }
 }

@@ -1,20 +1,54 @@
-//! Functions `vte` drops or takes for something else, and what this emulator leaves to the server.
+//! Functions `vte` drops or takes for something else.
 //!
-//! [`crate::gfx::Tap`] finds them in the stream. Left and right margins, protected cells,
-//! rectangles and column functions are carried out here (`emu/margins.rs`, `emu/rect.rs`).
-//! National character sets, single and locking shifts of G2/G3, saved modes, the soft reset and
-//! LNM are not mirrored: [`Ext`] remembers the modes they leave on, and as soon as one of them could
-//! make the picture differ from the server's, the client asks for a snapshot (`gfx.resync`). A
-//! mode that is on but changes nothing costs nothing.
+//! [`crate::gfx::Tap`] finds them in the stream. They are carried out here, in `emu.rs`,
+//! `emu/margins.rs` and `emu/rect.rs`, as lb_term does it. A snapshot is output, and some state has
+//! no output that sets it: lb_term names it in [`hidden`], and the client asks for a new snapshot
+//! (`gfx.resync`) when a program makes use of it.
 
 use vte::ansi::{ClearMode, Handler, LineClearMode};
 
+use crate::charset::National;
 use crate::emu::Emu;
+use crate::gfx::Gfx;
 
-/// Positions a national set may replace.
-const NATIONAL: &str = "#@[\\]^_`{|}~";
+/// What a snapshot could not say (`OSC 7711 ; has=<letters>`, lb-term/src/exact.rs).
+pub mod hidden {
+    /// `m`: modes saved by XTSAVE.
+    pub const MODES: u8 = 1;
+    /// `n`: national sets saved by DECSC.
+    pub const SETS: u8 = 1 << 1;
+    /// `w`: rows that wrapped at the right margin.
+    pub const WRAPPED: u8 = 1 << 2;
+    /// `k`: what is on the alternate screen, for `CSI ? 47 h` to come back to.
+    pub const KEPT: u8 = 1 << 3;
+    /// `c`: a saved cursor, or the other screen's.
+    pub const CURSOR: u8 = 1 << 4;
+    /// `l`: lines of the other screen.
+    pub const LINES: u8 = 1 << 5;
+    /// `h`: older lines, left out because the link is slow.
+    pub const OLDER: u8 = 1 << 6;
 
-#[derive(Clone, Copy, Default)]
+    /// What DECRC may need, and what a switch of the screens may.
+    pub const SAVED: u8 = SETS | CURSOR;
+    pub const SWAP: u8 = SAVED | LINES;
+
+    pub fn bits(letters: &[u8]) -> u8 {
+        letters.iter().fold(0, |bits, l| {
+            bits | match l {
+                b'm' => MODES,
+                b'n' => SETS,
+                b'w' => WRAPPED,
+                b'k' => KEPT,
+                b'c' => CURSOR,
+                b'l' => LINES,
+                b'h' => OLDER,
+                _ => 0,
+            }
+        })
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Ext {
     /// DECLRMM (mode 69): `CSI s` is DECSLRM.
     pub lrmm: bool,
@@ -25,16 +59,18 @@ pub struct Ext {
     pub rev_wrap_ext: bool,
     /// Protection the ISO way (SPA): plain erasing keeps cells.
     pub iso: bool,
-    /// LNM (mode 20).
-    pub lnm: bool,
-    /// A national set was designated into some slot, so some DECRC may bring one back.
-    pub national: bool,
-    /// G2 or G3 is in GL (LS2/LS3).
-    pub shifted: bool,
-    /// It was at some point, so a DECRC may bring it back.
-    pub was_shifted: bool,
-    /// A printed char needs a closer look: a set may replace it, or there are margins
-    /// ([`Ext::update`]).
+    /// DECNRCM (mode 42): the national sets in G0..G3 apply.
+    pub nrc: bool,
+    /// National sets in G0..G3; the emulator has ASCII there. And those DECSC saved, per screen.
+    pub sets: [National; 4],
+    pub saved_sets: [[National; 4]; 2],
+    /// SS2 / SS3: the next char is from this set.
+    pub single_shift: Option<usize>,
+    /// Private modes saved by XTSAVE.
+    pub saved_modes: Vec<(u16, bool)>,
+    /// Some set may replace a char ([`Ext::update`]).
+    pub translate: bool,
+    /// A printed char needs a closer look: `translate`, a single shift, or there are margins.
     pub special: bool,
     /// The next CUD is a VPR.
     pub vpr: bool,
@@ -42,20 +78,59 @@ pub struct Ext {
     pub hpr: bool,
     /// The next SCOSC is a DECSLRM that has been dealt with.
     pub slrm: bool,
+    /// The next line feed is an IND.
+    pub ind: bool,
+    /// The next push or pop of a title is the icon's, and there is no icon.
+    pub icon_title: bool,
+    /// [`hidden`] state of the server's terminal.
+    pub hidden: u8,
 }
 
 impl Ext {
     /// After a change of the margins or the sets.
     pub fn update(&mut self) {
-        self.special = self.national || self.shifted || self.margins.is_some();
+        self.translate = (0..4).any(|slot| self.national(slot) != National::None);
+        self.special = self.translate || self.single_shift.is_some() || self.margins.is_some();
     }
 
-    /// Would the server print `c` as something else?
-    #[inline]
-    pub fn translates(&self, c: char) -> bool {
-        (self.national || self.shifted) && (self.shifted || NATIONAL.contains(c))
+    /// The set in a slot, if it applies.
+    pub fn national(&self, slot: usize) -> National {
+        match self.sets[slot] {
+            National::Uk => National::Uk,
+            set if self.nrc => set,
+            _ => National::None,
+        }
+    }
+
+    /// DECSTR.
+    pub fn soft_reset(&mut self) {
+        self.lrmm = false;
+        self.rev_wrap = false;
+        self.rev_wrap_ext = false;
+        self.iso = false;
+        self.nrc = false;
+        self.sets = Default::default();
+        self.single_shift = None;
+        self.update();
+    }
+
+    /// A function depends on `what`: if that is hidden from here, ask for a snapshot.
+    pub fn needs(&self, gfx: &mut Gfx, what: u8) {
+        gfx.resync |= self.hidden & what != 0;
+    }
+
+    /// The flags for the function that was carried out last.
+    pub fn done(&mut self) {
+        self.vpr = false;
+        self.hpr = false;
+        self.slrm = false;
+        self.ind = false;
+        self.icon_title = false;
     }
 }
+
+/// Most numbers in a CSI (`vte`'s `MAX_PARAMS`).
+pub(crate) const MAX_PARAMS: usize = 32;
 
 /// The numbers of a CSI's parameter bytes; 0 for the default. Control characters in between are
 /// executed by the parser and do not count.
@@ -94,6 +169,7 @@ pub fn wants_csi(head: &[u8], last: u8) -> bool {
         b'a' | b'e' | b's' | b'v' | b'x' | b'z' | b'{' | b'}' | b'q' | b'p' => true,
         b'~' => head.last() == Some(&b'\''),
         b'J' | b'K' | b'r' => head.first() == Some(&b'?'),
+        b't' => head.first() == Some(&b'2'),
         _ => false,
     }
 }
@@ -123,10 +199,9 @@ pub fn csi(e: &mut Emu, head: &[u8], last: u8) {
             }
         }
         // DECSTR.
-        (b'p', false, Some(b'!')) => {
-            e.ext = Ext::default();
-            e.gfx.resync = true;
-        }
+        (b'p', false, Some(b'!')) => e.soft_reset(),
+        // XTPUSHTITLE and XTPOPTITLE of the icon title only.
+        (b't', false, None) => e.ext.icon_title = matches!(next(), 22 | 23) && next() == 1,
         (b'q', false, Some(b'"')) => e.decsca(next()),
         // DECSED and DECSEL.
         (b'J', true, None) => e.erase_display(match next() {
@@ -142,8 +217,16 @@ pub fn csi(e: &mut Emu, head: &[u8], last: u8) {
             2 => LineClearMode::All,
             _ => return,
         }),
-        // XTSAVE and XTRESTORE.
-        (b's' | b'r', true, None) => e.gfx.resync = true,
+        // XTSAVE and XTRESTORE. The parser drops a CSI with more than `MAX_PARAMS` numbers.
+        (b's' | b'r', true, None) if numbers(head).count() <= MAX_PARAMS => {
+            for mode in numbers(head) {
+                if last == b's' {
+                    e.save_mode(mode);
+                } else {
+                    e.restore_mode(mode);
+                }
+            }
+        }
         // DECERA, DECSERA, DECFRA, DECCRA.
         (b'z', false, Some(b'$')) => e.erase_rect(std::array::from_fn(|_| next())),
         (b'{', false, Some(b'$')) => e.selective_erase_rect(std::array::from_fn(|_| next())),
@@ -168,12 +251,24 @@ pub fn esc(e: &mut Emu, b: u8) {
         b'V' | b'W' => e.guard(b == b'V'),
         b'6' => e.back_index(),
         b'9' => e.forward_index(),
-        b'n' | b'o' => {
-            e.ext.shifted = true;
-            e.ext.was_shifted = true;
+        b'D' => e.ext.ind = true,
+        // LS2 and LS3, then SS2 and SS3 (one char).
+        b'n' | b'o' => e.locking_shift(if b == b'n' { 2 } else { 3 }),
+        _ => {
+            e.ext.single_shift = Some(if b == b'N' { 2 } else { 3 });
             e.ext.update();
         }
-        // SS2 and SS3 (one char).
-        _ => e.gfx.resync = true,
+    }
+}
+
+/// SCS (`head`: the slot, `(` to `+`, and any other intermediates) with a set that is not ASCII or
+/// line drawing. An unknown one changes nothing.
+pub fn designate(e: &mut Emu, head: &[u8], last: u8) {
+    let [slot @ b'('..=b'+', rest @ ..] = head else {
+        return;
+    };
+    // The parser keeps two intermediates and drops any others.
+    if let Some(set) = National::from_designator(rest.first().copied(), last) {
+        e.designate(usize::from(slot - b'('), set);
     }
 }

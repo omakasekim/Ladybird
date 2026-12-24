@@ -470,7 +470,7 @@ mod tests {
     async fn unix_roundtrip_and_rejects_oversize() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-c-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let sock = dir.path().join("s.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -530,7 +530,7 @@ mod tests {
     async fn ws_401_and_token_policy() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-w-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let bad = Endpoint::Ws {
             url: url::WsUrl::parse("ws://10.0.0.2:7711", 7711).unwrap(),

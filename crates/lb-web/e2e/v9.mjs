@@ -10,7 +10,7 @@ import { startProxy } from './proxy.mjs';
 const NAME = 'mac.tail1234.ts.net';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function v9({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
+export async function v9({ ok, bin, tmp, env, out, work, chrome, freePort, extra, only }) {
   const home = tmp('lb9-');
   // Pages are asked for a sign of life every 1.5 s instead of 15, and all that follows from it.
   const penv = { ...env, LADYBIRD_HOME: home, LADYBIRD_PAGE_PING_MS: '1500' };
@@ -19,12 +19,17 @@ export async function v9({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
   const server = spawn(bin('ladybirdd'), ['--home', home, '--port', String(port)], { env: penv, stdio: 'ignore' });
   extra.push(server);
   let proxy, browser;
-  const section = async (name, fn) => { try { await fn(); } catch (e) { ok(`${name} section ran`, false, String(e.stack || e)); } };
+  const ran = [];
+  const section = async (name, fn) => {
+    if (only && !only.includes(name)) return;
+    ran.push(name);
+    try { await fn(); } catch (e) { ok(`${name} section ran`, false, String(e.stack || e)); }
+  };
   try {
     for (let i = 0; i < 400 && !existsSync(join(home, 'server.json')); i++) await sleep(25);
     await sleep(200);
     proxy = await startProxy(home, port, [NAME]);
-    browser = await launch({ executablePath: chrome, userDataDir: join(out, 'chrome9'), port: await freePort(),
+    browser = await launch({ executablePath: chrome, userDataDir: join(work, 'chrome9'), port: await freePort(),
       args: [`--host-resolver-rules=MAP ${NAME}:443 127.0.0.1:${proxy.port}`, `--proxy-bypass-list=${NAME}`] });
     extra.push(browser.proc);
     const token = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token;
@@ -114,6 +119,8 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
       ok('answer: the server refuses a viewer that sends one anyway', forced === 'unauthorized' && keys() === '', forced + JSON.stringify(keys()));
       ok('answer: a viewer never asks for the fleets', await viewer.evaluate(() => { document.getElementById('sheet').close(); document.getElementById('more').click(); return document.getElementById('m-fleets').hidden && !window.__sent.some((m) => m.startsWith('fleet.')); }));
       await viewer.close();
+      // A page in the background does not look at the list.
+      await pg.s.send('Page.bringToFront');
 
       const tap = async (sel) => { await sleep(600); const x = await pg.box(sel); await pg.touchscreen.tap(x.x, x.y); };
       await tap('.choices button:nth-child(1)');
@@ -125,6 +132,7 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
       ok('answer: then a question for a line', await until(async () => (await asks(pg))[0]?.field === 'text', 8000) !== null, JSON.stringify(await asks(pg)));
       await sleep(700);
       ok('answer: a tap meant for the last question is not one for this', await pg.evaluate(() => window.__hit === true) && keys() === '1 2 ', JSON.stringify(keys()));
+      ok('answer: and the page says that it was not sent', /has just changed/.test(await pg.$eval('#sheet-msg', (e) => e.textContent)), await pg.$eval('#sheet-msg', (e) => e.textContent));
       ok('answer: Yes and No are offered', JSON.stringify((await asks(pg))[0].b) === '["yYes","nNo"]', JSON.stringify(await asks(pg)));
       await pg.focus('#sheet input');
       await pg.keyboard.type('mayb');
@@ -151,6 +159,100 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
       await pg.close();
     });
 
+    // ---- a card stays with its question -------------------------------------------------------
+    // The program goes on when a file is there or a line comes, so that every step can be looked at. It
+    // says that it waits by itself (OSC 7711), as agents with hooks do.
+    await section('stays', async () => {
+      const got = join(home, 'stays.keys'), script = join(home, 'stays.sh');
+      const heard = () => readFileSync(got, 'utf8').split('\n').slice(0, -1).join(' ');
+      writeFileSync(got, '');
+      writeFileSync(script, `printf '\\033]7711;status=waiting\\a'
+ask() { printf '\\033[2J\\033[HOverwrite %s? [y/N] ' "$1"; }
+hear() { read a; echo "$1[$a]" >> '${got}'; }
+case $1 in
+  early) ask a.txt; hear early; ask b.txt; hear early ;;
+  stays)
+    ask config.toml
+    (while [ ! -e '${home}/stays.go' ]; do sleep 0.05; done; printf '\\a\\0337\\033[12;1Hsaved at 12:00:01\\0338') &
+    hear; printf '\\033[2J\\033[HPlease wait'; sleep 0.1
+    ask config.toml; hear
+    ask notes.txt; hear
+    ask other.txt; hear ;;
+  marks)
+    stty -icanon -echo min 1
+    menu() { printf '\\033[2J\\033[Hgit push\\n\\nDo you want to proceed?\\n%s 1. Yes\\n%s 2. No\\n' "$1" "$2"; }
+    menu '\u276f' ' '; dd bs=3 count=1 >/dev/null 2>&1
+    menu ' ' '\u276f'; echo "marks[$(dd bs=1 count=1 2>/dev/null)]" >> '${got}' ;;
+esac
+printf '\\033[2J\\033[Hdone\\033]7711;status=working\\a'; sleep 600
+`);
+      const pg = await page(direct, { w: 390, h: 760, touch: true });
+      await pg.evaluate(() => {
+        window.__card = (name) => [...document.querySelectorAll('#sheet .card')].find((c) => c.querySelector('h3').textContent === name);
+        document.getElementById('ask').click();
+      });
+      const runs = (label) => agentTab(label, '/bin/sh', script, label);
+      const shows = (label, text) => until(() => pg.evaluate((l, t) => !!window.__card(l)?.querySelector('pre')?.textContent.includes(t), label, text), 8000);
+      const idOf = async (label) => (await api('attention.list', {})).panes.find((p) => p.label === label)?.ask?.id;
+      await runs('early');
+      ok('stays: the first question', await shows('early', 'a.txt') !== null);
+      await sleep(1100); // they are in the order of their seconds
+      const pane = (await runs('stays')).pane.id;
+      ok('stays: the second question', await shows('stays', 'config.toml') !== null);
+      const first = await idOf('stays');
+      await pg.evaluate(() => { window.__was = window.__card('stays'); window.__was.querySelector('input').focus(); });
+      await pg.keyboard.type('mayb');
+      await pg.keyboard.press('ArrowLeft');
+      await pg.keyboard.press('ArrowLeft');
+      const state = () => pg.evaluate(() => {
+        const c = window.__card('stays'), i = c?.querySelector('input');
+        return JSON.stringify({ card: c === window.__was, text: i?.value, cursor: i?.selectionStart, focus: document.activeElement === i,
+          order: [...document.querySelectorAll('#sheet h3')].map((h) => h.textContent).join(), sent: window.__sent.filter((m) => m === 'attention.answer').length });
+      });
+      const kept = (order) => JSON.stringify({ card: true, text: 'mayb', cursor: 2, focus: true, order, sent: 0 });
+      writeFileSync(join(home, 'stays.go'), '');
+      ok('stays: a bell and other text on its screen leave a card and its field alone', await shows('stays', 'saved at') !== null && await state() === kept('early,stays'), await state());
+      await api('pane.resize', { target: pane, cols: 50, rows: 18 });
+      await sleep(3000); // looked at again by the server, and by the page
+      ok('stays: so does another size', await idOf('stays') === first && await state() === kept('early,stays'), await state());
+      lb('send', '--raw', 'early', 'n\r');
+      ok('stays: a card that comes before it goes around the one with the focus', await shows('early', 'b.txt') !== null && await state() === kept('stays,early'), await state());
+      // Answered at the computer, and the same words come again: another question with the same text, which
+      // waits for less time than the other one.
+      lb('send', '--raw', 'stays', 'n\r');
+      const again = await until(async () => { const id = await idOf('stays'); return id && id !== first; }, 8000);
+      await sleep(3000);
+      ok('stays: the same question asked again leaves them alone, and nothing is sent by itself', again !== null && await state() === kept('early,stays') && heard() === 'early[n] [n]', (await state()) + heard());
+      await pg.keyboard.type('X');
+      await pg.keyboard.press('Enter');
+      ok('stays: what was typed goes to the one that stands there now', await until(() => heard() === 'early[n] [n] [maXyb]', 4000) !== null, heard());
+      ok('stays: another question', await shows('stays', 'notes.txt') !== null);
+      ok('stays: has an empty field', await pg.evaluate(() => window.__card('stays') !== window.__was && window.__card('stays').querySelector('input').value === ''));
+      await pg.evaluate(() => { window.__was = window.__card('stays'); window.__was.querySelector('input').focus(); });
+      await pg.keyboard.type('late');
+      lb('send', '--raw', 'stays', 'n\r');
+      ok('stays: the next one, while somebody types', await shows('stays', 'other.txt') !== null);
+      const next = await pg.evaluate(() => ({ card: window.__card('stays') === window.__was, text: window.__card('stays').querySelector('input').value, focus: document.activeElement === window.__card('stays').querySelector('h3') }));
+      // The Enter that was meant for the text.
+      await pg.keyboard.press('Enter');
+      await sleep(1200);
+      ok('stays: drops the card and the text, and an Enter that comes too late goes nowhere', !next.card && next.text === '' && next.focus && heard() === 'early[n] [n] [maXyb] [n]', JSON.stringify(next) + heard());
+      lb('close', 'early');
+      lb('close', 'stays');
+      // Somebody at the computer moves the mark to the next choice.
+      await runs('marks');
+      ok('stays: a menu', await shows('marks', '\u276f 1. Yes') !== null);
+      await pg.evaluate(() => { window.__was = window.__card('marks').querySelector('.choices button:nth-child(2)'); window.__was.focus(); });
+      lb('send', '--raw', 'marks', '\x1b[B');
+      ok('stays: a mark that moves leaves the button and the focus', await shows('marks', '\u276f 2. No') !== null && await pg.evaluate(() => document.activeElement === window.__was && window.__was.isConnected && !window.__was.disabled));
+      await sleep(600);
+      await pg.keyboard.press('Enter');
+      ok('stays: and the button works', await until(() => heard().endsWith('marks[2]'), 4000) !== null, heard());
+      await clean('stays', pg);
+      await pg.close();
+      lb('close', 'marks');
+    });
+
     // ---- nobody approves what they were not shown ---------------------------------------------
     await section('whole', async () => {
       const MENU = ['Do you want to proceed?', '\u276f 1. Yes', '  2. No'];
@@ -171,6 +273,8 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
       const offKeys = await pane('off', 80, 24, boxed(['Bash command', '', ...steps(40), '', ...MENU]));
       const arrowKeys = await pane('arrow', 80, 24, ['rm -rf ~', '', 'Do you want to proceed?', '\u276f Yes', '  No']);
       const lineKeys = await pane('line', 80, 24, ['Overwrite it? [y/n]']);
+      await pane('folded', 80, 24, boxed(['Edit main.rs', '... 10 hidden (Ctrl+O) ...', '+ let a = 1;', '', ...MENU]));
+      await pane('buttons', 80, 24, ['rm -rf ~', '', 'Permission required', '', '  Allow once   Allow always   Reject', '', 'enter confirm']);
       const pg = await page(direct, { w: 390, h: 760, touch: true });
       await pg.evaluate(() => document.getElementById('ask').click());
       const card = (label) => pg.evaluate((l) => {
@@ -182,7 +286,7 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
           described: [...c.querySelectorAll('.act button, .act input')].map((b) => document.getElementById(b.getAttribute('aria-describedby'))?.textContent || null),
           acts: [...c.querySelectorAll('.act button')].map((b) => b.textContent), field: !!c.querySelector('input') };
       }, label);
-      const all = ['long', 'wide', 'boxed', 'off', 'arrow', 'line'];
+      const all = ['long', 'wide', 'boxed', 'off', 'arrow', 'line', 'folded', 'buttons'];
       await until(async () => { for (const l of all) if (!(await card(l))) return false; return true; }, 12000);
       await sleep(600);
       const c = {};
@@ -195,6 +299,8 @@ printf '\\033[2J\\033[Hall done\\r\\n'; sleep 600
       ok('whole: a question that begins above the screen has one', /goes on above the screen/.test(c.off.note || '') && !c.off.q.includes('rm -rf'), brief(c.off));
       ok('whole: every button there says so to a screen reader', c.off.described.length >= 2 && c.off.described.every((d) => /goes on above the screen/.test(d || '')), JSON.stringify(c.off.described));
       ok('whole: a menu it does not know gets Enter by its name and no text field', !c.arrow.field && JSON.stringify(c.arrow.acts) === '["\u23ce Press Enter"]', brief(c.arrow));
+      ok('whole: text that the agent folded is said to be missing', /agent left out some of the text/.test(c.folded.note || '') && c.folded.described.every((d) => /left out/.test(d || '')), brief(c.folded));
+      ok('whole: buttons that only differ in colour are not answered from here', !c.buttons.field && c.buttons.acts.length === 0 && c.buttons.q.includes('Allow once'), brief(c.buttons));
       const inCard = (label, sel, fn) => pg.evaluate(`(() => { const c = [...document.querySelectorAll('#sheet .card')].find((x) => x.querySelector('h3').textContent === ${JSON.stringify(label)}); const e = c && c.querySelector(${JSON.stringify(sel)}); return (${fn})(e); })()`);
       await inCard('off', '.note', '(e) => e?.scrollIntoView({ block: "center" })');
       await sleep(200);
@@ -366,6 +472,8 @@ printf '\\033[12;1Hdrawn'; sleep 600
       await gone.close();
       await near.close();
     });
+    // A name that is not there must not look like checks that passed.
+    for (const name of only || []) if (!ran.includes(name)) ok(`there is a section "${name}"`, false);
   } catch (e) { ok('v9 section ran', false, String(e.stack || e)); } finally {
     await browser?.close().catch(() => {});
     proxy?.close();

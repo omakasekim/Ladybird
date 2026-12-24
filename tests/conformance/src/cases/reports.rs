@@ -1,7 +1,7 @@
 //! Device reports: DA1 / DA2 / DA3, DECID, DSR 5, CPR, DECXCPR and the DEC-private DSR family
 //! (esctest da, da2, decid, decdsr).
 //!
-//! XTVERSION and DECRQSS live with the conformance agent's own cases, not here. Every reply
+//! XTVERSION and DECRQSS have their cases in rqss.rs, not here. Every reply
 //! checked here must also pass [`reply_is_safe`] (docs/SECURITY.md "Terminal replies").
 
 use crate::case;

@@ -19,7 +19,7 @@ mod kitty;
 pub mod placeholder;
 mod sixel;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{ClearMode, Handler};
 
 use crate::counting::Counting;
+use kitty::b64;
 
 pub use anim::{Anim, AnimState};
 pub use budget::Budget;
@@ -139,6 +140,16 @@ pub struct Placement {
     /// from its top-left in cells (`H=`, `V=`). It moves and goes with its parent.
     pub parent: Option<(u32, u32)>,
     pub rel: (i32, i32),
+}
+
+/// Images hung on one another are followed this far.
+const MAX_DEPTH: usize = 16;
+
+impl Placement {
+    /// The first line below it.
+    fn ends(&self) -> i64 {
+        self.line + i64::from(self.rows)
+    }
 }
 
 /// A placement as seen in the current viewport (for renderers).
@@ -415,7 +426,7 @@ impl Graphics {
             return gone;
         }
         loop {
-            let keys: std::collections::HashSet<(u32, u32)> =
+            let keys: HashSet<(u32, u32)> =
                 self.placements.iter().map(|p| (p.image_id, p.id)).collect();
             let before = self.placements.len();
             self.placements.retain(|p| match p.parent {
@@ -646,7 +657,7 @@ impl Graphics {
         let mut out: Vec<Placement> = Vec::new();
         let lost = |p: &Placement| match p.alt {
             true => !(0..rows).contains(&p.line),
-            false => !(first..top + rows).contains(&p.line),
+            false => p.ends() > first && !(first..top + rows).contains(&p.line),
         };
         for p in &self.placements {
             if !p.virtual_ && p.parent.is_none() && lost(p) {
@@ -809,10 +820,44 @@ impl Graphics {
         v
     }
 
+    /// Where a snapshot that is to begin at line `first` has to begin instead, for the images on
+    /// the screen (from line `top`): they are placed from their top row, or relative to an image
+    /// that is.
+    pub(crate) fn snapshot_first(&self, mut first: i64, top: i64) -> i64 {
+        for p in &self.placements {
+            if p.alt || p.virtual_ || p.ends() <= top {
+                continue;
+            }
+            let mut root = p;
+            for _ in 0..MAX_DEPTH {
+                let Some(key) = root.parent else { break };
+                let mut all = self.placements.iter();
+                match all.find(|q| (q.image_id, q.id) == key) {
+                    Some(q) => root = q,
+                    None => break,
+                }
+            }
+            if !root.virtual_ {
+                first = first.min(root.line);
+            }
+        }
+        first
+    }
+
     /// Kitty commands that rebuild every image (transmit only, quiet), newest first until the
-    /// snapshot budget is spent. Placements are emitted separately at their rows.
-    pub(crate) fn snapshot_images(&self, out: &mut Vec<u8>) {
+    /// snapshot budget is spent. Placements are emitted separately at their rows. Images that are
+    /// shown nowhere but above line `first` are left out.
+    pub(crate) fn snapshot_images(&self, first: i64, out: &mut Vec<u8>) {
+        let mut above: HashSet<u32> = HashSet::new();
+        let mut shown: HashSet<u32> = HashSet::new();
+        for p in &self.placements {
+            match p.alt || p.virtual_ || p.ends() > first {
+                true => shown.insert(p.image_id),
+                false => above.insert(p.image_id),
+            };
+        }
         let mut imgs: Vec<&Image> = self.images.values().collect();
+        imgs.retain(|i| shown.contains(&i.id) || !above.contains(&i.id));
         imgs.sort_by_key(|i| std::cmp::Reverse(i.last_used));
         let mut budget = self.limits.snapshot_bytes;
         let mut chosen = Vec::new();
@@ -918,7 +963,7 @@ impl Graphics {
             let mut cur = p.parent;
             while let Some(k) = cur {
                 d += 1;
-                if d > 16 {
+                if d > MAX_DEPTH {
                     break;
                 }
                 cur = self
@@ -1160,7 +1205,7 @@ pub(crate) fn osc_1337(h: &mut Counting<'_>, params: &[&[u8]]) {
         iterm::Osc1337::FileEnd => {
             if let Some(mut m) = h.gfx.multipart.take()
                 && !m.overflow
-                && let Some(bytes) = kitty::b64(&m.b64)
+                && let Some(bytes) = b64(&m.b64)
             {
                 m.file.data = bytes;
                 iterm_show(h, m.file);

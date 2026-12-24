@@ -1,6 +1,6 @@
 //! Request dispatch: every method of the contract.
 
-use crate::conn::{ConnQueue, Filter};
+use crate::conn::{ConnQueue, Filter, Most, Packed};
 use crate::layout::{self, Dir4};
 use crate::server::{ApiErr, ApiResult, Model, NewPane, Server, new_tab, now_s, split_dir};
 use crate::{procinfo, pty, upload};
@@ -30,8 +30,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "conn.flow",
-        "Per-pane flow control: at most `window` unacked output bytes per pane (binary kind 5 acks); returns the window granted",
-        r#"{"window?":"number (bytes, 65536..16777216, default 2097152)"}"#,
+        "Per-pane flow control: at most `window` unacked output bytes per pane (binary kind 5 acks); returns the window granted. `lines`: history wanted in a snapshot at most, and less is fine on a slow link",
+        r#"{"window?":"number (bytes, 65536..16777216, default 2097152)","lines?":"number"}"#,
     ),
     (
         "session.create",
@@ -121,8 +121,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "pane.attach",
-        "Receive a snapshot and then live output of a pane",
-        r#"{"target":"pane"}"#,
+        "Receive a snapshot and then live output of a pane. `lines`: the most history in the snapshot. `bytes`: history that would make it larger is left out. With either and flow control, its base64 text is acked like output",
+        r#"{"target":"pane","lines?":"number","bytes?":"number"}"#,
     ),
     (
         "pane.detach",
@@ -248,8 +248,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "session.import",
-        "Rebuild an exported session as a new session (commands run only with run=true)",
-        r#"{"doc":"session.export result","name?":"string","run?":"bool (default false)"}"#,
+        "Rebuild an exported session as a new session, or as further tabs of the session `into` (commands run only with run=true)",
+        r#"{"doc":"session.export result","name?":"string","into?":"id|name","run?":"bool (default false)"}"#,
     ),
     (
         "presence.set",
@@ -481,7 +481,10 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
     let id = req.id;
     match req.method.as_str() {
         "pane.attach" => {
-            if let Err(e) = attach(srv, conn, id, &req.params) {
+            // It waits for the parser, and a long history takes a while to write and to compress.
+            let (s, c) = (srv.clone(), conn.clone());
+            let r = tokio::task::spawn_blocking(move || attach(&s, &c, id, &req.params)).await;
+            if let Err(e) = r.unwrap_or_else(|e| Err(ApiErr::internal(e.to_string()))) {
                 respond(conn, id, Err(e));
             }
         }
@@ -506,8 +509,7 @@ pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
 pub async fn input_b64(srv: &Arc<Server>, target: &str, b64: &str) -> ApiResult<Value> {
     let num = srv.resolve(target)?;
     let rt = srv.terminal(num)?;
-    rt.inner.lock().tracker.on_input(std::time::Instant::now());
-    crate::attention::on_input(srv, &rt);
+    crate::attention::on_input_b64(srv, &rt, b64);
     srv.shares.tap_b64(num, b64);
     match rt.write_input_b64(b64).await {
         Ok(n) => Ok(json!({ "written": n })),
@@ -547,20 +549,38 @@ fn answer(id: u64, r: ApiResult<Value>) -> String {
     .to_string()
 }
 
+/// An optional number; anything else in its place is an error.
+fn number(p: &Value, k: &str) -> ApiResult<Option<u64>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) => Ok(Some(n)),
+            None => Err(ApiErr::bad(format!("`{k}` must be a number"))),
+        },
+    }
+}
+
 /// Attach: snapshot + subscribe atomically under the pane lock, and queue the response there
 /// too, so no output can arrive before it.
 fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiResult<()> {
     let num = srv.resolve(s(p, "target")?)?;
     let rt = srv.terminal(num)?;
+    let (lines, bytes) = (number(p, "lines")?, number(p, "bytes")?);
+    let most = |n: Option<u64>| n.map_or(usize::MAX, |n| n as usize);
+    let most = (lines.is_some() || bytes.is_some()).then(|| Most {
+        lines: most(lines),
+        bytes: most(bytes),
+    });
     let pane = pane_json(srv, num);
-    rt.attach(conn, |snap, term| {
+    rt.attach(conn, most, |snap, term| {
         // Command blocks ride along (the snapshot has no OSC 133 marks), with the lines that
         // let the client move them into its own line space.
         let blocks: Vec<&lb_term::Block> = term.blocks_iter().rev().take(500).collect();
-        let (key, data) = match conn.deflated(&snap) {
-            Some(z) => ("snapshot_z_b64", B64.encode(z)),
-            None => ("snapshot_b64", B64.encode(&snap)),
+        let (key, data) = match snap {
+            Packed::Deflated(z) => ("snapshot_z_b64", B64.encode(z)),
+            Packed::Plain(s) => ("snapshot_b64", B64.encode(s)),
         };
+        let size = data.len();
         let msg = json!({ "id": id, "result": {
             "pane": pane,
             key: data,
@@ -571,7 +591,7 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
             // client places kitty images with it.
             "cell_px": [term.cell_pixels().0, term.cell_pixels().1],
         } });
-        conn.push_json(msg.to_string().into());
+        (msg.to_string(), size)
     });
     srv.shares.presence_dirty.notify_one();
     Ok(())
@@ -674,14 +694,9 @@ async fn server_call(
         }
         "conn.flow" => {
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
-            let window = match p.get("window") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| ApiErr::bad("window must be a number of bytes"))?,
-                ),
-            };
-            Ok(json!({ "window": c.set_flow(window) }))
+            let window = number(&p, "window")?;
+            let lines = number(&p, "lines")?.map(|n| n as usize);
+            Ok(json!({ "window": c.set_flow(window, lines) }))
         }
         _ => Err(unknown_method(method)),
     }
@@ -1099,8 +1114,7 @@ async fn pane_io_call(
                 _ => return Err(ApiErr::bad("missing `data` or `data_b64`")),
             };
             let rt = srv.terminal(num)?;
-            rt.inner.lock().tracker.on_input(std::time::Instant::now());
-            crate::attention::on_input(srv, &rt);
+            crate::attention::on_input(srv, &rt, &data);
             srv.shares.tap(num, &data);
             rt.note_sent();
             if !rt.write_input(&data).await {

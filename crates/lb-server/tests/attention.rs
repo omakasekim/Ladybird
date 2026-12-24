@@ -4,6 +4,7 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn attention(c: &mut Client, id: &str) -> Value {
@@ -222,4 +223,169 @@ fn a_question_is_answered_with_a_line() {
         json!({ "target": id, "ask": a["id"], "text": "열려라 참깨" }),
     );
     c.wait_text(&id, "<열려라 참깨>", 10);
+}
+
+/// A shell that was only opened is idle, and there is nothing new in it: not in the state, not in any
+/// event, with shell integration or without.
+#[test]
+fn a_fresh_shell_is_idle_from_the_start() {
+    for integration in [true, false] {
+        let home = Home::new("attnfresh");
+        std::fs::write(
+            home.dir.join("init.lua"),
+            format!("ladybird.set {{ shell_integration = {integration} }}\n"),
+        )
+        .unwrap();
+        let srv = Server::start(&home);
+        let mut watch = srv.client();
+        watch.call("events.subscribe", json!({ "kinds": ["pane.status"] }));
+        let mut c = srv.client();
+        let r = c.call("run", json!({ "command": ["/bin/sh"] }));
+        let id = r["pane"]["id"].as_str().unwrap().to_string();
+        if integration {
+            let r = c.call("session.create", json!({}));
+            let id = r["pane"]["id"].as_str().unwrap().to_string();
+            wait_attn(&mut c, &id, "first prompt", |a| a["need"] == "prompt");
+        }
+        // Longer than the quiet time after which "working" ends by itself.
+        std::thread::sleep(Duration::from_millis(4600));
+        let st = c.call("state.get", json!({}));
+        for (id, p) in st["panes"].as_object().unwrap() {
+            assert_eq!(p["status"]["state"], "idle", "{id}: {p}");
+            assert_eq!(p["attention"].get("unread"), None, "{id}: {p}");
+        }
+        watch
+            .s
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        while let Some(f) = watch.backlog.pop_front().or_else(|| watch.try_read_frame()) {
+            if let Frame::Json(e) = f {
+                assert_ne!(e["data"]["status"]["state"], "working", "{e}");
+            }
+        }
+        // It still works when it is told to.
+        c.call(
+            "pane.input",
+            json!({ "target": id, "data": "sleep 1; echo do; sleep 1; echo ne\n" }),
+        );
+        let t = Instant::now();
+        while c.call("state.get", json!({}))["panes"][&id]["status"]["state"] != "working" {
+            assert!(t.elapsed() < Duration::from_secs(5), "never at work");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+/// "Waits since" is about the question on the screen, not about the first of several.
+#[test]
+fn a_second_question_waits_from_its_own_time() {
+    let home = Home::new("attntwo");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let ask = "printf '\\033[2J\\033[Hrm %s\\nDo you want to proceed?\\n\\342\\235\\257 1. Yes\\n  2. No\\n'";
+    let script = format!(
+        "stty -icanon -echo min 1; {ask} a; dd bs=1 count=1 2>/dev/null >/dev/null; {ask} b; sleep 60"
+    );
+    let r = c.call(
+        "run",
+        json!({ "command": ["sh", "-c", script], "agent": "claude" }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    let row = |c: &mut Client, want: &str| {
+        let t = Instant::now();
+        loop {
+            let l = c.call("attention.list", json!({ "needs": true }));
+            let p = l["panes"][0].clone();
+            if p["ask"]["lines"][0] == want {
+                return p;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no {want:?}: {l}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    let first = row(&mut c, "rm a");
+    std::thread::sleep(Duration::from_millis(2200));
+    c.call(
+        "attention.answer",
+        json!({ "target": id, "ask": first["ask"]["id"], "choice": "1" }),
+    );
+    row(&mut c, "rm b");
+    let t = Instant::now();
+    loop {
+        let p = row(&mut c, "rm b");
+        let since = |p: &Value| p["since"].as_u64().unwrap();
+        let need = |p: &Value| p["attention"]["since"].as_u64().unwrap();
+        if since(&p) >= since(&first) + 2 && need(&p) >= need(&first) + 2 {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "{first}\n{p}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// A question is seen as soon as it is there, also when the server had another pane to look at in a
+/// few seconds and slept until then.
+#[test]
+fn a_question_is_seen_at_once_whatever_other_panes_do() {
+    let home = Home::new("attnsoon");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let script = "stty -icanon -echo min 1; printf 'First? [y/n]'; dd bs=1 count=1 2>/dev/null >/dev/null; printf '\\033[2J\\033[HSecond? [y/n]'; sleep 60";
+    let r = c.call(
+        "run",
+        json!({ "command": ["sh", "-c", script], "agent": "claude" }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    let asks = |c: &mut Client, want: &str| {
+        let t = Instant::now();
+        while c.call("state.get", json!({}))["panes"][&id]["status"]["reason"] != want {
+            assert!(t.elapsed() < Duration::from_secs(10), "no {want:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        t.elapsed()
+    };
+    asks(&mut c, "First? [y/n]");
+    // Works until it has been quiet for three seconds.
+    c.call(
+        "run",
+        json!({ "command": ["sh", "-c", "echo hi; sleep 60"] }),
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    c.call("pane.input", json!({ "target": id, "data": "y" }));
+    let took = asks(&mut c, "Second? [y/n]");
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
+/// The program of an agent pane is not there any more after a restart. A shell starts in its place, and
+/// counts as one: it is idle at its prompt, and its commands can fail or wait for input.
+#[test]
+fn a_shell_in_the_place_of_a_missing_agent_is_a_shell() {
+    let home = Home::new("attngone");
+    let agent = home.dir.join("user/agent");
+    std::fs::write(&agent, "#!/bin/sh\necho at work\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // No agent that may be installed on this computer can be found, whatever is resumed.
+    let path = [("PATH", Some("/usr/bin:/bin"))];
+    let mut srv = Server::start_env(&home, &[], &path);
+    let mut c = srv.client();
+    let resume = json!([agent, "--continue"]);
+    let r = c.call(
+        "run",
+        json!({ "command": [agent], "resume": resume, "agent": "claude" }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    assert_eq!(r["pane"]["resume"], resume);
+    c.wait_text(&id, "at work", 10);
+    drop(c);
+    srv.stop();
+    std::fs::remove_file(&agent).unwrap();
+
+    let srv = Server::start_env(&home, &[], &path);
+    let mut c = srv.client();
+    c.wait_text(&id, "could not start", 10);
+    let st = c.call("state.get", json!({}));
+    assert_eq!(st["panes"][&id]["agent"], Value::Null, "{st}");
+    wait_attn(&mut c, &id, "the shell's prompt", |a| a["need"] == "prompt");
+    c.call("pane.input", json!({ "target": id, "data": "false\n" }));
+    wait_attn(&mut c, &id, "its command", |a| a["finished"] == 1);
 }

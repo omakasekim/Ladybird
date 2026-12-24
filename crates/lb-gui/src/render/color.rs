@@ -131,8 +131,8 @@ pub struct TextTuning {
 }
 
 impl TextTuning {
-    /// Tuned on offscreen renders against a 4x linear-light reference (render/quality_tests.rs,
-    /// numbers in docs/agents/render-v3.md): a little contrast keeps 1x dark-on-light stems
+    /// Tuned on offscreen renders against a 4x linear-light reference
+    /// (render/quality_tests.rs): a little contrast keeps 1x dark-on-light stems
     /// from thinning (ink +9 %, SSIM 0.996 vs 0.966 for the old sRGB blend); Retina needs less.
     pub fn for_scale(scale: f32) -> TextTuning {
         let linear = std::env::var("LADYBIRD_TEXT_BLEND").map_or(true, |v| v != "srgb");

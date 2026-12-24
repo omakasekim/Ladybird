@@ -202,7 +202,7 @@ fn real_shells_and_vi_over_a_slow_link() {
     };
     let dir = tempfile::Builder::new()
         .prefix("lbo")
-        .tempdir_in("/tmp")
+        .tempdir_in(lb_common::testdir::short_root())
         .unwrap();
     let key = dir.path().join("id");
     openssh::keygen(&key, KeyType::Ed25519, KeyFormat::OpenSsh, "").unwrap();
@@ -246,7 +246,10 @@ fn real_shells_and_vi_over_a_slow_link() {
             agent: Agent::Off,
             ..Default::default()
         };
-        let session = Session::connect(&route, &opts).await.unwrap();
+        let session = match Session::connect(&route, &opts).await {
+            Ok(s) => s,
+            Err(e) => panic!("{e:#}\nsshd says:\n{}", srv.log()),
+        };
         tokio::join!(
             drive(&session, "bash --norc --noprofile -i"),
             drive(&session, "zsh -f -i")

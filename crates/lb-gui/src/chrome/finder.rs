@@ -14,7 +14,7 @@ use crate::model::{
     AppState, ContextPick, ContextWhat, Focus, Intent, Overlay, ServerId, sanitize_command,
 };
 use crate::ui::{Icon, Key, Rect, Weight};
-use lb_proto::model::StatusState;
+use lb_proto::model::{Agent, StatusState};
 use serde_json::{Value, json};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -99,8 +99,47 @@ pub const BUILTINS: &[(&str, &str)] = &[
 /// Actions that never appear as plain palette rows (they need arguments or are the palette).
 const HIDDEN: &[&str] = &["palette.open", "mode.enter", "tab.goto", "block.goto"];
 
+/// Other words that find an action, in the languages of the window.
+fn words(action: &str) -> &'static str {
+    match action {
+        "agents.overview" => "claude codex gemini aider 클로드 코덱스 제미나이",
+        "agents.next" => "claude codex gemini aider approval 클로드 코덱스 제미나이 승인",
+        "session.picker" => "panes tabs switch 패널 탭 이동",
+        "config.edit" => "keymap keybindings 키 설정",
+        _ => "",
+    }
+}
+
+/// What finds the pane of an agent, whatever its title says at the moment.
+fn agent_words(a: Agent) -> &'static str {
+    match a {
+        Agent::Claude => "claude agent 클로드 에이전트",
+        Agent::Codex => "codex agent 코덱스 에이전트",
+        Agent::Gemini => "gemini agent 제미나이 에이전트",
+        Agent::Aider => "aider agent 에이전트",
+        Agent::Other => "agent 에이전트",
+    }
+}
+
+/// The keys in a query as the hints write them ("cmd+d" and "⌘d": "⌘D"). None: it names none.
+fn chord(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.contains(['⌘', '⌥', '⌃', '⇧']) {
+        return Some(q.to_uppercase());
+    }
+    let (mods, key) = q.rsplit_once('+')?;
+    if mods.is_empty() || key.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    data::format_keys(q, &mut out);
+    Some(out.to_uppercase())
+}
+
 #[derive(Clone, Debug)]
 enum Act {
+    /// Leaves only the actions that have keys in the list.
+    Keys,
     Action(String, Value),
     Theme(String),
     Focus(Focus),
@@ -217,6 +256,8 @@ pub struct Finder {
     /// Reusable sanitized lines for the selected picker pane preview.
     preview_lines: [String; 3],
     preview_count: usize,
+    /// The palette lists the keyboard shortcuts.
+    keys_only: bool,
     /// Shown instead of "No matches" when the list is empty and nothing is typed.
     empty: String,
     /// Rect of the panel on the last frame.
@@ -273,7 +314,12 @@ impl Finder {
         use crate::a11y::FinderKind as F;
         let (kind, title, placeholder) = match self.kind.as_ref()? {
             Kind::Palette if st.overlays.palette && !st.overlays.settings => {
-                (F::Palette, None, i18n::t(K::PalettePlaceholder).to_owned())
+                let ph = if self.keys_only {
+                    K::PalKeys
+                } else {
+                    K::PalettePlaceholder
+                };
+                (F::Palette, None, i18n::t(ph).to_owned())
             }
             Kind::Picker if st.overlays.picker && !st.overlays.settings => {
                 (F::Picker, None, i18n::t(K::PickerPlaceholder).to_owned())
@@ -351,6 +397,7 @@ impl Finder {
         self.submitted = false;
         self.recent_count = 0;
         self.preview_count = 0;
+        self.keys_only = false;
         self.empty.clear();
     }
 
@@ -358,7 +405,11 @@ impl Finder {
         self.matcher.set_query(&self.field.text);
         let is_palette = matches!(self.kind, Some(Kind::Palette));
         self.recent_count = 0;
-        if is_palette && self.matcher.is_empty() {
+        if self.keys_only && self.matcher.is_empty() {
+            self.ranked.clear();
+            self.ranked
+                .extend((0..self.items.len() as u32).map(|i| (i, 0)));
+        } else if is_palette && self.matcher.is_empty() {
             self.ranked.clear();
             self.recent_scratch.clear();
             for (i, item) in self.items.iter().enumerate() {
@@ -418,6 +469,13 @@ impl Finder {
                     query.split_whitespace().all(|w| hay.contains(w))
                 }
             });
+            // Keys find what they do, and that comes first.
+            if let Some(keys) = chord(&self.field.text) {
+                let has = |i: &u32| self.items[*i as usize].hint.to_uppercase() == keys;
+                self.ranked.retain(|(i, _)| !has(i));
+                let hits = (0..self.items.len() as u32).filter(has).map(|i| (i, 0));
+                self.ranked.splice(0..0, hits);
+            }
         } else {
             self.matcher
                 .rank(self.items.iter().map(|i| i.hay.as_str()), &mut self.ranked);
@@ -489,6 +547,18 @@ impl Finder {
     fn build_palette(&mut self, cx: &Ctx) {
         let st = cx.state;
         self.palette_actions(st);
+        if self.keys_only {
+            self.items.retain(|i| !i.hint.is_empty());
+            return;
+        }
+        let title = i18n::t(K::PalKeys);
+        let mut it = Item::new(title, "", Act::Keys);
+        it.english = i18n::text(i18n::Locale::En, K::PalKeys);
+        it.hay = format!(
+            "{title} {} keys hotkeys keybindings 단축키 키보드",
+            it.english
+        );
+        self.items.push(it);
         let themes = if st.themes.is_empty() {
             crate::theme::builtin()
         } else {
@@ -533,6 +603,11 @@ impl Finder {
             it.hay.push(' ');
             it.hay.push_str(english);
             it.english = english;
+        }
+        let more = words(name);
+        if !more.is_empty() {
+            it.hay.push(' ');
+            it.hay.push_str(more);
         }
         it.key = entry_key(&it.act);
         if let Some(k) = data::binding_for(st, name, &bound) {
@@ -697,6 +772,7 @@ impl Finder {
                         detail.push_str(" · ");
                         detail.push_str(&sv.name);
                     }
+                    let single = data::pane_count(&t.layout) == 1;
                     let pane = t.active_pane.as_ref().and_then(|p| sv.panes.get(p));
                     if let Some(d) = pane.and_then(data::folder).filter(|d| *d != title) {
                         detail = format!("{d} · {detail}");
@@ -705,9 +781,14 @@ impl Finder {
                         let mut it = Item::new(title, detail.clone(), Act::Focus(f));
                         it.status = Some(data::tab_status(t, sv));
                         it.kind = Some(K::PalTab);
+                        // With several panes each has its own row.
+                        if single && let Some(a) = pane.and_then(|p| p.agent) {
+                            it.agent = true;
+                            it.hay.push(' ');
+                            it.hay.push_str(agent_words(a));
+                        }
                         self.items.push(it);
                     }
-                    let single = data::pane_count(&t.layout) == 1;
                     if !single || has_label(t, sv) {
                         data::for_each_pane(&t.layout, &mut |id| {
                             let Some(p) = sv.panes.get(id) else { return };
@@ -731,6 +812,10 @@ impl Finder {
                             it.preview_key = Some(format!("{}/{}", sv.id, id));
                             it.status = Some(p.status.state);
                             it.agent = p.agent.is_some();
+                            if let Some(a) = p.agent {
+                                it.hay.push(' ');
+                                it.hay.push_str(agent_words(a));
+                            }
                             self.items.push(it);
                         });
                     }
@@ -864,7 +949,20 @@ impl Finder {
 
     pub fn draw_palette(&mut self, cx: &mut Ctx, opened: bool) {
         self.ensure(cx, Kind::Palette, opened);
-        match self.draw_list(cx, i18n::t(K::PalettePlaceholder), None, true) {
+        let ph = if self.keys_only {
+            K::PalKeys
+        } else {
+            K::PalettePlaceholder
+        };
+        match self.draw_list(cx, i18n::t(ph), None, true) {
+            Outcome::Chosen(i) if matches!(self.items[i].act, Act::Keys) => {
+                self.open(Kind::Palette);
+                self.keys_only = true;
+                self.build_palette(cx);
+                self.sig = palette_sig(cx);
+                self.rerank(cx.state.now);
+                cx.want_redraw_in(0.0);
+            }
             Outcome::Chosen(i) => {
                 let act = self.items[i].act.clone();
                 if let Some(key) = self.items[i].key.as_deref() {
@@ -985,6 +1083,8 @@ fn has_label(t: &lb_proto::model::Tab, sv: &crate::model::ServerView) -> bool {
 
 fn emit(cx: &mut Ctx, act: Act) {
     match act {
+        // Stays in the palette (draw_palette).
+        Act::Keys => {}
         Act::Action(name, args) => cx.out.push(Intent::Action { name, args }),
         // Kept, like a choice in Settings.
         Act::Theme(n) => cx.out.extend(super::settings::choose_theme(cx.state, &n)),
@@ -1282,15 +1382,17 @@ impl Finder {
             }
             let mut x = top_r.x + 12.0;
             let cy = top_r.y + top_r.h * 0.5;
+            // Dots and agent marks stand in one column.
+            let mid = x + 6.0;
             if item.agent {
                 let c = item.status.map_or(t.text_muted, |s| status_or_muted(t, s));
-                cx.p.icon(Rect::new(x - 1.0, cy - 7.0, 14.0, 14.0), Icon::Agent, c);
+                cx.p.icon(Rect::new(mid - 7.0, cy - 7.0, 14.0, 14.0), Icon::Agent, c);
                 x += 24.0;
             } else if let Some(s) = item.status {
                 if s == StatusState::Idle {
-                    widgets::dot(cx.p, x + DOT * 0.5, cy, DOT, t.idle, None);
+                    widgets::dot(cx.p, mid, cy, DOT, t.idle, None);
                 } else {
-                    widgets::dot(cx.p, x + DOT * 0.5, cy, DOT, t.status(s), None);
+                    widgets::dot(cx.p, mid, cy, DOT, t.status(s), None);
                 }
                 x += 24.0;
             }
@@ -1321,7 +1423,7 @@ impl Finder {
                 cx.m.draw_fit(
                     cx.p,
                     x + tw + 12.0,
-                    top_r.center_v(lh_sm) + 1.0,
+                    top_r.center_v(lh_sm),
                     &item.detail,
                     FONT_SM,
                     Weight::Regular,

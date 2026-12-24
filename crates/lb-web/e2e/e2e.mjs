@@ -1,23 +1,32 @@
 // End-to-end check of the web client in a headless browser (no window, muted).
-// Usage: node e2e.mjs <chrome binary> <repo root> <out dir>   (or: scripts/web-e2e.sh)
+// Usage: node e2e.mjs <chrome binary> <folder of ladybirdd and lb> <out dir>   (or: scripts/web-e2e.sh)
 // Chrome runs with --headless=new and --mute-audio only, driven over CDP by ./cdp.mjs (no
-// packages); its throwaway profile lives in <out dir>/chrome.
+// packages). Only the screenshots stay, in <out dir>.
 // Starts a private ladybirdd (temp LADYBIRD_HOME), opens /app with owner, controller and viewer
 // tokens, and checks rendering, typing, Korean IME composition, paste, tabs/splits, viewer
 // read-only, owner fit-resize and that the CSP raised no violations. See docs/web.md.
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from 'node:net';
 import { deflateSync } from 'node:zlib';
-import { launch } from './cdp.mjs';
+import { freePort, launch } from './cdp.mjs';
 import { v8 } from './v8.mjs';
 import { v9 } from './v9.mjs';
 
-const [chrome, root, out] = process.argv.slice(2);
-const bin = (n) => join(root, 'target', 'debug', n);
-const tmp = (p) => mkdtempSync(join(out, p));
-const home = tmp('lbw-');
+const [chrome, bins, out] = process.argv.slice(2);
+const bin = (n) => join(bins, n);
+// Homes, Chrome's profiles, and what Chrome puts into the temporary folder: all of it is in here and
+// goes at the end. Servers and Chrome have sockets in it, whose path can have no more than 103
+// characters. So it is not in the repository, which may be anywhere, and not in a temporary folder
+// with a long name, such as macOS has.
+const work = mkdtempSync(join(realpathSync(tmpdir().length > 40 ? '/tmp' : tmpdir()), 'lbw-'));
+process.env.TMPDIR = work;
+process.env.MAC_CHROMIUM_TMPDIR = work; // on macOS Chrome asks for this one, and killed it cleans up nothing
+const tmp = (p) => mkdtempSync(join(work, p));
+// The last to go may still write.
+const cleanUp = () => rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+const home = tmp('home-');
 const env = { ...process.env, LADYBIRD_HOME: home, LADYBIRD_NO_OSASCRIPT: '1', SHELL: '/bin/sh' };
 const lb = (...a) => execFileSync(bin('lb'), a, { env, encoding: 'utf8' }).trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -30,20 +39,24 @@ const ok = (name, cond, detail = '') => {
 const server = spawn(bin('ladybirdd'), ['--home', home, '--port', '0', '--no-restore'], { env, stdio: 'ignore' });
 let browser;
 const extra = []; // more servers (the reconnect check)
-// Whatever happens (Ctrl-C, a kill, a hang), every process this run started goes with it.
+// Whatever happens (Ctrl-C, a kill, a hang, an error that nobody catches), every process this run started goes with it.
+let stopping = false;
 function hardStop(why) {
+  if (stopping) return; // what is being stopped can cause more errors
+  stopping = true;
   console.log(`FAIL e2e stopped: ${why}`);
   try { browser?.proc.kill('SIGKILL'); } catch { /* gone */ }
   for (const p of [server, ...extra]) { try { p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM'); } catch { /* gone */ } }
-  setTimeout(() => { rmSync(home, { recursive: true, force: true }); process.exit(2); }, 300);
+  setTimeout(() => { cleanUp(); process.exit(2); }, 300);
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => hardStop(sig));
+process.on('uncaughtException', (e) => hardStop(String(e?.stack ?? e)));
 setTimeout(() => hardStop('watchdog: over 8 minutes'), 8 * 60_000).unref();
 
 // ---- v0.5 helpers ----------------------------------------------------------------------------
 
 // A pane in raw mode (after `setup`, mode sequences) appending every byte it receives to a file.
-const dumps = tmp('lbw-dump-');
+const dumps = tmp('dump-');
 function dumper(label, setup = '') {
   writeFileSync(join(dumps, label), '');
   lb('run', '--split', 'tab', '--label', label, '--', '/bin/sh', '-c',
@@ -51,9 +64,6 @@ function dumper(label, setup = '') {
 }
 const at = (label) => readFileSync(join(dumps, label)).length;
 const received = (label, from = 0) => readFileSync(join(dumps, label)).subarray(from).toString('utf8');
-async function freePort() {
-  return new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
-}
 function png(w, h, rgba) {
   const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
   const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -81,7 +91,7 @@ main: try {
   const viewUrl = lb('share', 'create', '--pane', 'demo', '--read-only', '--web').match(/browser: (\S+)/)?.[1];
 
   // --ignore-certificate-errors (in cdp.mjs): the TLS phase uses ladybirdd's self-signed cert.
-  browser = await launch({ executablePath: chrome, userDataDir: join(out, 'chrome'), port: await freePort() });
+  browser = await launch({ executablePath: chrome, userDataDir: join(work, 'chrome'), port: await freePort() });
 
   async function open(url, w = 1100, h = 700) {
     const page = await browser.newPage();
@@ -102,11 +112,13 @@ main: try {
   }
   const screen = (page) => page.evaluate(() => window.__lb.text());
   const capture = () => lb('capture', 'demo');
-  // LB_E2E_ONLY=v6 runs only the v0.6 checks (quicker while working on them).
+  // LB_E2E_ONLY=v6 runs only the v0.6 checks (quicker while working on them), v9:answer,stays only
+  // these two sections of the v0.9 ones.
   if (process.env.LB_E2E_ONLY === 'v6') { await v6(base, sf, open); break main; }
-  const ctx = { ok, bin, tmp, env, out, chrome, freePort, extra };
-  if (process.env.LB_E2E_ONLY === 'v8') { await v8(ctx); break main; }
-  if (process.env.LB_E2E_ONLY === 'v9') { await v9(ctx); break main; }
+  const [part, sections] = (process.env.LB_E2E_ONLY || '').split(':');
+  const ctx = { ok, bin, tmp, env, out, work, chrome, freePort, extra, only: sections?.split(',') };
+  if (part === 'v8') { await v8(ctx); break main; }
+  if (part === 'v9') { await v9(ctx); break main; }
 
   // ---- controller (share token) --------------------------------------------------------
   const p = await open(shareUrl);
@@ -253,11 +265,10 @@ main: try {
   ok('e2e ran to the end', false, String(e && e.stack || e));
 } finally {
   for (const p of extra) p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM');
-  rmSync(dumps, { recursive: true, force: true });
   await browser?.close().catch(() => {});
   server.kill('SIGTERM');
   await sleep(300);
-  rmSync(home, { recursive: true, force: true });
+  cleanUp();
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
   process.exit(failed ? 1 : 0);
@@ -318,7 +329,7 @@ async function v5(base, sf, open) {
     }
   } catch (e) { ok('mouse section ran', false, String(e.stack || e)); }
 
-  // ---- images: kitty PNG, raw zlib RGBA, sixel (server snapshot) ----
+  // ---- images: kitty PNG, raw zlib RGBA, sixel (decoded in WASM) ----
   try {
     const dir = tmp('lbimg-');
     const b64 = (b) => Buffer.from(b).toString('base64');
@@ -541,7 +552,7 @@ async function v6(base, sf, open) {
     await g.close();
   } catch (e) { ok('resize section ran', false, String(e.stack || e)); }
 
-  // ---- iTerm2 inline image (OSC 1337, decoded by the server, re-attached as kitty) ----
+  // ---- iTerm2 inline images (OSC 1337): the browser gets the file ----
   try {
     const dir = tmp('lbit-');
     const img = png(16, 32, [240, 220, 20, 255]);
@@ -554,6 +565,43 @@ async function v6(base, sf, open) {
     const px = pl[0] ? await pg.evaluate((r, c) => window.__lb.cellPixel(null, r, c), pl[0].row, pl[0].col) : null;
     const yellow = px && px[0] > 180 && px[1] > 160 && px[2] < 80;
     ok('images: iTerm2 inline PNG shows (yellow readback)', pl.length === 1 && yellow, JSON.stringify({ pl, px }));
+    // A JPEG, red on the left and blue on the right, whose EXIF data asks for a quarter turn, which
+    // no terminal makes; then the same colours as sixels.
+    const jpg = readFileSync(join(import.meta.dirname, '..', 'tests', 'fixtures', 'two-halves.jpg'));
+    const exif = Buffer.from('4578696600004d4d002a00000008000101120003000000010006000000000000', 'hex');
+    const turned = Buffer.concat([jpg.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, exif.length + 2]), exif, jpg.subarray(2)]);
+    writeFileSync(join(dir, 'img2'), `J \x1b]1337;File=inline=1:${turned.toString('base64')}\x07K\r\nL \x1bPq#1;2;90;0;0#2;2;0;0;90#1!16~#2!16~\x1b\\M\r\n`);
+    writeFileSync(join(dir, 'run.sh'), `sleep 2; cat ${join(dir, 'img2')}; sleep 600`);
+    lb('run', '--split', 'tab', '--label', 'jpeg', '--', '/bin/sh', join(dir, 'run.sh'));
+    await sleep(300);
+    const pj = await ownerOn('jpeg');
+    await pj.waitForFunction(() => window.__lb.placements().length === 2 && window.__lb.images().filter((i) => i.state === 'ok').length === 2, { timeout: 8000 }).catch(() => {});
+    const pls = (await pj.evaluate(() => window.__lb.placements())).sort((x, y) => x.row - y.row);
+    const cells = [];
+    for (const p of pls) for (const c of [p.col, p.col + p.cols - 1]) cells.push(await pj.evaluate((r, k) => window.__lb.cellPixel(null, r, k), p.row, c));
+    const reddish = (p) => p && p[0] > 150 && p[2] < 90, bluish = (p) => p && p[2] > 150 && p[0] < 90;
+    // A snapshot would bring the JPEG as a PNG (100) or pixels.
+    const direct = await pj.evaluate(() => window.__lb.images().some((i) => i.fmt === 101));
+    ok('images: a JPEG with an orientation and a sixel show red, then blue, with no snapshot', direct && pls.length === 2 && reddish(cells[0]) && bluish(cells[1]) && reddish(cells[2]) && bluish(cells[3]), JSON.stringify({ pls, cells }));
+    await pj.close();
+    // macOS writes file names decomposed: drawn the same as typed text, and copied as they are.
+    const nfc = '한글 가뷁 が é', nfd = nfc.normalize('NFD');
+    writeFileSync(join(dir, 'run.sh'), `printf '%s\\r\\n%s' '${nfc}' '${nfd}'; sleep 600`);
+    lb('run', '--split', 'tab', '--label', 'nfd', '--', '/bin/sh', join(dir, 'run.sh'));
+    await sleep(300);
+    const pn = await ownerOn('nfd');
+    await pn.waitForFunction(() => window.__lb.text(null)?.trim().split('\n').length === 2, { timeout: 8000 }).catch(() => {});
+    await sleep(300);
+    const drawn = await pn.evaluate(() => ({ lines: window.__lb.text(null).trim().split('\n') }));
+    ok('decomposed text keeps its chars in the page', drawn.lines[0].trimEnd() === nfc && drawn.lines[1].trimEnd() === nfd, JSON.stringify(drawn));
+    const same = await pn.evaluate(() => {
+      const px = (r, c) => window.__lb.cellImage(null, r, c);
+      const out = [];
+      for (let c = 0; c < 14; c++) out.push(px(0, c) === px(1, c) && px(0, c) !== null);
+      return { out, inked: px(0, 0) !== px(0, 40) };
+    });
+    ok('decomposed text looks like typed text', same.inked && same.out.every(Boolean), JSON.stringify(same));
+    await pn.close();
     await pg.screenshot({ path: join(out, 'iterm2.png') });
     await pg.close();
     rmSync(dir, { recursive: true, force: true });

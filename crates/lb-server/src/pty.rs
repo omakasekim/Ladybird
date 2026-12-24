@@ -19,13 +19,13 @@ mod ioloop;
 mod gfxread;
 pub mod sane;
 
-use crate::conn::ConnQueue;
+use crate::conn::{ConnQueue, Most, Packed, Plan};
 use crate::server::Server;
 use crate::term::{StatusTracker, TermEvent, Terminal};
 use bytes::Bytes;
-use lb_proto::model::StatusState;
+use lb_proto::model::{Agent, StatusState};
 use parking_lot::{Condvar, Mutex};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -47,6 +47,9 @@ const COMPACT_ROWS: usize = 256;
 /// How long [`PaneRt::renew`] waits for the old output to be parsed. After that the cursor stays
 /// where the old program left it.
 const RENEW_WAIT: Duration = Duration::from_millis(500);
+/// How long a snapshot for a slow client waits for output that is not parsed yet. When a flood is
+/// over that is enough for the rest of it.
+const SETTLE: Duration = Duration::from_millis(250);
 /// Scrollback without the `scrollback_lines` setting.
 pub const SCROLLBACK_LINES: usize = 10_000;
 /// The most `scrollback_lines` may ask for.
@@ -65,6 +68,8 @@ pub struct WaitState {
 pub struct PaneInner {
     pub term: Terminal,
     pub tracker: StatusTracker,
+    /// The agent that runs here, as the model has it.
+    pub agent: Option<Agent>,
     /// Waiting / unread / finished state (attention.rs, v0.6).
     pub attn: crate::attention::Attn,
     /// Scrollback changed since the last flush.
@@ -81,6 +86,19 @@ impl PaneInner {
         self.stamps += 1;
         self.stamps
     }
+
+    /// When the screen is to be looked at next, for the status or for the question.
+    pub fn look_due(&self) -> Option<Instant> {
+        let status = self.tracker.next_deadline();
+        let question = self.attn.look_due(&self.tracker);
+        [status, question].into_iter().flatten().min()
+    }
+
+    /// Another program runs in the foreground.
+    pub fn set_agent(&mut self, agent: Option<Agent>) {
+        self.agent = agent;
+        self.tracker.set_agent(agent.is_some());
+    }
 }
 
 /// The stamps of the status and the attention state published last.
@@ -88,6 +106,8 @@ impl PaneInner {
 pub struct Published {
     pub status: u64,
     pub attention: u64,
+    /// `Standing::followed` at that status.
+    pub questions: u64,
 }
 
 /// Whether `stamp` is later than the last one published, which it then is.
@@ -114,6 +134,21 @@ struct FeedQ {
     closed: bool,
     subs: Vec<Arc<ConnQueue>>,
     last_bell: Option<Instant>,
+}
+
+impl FeedQ {
+    /// Output that is not parsed yet, for the end of a snapshot; `None` if it is too much for that.
+    fn unparsed(&self, plan: &Plan) -> Option<Vec<Bytes>> {
+        let fits = self.restoring || self.pending_bytes <= plan.output;
+        fits.then(|| self.pending.iter().cloned().collect())
+    }
+
+    /// What came after the first `had` chunks of it, for a client whose snapshot ends there.
+    fn send_rest(&self, pane: u32, conn: &ConnQueue, had: Option<usize>) {
+        for b in self.pending.iter().skip(had.unwrap_or(usize::MAX)) {
+            conn.push_data(pane, b);
+        }
+    }
 }
 
 /// Input waiting for the PTY (written by the I/O loop).
@@ -174,7 +209,7 @@ pub struct PaneRt {
     /// (last scrollback flush, its cost): expensive snapshots back off.
     flush: Mutex<(Option<Instant>, Duration)>,
     /// Turns kitty graphics file transmissions into direct ones before anything sees the
-    /// output, so no terminal (and no remote GUI) reads files (graphics agent; docs/graphics.md).
+    /// output, so no terminal (and no remote GUI) reads files (docs/graphics.md).
     gfx_files: Mutex<lb_term::graphics::FileRewriter>,
     /// Output waiting for those file reads, which run on a worker (`gfxread`), not on the
     /// I/O loop. Lock order: `feed` before `gfx_q`.
@@ -188,6 +223,12 @@ pub struct PaneRt {
 const SENT_VALID: Duration = Duration::from_secs(60);
 
 impl PaneRt {
+    /// Tell the status whether the pane runs an interactive shell, before its first output.
+    pub fn set_shell(&self, command: &[String]) {
+        let shell = is_interactive_shell(command);
+        self.inner.lock().tracker.set_shell(shell);
+    }
+
     /// `pane.input` is about to write: a `wait { fresh }` that follows counts from here.
     pub fn note_sent(&self) {
         let ends = self.wait_tx.borrow().ends;
@@ -202,7 +243,8 @@ impl PaneRt {
     }
 
     pub fn new(num: u32, cols: u16, rows: u16, is_agent: bool) -> Arc<PaneRt> {
-        Self::with_scrollback(num, cols, rows, is_agent, SCROLLBACK_LINES)
+        let agent = is_agent.then_some(Agent::Other);
+        Self::with_scrollback(num, cols, rows, agent, SCROLLBACK_LINES)
     }
 
     /// [`PaneRt::new`] keeping `lines` of scrollback (setting `scrollback_lines`).
@@ -210,7 +252,7 @@ impl PaneRt {
         num: u32,
         cols: u16,
         rows: u16,
-        is_agent: bool,
+        agent: Option<Agent>,
         lines: usize,
     ) -> Arc<PaneRt> {
         let (wait_tx, _) = watch::channel(WaitState {
@@ -225,7 +267,8 @@ impl PaneRt {
             inner: Mutex::new(PaneInner {
                 // Same bounds as `resize`: a crafted state.json or journal could ask for 65535x65535.
                 term: Terminal::new(cols.clamp(2, 1000), rows.clamp(1, 500), lines),
-                tracker: StatusTracker::new(is_agent),
+                tracker: StatusTracker::new(agent.is_some()),
+                agent,
                 attn: Default::default(),
                 dirty: false,
                 stamps: 0,
@@ -364,18 +407,48 @@ impl PaneRt {
         self.in_space.notify_waiters();
     }
 
-    /// Terminal state as bytes, including output not parsed yet. Call with `inner` locked.
-    fn snapshot_locked(inner: &mut PaneInner, f: &FeedQ) -> Vec<u8> {
+    /// Terminal state as bytes, with the newest `lines` lines of history. Call with `inner` locked.
+    fn parsed(&self, inner: &mut PaneInner, lines: usize) -> Vec<u8> {
         // Nothing is parsed before a restored pane's snapshot: that is where it starts.
-        let mut snap = if f.restoring {
-            Vec::new()
-        } else {
-            inner.term.snapshot()
-        };
-        for b in &f.pending {
+        match self.feed.lock().restoring {
+            true => Vec::new(),
+            false => inner.term.snapshot_last(lines),
+        }
+    }
+
+    /// Terminal state as bytes and what is not parsed yet, and how many chunks that is
+    /// ([`FeedQ::unparsed`]). Call with `inner` locked: more output may come, but the parser takes
+    /// none of it away.
+    fn all_of(&self, inner: &mut PaneInner, plan: &Plan, lines: usize) -> (Vec<u8>, Option<usize>) {
+        let mut snap = self.parsed(inner, lines);
+        let raw = self.feed.lock().unparsed(plan);
+        for b in raw.iter().flatten() {
             snap.extend_from_slice(b);
         }
-        snap
+        (snap, raw.map(|r| r.len()))
+    }
+
+    /// The same as `plan` wants it for `conn`: history is left out until it fits. The I/O loop,
+    /// which has other panes to read from, does not have to wait for this.
+    fn packed(
+        &self,
+        inner: &mut PaneInner,
+        conn: &ConnQueue,
+        plan: &Plan,
+    ) -> (Packed, Option<usize>) {
+        let mut lines = plan.lines;
+        let mut tries = 0;
+        loop {
+            let (snap, had) = self.all_of(inner, plan, lines);
+            let packed = conn.pack(snap);
+            tries += 1;
+            if packed.size() <= plan.bytes || lines == 0 || tries == 4 {
+                return (packed, had);
+            }
+            // A little less than that share of them: the screen is always there.
+            let all = lines.min(inner.term.primary_history()) as f64;
+            lines = (all * 0.9 * plan.bytes as f64 / packed.size() as f64) as usize;
+        }
     }
 
     /// Flush at most every 2 s, and no more than ~5% of the time for costly snapshots.
@@ -398,23 +471,36 @@ impl PaneRt {
     /// Full snapshot (parsed state plus pending output); clears the dirty flag.
     pub fn snapshot_all(&self) -> Vec<u8> {
         let mut inner = self.inner.lock();
-        let f = self.feed.lock();
         inner.dirty = false;
-        Self::snapshot_locked(&mut inner, &f)
+        self.all_of(&mut inner, &Plan::ALL, usize::MAX).0
     }
 
-    /// Subscribe `conn` and return the snapshot it starts from; `then` runs while both locks
-    /// are held (queue the response there so no output can overtake it).
-    pub fn attach(&self, conn: &Arc<ConnQueue>, then: impl FnOnce(Vec<u8>, &lb_term::Terminal)) {
+    /// Subscribe `conn` and queue its response, which `answer` makes from the snapshot it starts
+    /// from, so that no output can overtake it; the number is the size of the snapshot as sent.
+    /// A client that names the `most` it wants acks the snapshot, and when much output is not
+    /// parsed yet, it gets that with a second one.
+    /// This takes a while: not for a runtime worker.
+    pub fn attach(
+        &self,
+        conn: &Arc<ConnQueue>,
+        most: Option<Most>,
+        answer: impl FnOnce(Packed, &lb_term::Terminal) -> (String, usize),
+    ) {
+        let plan = most.map_or(Plan::ALL, |m| conn.attach_plan(self.num, m));
         let mut inner = self.inner.lock();
+        let (packed, had) = self.packed(&mut inner, conn, &plan);
+        let (text, size) = answer(packed, &inner.term);
         let mut f = self.feed.lock();
-        let snap = Self::snapshot_locked(&mut inner, &f);
         if !f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) {
             f.subs.push(conn.clone());
         }
         conn.attached.lock().insert(self.num);
         conn.drop_pane(self.num);
-        then(snap, &inner.term);
+        conn.push_json(text.into());
+        if most.is_some() {
+            conn.attached(self.num, size, had.is_none());
+        }
+        f.send_rest(self.num, conn, had);
     }
 
     pub fn detach(&self, conn: &Arc<ConnQueue>) {
@@ -424,15 +510,23 @@ impl PaneRt {
     }
 
     /// After a queue overflow: queue a fresh snapshot for `conn`, atomically with new output.
+    /// This takes a while: not for a runtime worker.
     pub fn resync(&self, conn: &Arc<ConnQueue>) {
-        let mut inner = self.inner.lock();
-        let f = self.feed.lock();
-        if f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) {
-            let snap = Self::snapshot_locked(&mut inner, &f);
-            conn.finish_resync(self.num, Some(snap));
-        } else {
-            conn.finish_resync(self.num, None);
+        let plan = conn.plan(self.num);
+        if plan.slow() {
+            // Output that is not parsed yet would go out as it is, up to 4 MiB of it.
+            self.drain(SETTLE);
         }
+        let mut inner = self.inner.lock();
+        let (packed, had) = self.packed(&mut inner, conn, &plan);
+        let f = self.feed.lock();
+        if !f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) || !conn.is_behind(self.num) {
+            // Detached, or attached again, which gave it a snapshot.
+            conn.finish_resync(self.num, None, false);
+            return;
+        }
+        conn.finish_resync(self.num, Some(packed), had.is_none());
+        f.send_rest(self.num, conn, had);
     }
 
     /// Drop every subscriber and keep the pane running (an undoable close, closed.rs).
@@ -589,7 +683,20 @@ impl PaneRt {
                 pixel_height,
             });
         }
-        self.inner.lock().term.resize(cols, rows);
+        let due = {
+            let mut g = self.inner.lock();
+            let inner = &mut *g;
+            let now = Instant::now();
+            inner
+                .attn
+                .on_resize(now, || crate::ask::Screen::of(&inner.term, inner.agent));
+            inner.term.resize(cols, rows);
+            inner.tracker.on_resize(now);
+            inner.look_due()
+        };
+        if let Some(srv) = self.srv.get().and_then(Weak::upgrade) {
+            srv.look_by(due);
+        }
     }
 
     #[cfg(unix)]
@@ -710,6 +817,25 @@ fn forwarded_agent(
     None
 }
 
+/// A new terminal. While several programs open terminals, macOS refuses one now and then (error -6,
+/// about 1 in 2800 with eight at it) although hundreds are free, and the next try gets it. Besides,
+/// a computer has a limited number (`kern.tty.ptmx_max`, 511), and others may close some in a moment.
+fn open(size: PtySize) -> anyhow::Result<PtyPair> {
+    retry(|| native_pty_system().openpty(size))
+}
+
+/// Up to six tries within 310 ms.
+fn retry<T>(mut f: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let mut wait = Duration::from_millis(10);
+    loop {
+        match f() {
+            Err(_) if wait <= Duration::from_millis(160) => std::thread::sleep(wait),
+            r => return r,
+        }
+        wait *= 2;
+    }
+}
+
 /// Start the pane's process. Returns its pid.
 pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Result<Option<u32>> {
     let size = PtySize {
@@ -718,7 +844,7 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
         pixel_width: 0,
         pixel_height: 0,
     };
-    let pair = native_pty_system().openpty(size)?;
+    let pair = open(size)?;
     let Some(prog) = spec.argv.first() else {
         anyhow::bail!("empty command")
     };
@@ -923,9 +1049,11 @@ fn worker(p: &'static Pool) {
 /// pane stays scheduled and goes to the back of the queue, so one flood can't starve others).
 fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     let srv = rt.srv.get().and_then(Weak::upgrade);
-    let now = Instant::now();
-    let status = {
+    let (now, status, attn, due) = {
         let mut g = rt.inner.lock();
+        // Not before: somebody else may have kept the lock for long, and the screen has settled when nothing
+        // came for a while after this.
+        let now = Instant::now();
         let mut snapshot = false;
         let resume = {
             let mut f = rt.feed.lock();
@@ -980,6 +1108,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                     TermEvent::Status { state, reason } => {
                         inner.tracker.on_protocol(*state, reason.clone())
                     }
+                    TermEvent::Prompt => inner.tracker.on_prompt(),
                     TermEvent::CommandStart { .. } => inner.tracker.on_command_start(now),
                     TermEvent::CommandEnd { exit_code, .. } => {
                         inner.tracker.on_command_end(now, *exit_code)
@@ -988,7 +1117,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                 };
             }
             changed |= inner.tracker.on_output(now, &c);
-            inner.attn.on_output(now);
+            inner.attn.on_output(now, &c);
         }
         inner.dirty = true;
         // Attention is re-derived only when an event or a status change may have moved it.
@@ -998,9 +1127,9 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
             }
             _ => None,
         };
-        (changed.then(|| crate::server::tracked(inner)), attn)
+        let status = changed.then(|| crate::server::tracked(inner));
+        (now, status, attn, inner.look_due())
     };
-    let (status, attn) = status;
     rt.feed.lock().parsing = false;
     rt.feed_cv.notify_all();
     let Some(srv) = srv else { return false };
@@ -1012,7 +1141,8 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     if !rt.dirty.swap(true, Ordering::Relaxed) {
         srv.scroll_dirty.notify_one();
     }
-    if srv.ticker_idle.swap(false, Ordering::SeqCst) || status.is_some() {
+    srv.look_by(due);
+    if status.is_some() {
         srv.tick.notify_one();
     }
     if status.is_some() || attn.is_some() {
@@ -1176,4 +1306,127 @@ pub fn resolve_argv(argv: Vec<String>) -> Vec<String> {
 fn on_path(prog: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conn::Out;
+
+    #[test]
+    fn a_terminal_that_is_refused_for_a_moment_is_asked_for_again() {
+        let mut left = 3;
+        let got = retry(|| {
+            left -= 1;
+            anyhow::ensure!(left == 0, "failed to openpty");
+            Ok(7)
+        });
+        assert_eq!(got.unwrap(), 7);
+        let (mut tries, t) = (0, Instant::now());
+        let r: anyhow::Result<()> = retry(|| {
+            tries += 1;
+            anyhow::bail!("no more terminals")
+        });
+        assert_eq!(r.unwrap_err().to_string(), "no more terminals");
+        assert_eq!(tries, 6);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Whoever has the lock of a pane may keep it for long when the computer is busy. What a program printed
+    /// meanwhile is on the screen only after that, and has not settled before the time for it is over.
+    #[test]
+    fn output_is_as_new_as_the_screen_that_shows_it() {
+        let home = lb_common::testdir::TestDir::new("late");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.to_path_buf(), "t".into(), tokio.handle().clone());
+        let srv = Arc::new(srv);
+        let rt = PaneRt::new(1, 80, 24, false);
+        spawn_parser(&srv, &rt).unwrap();
+        let (begin, free) = {
+            let _busy = rt.inner.lock();
+            let begin = Instant::now();
+            rt.push_output(Bytes::from_static(b"Continue? [y/N] "), None);
+            std::thread::sleep(Duration::from_millis(100));
+            (begin, Instant::now())
+        };
+        let (due, settle) = loop {
+            let g = rt.inner.lock();
+            if !g.term.row_text(0).trim().is_empty() {
+                break (g.look_due().unwrap(), g.tracker.settle());
+            }
+            drop(g);
+            assert!(begin.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(due >= free + settle, "{:?} too early", free + settle - due);
+    }
+
+    /// Nobody waits for a snapshot to be put together. Output that comes meanwhile is in neither
+    /// the snapshot nor lost: it comes right after it.
+    #[test]
+    fn output_during_a_snapshot_comes_after_it() {
+        let home = lb_common::testdir::TestDir::new("fit");
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let srv = Server::new(home.to_path_buf(), "t".into(), tokio.handle().clone());
+        let srv = Arc::new(srv);
+        let rt = PaneRt::new(1, 80, 24, false);
+        spawn_parser(&srv, &rt).unwrap();
+        let conn = ConnQueue::new(1);
+        let mut items = VecDeque::new();
+        rt.attach(&conn, None, |_, _| {
+            rt.push_output(Bytes::from_static(b"0\r\n"), None);
+            ("answer".into(), 0)
+        });
+        conn.take(&mut items);
+        assert!(matches!(items.pop_front(), Some(Out::Json(m)) if *m == *"answer"));
+        assert!(matches!(items.pop_front(), Some(Out::Data(1, b)) if b == "0\r\n"));
+        assert!(items.is_empty());
+
+        // Counting up, while the client falls behind again and again, until some of it has come while a
+        // snapshot was made. How soon that is depends on what else the computer has to do.
+        let late = Arc::new(AtomicBool::new(false));
+        let count = std::thread::spawn({
+            let (rt, late) = (rt.clone(), late.clone());
+            move || {
+                let (t, mut n) = (Instant::now(), 0);
+                let more = |n| n < 60_000 || !late.load(Ordering::Relaxed);
+                while more(n) && t.elapsed() < Duration::from_secs(60) {
+                    n += 1;
+                    rt.push_output(Bytes::from(format!("{n}\r\n")), None);
+                }
+                n
+            }
+        });
+        let mut shown = Terminal::new(80, 24, SCROLLBACK_LINES);
+        shown.feed(b"0\r\n");
+        let mut lines = Vec::<usize>::new();
+        let mut last = false;
+        while !last {
+            last = count.is_finished();
+            let too_much = Bytes::from(vec![0; crate::conn::DATA_LIMIT + 1]);
+            conn.push_data(1, &too_much);
+            assert!(conn.is_behind(1));
+            rt.resync(&conn);
+            conn.take(&mut items);
+            for o in items.drain(..) {
+                match o {
+                    Out::Snapshot(1, s) => {
+                        shown = Terminal::new(80, 24, SCROLLBACK_LINES);
+                        shown.feed_snapshot(&s);
+                    }
+                    Out::Data(1, b) => {
+                        late.store(true, Ordering::Relaxed);
+                        shown.feed(&b);
+                    }
+                    _ => panic!("only output and snapshots"),
+                }
+            }
+            let text = shown.text(true, Some(3000));
+            lines = text.lines().map(|l| l.parse().unwrap()).collect();
+            assert!(lines.windows(2).all(|w| w[1] == w[0] + 1), "{text}");
+        }
+        assert_eq!(lines.last(), Some(&count.join().unwrap()));
+        let late = late.load(Ordering::Relaxed);
+        assert!(late, "nothing came while a snapshot was made");
+    }
 }

@@ -42,6 +42,26 @@ fn copy_then(cols: u16, rows: u16, input: &[u8], then: &[u8]) -> (Terminal, Term
     (a, b)
 }
 
+/// A new terminal fed a snapshot of the newest `lines` lines of `a`, which loses the others: the
+/// two must be the same.
+#[track_caller]
+fn newest(a: &mut Terminal, lines: usize) -> Terminal {
+    let older = (a.top_abs() - a.first_stored_line()) as usize > lines;
+    let snapshot = a.snapshot_last(lines);
+    let mut b = Terminal::new(a.cols(), a.rows(), a.scrollback);
+    b.feed_snapshot(&snapshot);
+    a.set_scrollback(lines);
+    if let Some(d) = a.difference(&mut b, false) {
+        panic!("{d}\n{lines} lines, snapshot {}", escape(&snapshot));
+    }
+    let end = snapshot.windows(HIDDEN.len()).position(|w| w == HIDDEN);
+    let letters = end.map_or(&[][..], |at| &snapshot[at + HIDDEN.len()..]);
+    let letters = letters.split(|b| *b == 0x1b).next().unwrap_or(&[]);
+    let said = letters.contains(&(OLDER as u8));
+    assert_eq!(said, older, "{lines} lines, letters {}", escape(letters));
+    b
+}
+
 #[test]
 fn plain_output_needs_no_exact_part() {
     for input in [
@@ -250,7 +270,7 @@ fn pieces_and_output_behind_the_snapshot() {
 fn damaged_exact_parts_are_harmless() {
     let mut a = Terminal::new(6, 3, 5);
     a.feed("한글\r\n\x1b[31mab\t\x1b[1;1r\x1b[3;6HZZ\x1b[?1049h\x1b7x".as_bytes());
-    let mut p = diff(&mut a, &mut Terminal::new(6, 3, 5));
+    let mut p = diff(&mut a, &mut Terminal::new(6, 3, 5), usize::MAX);
     // Different screens are never compared; fill in what a patch can hold.
     p.history = Some(3);
     p.repeat = Some('한');
@@ -364,6 +384,94 @@ fn a_client_with_less_scrollback_shows_the_same_screen() {
     }
 }
 
+#[test]
+fn a_snapshot_of_the_newest_lines() {
+    let mut whole = Terminal::new(10, 4, 5000);
+    for i in 0..3000 {
+        whole.feed(format!("\x1b[3{}mline {i} 한글 wraps\x1b[0m\r\n", i % 8).as_bytes());
+    }
+    for end in [
+        "$ ",
+        // Only the exact part can say these.
+        "\x1b[1;1r\x1b[4;10HZZ",
+        "\x1b[?1049h\x1b7full",
+        "\x1b[?47h\x1b(A\x1b7\x1b(B",
+    ] {
+        whole.feed(end.as_bytes());
+        for lines in [0, 1, 2, 3, 100, 2500, 5000, usize::MAX] {
+            let mut a = Terminal::new(10, 4, 5000);
+            a.feed_snapshot(&whole.snapshot());
+            let all = a.text(true, None);
+            let mut b = newest(&mut a, lines);
+            let last = b.text(true, None);
+            assert!(all.ends_with(&last), "{lines} lines: {last}");
+            b.set_scrollback(a.scrollback);
+            for t in [&mut a, &mut b] {
+                t.feed(b"\x1b[?1049l\x1b[r\x1b[9;9H\r\nmore");
+            }
+            assert_eq!(a.difference(&mut b, false), None, "{lines} lines");
+        }
+    }
+}
+
+/// Images that are to be seen above the lines sent stay away; one on the screen comes with the
+/// lines it begins in, or with those of the image it hangs on.
+#[test]
+fn images_of_the_newest_lines() {
+    let show = |id: u32, rows: u32| {
+        format!("\x1b_Ga=T,f=24,s=1,v=1,i={id},c=2,r={rows},q=2;AAAA\x1b\\\r\n")
+    };
+    let lines = "line\r\n".repeat(20);
+    let begin = [
+        show(1, 2),
+        lines.clone(),
+        show(2, 3),
+        // Sent, but not shown yet.
+        "\x1b_Ga=t,f=24,s=1,v=1,i=9,q=2;AAAA\x1b\\".into(),
+        lines.clone(),
+    ]
+    .concat();
+    let ids = |s: &[u8]| -> Vec<u32> {
+        let s = escape(s);
+        let has = |id: &u32| s.contains(&format!("a=t,q=2,i={id},"));
+        (1..10).filter(has).collect()
+    };
+    let mut a = Terminal::new(10, 4, 100);
+    a.feed(begin.as_bytes());
+    assert_eq!(ids(&a.snapshot()), [1, 2, 9]);
+    assert_eq!(ids(&a.snapshot_last(30)), [2, 9]);
+    assert_eq!(ids(&a.snapshot_last(3)), [9]);
+    // Seven rows high, two of them on the screen.
+    a.feed(show(3, 7).as_bytes());
+    a.feed(b"end\r\n");
+    let s = a.snapshot_last(1);
+    assert_eq!(ids(&s), [3, 9]);
+    for exact in [true, false] {
+        let mut b = Terminal::new(10, 4, 100);
+        match exact {
+            true => drop(b.feed_snapshot(&s)),
+            false => drop(b.feed(&s)),
+        }
+        let at = |t: &Terminal| {
+            let p = t.graphics().placements().last().unwrap();
+            (p.image_id, p.line - t.top_abs(), p.rows)
+        };
+        assert_eq!(b.graphics().placements().len(), 1);
+        assert_eq!(at(&b), at(&a));
+        assert_eq!(at(&b), (3, -5, 7));
+        assert_eq!(b.history_size(), 5);
+    }
+    // Ten lines below an image that has left the screen by far.
+    a.feed(format!("{lines}\x1b_Ga=p,i=9,P=3,V=26,q=2\x1b\\{}", "x\r\n").as_bytes());
+    let child = a.graphics().placements().last().unwrap();
+    assert!(child.parent.is_some() && child.line >= a.top_abs());
+    let mut b = Terminal::new(10, 4, 100);
+    b.feed(&a.snapshot_last(0));
+    assert_eq!(b.graphics().placements().len(), 2);
+    let child = b.graphics().placements().last().unwrap();
+    assert!(child.parent.is_some() && child.line >= b.top_abs());
+}
+
 /// The state of a VT420 and xterm: margins, protection, national sets, saved modes.
 #[test]
 fn margins_protection_and_sets() {
@@ -426,6 +534,41 @@ fn margins_protection_and_sets() {
     let old = Patch::decode(&raw[..raw.len() - 3]).expect("a shorter exact part");
     assert!(old.national.is_none() && old.wrapped.is_empty() && old.modes.is_empty());
     assert_eq!(old.repeat, Some('x'));
+}
+
+/// Tab stops right of the screen, and the alternate screen that mode 47 comes back to.
+#[test]
+fn what_a_resize_or_mode_47_brings_back() {
+    let mut a = Terminal::new(40, 4, 50);
+    a.feed(b"\x1b[?47h\x1b[2;3Hkept \x1b[31mred\x1b[?47lmain\x1b[3g\x1b[1;31H\x1bH\x1b[1;5H\x1bH");
+    a.resize(20, 4);
+    let mut b = Terminal::new(20, 4, 50);
+    b.feed_snapshot(&a.snapshot());
+    assert_eq!(a.difference(&mut b, false), None);
+    for t in [&mut a, &mut b] {
+        t.resize(60, 4);
+        t.feed(b"\x1b[?47h\x1b[1;1H\t1\t2\t3");
+        assert_eq!(t.row_text(0).find('2'), Some(30));
+        assert_eq!(t.row_text(0).len(), 60);
+        assert_eq!(t.row_text(1), "  kept red");
+    }
+    assert_eq!(a.difference(&mut b, false), None);
+    // The output alone says that TBC 3 was used, so this has to say that the rest is as it was.
+    let (mut a, mut b) = copy(20, 2, 50, b"\x1b[9G\x1b[g");
+    a.resize(40, 2);
+    b.resize(40, 2);
+    assert_eq!(a.difference(&mut b, false), None);
+    assert!(b.mode_state.tabs[24] && !b.mode_state.tabs[8]);
+}
+
+/// The cursor that DECSC saved before `CSI ? 47 h` stays on the screen when that gets smaller.
+#[test]
+fn a_cursor_saved_before_mode_47_survives_a_smaller_screen() {
+    let mut t = Terminal::new(40, 10, 50);
+    t.feed(b"\x1b[10;40H\x1b7\x1b[?47h");
+    t.resize(10, 3);
+    t.feed(b"\x1b[?47l\x1b8x");
+    assert_eq!(t.row_text(2), "         x");
 }
 
 /// Random programs that use all of it, cut anywhere: the copy is the same and stays so.
@@ -520,8 +663,14 @@ fn random_programs_with_margins_and_rectangles() {
         "\x1b[?1049l",
         "\x1b[?47h",
         "\x1b[?47l",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
         "\x1b[!p",
         "\x1b[3b",
+        "\x1b[3g",
+        "\x1b[g",
+        "\x1bH",
+        "\x1b[?5W",
     ];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut below = |n: usize| {
@@ -540,6 +689,30 @@ fn random_programs_with_margins_and_rectangles() {
         }
         let (cols, rows) = (2 + below(9) as u16, 1 + below(6) as u16);
         let input = &input.as_bytes()[..end];
+        if case % 8 == 7 {
+            // Resized before the snapshot was taken, and again after it.
+            let (cols2, rows2) = (2 + below(30) as u16, 1 + below(6) as u16);
+            let mut a = Terminal::new(cols2, rows2, 50);
+            a.feed(input);
+            a.resize(cols, rows);
+            a.feed(then.as_bytes());
+            let mut b = Terminal::new(cols, rows, 50);
+            b.feed_snapshot(&a.snapshot());
+            a.forget_stale_repeat();
+            b.forget_stale_repeat();
+            let show = format!("input {} then {}", escape(input), escape(then.as_bytes()));
+            if let Some(d) = a.difference(&mut b, false) {
+                panic!("{d}\n{cols2}x{rows2} to {cols}x{rows}, {show}");
+            }
+            newest(&mut a, below(8));
+            b.set_scrollback(a.scrollback);
+            for t in [&mut a, &mut b] {
+                t.resize(cols2, rows);
+                t.feed(b"\x1b[?47h\x1b[H\t1\t2\t3");
+            }
+            assert_eq!(a.text(false, None), b.text(false, None), "{show}");
+            continue;
+        }
         let (mut a, mut b) = copy(cols, rows, 50, input);
         a.forget_stale_repeat();
         b.forget_stale_repeat();
@@ -552,5 +725,6 @@ fn random_programs_with_margins_and_rectangles() {
                 escape(then.as_bytes())
             );
         }
+        newest(&mut a, below(8));
     }
 }

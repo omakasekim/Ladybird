@@ -193,6 +193,9 @@ pub struct Trace {
     pub frame_us: u64,
 }
 
+/// Time between two frames of a window that nobody sees.
+const HIDDEN_FRAME: Duration = Duration::from_secs(1);
+
 pub struct App {
     pub(crate) proxy: Proxy,
     pub(crate) t0: Instant,
@@ -268,6 +271,8 @@ pub struct App {
     pub(crate) auto_session: bool,
     pub(crate) last_frame: Instant,
     pub(crate) frame_interval: Duration,
+    /// Nothing of the window is to be seen (covered, minimized, on another space).
+    occluded: bool,
     pub(crate) paced: bool,
     pub(crate) force_resize: HashSet<PaneKey>,
     pub(crate) config_from_server: bool,
@@ -512,6 +517,7 @@ impl App {
             auto_session: false,
             last_frame: now,
             frame_interval: Duration::from_micros(8_333),
+            occluded: false,
             paced: false,
             force_resize: HashSet::new(),
             config_from_server: false,
@@ -1612,17 +1618,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.pump();
         }
         if !matches!(cause, StartCause::Init) {
-            let now = Instant::now();
-            let inputs = self.sched_inputs();
-            let mut sched = self.sched();
-            let wake = sched.on_wake(now, &inputs);
-            self.apply_sched(sched);
-            if wake.clear_redraw_at {
-                self.redraw_at = None;
-            }
-            if wake.should_redraw() {
-                self.redraw();
-            }
+            self.on_timers();
         }
     }
 
@@ -1651,19 +1647,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.pump_paste();
         self.search_tick();
         if self.needs_redraw && self.window.is_some() {
-            let due = self.last_frame + self.frame_interval;
-            // An echo of a key just sent skips the pacing slot (once per interval).
-            let early = now < due && self.parse.early_frame_ok(now, self.frame_interval);
-            if self.paced && now < due && !early {
-                // At most one frame per display refresh; the rest coalesce into it.
-                self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
-            } else {
-                if self.redraw_at.is_some_and(|t| t <= now) {
-                    self.redraw_at = None;
-                }
-                self.last_frame = now;
-                self.frame();
-            }
+            self.draw_when_due(now);
         }
         let now = Instant::now();
         match self.next_deadline(now) {
@@ -1679,6 +1663,45 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// The timers that are due.
+    fn on_timers(&mut self) {
+        let now = Instant::now();
+        let inputs = self.sched_inputs();
+        let mut sched = self.sched();
+        let wake = sched.on_wake(now, &inputs);
+        self.apply_sched(sched);
+        if wake.clear_redraw_at {
+            self.redraw_at = None;
+        }
+        if wake.should_redraw() {
+            self.redraw();
+        }
+    }
+
+    /// The frame that was asked for, or a time for it: not more of them than the display shows, and
+    /// few while nobody sees the window.
+    fn draw_when_due(&mut self, now: Instant) {
+        let hidden = self.occluded;
+        let every = if hidden {
+            HIDDEN_FRAME
+        } else {
+            self.frame_interval
+        };
+        let due = self.last_frame + every;
+        // An echo of a key just sent skips the pacing slot (once per interval).
+        let early = !hidden && now < due && self.parse.early_frame_ok(now, self.frame_interval);
+        if (self.paced || hidden) && now < due && !early {
+            // At most one frame per display refresh; the rest coalesce into it.
+            self.redraw_at = Some(self.redraw_at.map_or(due, |t| t.min(due)));
+        } else {
+            if self.redraw_at.is_some_and(|t| t <= now) {
+                self.redraw_at = None;
+            }
+            self.last_frame = now;
+            self.frame();
+        }
+    }
+
     fn on_user_event(&mut self, ev: UserEvent) {
         match ev {
             UserEvent::Wake => self.pump(),
@@ -1760,6 +1783,15 @@ impl App {
                 self.state.scale = scale_factor as f32;
                 self.reload_fonts();
             }
+            WindowEvent::Occluded(hidden) => {
+                self.occluded = hidden;
+                if !hidden {
+                    // What changed meanwhile, at once.
+                    let now = Instant::now();
+                    self.last_frame = now.checked_sub(HIDDEN_FRAME).unwrap_or(now);
+                    self.redraw();
+                }
+            }
             WindowEvent::Focused(f) => {
                 self.focused_window = f;
                 if f {
@@ -1804,7 +1836,6 @@ impl App {
             }
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             WindowEvent::DroppedFile(path) => self.dropped(path),
-            WindowEvent::Occluded(false) => self.redraw(),
             WindowEvent::ThemeChanged(t) => {
                 self.system_dark = Some(t == winit::window::Theme::Dark);
                 self.pick_theme();
@@ -1859,28 +1890,44 @@ impl App {
         self.jump_tick();
     }
 
+    /// Goes on with the searches of the panes. A finished one goes on when its pane prints something.
     fn step_searches(&mut self) {
         let mut changed = false;
         let focus = self.focused_key();
+        let now = Instant::now();
+        let mut wait: Option<Instant> = None;
         for (k, v) in self.panes.iter_mut() {
             let Some(s) = &mut v.search else { continue };
             if s.search.is_done() {
-                continue;
+                // The output of one command block is what it was.
+                let Some(due) = s.due().filter(|_| v.blocks.search_scope.is_none()) else {
+                    continue;
+                };
+                if now < due {
+                    wait = Some(wait.map_or(due, |w| w.min(due)));
+                    continue;
+                }
+                s.renew(&v.term.lock(), now);
             }
             let done = s.search.step(&v.term.lock(), 4000);
             changed = true;
-            if Some(k) == focus.as_ref() {
-                if let Some(sv) = &mut self.state.search {
+            let quiet = s.renewing();
+            if done {
+                s.finish(&mut v.term.lock());
+            }
+            if Some(k) == focus.as_ref()
+                && let Some(sv) = &mut self.state.search
+            {
+                // What is new is counted when it is complete: the count never goes back meanwhile.
+                if done || !quiet {
                     sv.total = s.search.count();
+                    sv.current = s.current.map_or(0, |i| i + 1);
                     sv.busy = !done;
                 }
-                if done && s.current.is_none() {
-                    s.start(&mut v.term.lock());
-                    if let (Some(i), Some(sv)) = (s.current, &mut self.state.search) {
-                        sv.current = i + 1;
-                    }
-                }
             }
+        }
+        if let Some(t) = wait {
+            self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
         }
         if changed {
             self.redraw();

@@ -6,6 +6,9 @@
 //!
 //! The Hebrew, Greek, Turkish, Russian and SCS sets, DEC Supplemental, DEC Technical and the
 //! 96-character sets are not here (docs/conformance.md).
+//!
+//! The web client (`lb-web`) includes this file with `#[path]`: keep it free of everything else in
+//! this crate.
 
 /// A national set designated into a slot. `None`: whatever alacritty has there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,7 +128,8 @@ mod tests {
             assert_eq!(parsed.unwrap_or_default(), *set, "{name}");
             // Every replacement is one column wide.
             for c in set.table().chars() {
-                assert_eq!(crate::fast::char_width(c), Some(1), "{set:?} {c}");
+                let width = unicode_width::UnicodeWidthChar::width(c);
+                assert_eq!(width, Some(1), "{set:?} {c}");
             }
         }
         assert_eq!(National::from_number(200), National::None);

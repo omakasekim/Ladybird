@@ -12,6 +12,11 @@
 //!
 //! [`SnapshotReader`] applies it after exactly that much output. Only a reader that was handed
 //! a snapshot looks for it, and only at its first byte, so a program cannot send one.
+//!
+//! The web client reads the output alone. Some of what it misses shows only when a program makes use
+//! of it, like a mode that XTSAVE saved. The output then ends in `ESC ] 7711 ; has=<letters> ESC \`
+//! ([`Patch::hidden`]), and the client asks for a new snapshot when such a use comes. [`OLDER`] among
+//! the letters says that older lines were left out (`Terminal::snapshot_last`).
 
 use alacritty_terminal::grid::{Cursor, Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line, Point};
@@ -25,11 +30,16 @@ use crate::charset::National;
 use crate::cold::{decode_row, encode_row, get_len, put_len};
 use crate::compact::{Rows, on_primary};
 use crate::graphics::Placement;
+use crate::modestate::Beyond;
 use crate::xterm::SLOTS;
 use crate::{TermEvent, Terminal};
 
 /// Start of the exact part.
 const HEAD: &[u8] = b"\x1b]7711;snap=1;";
+/// Start of the letters for the web client (`lb-web/src/gfx.rs`).
+const HIDDEN: &[u8] = b"\x1b]7711;has=";
+/// The letter for older lines.
+const OLDER: char = 'h';
 /// Largest exact part accepted, unpacked.
 const MAX_RAW: usize = 64 << 20;
 /// Cells it may hold (24 bytes each in memory).
@@ -104,6 +114,9 @@ const CURSORS: [Slot; 5] = [
     Slot::Before47,
 ];
 
+/// A screen row by its number.
+type KeptRow = (usize, Vec<Cell>);
+
 /// Differences between a terminal and what its snapshot's output rebuilds.
 #[derive(Default)]
 pub(crate) struct Patch {
@@ -128,6 +141,10 @@ pub(crate) struct Patch {
     national: Option<[[National; 4]; 2]>,
     wrapped: Vec<usize>,
     modes: Vec<(u16, bool)>,
+    /// Tab stops right of the screen (`modestate.rs`), and the rows of `alt_kept` (`xterm.rs`) that
+    /// are not blank. A reader of 0.9 stops before these.
+    tabs: Option<Beyond>,
+    kept: Vec<KeptRow>,
 }
 
 impl Patch {
@@ -142,6 +159,25 @@ impl Patch {
             && self.national.is_none()
             && self.wrapped.is_empty()
             && self.modes.is_empty()
+            && self.tabs.is_none()
+            && self.kept.is_empty()
+    }
+
+    /// What is in here that only shows later, by letter (`lb-web/src/ext.rs`, `hidden`). `alt`: the
+    /// alternate screen is the active one.
+    fn hidden(&self, alt: bool) -> String {
+        let cursors = self.cursors.iter().any(|(slot, _)| *slot != Slot::Cursor);
+        [
+            ('m', !self.modes.is_empty()),
+            ('n', self.national.is_some()),
+            ('w', !self.wrapped.is_empty()),
+            ('k', !self.kept.is_empty()),
+            ('c', cursors || self.saved.is_some()),
+            ('l', self.lines.iter().any(|line| line.0 != alt)),
+        ]
+        .iter()
+        .filter_map(|&(letter, is)| is.then_some(letter))
+        .collect()
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -217,6 +253,22 @@ impl Patch {
         put_len(&mut o, self.modes.len());
         for (mode, on) in &self.modes {
             put_len(&mut o, usize::from(*mode) << 1 | usize::from(*on));
+        }
+        match &self.tabs {
+            Some(t) => {
+                put_len(&mut o, 1 + usize::from(t.cleared));
+                put_len(&mut o, t.known.len());
+                put_len(&mut o, t.known.iter().filter(|s| **s).count());
+                for (i, _) in t.known.iter().enumerate().filter(|(_, s)| **s) {
+                    put_len(&mut o, i);
+                }
+            }
+            None => put_len(&mut o, 0),
+        }
+        put_len(&mut o, self.kept.len());
+        for (line, cells) in &self.kept {
+            put_len(&mut o, *line);
+            encode_row(cells, &mut o);
         }
         o
     }
@@ -328,6 +380,31 @@ impl Patch {
             let n = get_len(b, pos);
             p.modes.push((u16::try_from(n >> 1).ok()?, n & 1 != 0));
         }
+        let tabs = get_len(b, pos);
+        if tabs != 0 {
+            let n = get_len(b, pos);
+            if n > usize::from(u16::MAX) {
+                return None;
+            }
+            let mut known = vec![false; n];
+            for _ in 0..get_len(b, pos) {
+                *known.get_mut(get_len(b, pos))? = true;
+            }
+            p.tabs = Some(Beyond {
+                known,
+                cleared: tabs == 2,
+            });
+        }
+        for _ in 0..get_len(b, pos) {
+            let line = get_len(b, pos);
+            b.get(*pos)?;
+            if line >= p.rows || (p.lines.len() + p.kept.len() + 1) * p.cols > MAX_CELLS {
+                return None;
+            }
+            let mut cells = Vec::with_capacity(p.cols);
+            *pos = decode_row(b, *pos, p.cols, Some(&mut cells), &mut link);
+            p.kept.push((line, cells));
+        }
         Some(p)
     }
 
@@ -411,6 +488,17 @@ impl Patch {
             t.mode_state.xt.wrapped = rows;
         }
         t.mode_state.xt.saved_modes = self.modes;
+        if let Some(tabs) = self.tabs {
+            t.mode_state.beyond = tabs;
+            t.mode_state.trim_beyond();
+        }
+        if !self.kept.is_empty() && !alt {
+            let mut grid = Grid::new(self.rows, self.cols, 0);
+            for (line, cells) in &self.kept {
+                put(&mut grid, *line as i32, cells);
+            }
+            t.mode_state.xt.alt_kept = Some(Box::new(grid));
+        }
         if let Some(c) = self.repeat {
             t.parser.set_repeatable(c);
         }
@@ -473,9 +561,9 @@ fn diff_rows(a: &mut Rows<'_>, b: &mut Rows<'_>, alt: bool, p: &mut Patch) {
 /// One cursor of two terminals; `None` where there is none.
 type CursorPair = (Slot, Option<Cursor<Cell>>, Option<Cursor<Cell>>);
 
-/// What to change in `b` to make it `a`: rows, cursors and what DECSC saved. Both have the same
-/// size and the same screen active.
-pub(crate) fn diff(a: &mut Terminal, b: &mut Terminal) -> Patch {
+/// What to change in `b` to make it `a`: rows (`lines` of history at most), cursors and what DECSC
+/// saved. Both have the same size and the same screen active.
+pub(crate) fn diff(a: &mut Terminal, b: &mut Terminal, lines: usize) -> Patch {
     let mut p = Patch {
         cols: a.term.columns(),
         rows: a.term.screen_lines(),
@@ -488,7 +576,8 @@ pub(crate) fn diff(a: &mut Terminal, b: &mut Terminal) -> Patch {
         let term_b = &mut b.term;
         on_primary(&mut a.term, |ta| {
             on_primary(term_b, |tb| {
-                let (mut ra, mut rb) = (Rows::new(ta, Some(cold_a)), Rows::new(tb, Some(cold_b)));
+                let mut ra = Rows::new(ta, Some(cold_a)).last(lines);
+                let mut rb = Rows::new(tb, Some(cold_b)).last(lines);
                 diff_rows(&mut ra, &mut rb, false, &mut p);
                 if alt {
                     let of = |r: &Rows<'_>| Some(r.grid.cursor.clone());
@@ -546,10 +635,30 @@ fn wrapped_rows(t: &Terminal) -> Vec<usize> {
     w.filter_map(|(y, w)| w.then_some(y)).collect()
 }
 
-/// The exact part for `output` (the bytes that rebuild `t`), empty when they do it all.
-/// `drawing`: the ranges of `output` without image data, enough to rebuild the text. `check`:
-/// `snapshot.rs` wrote something it was not sure of.
-pub(crate) fn header(t: &mut Terminal, drawing: &[&[u8]], len: usize, check: bool) -> Vec<u8> {
+/// The rows of the alternate screen that mode 47 comes back to, without the blank ones.
+fn kept_rows(t: &Terminal) -> Vec<KeptRow> {
+    let Some(g) = &t.mode_state.xt.alt_kept else {
+        return Vec::new();
+    };
+    let blank = Cell::default();
+    (0..g.screen_lines())
+        .map(|l| (l, &g[Line(l as i32)][..]))
+        .filter(|(_, row)| !row.iter().all(|c| cell_eq(c, &blank)))
+        .map(|(l, row)| (l, row.to_vec()))
+        .collect()
+}
+
+/// The exact part for `output` (the bytes that rebuild `t` with `lines` lines of history, of which
+/// there are `len`), empty when they do it all, and what to put at the end of `output`. `drawing`: the
+/// ranges of `output` without image data, enough to rebuild the text. `check`: `snapshot.rs` wrote
+/// something it was not sure of.
+pub(crate) fn header(
+    t: &mut Terminal,
+    lines: usize,
+    drawing: &[&[u8]],
+    len: usize,
+    check: bool,
+) -> (Vec<u8>, Vec<u8>) {
     let mut p = Patch {
         cols: t.term.columns(),
         rows: t.term.screen_lines(),
@@ -567,20 +676,40 @@ pub(crate) fn header(t: &mut Terminal, drawing: &[&[u8]], len: usize, check: boo
         }
         let same_screen = |t: &Terminal| t.term.mode().contains(TermMode::ALT_SCREEN);
         if same_screen(&scratch) == same_screen(t) {
-            p = diff(t, &mut scratch);
+            p = diff(t, &mut scratch, lines);
             // The newest lines matter most.
             let over = p.lines.len().saturating_sub(MAX_CELLS / p.cols);
             p.lines.drain(..over);
         }
     }
     p.repeat = t.parser.repeatable();
-    p.images = t.gfx.unanchored(t.first_stored_line(), t.top_abs(), p.rows);
+    let (stored, top) = (t.first_stored_line(), t.top_abs());
+    let first = stored.max(top.saturating_sub_unsigned(lines as u64));
+    p.images = t.gfx.unanchored(first, top, p.rows);
     p.numbers = t.gfx.numbers();
     p.wrapped = wrapped_rows(t);
     p.modes = t.mode_state.xt.saved_modes.clone();
-    if p.is_empty() {
-        return Vec::new();
+    // Tab stops other than the default are sent after a TBC 3 (`emit_tabs`).
+    let sent = Beyond {
+        known: Vec::new(),
+        cleared: !t.mode_state.has_default_tabs(),
+    };
+    p.tabs = (t.mode_state.beyond != sent).then(|| t.mode_state.beyond.clone());
+    p.kept = kept_rows(t);
+    let mut end = Vec::new();
+    let mut hidden = p.hidden(t.term.mode().contains(TermMode::ALT_SCREEN));
+    if first > stored {
+        hidden.push(OLDER);
     }
+    if !hidden.is_empty() {
+        end.extend_from_slice(HIDDEN);
+        end.extend_from_slice(hidden.as_bytes());
+        end.extend_from_slice(b"\x1b\\");
+    }
+    if p.is_empty() {
+        return (Vec::new(), end);
+    }
+    let len = len + end.len();
     let mut raw = p.encode();
     while raw.len() > MAX_RAW && !p.lines.is_empty() {
         p.lines.drain(..p.lines.len().div_ceil(2));
@@ -591,7 +720,7 @@ pub(crate) fn header(t: &mut Terminal, drawing: &[&[u8]], len: usize, check: boo
     out.extend_from_slice(format!("{len};").as_bytes());
     out.extend_from_slice(B64.encode(packed).as_bytes());
     out.extend_from_slice(b"\x1b\\");
-    out
+    (out, end)
 }
 
 /// Split a snapshot with an exact part into that part, the length of the output it covers and
@@ -708,6 +837,7 @@ impl Terminal {
             (0..259).filter_map(|i| c[i].map(|c| (i, c.r, c.g, c.b))).collect::<Vec<_>>()
         });
         same!("tab stops", t => t.mode_state.tabs.clone());
+        same!("tab stops right of the screen", t => t.mode_state.beyond.clone());
         same!("scroll region", t => t.mode_state.scroll_region.clone());
         same!("charset in GL", t => t.mode_state.active_charset);
         same!("SGR pixels", t => t.mode_state.xt.sgr_pixels);
@@ -737,7 +867,16 @@ impl Terminal {
             same!("repeatable char", t => t.parser.repeatable());
         }
         same!("history", t => t.history_size());
-        let p = diff(a, b);
+        let (kept, other) = (kept_rows(a), kept_rows(b));
+        let same_row = |(x, y): (&KeptRow, &KeptRow)| x.0 == y.0 && row_eq(&x.1, &y.1);
+        if kept.len() != other.len() || !kept.iter().zip(&other).all(same_row) {
+            return Some(format!(
+                "alternate screen kept: {} rows / {} rows",
+                kept.len(),
+                other.len()
+            ));
+        }
+        let p = diff(a, b, usize::MAX);
         if let Some((alt, line, cells)) = p.lines.first() {
             let mut why = format!("line {line} (alternate: {alt}): {}", describe(cells));
             if *alt == b.term.mode().contains(TermMode::ALT_SCREEN) {

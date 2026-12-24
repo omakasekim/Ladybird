@@ -1,5 +1,5 @@
 //! GUI chrome: tab bar, sidebar, session picker, command palette, activity, settings,
-//! status bar, search field and small dialogs. Owned by agent D.
+//! status bar, search field and small dialogs.
 //!
 //! Immediate mode: `Chrome::draw` is called by the core for every frame that needs a redraw.
 //! It paints with `ui::Painter`, reads `AppState`, and returns `Intent`s. All persistent widget

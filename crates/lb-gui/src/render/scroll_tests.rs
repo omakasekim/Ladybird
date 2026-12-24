@@ -66,10 +66,9 @@ impl Rig {
         }
         let mut search = lb_term::search::Search::new("match", None).ok()?;
         while !search.step(&v.term.lock(), 4000) {}
-        v.search = Some(SearchState {
-            search,
-            current: Some(1),
-        });
+        let mut s = SearchState::new(search, &v.term.lock());
+        s.current = Some(1);
+        v.search = Some(s);
         let c = |r, g, b| [r, g, b, 1.0];
         let st = ViewStyle {
             selection: c(0.2, 0.3, 0.6),

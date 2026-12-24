@@ -61,20 +61,9 @@ pub fn cases() -> Vec<Case> {
         // Resize
         case!(Tabs, Pass, resize_keeps_custom_stop),
         case!(Tabs, Pass, resize_wider_has_default_stops_in_new_columns),
-        case!(
-            Tabs,
-            KnownFail(
-                "alacritty TabStops::resize gives every new column the default every-8 stops, even after TBC 3; xterm keeps one fixed tab-stop table, so cleared stops stay cleared"
-            ),
-            resize_wider_after_tbc_3_has_no_new_stops
-        ),
-        case!(
-            Tabs,
-            KnownFail(
-                "alacritty TabStops::resize truncates the table when narrowing and refills it with defaults when widening, so a custom stop beyond the narrow width is lost; xterm keeps it"
-            ),
-            resize_narrow_then_wide_keeps_custom_stop
-        ),
+        case!(Tabs, Pass, resize_wider_after_tbc_3_has_no_new_stops),
+        case!(Tabs, Pass, resize_narrow_then_wide_keeps_custom_stop),
+        case!(Tabs, Pass, tbc_3_clears_the_stops_beyond_a_narrow_screen),
     ]
 }
 
@@ -433,4 +422,14 @@ fn resize_narrow_then_wide_keeps_custom_stop() {
     t.t.resize(80, 24);
     t.w(cup(1, 1)).w(HT);
     t.assert_cursor(60, 1);
+}
+
+fn tbc_3_clears_the_stops_beyond_a_narrow_screen() {
+    let mut t = Vt::new();
+    t.w(cup(60, 1)).w(HTS);
+    t.t.resize(40, 24);
+    t.w(tbc(3)).w(cup(20, 1)).w(HTS);
+    t.t.resize(100, 24);
+    t.w(cup(1, 1));
+    assert_eq!(tab_cols(&mut t, 2), [20, 100]);
 }

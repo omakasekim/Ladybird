@@ -55,14 +55,6 @@ fn merge_into(items: &mut VecDeque<Out>, pane: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// A pane's queue overflowed: queue a fresh snapshot, atomically with respect to new output.
-fn resync(srv: &Server, conn: &Arc<ConnQueue>, pane: u32) {
-    match srv.pane_rt(pane) {
-        Some(rt) => rt.resync(conn),
-        None => conn.finish_resync(pane, None),
-    }
-}
-
 #[derive(serde::Deserialize)]
 struct Peek<'a> {
     id: u64,
@@ -80,14 +72,16 @@ struct InputB64<'a> {
     data_b64: &'a str,
 }
 
-/// Run the resyncs that are due; returns when the next deferred one is.
-fn run_resyncs(srv: &Server, conn: &Arc<ConnQueue>, pending: &[u32]) -> Option<Duration> {
-    let mut next: Option<Duration> = None;
-    for &pane in pending {
-        match conn.resync_due(pane) {
-            None => resync(srv, conn, pane),
-            Some(d) => next = Some(next.map_or(d, |n| n.min(d))),
-        }
+/// Have the snapshots made that are due, on threads that may wait for a pane and take their time:
+/// the writer goes on with other panes. Returns when to look again.
+fn start_resyncs(srv: &Arc<Server>, conn: &Arc<ConnQueue>) -> Option<Duration> {
+    let (due, next) = conn.due_resyncs();
+    for pane in due {
+        let (srv, conn) = (srv.clone(), conn.clone());
+        tokio::task::spawn_blocking(move || match srv.pane_rt(pane) {
+            Some(rt) => rt.resync(&conn),
+            None => conn.finish_resync(pane, None, false),
+        });
     }
     next
 }
@@ -144,8 +138,7 @@ async fn handle_binary(
                 return;
             }
             if let Some(rt) = srv.pane_rt(pane) {
-                rt.inner.lock().tracker.on_input(std::time::Instant::now());
-                crate::attention::on_input(srv, &rt);
+                crate::attention::on_input(srv, &rt, data);
                 srv.shares.tap(pane, data);
                 rt.write_input(data).await;
             }
@@ -300,18 +293,18 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
 ) {
     let mut items = VecDeque::new();
     let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK);
-    let mut next_resync: Option<Duration> = None;
     'outer: loop {
         drain_tcp(&mut tcp_rx, |p| {
             frame::encode_frame(FRAME_BINARY, &p, &mut buf)
         });
-        let pending = conn.take(&mut items);
-        if items.is_empty() && buf.is_empty() && (pending.is_empty() || next_resync.is_some()) {
+        let next = start_resyncs(&srv, &conn);
+        conn.take(&mut items);
+        if items.is_empty() && buf.is_empty() {
             if conn.is_closed() {
                 break;
             }
             tokio::select! {
-                _ = conn.wait(next_resync.take()) => {}
+                _ = conn.wait(next) => {}
                 Some(p) = tcp_rx.recv() => frame::encode_frame(FRAME_BINARY, &p, &mut buf),
             }
             continue;
@@ -371,7 +364,6 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
         if buf.capacity() > 1 << 20 {
             buf.shrink_to(READ_CHUNK);
         }
-        next_resync = run_resyncs(&srv, &conn, &pending);
     }
     conn.close();
 }
@@ -826,20 +818,17 @@ async fn ws_conn<S>(
         let conn = conn.clone();
         tokio::spawn(async move {
             let mut items = VecDeque::new();
-            let mut next_resync: Option<Duration> = None;
             let mut tcp: Vec<Vec<u8>> = Vec::new();
             'outer: loop {
                 drain_tcp(&mut tcp_rx, |p| tcp.push(p));
-                let pending = conn.take(&mut items);
-                if items.is_empty()
-                    && tcp.is_empty()
-                    && (pending.is_empty() || next_resync.is_some())
-                {
+                let next = start_resyncs(&srv, &conn);
+                conn.take(&mut items);
+                if items.is_empty() && tcp.is_empty() {
                     if conn.is_closed() {
                         break;
                     }
                     tokio::select! {
-                        _ = conn.wait(next_resync.take()) => {}
+                        _ = conn.wait(next) => {}
                         Some(p) = tcp_rx.recv() => tcp.push(p),
                     }
                     continue;
@@ -859,7 +848,6 @@ async fn ws_conn<S>(
                 if sink.flush().await.is_err() {
                     break;
                 }
-                next_resync = run_resyncs(&srv, &conn, &pending);
             }
             conn.close();
             let _ = sink.close().await;

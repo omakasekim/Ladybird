@@ -202,24 +202,26 @@ impl Iterator for Cols<'_> {
     }
 }
 
-/// What of a line is in view: columns `from..from + width`.
+/// What of a line is in view.
 #[derive(Default, Debug, PartialEq)]
 struct View {
     /// (column, bytes, token) of each piece of text to draw.
     runs: Vec<(usize, Range<usize>, Tok)>,
     /// Columns behind which a change is marked.
     marks: Vec<Range<usize>>,
-    /// Text is hidden before / after the view.
+    /// Text is hidden before / after the view, all of it or a part of a character.
     left: bool,
     right: bool,
 }
 
+/// Columns `from..from + width` of a line, of which the first `whole` are entirely in view.
 fn view_of(
     text: &str,
     spans: &[super::lex::Span],
     changed: &[Range<usize>],
     from: usize,
     width: usize,
+    whole: usize,
 ) -> View {
     let mut v = View::default();
     let end = from + width;
@@ -230,10 +232,10 @@ fn view_of(
     let mut open = false;
     for (r, col, cells) in it {
         if col >= end {
-            v.right = !text[r.start..].trim().is_empty();
+            v.right |= !text[r.start..].trim().is_empty();
             break;
         }
-        v.right = col + cells > end && !text[r.clone()].trim().is_empty();
+        v.right |= col + cells > from + whole && !text[r.clone()].trim().is_empty();
         while spans.get(si).is_some_and(|s| s.1 <= r.start) {
             si += 1;
         }
@@ -625,14 +627,18 @@ impl ReviewView {
             return;
         }
         let x0 = code.x + GRID;
-        // One more column than fits, for the partly visible one.
-        let cols = ((code.right() - x0) / m.cell).ceil().max(1.0) as usize;
+        // One more column than fits, for the partly visible one. Half a pixel is no part of a
+        // character, only of the space around it.
+        let room = code.right() - x0;
+        let cols = (room / m.cell).ceil().max(1.0) as usize;
+        let whole = ((room + 0.5) / m.cell).max(0.0) as usize;
         let v = view_of(
             &l.text,
             self.cache.spans(hi, li),
             self.cache.changed(hi, li),
             self.hscroll,
             cols,
+            whole,
         );
         let at = |col: usize| x0 + (col as f32 - self.hscroll as f32) * m.cell;
         cx.p.push_clip(code);
@@ -730,12 +736,12 @@ mod tests {
         let text = "\tlet 이름 = \"x\"; // done";
         let sp = spans(Lang::Rust, text, &mut State::Normal);
         let all = super::super::rows::columns(text);
-        let v = view_of(text, &sp, &[], 0, 200);
+        let v = view_of(text, &sp, &[], 0, 200, 200);
         assert!(!v.left && !v.right);
         assert_eq!(v.runs[0], (4, 1..4, Tok::Keyword));
         // Pieces never overlap, and each starts where its column says, at every scroll offset.
         for from in 0..=all + 2 {
-            let v = view_of(text, &sp, &[], from, 5);
+            let v = view_of(text, &sp, &[], from, 5, 5);
             let mut last = 0;
             for (col, r, _) in &v.runs {
                 assert_eq!(super::super::rows::columns(&text[..r.start]), *col);
@@ -743,6 +749,9 @@ mod tests {
                 last = col + mono::cells(&text[r.clone()]);
             }
             assert_eq!(v.right, all > from + 5, "{from}");
+            // With the last column only partly in view, what is in it counts as hidden too.
+            let v = view_of(text, &sp, &[], from, 5, 4);
+            assert_eq!(v.right, all > from + 4, "{from}");
             assert_eq!(
                 v.left,
                 from > 4,
@@ -753,10 +762,23 @@ mod tests {
 
     #[test]
     fn marks_cover_the_changed_columns() {
-        let v = view_of("a\tbc 한 d", &[], &[2..4, 5..8], 0, 50);
+        let v = view_of("a\tbc 한 d", &[], &[2..4, 5..8], 0, 50, 50);
         assert_eq!(v.marks, [4..6, 7..9]);
-        let v = view_of("a\tbc 한 d", &[], &[2..4, 5..8], 5, 3);
+        let v = view_of("a\tbc 한 d", &[], &[2..4, 5..8], 5, 3, 3);
         assert_eq!(v.marks, [5..6, 7..9]);
+    }
+
+    #[test]
+    fn blanks_at_the_end_are_not_hidden_text() {
+        // Column 3 is partly in view: a character there is cut, blanks there or behind it are not.
+        for (text, cut) in [
+            ("abc", false),
+            ("abc;", true),
+            ("abc;  ", true),
+            ("abc   ", false),
+        ] {
+            assert_eq!(view_of(text, &[], &[], 0, 4, 3).right, cut, "{text:?}");
+        }
     }
 
     #[test]

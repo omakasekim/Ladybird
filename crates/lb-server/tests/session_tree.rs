@@ -505,6 +505,85 @@ fn import_rejects_bad_docs() {
     assert_eq!(after_count, before_count);
 }
 
+/// `into` adds the tabs to a session that is there. What the user looks at stays as it is.
+#[test]
+fn import_into_a_session_adds_tabs_and_moves_nothing() {
+    let home = Home::new("st-into");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    c.call(
+        "run",
+        json!({ "command": ["sleep", "300"], "label": "one" }),
+    );
+    let doc = c.call("session.export", json!({ "scrollback": false }));
+    c.call("session.create", json!({ "name": "other" }));
+    let before = c.call("state.get", json!({}));
+    let first = before["sessions"][0].clone();
+    // Without a name, `session.export` takes the session that was shown last.
+    let last = json!({ "scrollback": false });
+    let shown = c.call("session.export", last.clone());
+    assert_eq!(shown["session"]["name"], "other");
+
+    // By its id and by its name; `name` is for a new session and changes nothing here.
+    for (n, into) in [(2, &first["id"]), (3, &first["name"])] {
+        let r = c.call(
+            "session.import",
+            json!({ "doc": doc, "into": into, "name": "unused" }),
+        );
+        assert_eq!(r["session"]["id"], first["id"]);
+        assert_eq!(r["session"]["tabs"].as_array().unwrap().len(), n);
+        assert_eq!(r["failed"], json!([]));
+    }
+    let after = c.call("state.get", json!({}));
+    assert_eq!(after["sessions"].as_array().unwrap().len(), 2);
+    let s = &after["sessions"][0];
+    assert_eq!(s["name"], first["name"]);
+    assert_eq!(s["tabs"][0], first["tabs"][0]);
+    assert_eq!(s["active_tab"], first["active_tab"]);
+    assert_eq!(c.call("session.export", last)["session"], shown["session"]);
+    for (i, label) in [(1, "one-2"), (2, "one-3")] {
+        let pane = s["tabs"][i]["layout"]["pane"].as_str().unwrap();
+        assert_eq!(after["panes"][pane]["label"], label);
+    }
+}
+
+/// Everything is checked before the first pane is made, so a refused document leaves nothing.
+#[test]
+fn a_refused_import_leaves_no_pane_behind() {
+    let home = Home::new("st-refused");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    c.call("run", json!({ "command": ["sleep", "300"] }));
+    let p2 = c.call(
+        "run",
+        json!({ "command": ["sleep", "300"], "split": "right" }),
+    )["pane"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let doc = c.call("session.export", json!({}));
+    let there = |c: &mut Client| {
+        let st = c.call("state.get", json!({}));
+        let count = |v: &Value| v.as_object().map_or(0, serde_json::Map::len);
+        (
+            count(&st["panes"]),
+            st["sessions"].as_array().unwrap().len(),
+        )
+    };
+    assert_eq!(there(&mut c), (2, 1));
+
+    let e = c.call_raw("session.import", json!({ "doc": doc, "into": "nowhere" }));
+    assert_eq!(e["error"]["code"], "not_found", "{e}");
+    assert_eq!(there(&mut c), (2, 1));
+
+    // Only the second pane's text is broken: the first one was made by then.
+    let mut d = doc.clone();
+    d["panes"][&p2]["scrollback_b64"] = json!("not base64!");
+    let e = c.call_raw("session.import", json!({ "doc": d }));
+    assert_eq!(e["error"]["code"], "bad_request", "{e}");
+    assert_eq!(there(&mut c), (2, 1));
+}
+
 #[test]
 fn import_sanitizes_scrollback() {
     let home = Home::new("st-sanitize");

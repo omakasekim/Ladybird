@@ -1,8 +1,8 @@
 # Local cask for Ladybird.app. Not published: there is no tap. Refresh version and sha256 with
 # packaging/homebrew/update.sh after building the release assets.
 cask "ladybird-terminal" do
-  version "0.9.0"
-  sha256 "3f5698357ec456a647f01814d3ddb7870f4ea3d6baf631754218e8d656608e3f"
+  version "1.0.0"
+  sha256 "3130b6751ff459d125782d1c7ca5b229e590565b3fb65c02ed0481275de83336"
 
   url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/Ladybird-#{version}-macos-arm64.zip"
   name "Ladybird"
@@ -67,6 +67,8 @@ cask "ladybird-terminal" do
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-fork.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-forward.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-history.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-import-herdr.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-import.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-init.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-kill-server.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-kill-session.1"

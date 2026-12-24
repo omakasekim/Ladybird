@@ -596,7 +596,18 @@ pub const TABLE: &[(K, &str)] = &[
     (Dismiss, "닫기"),
     (ConnLost, "{0} 연결이 끊어졌습니다"),
     (ConnLostLocal, "Ladybird 서버가 중지되었습니다"),
-    (ConnRetry, "다시 연결하는 중…"),
+    (
+        ConnLostLocalDo,
+        "Ladybird가 서버를 다시 시작하고 있습니다. 계속 이 상태이면 Ladybird를 종료했다가 다시 여세요.",
+    ),
+    (
+        ConnLostDo,
+        "Ladybird가 계속 다시 연결하고 있습니다. 계속 이 상태이면 네트워크와 {0}의 전원을 확인하세요.",
+    ),
+    (
+        ConnLostCert,
+        "서버의 인증서가 바뀌었습니다. 설정의 서버 항목에서 확인하세요.",
+    ),
     (RetryIn, "{0} · {1}초 후 다시 시도"),
     (UpTitle, "{0} 업로드"),
     (UpProgress, "{0}(으)로 · {2}MiB 중 {1}MiB ({3}%)"),
@@ -612,6 +623,7 @@ pub const TABLE: &[(K, &str)] = &[
     (ActCloseSession, "세션 닫기"),
     (ActRenameTab, "탭 이름 변경…"),
     (ActRenameSession, "세션 이름 변경…"),
+    (PalKeys, "키보드 단축키"),
     (PalSession, "세션"),
     (PalTab, "탭"),
     (PalPane, "패널"),

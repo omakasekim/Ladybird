@@ -3,16 +3,17 @@
 #
 #   scripts/web-e2e.sh [--skip-build]
 #
-# The browser always runs headless (--headless=new) and muted, with a throwaway profile under
-# .scratch/webe2e/chrome, driven over the DevTools protocol by crates/lb-web/e2e/cdp.mjs (Node
-# 22+, no packages). It never opens a window. It is found in this order: $LB_E2E_CHROME, Google
-# Chrome, Chromium, chrome-headless-shell on PATH. With no browser or no Node 22+ the suite
-# prints SKIP and exits 0. Screenshots land in .scratch/webe2e/out/*.png.
+# The browser always runs headless (--headless=new) and muted, with a throwaway profile, driven over
+# the DevTools protocol by crates/lb-web/e2e/cdp.mjs (Node 22+, no packages). It never opens a
+# window. It is found in this order: $LB_E2E_CHROME, Google Chrome, Chromium, chrome-headless-shell on
+# PATH. With no browser or no Node 22+ the suite prints SKIP and exits 0. Screenshots land in
+# $LB_E2E_OUT (default .scratch/webe2e/out), and everything else is deleted at the end.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
-OUT="${ROOT}/.scratch/webe2e/out"
+OUT="${LB_E2E_OUT:-$ROOT/.scratch/webe2e/out}"
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 
 skip() { echo "SKIP web e2e: $1"; exit 0; }
 
@@ -34,14 +35,14 @@ if [[ "${1:-}" != "--skip-build" ]]; then
 	for b in "lb_server ladybirdd" "lb_cli lb"; do
 		set -- $b
 		if ! (cd "$ROOT" && CARGO_INCREMENTAL=0 LADYBIRD_NO_OSASCRIPT=1 nice -n 15 cargo build -q -p "$1" --bin "$2"); then
-			[[ -x "$ROOT/target/debug/$2" ]] || { echo "web e2e: $2 does not build" >&2; exit 1; }
-			echo "web e2e: WARNING: $2 does not build; using the existing target/debug/$2" >&2
+			[[ -x "$BIN/$2" ]] || { echo "web e2e: $2 does not build" >&2; exit 1; }
+			echo "web e2e: WARNING: $2 does not build; using the existing $BIN/$2" >&2
 		fi
 	done
 fi
-for b in ladybirdd lb; do [[ -x "$ROOT/target/debug/$b" ]] || { echo "web e2e: target/debug/$b missing (run without --skip-build)" >&2; exit 1; }; done
+for b in ladybirdd lb; do [[ -x "$BIN/$b" ]] || { echo "web e2e: $BIN/$b missing (run without --skip-build)" >&2; exit 1; }; done
 
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 export LADYBIRD_NO_OSASCRIPT=1
-exec node "$ROOT/crates/lb-web/e2e/e2e.mjs" "$chrome" "$ROOT" "$OUT"
+exec node "$ROOT/crates/lb-web/e2e/e2e.mjs" "$chrome" "$BIN" "$OUT"

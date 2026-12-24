@@ -1707,6 +1707,7 @@ pub(crate) fn snapshot(
     mode: &ModeState,
     gfx: &GfxHooks<'_>,
     cold: &Cold,
+    lines: usize,
 ) -> Output {
     let mut e = Emitter {
         out: Vec::with_capacity(4096),
@@ -1784,7 +1785,7 @@ pub(crate) fn snapshot(
         let alt_grid = term.grid().clone();
         let selection = term.selection.take();
         term.swap_alt();
-        emit_flow(&mut e, &mut Rows::new(term, Some(cold)), gfx);
+        emit_flow(&mut e, &mut Rows::new(term, Some(cold)).last(lines), gfx);
         if let Some(saved) = &xt.alt_saved {
             // Entered with mode 47: the primary screen keeps what DECSC saved there.
             emit_saved_cursor(&mut e, term.grid(), saved, xt, 0);
@@ -1822,7 +1823,7 @@ pub(crate) fn snapshot(
             }
         }
     } else {
-        emit_flow(&mut e, &mut Rows::new(term, Some(cold)), gfx);
+        emit_flow(&mut e, &mut Rows::new(term, Some(cold)).last(lines), gfx);
     }
     let saved_origin = xt.saved_origin[usize::from(alt)];
     let saved_gl = xt.saved_gl[usize::from(alt)];

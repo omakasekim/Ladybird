@@ -291,7 +291,7 @@ fn fuzz_against_lb_term() {
         "\x1b[E",
         "\x1b[F",
         "abcdefghijklmnopqrstuvwxyz0123456789",
-        // xterm conformance fixes in lb-term/src/xterm.rs (docs/agents/conformance-v4.md).
+        // What lb-term/src/xterm.rs does as xterm does (docs/conformance.md).
         "\x1b#8",
         "\x1b[?5W",
         "\x1b[3g\x1b[?5W",
@@ -372,10 +372,11 @@ fn fuzz_against_lb_term() {
     }
 }
 
-/// Functions the client leaves to the server: after any mix of them it shows the same as lb_term,
-/// or it knows that it does not and asks for a snapshot; and the snapshot shows the same.
+/// Functions `vte` does not know, with a client that comes from a snapshot now and then: after any mix
+/// of them it shows the same as lb_term, or knows that the snapshot did not say enough and asks for
+/// another; and the snapshot shows the same.
 #[test]
-fn what_is_not_mirrored_asks_for_a_snapshot() {
+fn a_client_from_a_snapshot_shows_the_same() {
     let tokens: &[&str] = &[
         "abc",
         "hello world ",
@@ -463,14 +464,15 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(400);
-    let mut mirrored = 0;
+    let (mut mirrored, mut attached) = (0, 0);
     for case in 0..cases {
         let (cols, rows) = (8 + (next() % 20) as u16, 4 + (next() % 6) as u16);
         let n = 1 + next() % 25;
         let picked: Vec<&str> = (0..n)
             .map(|_| tokens[(next() % tokens.len() as u64) as usize])
             .collect();
-        let fails = |p: &[&str], mirrored: &mut u32| -> Result<(), String> {
+        let every = 2 + (next() % 12) as usize;
+        let fails = |p: &[&str], mirrored: &mut u32, attached: &mut u32| -> Result<(), String> {
             let mut t = Terminal::new(cols, rows, 500);
             t.set_replies(false);
             let mut w = WebTerm::new(cols, rows, 500);
@@ -480,7 +482,8 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
                 let (a, b) = tok.as_bytes().split_at(tok.len() / 2);
                 w.feed(a);
                 w.feed(b);
-                if w.gfx_resync() {
+                if w.gfx_resync() || i % every == every - 1 {
+                    *attached += 1;
                     // What the client does; it goes on from the snapshot. So does the terminal it is
                     // compared with: snapshot fidelity itself is lb_term's business.
                     let snap = t.snapshot();
@@ -497,7 +500,7 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
             }
             Ok(())
         };
-        if fails(&picked, &mut mirrored).is_ok() {
+        if fails(&picked, &mut mirrored, &mut attached).is_ok() {
             continue;
         }
         let mut p = picked;
@@ -505,7 +508,7 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
         while i < p.len() {
             let mut shorter = p.clone();
             shorter.remove(i);
-            if fails(&shorter, &mut 0).is_err() {
+            if fails(&shorter, &mut 0, &mut 0).is_err() {
                 p = shorter;
             } else {
                 i += 1;
@@ -513,10 +516,10 @@ fn what_is_not_mirrored_asks_for_a_snapshot() {
         }
         panic!(
             "case {case} {cols}x{rows}: {}",
-            fails(&p, &mut 0).unwrap_err()
+            fails(&p, &mut 0, &mut 0).unwrap_err()
         );
     }
-    assert!(mirrored > 0);
+    assert!(mirrored > 0 && attached > 0);
 }
 
 /// Tokens for [`drawn_here`], whatever modes are on.
@@ -722,6 +725,236 @@ fn reverse_wraparound_is_drawn_here() {
     drawn_here("reverse wraparound", &modes, 0x0045_1ad7_b12d);
 }
 
+#[test]
+fn sets_shifts_resets_and_saved_modes_are_drawn_here() {
+    let extra = [
+        "\x1b(A",
+        "\x1b(K",
+        "\x1b)4",
+        "\x1b)0",
+        "\x1b*%6",
+        "\x1b+0",
+        "\x1b+E",
+        "\x1b(%%6",
+        "\x1b(\"?",
+        "\x1b(B",
+        "\x1b[?42h",
+        "\x1b[?42h",
+        "\x1b[?42l",
+        "\x0e",
+        "\x0f",
+        "\x1bn",
+        "\x1bo",
+        "\x1bN",
+        "\x1bO",
+        "\x1bN]",
+        "\x1b[93;1;1;3;3$x",
+        "\x1b[!p",
+        "\x1b[20h",
+        "\x1b[20l",
+        "\x1b[?6;7;69;25s",
+        "\x1b[?6;7;69;25r",
+        "\x1b[?42;45;1045s",
+        "\x1b[?42;45;1045r",
+        "\x1b[?1048s",
+        "\x1b[?1048r",
+        "\x1b[?47;1049s",
+        "\x1b[?47;1049r",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[?47h\x1b[2;3Hkept\x1b[?47l",
+        "\x1b[?69h\x1b[3;7s",
+        "\x1b[?45h",
+        "\x1b[3g",
+        "\x1bH",
+        "\x1b[?5W",
+    ];
+    drawn_here("sets and resets", &extra, 0x0042_1ad7_b12d);
+}
+
+/// Mode 45 between margins: the cursor goes back only over rows that wrapped at one.
+#[test]
+fn reverse_wraparound_between_margins_is_drawn_here() {
+    let extra = [
+        "\x1b[?45h\x1b[?69h\x1b[2;5s",
+        "\x1b[?45h\x1b[?69h\x1b[3;6s\x1b[2;3H",
+        "\x1b[?45h",
+        "a line longer than the margins are apart",
+        "\x1b[30D",
+        "\x1b[7D",
+        "\x1b[2;2H",
+        "\x1b[?69l",
+    ];
+    drawn_here("mode 45 between margins", &extra, 0x0145_1ad7_b12d);
+}
+
+/// CAN and SUB cancel a string: nothing of it is carried out (lb_term, xterm).
+#[test]
+fn cancelled_strings_do_nothing() {
+    let strings = [
+        "\x1b]0;evil",
+        "\x1b]2;evil",
+        "\x1b]4;1;#ff0000",
+        "\x1b]11;rgb:ff/00/00",
+        "\x1b]104;2",
+        "\x1b]104",
+        "\x1b]50;CursorShape=1",
+        "\x1b]1337;File=inline=1:",
+        "\x1bPq~~~",
+        "\x1b_Ga=T,f=32,s=1,v=1;AAAAAA==",
+    ];
+    for s in strings {
+        for end in ["\x18", "\x1a"] {
+            let bytes = format!("\x1b]0;good\x07\x1b]4;2;#00ff00\x07ab{s}{end}cd\x1b[2b");
+            for cut in 0..=bytes.len() {
+                let mut t = Terminal::new(12, 3, 10);
+                t.set_replies(false);
+                t.feed(bytes.as_bytes());
+                let mut w = WebTerm::new(12, 3, 10);
+                let (a, b) = bytes.as_bytes().split_at(cut);
+                w.feed(a);
+                w.feed(b);
+                let ctx = format!("{bytes:?} cut at {cut}");
+                assert!(!w.gfx_resync(), "{ctx}");
+                same_screen(&t, &w, &ctx).unwrap();
+                assert_eq!((w.title().as_str(), t.title()), ("good", "good"), "{ctx}");
+                assert_eq!(w.cursor()[2], 0, "{ctx}: cursor shape");
+                assert_eq!(w.emu().row_text(0), "abcddd", "{ctx}");
+                for i in [1, 2, 257] {
+                    let want = t
+                        .color_override(i)
+                        .map(|[r, g, b]| (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+                    assert_eq!(w.emu().palette[i], want, "{ctx}: colour {i}");
+                }
+                assert!(w.gfx_visible().is_empty(), "{ctx}: image");
+            }
+        }
+    }
+}
+
+/// The titles `CSI 22 t` saves are lb_term's, the icon's left out.
+#[test]
+fn saved_titles_match_lb_term() {
+    let set = |n: usize| format!("\x1b]2;t{n}\x07\x1b[22;{}t", [0, 1, 2][n % 3]);
+    let many: String = (0..150).map(set).collect();
+    let back = "\x1b[23;1t\x1b[23;2t".repeat(10) + &"\x1b[23t".repeat(60);
+    let mut t = Terminal::new(10, 2, 10);
+    let mut w = WebTerm::new(10, 2, 10);
+    let vim = "\x1b]0;sh\x07\x1b[22;2t\x1b[22;1t\x1b]0;vim\x07\x1b[23;2t\x1b[23;1t";
+    for piece in [vim, &many, "\x1b[23;0t", &back, "\x1b[!p\x1b[23t"] {
+        t.feed(piece.as_bytes());
+        w.feed(piece.as_bytes());
+        assert_eq!(w.title(), t.title(), "{piece:?}");
+    }
+}
+
+/// What a snapshot cannot say: the client asks for a new one when a program makes use of it, and not
+/// before.
+#[test]
+fn state_missing_from_a_snapshot_is_asked_for_when_it_counts() {
+    // (what the program did before the client came, harmless output, what needs the rest)
+    let cases = [
+        ("\x1b[?7s\x1b[?7l", "x\r\n\x1b[?1001r", "\x1b[?7r"),
+        (
+            "\x1b[?47hkept\x1b[?47l",
+            "x\r\n\x1b7\x1b8\x1b[?2004r",
+            "\x1b[?47h",
+        ),
+        (
+            "\x1b[?47hkept\x1b[?47l",
+            "\x1b[?1049h\x1b[?1049l\x1b[?47h",
+            "",
+        ),
+        (
+            "\x1b[?45h\x1b[?69h\x1b[2;5sabcdef",
+            "\x08\x1b[1;1Hz",
+            "\x1b[2;2H\x08",
+        ),
+        (
+            "\x1b[?1049h\x1b(K\x1b[?42h\x1b[2;2H\x1b7\x1b(B\x1b[?1049l",
+            "\x1b[2;2H[]",
+            "\x1b[?1049h\x1b8[",
+        ),
+    ];
+    for (before, harmless, needs) in cases {
+        let mut t = Terminal::new(12, 4, 50);
+        t.set_replies(false);
+        t.feed(before.as_bytes());
+        let mut w = WebTerm::new(12, 4, 50);
+        w.feed(&t.snapshot());
+        w.gfx_resync();
+        t.feed(harmless.as_bytes());
+        w.feed(harmless.as_bytes());
+        assert!(!w.gfx_resync(), "{before:?} {harmless:?}");
+        same_screen(&t, &w, &format!("{before:?} {harmless:?}")).unwrap();
+        if needs.is_empty() {
+            continue;
+        }
+        t.feed(needs.as_bytes());
+        w.feed(needs.as_bytes());
+        assert!(w.gfx_resync(), "{before:?} {needs:?}");
+        w.reset();
+        w.feed(&t.snapshot());
+        same_screen(&t, &w, &format!("{before:?} {needs:?}")).unwrap();
+    }
+}
+
+/// On a slow link the newest lines come first. The client knows that there are more, until its history
+/// is full or the program clears it.
+#[test]
+fn a_history_cut_short_is_known_to_be() {
+    let line = |i: u32| format!("\x1b[3{}mline {i} 한글\x1b[0m\r\n", i % 8);
+    let mut t = Terminal::new(16, 4, 200);
+    t.set_replies(false);
+    t.feed((0..150).map(line).collect::<String>().as_bytes());
+    let load = |t: &mut Terminal, lines: usize| {
+        let mut w = WebTerm::new(16, 4, 100);
+        w.feed(&t.snapshot_last(lines));
+        assert!(!w.gfx_resync());
+        w
+    };
+    for (lines, has, lacks) in [
+        (0, 0, true),
+        (30, 30, true),
+        (99, 99, true),
+        (100, 100, false),
+    ] {
+        let w = load(&mut t, lines);
+        assert_eq!((w.history_len(), w.lacks_older()), (has, lacks), "{lines}");
+        same_screen(&t, &w, &format!("the last {lines} lines")).unwrap();
+        for i in 0..has as usize {
+            let (all, here) = (t.history_size(), w.emu().history_text(i).unwrap());
+            t.scroll((has as usize - i) as i32);
+            assert_eq!(t.row_text(0), here, "line {i} of {lines}, {all} in all");
+            t.scroll_to_bottom();
+        }
+    }
+    // More output fills it, with the lines that belong there.
+    let mut w = load(&mut t, 30);
+    for i in 150..220 {
+        assert!(w.lacks_older(), "{i}");
+        w.feed(line(i).as_bytes());
+    }
+    assert!(!w.lacks_older());
+    // `clear`, `reset`, and a program with a screen of its own in between.
+    for (then, lacks) in [
+        ("\x1b[3J", false),
+        ("\x1bc", false),
+        ("\x1b[?1049h\x1b[2J\x1b[?1049l", true),
+    ] {
+        let mut w = load(&mut t, 30);
+        w.feed(then.as_bytes());
+        assert_eq!(w.lacks_older(), lacks, "{then:?}");
+    }
+    // The whole of it says nothing of the kind.
+    let mut short = Terminal::new(16, 4, 200);
+    short.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6");
+    for lines in [2, usize::MAX] {
+        assert!(!load(&mut short, lines).lacks_older());
+    }
+    assert!(load(&mut short, 1).lacks_older());
+}
+
 /// A line that never scrolls away keeps the marks of its cells, however many it has had: a
 /// spinner with combining marks, redrawn all day.
 #[test]
@@ -781,10 +1014,15 @@ fn ordinary_output_asks_for_nothing() {
     // update too.
     w.feed(b"\x1b[?2026h\x1b[5;20sx\r\n\x1b[2S\x1b[1;1;3;3$z\x1b[?2J\x1b[2'}\x1bVa\x1bW\x1b[2J");
     w.feed(b"\x1b[?2026l\x08\x08\x08");
-    assert!(w.gfx_resync(), "mode 45 at the left margin");
     w.feed(b"\x1b[?45l\x08\x08\x08\x1b[?69lx");
+    // terminfo's rs2, a German keyboard, saved modes, 47, line feeds with a return.
+    w.feed(
+        b"\x1b[!p\x1b[?3;4l\x1b[4l\x1b>\x1b(K\x1b[?42h[]\x1bN{\x1bn}\x0f\x1b[?1001s\x1b[?1;2004s",
+    );
+    w.feed(b"\x1b[?47hx\x1b[?47l\x1b[?47h\x1b[?1001r\x1b[?1;2004r\x1b[20ha\nb\x1b[20l\x1bc");
     assert!(!w.gfx_resync());
-    for osc in ["11;rgbi:0/0.5/1", "4;1;#12345", "10;rgb:+1/2/3"] {
+    let many = format!("4;{}7;rgbi:0/0/1", "1;rgb:0/0/0;".repeat(20));
+    for osc in ["11;rgbi:0/0.5/1", "4;1;#12345", "10;rgb:+1/2/3", &many] {
         w.feed(format!("\x1b]{osc}\x07").as_bytes());
         assert!(w.gfx_resync(), "{osc}");
     }

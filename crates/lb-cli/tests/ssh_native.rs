@@ -5,6 +5,7 @@
 mod common;
 
 use common::Server;
+use lb_common::testdir;
 use lb_remote::testing::{ServerConfig, TestServer, random_key, write_key};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ struct Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.remote.stop();
-        let _ = std::fs::remove_dir_all(&self.user);
+        testdir::remove(&self.user);
     }
 }
 
@@ -40,8 +41,8 @@ fn rig(name: &str, trust: bool) -> Rig {
         .enable_all()
         .build()
         .unwrap();
-    let user = PathBuf::from(format!(
-        "/tmp/lbs-{}-{}",
+    let user = testdir::short_root().join(format!(
+        "lbs-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));

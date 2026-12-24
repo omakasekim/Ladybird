@@ -1,4 +1,4 @@
-//! Bidirectional text (owned by the bidi agent; docs/bidi.md).
+//! Bidirectional text (docs/bidi.md).
 //!
 //! Follows the Terminal WG recommendation "BiDi in Terminal Emulators" (Egmont Koblinger) as far
 //! as a cell grid allows:

@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "shares": [
+    {
+      "id": "135956e2",
+      "label": "forever",
+      "hash": "450c0d6030f7c877b5c119ddea2852d628401f3c04801cf609a3bfd648304b8f",
+      "role": "viewer",
+      "session": "s1",
+      "pane": null,
+      "created_at": 1798093036,
+      "expires_at": null
+    },
+    {
+      "id": "f3d95cd4",
+      "label": "week",
+      "hash": "3c751c7fa9f80fb772b23963db86373ab7ed758227ba04bd421755441901f971",
+      "role": "controller",
+      "session": "s2",
+      "pane": null,
+      "created_at": 1798093036,
+      "expires_at": 1798697836,
+      "mark": {
+        "left_ms": 604800000,
+        "wall_ms": 1798093036776,
+        "up_ms": 1713491444,
+        "boot": "0F55D37E-E3B8-4450-9778-C99567585F48"
+      }
+    }
+  ]
+}

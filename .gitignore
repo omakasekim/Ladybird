@@ -17,3 +17,4 @@ fuzz/coverage/
 crates/lb-web/pkg/
 crates/lb-web/e2e/out/
 crates/lb-web/e2e/*.png
+__pycache__/

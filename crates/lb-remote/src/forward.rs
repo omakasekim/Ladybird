@@ -507,7 +507,7 @@ mod tests {
     async fn concurrent_echo_and_bidirectional_close() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-f-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let sock = dir.path().join("m.sock");
         let echo_addr = spawn_echo().await;
@@ -578,7 +578,7 @@ mod tests {
     async fn target_close_sends_eof_and_early_data_preserved() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-e-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let sock = dir.path().join("m.sock");
         let sock_s = sock.clone();
@@ -636,7 +636,7 @@ mod tests {
     async fn error_response_closes_local_socket() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-r-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let sock = dir.path().join("m.sock");
         // Bind and drop a listener to get a port that is likely refused.
@@ -687,7 +687,7 @@ mod tests {
     async fn dropped_connection_closes_channel_and_reconnects() {
         let dir = tempfile::Builder::new()
             .prefix("lbr-d-")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let sock = dir.path().join("m.sock");
         let echo_addr = spawn_echo().await;

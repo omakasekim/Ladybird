@@ -549,7 +549,7 @@ fn overrides_set_updates_config_load() {
     assert_eq!(c.settings["status_bar"], json!(true));
 }
 
-/// `text = { bidi = ... }` (bidi agent): stored as `settings.text_bidi`, validated, and the
+/// `text = { bidi = ... }`: stored as `settings.text_bidi`, validated, and the
 /// dotted key from `lb config set text.bidi off` round-trips through settings.lua.
 #[test]
 fn text_bidi_setting() {

@@ -1,5 +1,5 @@
 //! The files that `lb` itself keeps in the home (plans, worktree records, servers, trust), as the
-//! real 0.6.0, 0.7.0 and 0.7.1 wrote them (lb-server/tests/fixtures/full-*).
+//! real 0.6.0, 0.7.0, 0.7.1 and 0.9.0 wrote them (lb-server/tests/fixtures/full-*).
 #![cfg(unix)]
 
 mod common;
@@ -15,7 +15,7 @@ fn __serve() {
 
 #[test]
 fn what_an_older_lb_kept_is_still_read() {
-    for version in ["0.6.0", "0.7.0", "0.7.1"] {
+    for version in ["0.6.0", "0.7.0", "0.7.1", "0.9.0"] {
         let s = Server::start(&format!("up{}", version.replace('.', "")));
         let from = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../lb-server/tests/fixtures")

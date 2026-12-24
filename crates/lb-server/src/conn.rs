@@ -2,22 +2,27 @@
 //!
 //! PTY reader threads push terminal data here without ever blocking: when a client is slow and
 //! its queued data passes [`DATA_LIMIT`], further data for that pane is dropped and the pane is
-//! marked for resync; the connection's writer then sends a fresh snapshot. Control messages
-//! (responses, events) are never dropped.
+//! behind: a fresh snapshot is made for it. Control messages (responses, events) are never dropped.
 //!
 //! Per-pane flow control (`conn.flow`, binary kind 5 acks; ARCHITECTURE "Wire protocol"): once a
-//! client turns it on, each pane may have at most `window` output bytes in flight (queued here or
+//! client turns it on, each pane may have a window of output bytes in flight (queued here or
 //! written to the socket, not acked yet). Output beyond that waits in the pane's own hold, not in
 //! the shared queue, and is released as acks arrive, so one flooding pane never sits in front of
-//! another pane's echo or of control messages. A pane whose hold passes [`HELD_LIMIT`] drops it
-//! and resyncs (the snapshot is sent regardless of credit and counts as in flight). With flow
-//! control on, the shared [`DATA_LIMIT`] does not apply (every pane is bounded on its own).
+//! another pane's echo or of control messages. With flow control on, the shared [`DATA_LIMIT`]
+//! does not apply (every pane is bounded on its own).
+//!
+//! What is in flight or held is old by the time the client shows it: a prompt after ctrl+c comes
+//! behind all of it. So both are kept to about what the client takes in a second, measured by its
+//! acks while the pane waits for them ([`Meter`]). A pane whose hold passes that drops it and is
+//! behind. Its snapshot counts as in flight too and waits until at most half the window is.
 
 use bytes::Bytes;
+use lb_proto::frame::{FLOW_WINDOW_MAX, FLOW_WINDOW_MIN};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Max terminal bytes queued per connection before we switch to resync.
@@ -26,8 +31,16 @@ pub const DATA_LIMIT: usize = 4 << 20;
 /// suspended window) would otherwise grow the server without limit; past this it is dropped, and
 /// a client that is still alive reconnects and starts from a fresh state.
 pub const EVENT_LIMIT: usize = 16 << 20;
-/// Flow control: most output held per pane (beyond its window) before it resyncs instead.
+/// Flow control: most output held per pane (beyond its window) before it resyncs instead. A
+/// client that takes less than this in a second is a slow one, and gets less.
 pub const HELD_LIMIT: usize = DATA_LIMIT;
+/// The least a pane may have in flight, and may hold.
+const LEAST: usize = FLOW_WINDOW_MIN as usize;
+/// A client's speed is measured over at least this long.
+const SPAN: Duration = Duration::from_millis(250);
+/// A client may ack as late as it likes. One that says nothing for this long, and for twice as long
+/// as its bytes should take, gets the whole window it was granted, and after twice that more.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// Flow control window when `conn.flow` names none.
 pub const FLOW_WINDOW_DEFAULT: usize = 2 << 20;
 /// Snapshots below this are sent as they are, compression asked for or not.
@@ -52,26 +65,275 @@ struct Q {
     event_bytes: usize,
     /// The queued `state.changed`, if any: each one is the whole state, so a newer one replaces it.
     state: Option<Arc<str>>,
-    resync: Vec<u32>,
+    resync: HashMap<u32, Resync>,
     /// Per-pane flow control; None = off (legacy clients).
     flow: Option<Flow>,
 }
 
+#[derive(Default)]
+struct Resync {
+    /// Output was dropped, and more is, until there is a snapshot of all of it.
+    behind: bool,
+    /// The snapshot is being made.
+    making: bool,
+    last: Option<Instant>,
+}
+
 struct Flow {
+    /// The most a pane may have in flight, as granted.
     window: usize,
+    /// History lines the client wants in a snapshot at most. One that says so can do with fewer
+    /// when they would take long, and asks for the others when it needs them.
+    lines: Option<usize>,
     panes: HashMap<u32, PaneFlow>,
 }
 
-#[derive(Default)]
 struct PaneFlow {
     /// Bytes queued or sent and not acked yet.
     inflight: usize,
+    /// The most there may be for now.
+    window: usize,
     /// Output waiting for credit, in order.
     held: VecDeque<Bytes>,
     held_bytes: usize,
+    meter: Meter,
+    /// How long to wait for an ack.
+    patience: Duration,
+    /// Size of the last snapshot, as sent.
+    snapshot: usize,
+}
+
+/// How fast a client takes a pane's output. Its acks say so only while the pane waits for them;
+/// otherwise they tell how much there was to take.
+#[derive(Default)]
+struct Meter {
+    /// Waiting for an ack since then.
+    since: Option<Instant>,
+    /// In this span: time spent waiting, and bytes acked meanwhile.
+    time: Duration,
+    acked: usize,
+    /// Bytes a second in the last whole span and in the one before. The higher one counts: a fast
+    /// client may be busy with something else for a moment.
+    rates: [Option<usize>; 2],
+}
+
+impl Meter {
+    fn per_second(&self) -> usize {
+        (self.acked as u128 * 1000 / self.time.as_millis().max(1)) as usize
+    }
+
+    /// What this span comes to if nothing more is acked in it: the client takes that much at least.
+    fn so_far(&self) -> usize {
+        self.acked * (1000 / SPAN.as_millis() as usize)
+    }
+
+    fn rate(&self) -> Option<usize> {
+        let whole = self.rates.into_iter().flatten().max()?;
+        Some(whole.max(self.so_far()))
+    }
+
+    /// The speed as far as it is known by now.
+    fn guess(&self) -> Option<usize> {
+        self.rate()
+            .or_else(|| (self.acked > 0).then(|| self.per_second()))
+    }
+
+    /// Count the time up to now, if it is waited.
+    fn count(&mut self, now: Instant) {
+        if let Some(t) = &mut self.since {
+            self.time += now.saturating_duration_since(*t);
+            *t = now;
+        }
+    }
+
+    /// True at the end of a span.
+    fn acked(&mut self, bytes: usize, now: Instant) -> bool {
+        self.count(now);
+        if self.since.is_none() {
+            return false;
+        }
+        self.acked += bytes;
+        let whole = self.time >= SPAN;
+        if whole {
+            self.rates = [Some(self.per_second()), self.rates[0]];
+            (self.time, self.acked) = (Duration::ZERO, 0);
+        }
+        whole
+    }
+}
+
+/// The window a pane starts with: on a slow link the first flood would fill the whole one before
+/// anything is known about it. It grows as soon as acks show that the client takes more.
+fn first_window(granted: usize) -> usize {
+    (granted / 4).max(LEAST)
+}
+
+impl PaneFlow {
+    fn new(granted: usize) -> PaneFlow {
+        PaneFlow {
+            inflight: 0,
+            window: first_window(granted),
+            held: VecDeque::new(),
+            held_bytes: 0,
+            meter: Meter::default(),
+            patience: PATIENCE,
+            snapshot: 0,
+        }
+    }
+
+    fn acked(&mut self, bytes: usize, granted: usize, now: Instant) {
+        // Late acks for an earlier attachment say nothing about this one.
+        let bytes = bytes.min(self.inflight);
+        self.inflight -= bytes;
+        self.patience = PATIENCE;
+        let whole = self.meter.acked(bytes, now);
+        let least = if whole { LEAST } else { self.window };
+        let rate = self.meter.rate().unwrap_or(self.meter.so_far());
+        self.window = rate.max(least).min(granted);
+    }
+
+    /// To be called after every change: does the pane wait for the client?
+    fn note(&mut self, behind: bool, now: Instant) {
+        let waits = match behind {
+            true => !self.has_room(),
+            false => !self.held.is_empty(),
+        };
+        if waits {
+            self.meter.since.get_or_insert(now);
+        } else if behind {
+            // It is the server's turn, to make a snapshot.
+            self.meter.count(now);
+            self.meter.since = None;
+        } else {
+            // All is well, and by the next time the phone may be in another network.
+            self.meter = Meter::default();
+        }
+    }
+
+    /// The most output to hold. A snapshot of the size of the last one would not be there any
+    /// sooner than as much output.
+    fn hold(&self) -> usize {
+        match self.meter.rate() {
+            Some(rate) => rate.max(self.snapshot).clamp(LEAST, HELD_LIMIT),
+            None => HELD_LIMIT,
+        }
+    }
+
+    /// Room for a snapshot?
+    fn has_room(&self) -> bool {
+        self.inflight <= self.window / 2
+    }
+
+    /// How much longer to wait for an ack. `None` when the pane does not wait for one, zero when
+    /// this client acks late: it then has its whole window.
+    fn late(&mut self, granted: usize, now: Instant) -> Option<Duration> {
+        let since = self.meter.since?;
+        let speed = self.meter.guess().unwrap_or(usize::MAX).max(1);
+        let takes = Duration::from_secs_f64(2.0 * self.inflight as f64 / speed as f64);
+        let left = self
+            .patience
+            .max(takes)
+            .saturating_sub(now.saturating_duration_since(since));
+        if left.is_zero() {
+            self.meter.count(now);
+            self.patience *= 2;
+            self.window = granted;
+        }
+        Some(left)
+    }
+}
+
+/// A snapshot on its way to a client ([`ConnQueue::pack`]).
+pub enum Packed {
+    Plain(Vec<u8>),
+    Deflated(Vec<u8>),
+}
+
+impl Packed {
+    pub fn size(&self) -> usize {
+        match self {
+            Packed::Plain(s) | Packed::Deflated(s) => s.len(),
+        }
+    }
+}
+
+/// The most history a client that attaches wants, and the size of a snapshot above which it can
+/// wait for some of it.
+#[derive(Clone, Copy)]
+pub struct Most {
+    pub lines: usize,
+    pub bytes: usize,
+}
+
+/// What a snapshot for a client may hold ([`ConnQueue::plan`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    /// Bytes of output that is not parsed yet. With more than that the pane stays behind.
+    pub output: usize,
+    /// Lines of history.
+    pub lines: usize,
+    /// Its size as sent, as long as leaving out history helps.
+    pub bytes: usize,
+}
+
+impl Plan {
+    pub const ALL: Plan = Plan {
+        output: usize::MAX,
+        lines: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    /// Whether the client may take its time, so that it is worth waiting for a better snapshot.
+    pub fn slow(&self) -> bool {
+        self.output < usize::MAX
+    }
 }
 
 impl Q {
+    fn is_behind(&self, pane: u32) -> bool {
+        self.resync.get(&pane).is_some_and(|r| r.behind)
+    }
+
+    /// Too far behind: drop what waits. Only a snapshot helps.
+    fn fall_behind(&mut self, pane: u32, now: Instant) {
+        self.purge(pane, false);
+        self.resync.entry(pane).or_default().behind = true;
+        self.note(pane, now);
+    }
+
+    /// `lines`: what the client wants at most, if it says so ([`Flow::lines`]).
+    fn plan(&self, pane: u32, lines: Option<usize>) -> Plan {
+        let pf = self.flow.as_ref().and_then(|f| f.panes.get(&pane));
+        let most = lines.unwrap_or(usize::MAX);
+        match pf.and_then(|pf| pf.meter.guess()) {
+            Some(speed) if speed < HELD_LIMIT => Plan {
+                output: speed.max(LEAST),
+                lines: most,
+                bytes: match lines {
+                    Some(_) => (speed / 2).max(LEAST / 8),
+                    None => usize::MAX,
+                },
+            },
+            // Its speed is not known yet, and it can do without the output.
+            None if lines.is_some() => Plan {
+                output: 4 * LEAST,
+                lines: most,
+                ..Plan::ALL
+            },
+            _ => Plan {
+                lines: most,
+                ..Plan::ALL
+            },
+        }
+    }
+
+    fn note(&mut self, pane: u32, now: Instant) {
+        let behind = self.is_behind(pane);
+        if let Some(pf) = self.flow.as_mut().and_then(|f| f.panes.get_mut(&pane)) {
+            pf.note(behind, now);
+        }
+    }
+
     /// Remove a pane's queued (not yet taken) Data, and Snapshots too if `snapshots`, plus its
     /// flow-control hold. Queued bytes never reach the client, so they leave its in-flight count.
     fn purge(&mut self, pane: u32, snapshots: bool) {
@@ -100,12 +362,11 @@ impl Q {
         let Some(f) = self.flow.as_mut() else {
             return false;
         };
-        let window = f.window;
         let Some(pf) = f.panes.get_mut(&pane) else {
             return false;
         };
         let mut any = false;
-        while pf.inflight < window {
+        while pf.inflight < pf.window {
             let Some(b) = pf.held.pop_front() else {
                 break;
             };
@@ -144,18 +405,19 @@ pub struct ConnQueue {
     pub filter: Mutex<Option<Filter>>,
     /// Pane numbers attached by this connection.
     pub attached: Mutex<HashSet<u32>>,
-    resync_at: Mutex<std::collections::HashMap<u32, std::time::Instant>>,
     /// Set when the connection authenticated with a share token (None = owner).
     pub grant: std::sync::OnceLock<crate::share::Grant>,
     /// The proxy name this connection came in by (hosts.rs); None = straight to the listener.
     pub via: std::sync::OnceLock<String>,
     /// A page: when something last came from it. None for every other client.
-    heard: Mutex<Option<std::time::Instant>>,
+    heard: Mutex<Option<Instant>>,
     /// Nothing for so long that it no longer counts as present (`share::page_beat`).
     pub away: AtomicBool,
 }
 
-pub const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
+/// Snapshots for a pane that is behind start at least this long after one another: a client too
+/// slow for its output gets one now and then instead of a stream of them.
+pub const RESYNC_GAP: Duration = Duration::from_millis(500);
 
 impl ConnQueue {
     pub fn new(id: u64) -> Arc<ConnQueue> {
@@ -169,7 +431,6 @@ impl ConnQueue {
             closed: AtomicBool::new(false),
             filter: Mutex::new(None),
             attached: Mutex::new(HashSet::new()),
-            resync_at: Mutex::new(std::collections::HashMap::new()),
             grant: std::sync::OnceLock::new(),
             via: std::sync::OnceLock::new(),
             heard: Mutex::new(None),
@@ -197,14 +458,14 @@ impl ConnQueue {
     /// This is a page. A phone that sleeps or loses its network does not say goodbye, so it is
     /// pinged, and what comes back is noted.
     pub fn watch(&self) {
-        *self.heard.lock() = Some(std::time::Instant::now());
+        *self.heard.lock() = Some(Instant::now());
     }
 
     /// Something came in. True when the client had counted as away.
     pub fn hear(&self) -> bool {
         match self.heard.lock().as_mut() {
             Some(t) => {
-                *t = std::time::Instant::now();
+                *t = Instant::now();
                 self.away.swap(false, Ordering::Relaxed)
             }
             None => false,
@@ -212,7 +473,7 @@ impl ConnQueue {
     }
 
     /// How long a page has been silent; None for other clients.
-    pub fn silent(&self) -> Option<std::time::Duration> {
+    pub fn silent(&self) -> Option<Duration> {
         self.heard.lock().map(|t| t.elapsed())
     }
 
@@ -270,44 +531,32 @@ impl ConnQueue {
             return;
         }
         let mut q = self.q.lock();
-        if q.resync.contains(&pane) {
+        if q.is_behind(pane) {
             return;
         }
         if let Some(f) = q.flow.as_mut() {
-            let window = f.window;
-            let pf = f.panes.entry(pane).or_default();
-            if !pf.held.is_empty() || pf.inflight >= window {
-                if pf.held_bytes + data.len() > HELD_LIMIT {
-                    // Too far behind: drop what waits and resync this pane only.
-                    q.purge(pane, false);
-                    q.resync.push(pane);
-                    drop(q);
-                    self.notify.notify_one();
+            let granted = f.window;
+            let pf = f
+                .panes
+                .entry(pane)
+                .or_insert_with(|| PaneFlow::new(granted));
+            if !pf.held.is_empty() || pf.inflight >= pf.window {
+                if pf.held_bytes + data.len() <= pf.hold() {
+                    pf.held_bytes += data.len();
+                    pf.held.push_back(data.clone());
+                    if pf.meter.since.is_none() {
+                        pf.note(false, Instant::now());
+                    }
                     return;
                 }
-                pf.held_bytes += data.len();
-                pf.held.push_back(data.clone());
+                q.fall_behind(pane, Instant::now());
+                drop(q);
+                self.notify.notify_one();
                 return;
             }
             pf.inflight += data.len();
-            q.data_bytes += data.len();
-            q.items.push_back(Out::Data(pane, data.clone()));
-            drop(q);
-            self.notify.notify_one();
-            return;
-        }
-        if q.data_bytes + data.len() > DATA_LIMIT {
-            // Overflow: drop what is queued for this pane; the writer will send a snapshot.
-            let mut freed = 0;
-            q.items.retain(|o| match o {
-                Out::Data(p, b) if *p == pane => {
-                    freed += b.len();
-                    false
-                }
-                _ => true,
-            });
-            q.data_bytes = q.data_bytes.saturating_sub(freed);
-            q.resync.push(pane);
+        } else if q.data_bytes + data.len() > DATA_LIMIT {
+            q.fall_behind(pane, Instant::now());
             drop(q);
             self.notify.notify_one();
             return;
@@ -319,29 +568,27 @@ impl ConnQueue {
     }
 
     /// Turn per-pane flow control on (or change its window); returns the window granted
-    /// (clamped to `lb_proto::frame::FLOW_WINDOW_MIN..=FLOW_WINDOW_MAX`).
-    pub fn set_flow(&self, window: Option<u64>) -> usize {
-        use lb_proto::frame::{FLOW_WINDOW_MAX, FLOW_WINDOW_MIN};
+    /// (clamped to `lb_proto::frame::FLOW_WINDOW_MIN..=FLOW_WINDOW_MAX`). `lines`: [`Flow::lines`].
+    pub fn set_flow(&self, window: Option<u64>, lines: Option<usize>) -> usize {
         let w = window.map_or(FLOW_WINDOW_DEFAULT as u64, |w| {
             w.clamp(FLOW_WINDOW_MIN as u64, FLOW_WINDOW_MAX as u64)
         }) as usize;
         let mut q = self.q.lock();
-        let panes: Vec<u32> = match q.flow.as_mut() {
-            Some(f) => {
-                f.window = w;
-                f.panes.keys().copied().collect()
-            }
-            None => {
-                q.flow = Some(Flow {
-                    window: w,
-                    panes: HashMap::new(),
-                });
-                Vec::new()
-            }
-        };
+        let f = q.flow.get_or_insert_with(|| Flow {
+            window: w,
+            lines,
+            panes: HashMap::new(),
+        });
+        (f.window, f.lines) = (w, lines);
+        for pf in f.panes.values_mut() {
+            pf.window = pf.window.max(first_window(w)).min(w);
+        }
+        let panes: Vec<u32> = f.panes.keys().copied().collect();
         let mut any = false;
+        let now = Instant::now();
         for p in panes {
             any |= q.release(p);
+            q.note(p, now);
         }
         drop(q);
         if any {
@@ -353,13 +600,30 @@ impl ConnQueue {
     /// The client consumed `bytes` of a pane's output (binary kind 5). Unknown panes and acks
     /// beyond what is in flight are clamped; without flow control it is ignored.
     pub fn ack(&self, pane: u32, bytes: u32) {
+        self.ack_at(pane, bytes as usize, Instant::now());
+    }
+
+    fn ack_at(&self, pane: u32, bytes: usize, now: Instant) {
         let mut q = self.q.lock();
-        let Some(pf) = q.flow.as_mut().and_then(|f| f.panes.get_mut(&pane)) else {
+        let behind = q.is_behind(pane);
+        let Some(f) = q.flow.as_mut() else { return };
+        let granted = f.window;
+        let Some(pf) = f.panes.get_mut(&pane) else {
             return;
         };
-        pf.inflight = pf.inflight.saturating_sub(bytes as usize);
-        if q.release(pane) {
-            drop(q);
+        pf.acked(bytes, granted, now);
+        let wake = if behind {
+            pf.has_room()
+        } else if pf.held_bytes > pf.hold() {
+            // Known by now to be slower than what waits for it.
+            q.fall_behind(pane, now);
+            true
+        } else {
+            q.release(pane)
+        };
+        q.note(pane, now);
+        drop(q);
+        if wake {
             self.notify.notify_one();
         }
     }
@@ -376,56 +640,152 @@ impl ConnQueue {
         )
     }
 
-    /// Take everything queued, plus the panes waiting for a resync.
-    pub fn take(&self, into: &mut VecDeque<Out>) -> Vec<u32> {
+    /// Take everything queued.
+    pub fn take(&self, into: &mut VecDeque<Out>) {
         let mut q = self.q.lock();
         std::mem::swap(&mut q.items, into);
         q.data_bytes = 0;
         q.event_bytes = 0;
         q.state = None;
-        q.resync.clone()
+    }
+
+    /// Panes that are behind and get a snapshot now, for the caller to have made
+    /// ([`finish_resync`](Self::finish_resync)), and when to ask again. Those that wait for room
+    /// are asked for when acks make it.
+    pub fn due_resyncs(&self) -> (Vec<u32>, Option<Duration>) {
+        self.due_resyncs_at(Instant::now())
+    }
+
+    fn due_resyncs_at(&self, now: Instant) -> (Vec<u32>, Option<Duration>) {
+        let mut q = self.q.lock();
+        let Q { resync, flow, .. } = &mut *q;
+        let (mut due, mut late) = (Vec::new(), Vec::new());
+        let mut next: Option<Duration> = None;
+        let mut later = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        if let Some(f) = flow {
+            for (&pane, pf) in &mut f.panes {
+                match pf.late(f.window, now) {
+                    Some(Duration::ZERO) => late.push(pane),
+                    Some(left) => later(left),
+                    None => {}
+                }
+            }
+        }
+        for (&pane, r) in resync.iter_mut().filter(|(_, r)| r.behind && !r.making) {
+            let pf = flow.as_ref().and_then(|f| f.panes.get(&pane));
+            if pf.is_some_and(|pf| !pf.has_room()) && !late.contains(&pane) {
+                continue;
+            }
+            let ago = r.last.map(|t| now.saturating_duration_since(t));
+            match ago.map_or(Duration::ZERO, |ago| RESYNC_GAP.saturating_sub(ago)) {
+                Duration::ZERO => {
+                    (r.making, r.last) = (true, Some(now));
+                    due.push(pane);
+                }
+                left => later(left),
+            }
+        }
+        for pane in late {
+            q.release(pane);
+            q.note(pane, now);
+        }
+        (due, next)
+    }
+
+    /// Whether the client still waits for a snapshot of this pane: attaching gave it one too.
+    pub fn is_behind(&self, pane: u32) -> bool {
+        self.q.lock().is_behind(pane)
+    }
+
+    /// What a snapshot of a pane that is behind may hold.
+    pub fn plan(&self, pane: u32) -> Plan {
+        let q = self.q.lock();
+        q.plan(pane, q.flow.as_ref().and_then(|f| f.lines))
+    }
+
+    /// The same for the snapshot that attaching gives a client which does not want everything.
+    pub fn attach_plan(&self, pane: u32, most: Most) -> Plan {
+        let plan = self.q.lock().plan(pane, Some(most.lines));
+        Plan {
+            bytes: plan.bytes.min(most.bytes),
+            ..plan
+        }
+    }
+
+    /// The answer to such a `pane.attach` is queued, with a snapshot of `size` bytes, which the
+    /// client acks like output. `behind` as in [`finish_resync`](Self::finish_resync).
+    pub fn attached(&self, pane: u32, size: usize, behind: bool) {
+        let now = Instant::now();
+        let mut q = self.q.lock();
+        if let Some(f) = q.flow.as_mut() {
+            let mut pf = PaneFlow::new(f.window);
+            pf.inflight = size;
+            f.panes.insert(pane, pf);
+        }
+        if behind {
+            let r = q.resync.entry(pane).or_default();
+            (r.behind, r.last) = (true, Some(now));
+        }
+        q.note(pane, now);
+        drop(q);
+        if behind {
+            self.notify.notify_one();
+        }
     }
 
     /// Complete a resync. Must be called with the pane lock held so no data slips in between.
-    pub fn finish_resync(&self, pane: u32, snapshot: Option<Vec<u8>>) {
-        let small = snapshot.as_deref().and_then(|s| self.deflated(s));
+    /// `behind`: output is missing in the snapshot already, so another one has to follow.
+    pub fn finish_resync(&self, pane: u32, snapshot: Option<Packed>, behind: bool) {
+        self.finish_resync_at(pane, snapshot, behind, Instant::now());
+    }
+
+    fn finish_resync_at(&self, pane: u32, snapshot: Option<Packed>, behind: bool, now: Instant) {
         let mut q = self.q.lock();
-        q.resync.retain(|p| *p != pane);
+        if let Some(r) = q.resync.get_mut(&pane) {
+            (r.making, r.behind) = (false, behind);
+        }
         if let Some(s) = snapshot {
-            let compressed = small.is_some();
-            let mut s = small.unwrap_or(s);
-            s.shrink_to_fit();
+            let size = s.size();
             // Older data and snapshots (and, with flow control, held output) are superseded.
             q.purge(pane, true);
-            // Sent regardless of credit; counts as in flight.
             if let Some(f) = q.flow.as_mut() {
-                f.panes.entry(pane).or_default().inflight += s.len();
+                let granted = f.window;
+                let pf = f
+                    .panes
+                    .entry(pane)
+                    .or_insert_with(|| PaneFlow::new(granted));
+                pf.inflight += size;
+                pf.snapshot = size;
             }
-            q.data_bytes += s.len();
-            q.items.push_back(if compressed {
-                Out::SnapshotZ(pane, s)
-            } else {
-                Out::Snapshot(pane, s)
+            q.data_bytes += size;
+            q.items.push_back(match s {
+                Packed::Plain(s) => Out::Snapshot(pane, s),
+                Packed::Deflated(z) => Out::SnapshotZ(pane, z),
             });
         }
+        q.note(pane, now);
         drop(q);
         self.notify.notify_one();
     }
 
-    /// `s` compressed, when this connection asked for that and it is worth it.
-    pub fn deflated(&self, s: &[u8]) -> Option<Vec<u8>> {
-        if !self.deflate.load(Ordering::Relaxed) || s.len() < DEFLATE_MIN {
-            return None;
+    /// A snapshot as this connection gets it: compressed when it asked for that and it is worth it.
+    pub fn pack(&self, mut s: Vec<u8>) -> Packed {
+        if self.deflate.load(Ordering::Relaxed) && s.len() >= DEFLATE_MIN {
+            // The pane's lock is held: the fastest level. Text still shrinks to a tenth.
+            let mut z = miniz_oxide::deflate::compress_to_vec(&s, 1);
+            if z.len() < s.len() {
+                z.shrink_to_fit();
+                return Packed::Deflated(z);
+            }
         }
-        // The pane's lock is held: the fastest level. Text still shrinks to a tenth.
-        let z = miniz_oxide::deflate::compress_to_vec(s, 1);
-        (z.len() < s.len()).then_some(z)
+        s.shrink_to_fit();
+        Packed::Plain(s)
     }
 
     /// Forget queued data and pending resync for a pane (detach).
     pub fn drop_pane(&self, pane: u32) {
         let mut q = self.q.lock();
-        q.resync.retain(|p| *p != pane);
+        q.resync.remove(&pane);
         if let Some(f) = q.flow.as_mut() {
             // A fresh start: late acks for the old attachment are clamped.
             f.panes.remove(&pane);
@@ -445,26 +805,10 @@ impl ConnQueue {
         q.data_bytes = q.data_bytes.saturating_sub(freed);
     }
 
-    /// Resyncs are rate-limited per pane: a client too slow for a pane's output gets a fresh
-    /// snapshot at most every `RESYNC_GAP` instead of a stream of them.
-    /// None = do it now (recorded); Some(d) = try again in `d`.
-    pub fn resync_due(&self, pane: u32) -> Option<std::time::Duration> {
-        let now = std::time::Instant::now();
-        let mut m = self.resync_at.lock();
-        match m.get(&pane) {
-            Some(t) if now.saturating_duration_since(*t) < RESYNC_GAP => {
-                Some(RESYNC_GAP - now.saturating_duration_since(*t))
-            }
-            _ => {
-                m.insert(pane, now);
-                None
-            }
-        }
-    }
-
-    /// Writer idle wait: until something is queued, or until a deferred resync is due.
-    pub async fn wait(&self, next_resync: Option<std::time::Duration>) {
-        match next_resync {
+    /// Writer idle wait: until something is queued, or until it is time to look again
+    /// ([`due_resyncs`](Self::due_resyncs)).
+    pub async fn wait(&self, next: Option<Duration>) {
+        match next {
             Some(d) => {
                 tokio::select! {
                     _ = self.notify.notified() => {}
@@ -497,13 +841,24 @@ mod tests {
         c.push_data(3, &chunk); // dropped
         c.push_data(4, &Bytes::from_static(b"other"));
         let mut items = VecDeque::new();
-        let resync = c.take(&mut items);
-        assert_eq!(resync, vec![3]);
+        c.take(&mut items);
         assert_eq!(items.len(), 2); // the json + pane 4 data
-        c.finish_resync(3, Some(b"snap".to_vec()));
+        assert_eq!(c.due_resyncs(), (vec![3], None));
+        assert_eq!(c.due_resyncs(), (vec![], None), "it is being made");
+        c.finish_resync(3, Some(c.pack(b"snap".to_vec())), false);
         let mut items = VecDeque::new();
-        assert!(c.take(&mut items).is_empty());
+        c.take(&mut items);
         assert!(matches!(items.front(), Some(Out::Snapshot(3, _))));
+        assert!(!c.is_behind(3));
+        assert_eq!(c.plan(3), Plan::ALL, "no flow control, no speed");
+        // The next one comes no sooner than RESYNC_GAP after it.
+        for _ in 0..5 {
+            c.push_data(3, &chunk);
+        }
+        let (due, next) = c.due_resyncs();
+        assert!(due.is_empty() && next.unwrap() <= RESYNC_GAP, "{next:?}");
+        let later = Instant::now() + RESYNC_GAP;
+        assert_eq!(c.due_resyncs_at(later), (vec![3], None));
     }
 
     #[test]
@@ -547,18 +902,36 @@ mod tests {
         assert!(items.is_empty(), "nothing is kept for a dropped client");
     }
 
-    fn drain(c: &ConnQueue) -> (Vec<(u32, usize, bool)>, Vec<u32>) {
+    /// What the writer would send: (pane, bytes, whether it is a snapshot).
+    fn drain(c: &ConnQueue) -> Vec<(u32, usize, bool)> {
         let mut items = VecDeque::new();
-        let resync = c.take(&mut items);
-        let v = items
+        c.take(&mut items);
+        items
             .into_iter()
             .filter_map(|o| match o {
                 Out::Data(p, b) => Some((p, b.len(), false)),
                 Out::Snapshot(p, s) | Out::SnapshotZ(p, s) => Some((p, s.len(), true)),
                 Out::Json(_) | Out::Ping => None,
             })
-            .collect();
-        (v, resync)
+            .collect()
+    }
+
+    const KB: usize = 1024;
+    const MS: Duration = Duration::from_millis(1);
+
+    fn bytes(n: usize) -> Bytes {
+        Bytes::from(vec![b'x'; n])
+    }
+
+    /// A pane that floods a client with a window of 128 KiB until output has to wait. Returns when
+    /// that began and how many bytes are in flight.
+    fn flooded(c: &ConnQueue, granted: usize) -> (Instant, usize) {
+        assert_eq!(c.set_flow(Some(granted as u64), None), granted);
+        while c.flow_state(1).unwrap().1 == 0 {
+            c.push_data(1, &bytes(16 * KB));
+        }
+        drain(c);
+        (Instant::now(), c.flow_state(1).unwrap().0)
     }
 
     #[test]
@@ -566,14 +939,14 @@ mod tests {
         let big: Vec<u8> = b"compress me \x1b[0m".repeat(4000);
         let c = ConnQueue::new(1);
         let mut items = VecDeque::new();
-        c.finish_resync(2, Some(big.clone()));
+        c.finish_resync(2, Some(c.pack(big.clone())), false);
         c.take(&mut items);
         assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, s)) if s == big));
         c.deflate.store(true, Ordering::Relaxed);
-        c.set_flow(Some(64 * 1024));
+        c.set_flow(Some(64 * 1024), None);
         // A newer one replaces the one still waiting, and only its own bytes count.
-        c.finish_resync(2, Some(big.repeat(2)));
-        c.finish_resync(2, Some(big.clone()));
+        c.finish_resync(2, Some(c.pack(big.repeat(2))), false);
+        c.finish_resync(2, Some(c.pack(big.clone())), false);
         c.take(&mut items);
         let Some(Out::SnapshotZ(2, z)) = items.pop_front() else {
             panic!("not compressed");
@@ -586,7 +959,7 @@ mod tests {
             "acks count what was sent"
         );
         // Not worth it: sent as it is.
-        c.finish_resync(2, Some(b"$ ".to_vec()));
+        c.finish_resync(2, Some(c.pack(b"$ ".to_vec())), false);
         c.take(&mut items);
         assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, _))));
     }
@@ -594,7 +967,7 @@ mod tests {
     #[test]
     fn flow_holds_past_window_and_releases_on_ack() {
         let c = ConnQueue::new(1);
-        assert_eq!(c.set_flow(Some(64 * 1024)), 64 * 1024);
+        assert_eq!(c.set_flow(Some(64 * 1024), None), 64 * 1024);
         let chunk = Bytes::from(vec![b'x'; 40 * 1024]);
         for _ in 0..3 {
             c.push_data(1, &chunk);
@@ -604,17 +977,16 @@ mod tests {
         // Admitted while under the window (40K, then 80K); the third waits in pane 1's hold.
         assert_eq!(c.flow_state(1), Some((80 * 1024, 40 * 1024)));
         let mut items = VecDeque::new();
-        assert!(c.take(&mut items).is_empty());
+        c.take(&mut items);
         assert_eq!(items.len(), 4, "two pane-1 chunks, the json, pane 2's echo");
         assert!(matches!(items.back(), Some(Out::Data(2, _))));
         // More output while held keeps order: behind the hold, even after credit comes back.
         c.push_data(1, &Bytes::from_static(b"tail"));
         c.ack(1, 40 * 1024);
-        let (v, _) = drain(&c);
-        assert_eq!(v, vec![(1, 40 * 1024, false)]);
+        assert_eq!(drain(&c), vec![(1, 40 * 1024, false)]);
         assert_eq!(c.flow_state(1), Some((80 * 1024, 4)));
         c.ack(1, 80 * 1024);
-        assert_eq!(drain(&c).0, vec![(1, 4, false)]);
+        assert_eq!(drain(&c), vec![(1, 4, false)]);
         assert_eq!(c.flow_state(1), Some((4, 0)));
         // Pane 2 never waited on pane 1.
         assert_eq!(c.flow_state(2), Some((4, 0)));
@@ -627,14 +999,14 @@ mod tests {
         c.ack(1, u32::MAX);
         assert_eq!(c.flow_state(1), None);
         assert_eq!(
-            c.set_flow(Some(1)),
+            c.set_flow(Some(1), None),
             lb_proto::frame::FLOW_WINDOW_MIN as usize
         );
         assert_eq!(
-            c.set_flow(Some(u64::MAX)),
+            c.set_flow(Some(u64::MAX), None),
             lb_proto::frame::FLOW_WINDOW_MAX as usize
         );
-        assert_eq!(c.set_flow(None), FLOW_WINDOW_DEFAULT);
+        assert_eq!(c.set_flow(None, None), FLOW_WINDOW_DEFAULT);
         c.ack(99, u32::MAX); // unknown pane
         c.push_data(1, &Bytes::from_static(b"abc"));
         c.ack(1, u32::MAX); // more than in flight
@@ -645,52 +1017,261 @@ mod tests {
     #[test]
     fn flow_window_growth_releases_held() {
         let c = ConnQueue::new(1);
-        c.set_flow(Some(64 * 1024));
+        c.set_flow(Some(64 * 1024), None);
         let chunk = Bytes::from(vec![0u8; 64 * 1024]);
         c.push_data(1, &chunk);
         c.push_data(1, &chunk);
         assert_eq!(c.flow_state(1), Some((64 * 1024, 64 * 1024)));
-        c.set_flow(Some(1 << 20));
+        c.set_flow(Some(1 << 20), None);
         assert_eq!(c.flow_state(1), Some((128 * 1024, 0)));
     }
 
     #[test]
     fn flow_hold_overflow_resyncs_one_pane() {
         let c = ConnQueue::new(1);
-        let window = c.set_flow(Some(64 * 1024));
+        let window = c.set_flow(Some(64 * 1024), None);
         let chunk = Bytes::from(vec![b'x'; 1 << 20]);
         c.push_data(1, &chunk); // in flight (past the window at once)
-        let (v, _) = drain(&c); // "sent"
-        assert_eq!(v.len(), 1);
+        assert_eq!(drain(&c).len(), 1); // "sent"
         for _ in 0..HELD_LIMIT / chunk.len() {
             c.push_data(1, &chunk);
         }
         assert_eq!(c.flow_state(1), Some((1 << 20, HELD_LIMIT)));
         c.push_data(2, &Bytes::from_static(b"echo"));
         c.push_data(1, &chunk); // overflows the hold
-        c.push_data(1, &chunk); // dropped while the resync is pending
-        let (v, resync) = drain(&c);
-        assert_eq!(resync, vec![1]);
-        assert_eq!(v, vec![(2, 4, false)], "only the other pane's output");
+        c.push_data(1, &chunk); // dropped while the pane is behind
+        assert_eq!(
+            drain(&c),
+            vec![(2, 4, false)],
+            "only the other pane's output"
+        );
         assert_eq!(
             c.flow_state(1),
             Some((1 << 20, 0)),
             "the sent MiB is still in flight"
         );
-        // The snapshot goes out regardless of credit and counts as in flight.
-        let snap = vec![b's'; 3 * window];
-        c.finish_resync(1, Some(snap));
-        let (v, resync) = drain(&c);
-        assert!(resync.is_empty());
-        assert_eq!(v, vec![(1, 3 * window, true)]);
-        assert_eq!(c.flow_state(1), Some(((1 << 20) + 3 * window, 0)));
+        // The snapshot waits until at most half the window is in flight, and counts as in flight.
+        assert!(c.is_behind(1));
+        assert!(c.due_resyncs().0.is_empty());
+        c.ack(1, (1 << 20) - window as u32 / 2 - 1);
+        assert!(c.due_resyncs().0.is_empty());
+        c.ack(1, 1);
+        assert_eq!(c.due_resyncs().0, vec![1]);
+        c.push_data(1, &chunk); // it is in the snapshot
+        c.finish_resync(1, Some(c.pack(vec![b's'; 3 * window])), false);
+        assert_eq!(drain(&c), vec![(1, 3 * window, true)]);
+        assert_eq!(c.flow_state(1), Some((window / 2 + 3 * window, 0)));
         // Later output waits for acks of the snapshot.
         c.push_data(1, &Bytes::from_static(b"after"));
-        assert!(drain(&c).0.is_empty());
-        c.ack(1, (1 << 20) + 3 * window as u32 - 1);
-        assert_eq!(drain(&c).0, vec![(1, 5, false)]);
+        assert!(drain(&c).is_empty());
+        c.ack(1, 3 * window as u32);
+        assert_eq!(drain(&c), vec![(1, 5, false)]);
         // Detach forgets the pane.
         c.drop_pane(1);
         assert_eq!(c.flow_state(1), Some((0, 0)));
+    }
+
+    /// 100 KB/s: old output must not wait for minutes in front of the prompt that ends it.
+    #[test]
+    fn a_slow_client_has_a_second_of_output_waiting_at_most() {
+        let c = ConnQueue::new(1);
+        let (t, inflight) = flooded(&c, 128 * KB);
+        assert!(inflight <= 80 * KB, "not all of the window at first");
+        while c.flow_state(1).unwrap().1 < 2048 * KB {
+            c.push_data(1, &bytes(16 * KB));
+        }
+        // Too early to tell.
+        c.ack_at(1, 8 * KB, t + 80 * MS);
+        assert!(!c.is_behind(1));
+        // 32 KiB in 320 ms.
+        c.ack_at(1, 24 * KB, t + 320 * MS);
+        assert!(c.is_behind(1), "2 MiB would take it 20 s");
+        assert_eq!(c.flow_state(1).unwrap().1, 0);
+        let now = t + 640 * MS;
+        c.ack_at(1, 32 * KB, now);
+        assert_eq!(c.due_resyncs_at(now).0, vec![1]);
+        let plan = c.plan(1);
+        assert!((80 * KB..=110 * KB).contains(&plan.output), "{plan:?}");
+        assert!(plan.slow());
+        assert_eq!(
+            plan.bytes,
+            usize::MAX,
+            "this client did not say that it can do with less"
+        );
+        c.finish_resync(1, Some(c.pack(vec![b's'; 30 * KB])), false);
+        // From now on no more than that waits from the start.
+        let before = c.flow_state(1).unwrap().0;
+        for _ in 0..200 {
+            c.push_data(1, &bytes(KB));
+        }
+        let (inflight, _) = c.flow_state(1).unwrap();
+        assert!(
+            before < inflight && inflight <= 101 * KB,
+            "{before} {inflight}"
+        );
+        assert_eq!(c.plan(1), Plan::ALL, "caught up, so nothing is known");
+    }
+
+    #[test]
+    fn a_client_that_can_do_with_less_gets_a_snapshot_for_its_speed() {
+        let c = ConnQueue::new(1);
+        let (t, inflight) = flooded(&c, 128 * KB);
+        c.set_flow(Some(128 * KB as u64), Some(5000));
+        for _ in 0..80 {
+            c.push_data(1, &bytes(64 * KB));
+        }
+        assert!(c.is_behind(1), "4 MiB are too much for anybody");
+        c.ack_at(1, inflight, t + 1000 * MS);
+        let plan = c.plan(1);
+        assert_eq!(plan.lines, 5000);
+        assert!((25 * KB..=45 * KB).contains(&plan.bytes), "{plan:?}");
+        // The parser is still behind by more than that: output went on, so the pane does too.
+        assert_eq!(c.due_resyncs_at(t + 1000 * MS).0, vec![1]);
+        c.finish_resync(1, Some(c.pack(vec![b's'; 100])), true);
+        assert!(c.is_behind(1));
+        c.push_data(1, &bytes(10));
+        assert_eq!(drain(&c), vec![(1, 100, true)]);
+        let (due, next) = c.due_resyncs_at(t + 1200 * MS);
+        assert_eq!((due, next), (vec![], Some(300 * MS)));
+        assert_eq!(c.due_resyncs_at(t + 1500 * MS).0, vec![1]);
+    }
+
+    /// Acks that come fast open the whole window, and nothing is dropped that fits the hold.
+    #[test]
+    fn a_fast_client_keeps_its_window_and_its_output() {
+        let c = ConnQueue::new(1);
+        let (mut t, _) = flooded(&c, 2048 * KB);
+        let mut sent = 0;
+        for _ in 0..400 {
+            for _ in 0..16 {
+                c.push_data(1, &bytes(64 * KB));
+            }
+            t += MS;
+            let (inflight, _) = c.flow_state(1).unwrap();
+            c.ack_at(1, inflight, t);
+            assert!(!c.is_behind(1));
+            assert!(!c.plan(1).slow());
+            sent += drain(&c).iter().map(|x| x.1).sum::<usize>();
+        }
+        assert!(sent > 390 << 20, "{sent}");
+        c.push_data(1, &bytes(64 * KB));
+        while c.flow_state(1).unwrap().1 == 0 {
+            c.push_data(1, &bytes(64 * KB));
+        }
+        assert_eq!(c.flow_state(1).unwrap().0, 2048 * KB);
+    }
+
+    /// A quiet pane says nothing about the link: its acks come when there is something to ack.
+    #[test]
+    fn speed_is_measured_only_while_output_waits() {
+        let c = ConnQueue::new(1);
+        c.set_flow(Some(128 * KB as u64), None);
+        let t = Instant::now();
+        c.push_data(1, &bytes(40 * KB));
+        c.ack_at(1, 40 * KB, t + Duration::from_secs(3600));
+        let (_, inflight) = flooded(&c, 128 * KB);
+        assert_eq!(c.plan(1), Plan::ALL);
+        // The last of it goes out: nothing waits any more, and the next flood starts afresh.
+        c.ack(1, inflight as u32);
+        assert_eq!(c.flow_state(1).unwrap().1, 0);
+        c.ack_at(1, 1, t + Duration::from_secs(7200));
+        assert_eq!(c.plan(1), Plan::ALL);
+    }
+
+    /// Small snapshots of a pane that is behind, half a second apart: not a slow link.
+    #[test]
+    fn the_time_between_snapshots_does_not_count() {
+        let c = ConnQueue::new(1);
+        let (mut t, inflight) = flooded(&c, 128 * KB);
+        for _ in 0..80 {
+            c.push_data(1, &bytes(64 * KB));
+        }
+        assert!(c.is_behind(1));
+        t += 2 * MS;
+        c.ack_at(1, inflight, t);
+        assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
+        for _ in 0..20 {
+            assert_eq!(c.due_resyncs_at(t).0, vec![1]);
+            c.finish_resync(1, Some(c.pack(vec![b's'; 2 * KB])), true);
+            t += RESYNC_GAP;
+            c.ack_at(1, 2 * KB, t);
+            assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
+        }
+    }
+
+    /// The same when nothing else is known about the client: it counts as a slow one only until it
+    /// has taken the next snapshot.
+    #[test]
+    fn a_fast_client_that_was_busy_is_known_again_at_once() {
+        let c = ConnQueue::new(1);
+        let (mut t, inflight) = flooded(&c, 2048 * KB);
+        for _ in 0..80 {
+            c.push_data(1, &bytes(64 * KB));
+        }
+        assert!(c.is_behind(1));
+        t += 1000 * MS;
+        c.ack_at(1, inflight, t);
+        assert!(c.plan(1).slow());
+        assert_eq!(c.due_resyncs_at(t).0, vec![1]);
+        c.finish_resync_at(1, Some(c.pack(vec![b's'; 1200 * KB])), true, t);
+        t += 10 * MS;
+        c.ack_at(1, 1200 * KB, t);
+        assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
+    }
+
+    /// A client that has something else to do for a moment keeps its output.
+    #[test]
+    fn one_slow_moment_is_not_a_slow_link() {
+        let c = ConnQueue::new(1);
+        let (mut t, _) = flooded(&c, 2048 * KB);
+        let mut step = |ms: u32, n: usize| {
+            t += ms * MS;
+            c.ack_at(1, n, t);
+            while c.flow_state(1).unwrap().1 < 3072 * KB {
+                c.push_data(1, &bytes(64 * KB));
+            }
+            assert!(!c.is_behind(1));
+        };
+        for _ in 0..100 {
+            step(5, 512 * KB);
+        }
+        step(400, 512 * KB);
+        for _ in 0..100 {
+            step(5, 512 * KB);
+        }
+    }
+
+    /// The protocol does not say how early a client has to ack.
+    #[test]
+    fn a_client_that_acks_late_is_not_left_waiting() {
+        let c = ConnQueue::new(1);
+        let (t, inflight) = flooded(&c, 1024 * KB);
+        for _ in 0..60 {
+            c.push_data(1, &bytes(16 * KB));
+        }
+        assert!(inflight < 512 * KB);
+        let (due, next) = c.due_resyncs_at(t);
+        assert!(due.is_empty() && next.unwrap() <= PATIENCE, "{next:?}");
+        c.due_resyncs_at(t + PATIENCE);
+        assert!(c.flow_state(1).unwrap().0 >= 1024 * KB, "all of the window");
+        drain(&c);
+        // A pane that is behind gets a snapshot then, and more only after longer and longer.
+        for _ in 0..80 {
+            c.push_data(1, &bytes(64 * KB));
+        }
+        assert!(c.is_behind(1));
+        let mut now = t + PATIENCE;
+        let mut given = Vec::new();
+        for _ in 0..80 {
+            now += Duration::from_secs(1);
+            if !c.due_resyncs_at(now).0.is_empty() {
+                given.push(now.duration_since(t).as_secs());
+                c.finish_resync(1, Some(c.pack(vec![b's'; 100])), true);
+            }
+        }
+        assert_eq!(given, [15, 35, 75]);
+        // One ack, and it counts as awake.
+        c.ack_at(1, 1100 * KB, now);
+        assert_eq!(c.due_resyncs_at(now).0, vec![1]);
     }
 }

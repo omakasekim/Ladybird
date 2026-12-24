@@ -858,6 +858,69 @@ fn long_lines_scroll_sideways_to_their_end() {
     assert_eq!(c.review.hscroll, 0);
 }
 
+/// A character that is only partly in view is one the reader does not see: its row says so, and no
+/// row that fits does.
+#[test]
+fn a_line_is_marked_as_soon_as_its_last_character_is_cut() {
+    use crate::chrome::testing::{Op, char_w};
+    const SHORTEST: usize = 80;
+    let lines: String = (SHORTEST..160)
+        .map(|n| format!("+{}!\n", "x".repeat(n - 1)))
+        .collect();
+    let text =
+        format!("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,80 @@\n{lines}");
+    let v = ReviewView {
+        worktrees: vec![wt("a", 0)],
+        diff: Some(diff::parse(&text, Limits::default())),
+        diff_for: Some("a".into()),
+        ..Default::default()
+    };
+    let mut c = chrome_with(v);
+    let st = state();
+    let cell = char_w(super::code::DIFF_FONT);
+    let (mut fits, mut cut, mut by_a_part) = (0, 0, 0);
+    // The window grows by less than a column at a time.
+    for w in (0..14).map(|i| 1200.0 + i as f32 * 0.5) {
+        let l = c.layout(Rect::new(0.0, 0.0, w, 1700.0), &st);
+        let mut p = Recorder::default();
+        c.draw(&mut p, &Input::default(), &st, &l);
+        let mut rows = 0;
+        // The code of a row is drawn in a clip of its own, inside that of the whole diff.
+        for part in p.ops.split(|o| matches!(o, Op::PopClip)) {
+            let clip = |o: &Op| matches!(o, Op::PushClip(_));
+            let Some(i) = part.iter().rposition(clip) else {
+                continue;
+            };
+            let row = &part[i..];
+            let Op::PushClip(code) = &row[0] else {
+                continue;
+            };
+            let Some(x) = row.iter().find_map(|o| match o {
+                Op::Text(x, _, s, ..) if s.starts_with("xx") => Some(*x),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let over = x + (SHORTEST + rows) as f32 * cell - (code.x + code.w);
+            let marked = row
+                .iter()
+                .any(|o| matches!(o, Op::Text(_, _, s, ..) if s == "›"));
+            assert_eq!(marked, over > 0.5, "{over} px too long in a window of {w}");
+            match over {
+                o if o <= 0.5 => fits += 1,
+                o if o < cell => by_a_part += 1,
+                _ => cut += 1,
+            }
+            rows += 1;
+        }
+        assert!(rows > 60, "{rows} rows in view");
+    }
+    assert!(
+        fits > 50 && cut > 50 && by_a_part > 5,
+        "{fits} {cut} {by_a_part}"
+    );
+}
+
 #[test]
 fn slow_wheel_events_add_up() {
     let mut text = String::from("diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -0,0 +1,300 @@\n");

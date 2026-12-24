@@ -1,5 +1,8 @@
 //! `lb attach`: TTY passthrough to one pane using binary frames. Detach with ctrl+\.
 //! Pane output goes through [`filter::Filter`] unless `--raw` is given (docs/SECURITY.md).
+//!
+//! A pane may print faster than this terminal, or the link to it, takes: with flow control (`conn.flow`)
+//! the server knows by how much, leaves output out and sends the screen as it is now ([`Sink::screen`]).
 
 mod filter;
 
@@ -10,7 +13,9 @@ use base64::Engine as _;
 use lb_proto::frame::FRAME_BINARY;
 #[cfg(any(unix, test))]
 use lb_proto::frame::{FRAME_JSON, encode_frame};
-use lb_proto::frame::{KIND_INPUT, KIND_OUTPUT, decode_data, encode_data};
+use lb_proto::frame::{
+    KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT, decode_data, encode_ack, encode_data,
+};
 #[cfg(unix)]
 use rustix::termios::{self, OptionalActions, Termios};
 use serde_json::{Value, json};
@@ -18,7 +23,9 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +35,13 @@ use crate::windows::RawMode;
 
 /// ctrl+\ (FS).
 const DETACH: u8 = 0x1c;
+
+/// Output on its way to this terminal at most. On a slow link the server sends less ahead.
+const WINDOW: u32 = 1 << 20;
+/// Ack after so many bytes: often enough for the server to measure a slow link by it.
+const ACK: u32 = 32 * 1024;
+/// All the history there may be.
+const LINES: u32 = 1_000_000;
 
 #[cfg(unix)]
 pub(crate) struct RawMode {
@@ -71,7 +85,7 @@ pub(crate) fn term_size() -> Option<(u16, u16)> {
 }
 
 #[cfg(windows)]
-fn term_size() -> Option<(u16, u16)> {
+pub(crate) fn term_size() -> Option<(u16, u16)> {
     crate::windows::term_size()
 }
 
@@ -101,13 +115,30 @@ impl<W: Write> Sink<'_, W> {
         self.out.flush()
     }
 
-    /// Undo modes and colours the pane may have left on in the user's terminal.
-    fn finish(&mut self) {
-        let reset = match &self.filter {
+    /// Output was left out: show the pane as it is now, from its snapshot. The lines above the
+    /// screen stay as they are.
+    fn screen(&mut self, snapshot: &[u8]) -> std::io::Result<()> {
+        // What was written last may be the beginning of a sequence.
+        self.out.write_all(b"\x18\x1b\\")?;
+        self.out.write_all(&self.reset())?;
+        // A cursor saved earlier is no longer the pane's: it is home unless the snapshot has one.
+        self.out.write_all(b"\x1b[?6l\x1b[H\x1b[J\x1b7")?;
+        if let Some(f) = &mut self.filter {
+            f.restart();
+        }
+        self.write(snapshot)
+    }
+
+    fn reset(&self) -> Vec<u8> {
+        match &self.filter {
             Some(f) => f.reset_bytes(),
             None => filter::Filter::new().reset_bytes(),
-        };
-        let _ = self.out.write_all(&reset);
+        }
+    }
+
+    /// Undo modes and colours the pane may have left on in the user's terminal.
+    fn finish(&mut self) {
+        let _ = self.out.write_all(&self.reset());
         let _ = self.out.write_all(b"\r\n");
         let _ = self.out.flush();
     }
@@ -169,15 +200,17 @@ pub(crate) fn session(
     }
     #[cfg(not(windows))]
     let _ = home_flag;
-    let attached = conn.call("pane.attach", json!({ "target": target }))?;
+    // Binary output from now on. A server from before 0.4 has no flow control.
+    conn.call("conn.binary", json!({}))?;
+    let flow = conn.call("conn.flow", json!({ "window": WINDOW, "lines": 0 }));
+    let acks = flow.is_ok();
+    let attached = conn.call("pane.attach", json!({ "target": target, "lines": LINES }))?;
     let pane_id = attached
         .pointer("/pane/id")
         .and_then(Value::as_str)
         .unwrap_or(target)
         .to_string();
     let pane_num = lb_proto::model::pane_number(&pane_id).unwrap_or(0);
-    // Binary output from now on, and hear about the pane exiting.
-    conn.call("conn.binary", json!({}))?;
     conn.call("events.subscribe", json!({ "kinds": ["pane.exited"] }))?;
     if let Some((cols, rows)) = term_size() {
         conn.call(
@@ -198,14 +231,19 @@ pub(crate) fn session(
         && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(snap)
     {
         sink.write(&bytes)?;
+        if acks {
+            let mut ack = Vec::new();
+            encode_ack(pane_num, snap.len() as u32, &mut ack);
+            conn.send_binary(&ack)?;
+        }
     }
 
     let end = match &conn.transport {
         #[cfg(unix)]
-        Transport::Unix { .. } => run_unix(&mut conn, &pane_id, pane_num, &mut sink),
+        Transport::Unix { .. } => run_unix(&mut conn, &pane_id, pane_num, acks, &mut sink),
         #[cfg(windows)]
         Transport::Unix { .. } => bail!("internal: windows attach must use WebSocket"),
-        Transport::Ws(_) => run_polling(&mut conn, &pane_id, pane_num, &mut sink),
+        Transport::Ws(_) => run_polling(&mut conn, &pane_id, pane_num, acks, &mut sink),
     };
     sink.finish();
     drop(raw);
@@ -229,10 +267,36 @@ fn is_exit_for(v: &Value, pane_id: &str) -> Option<Option<i64>> {
     None
 }
 
-fn output_bytes(msg: &Incoming, pane_num: u32, pane_id: &str) -> Option<Vec<u8>> {
+/// What a message brings from the pane.
+#[derive(Debug, PartialEq)]
+enum Shown {
+    Output(Vec<u8>),
+    /// All of it as it is now: output was left out.
+    Screen(Vec<u8>),
+}
+
+impl Shown {
+    /// Write it; returns how many bytes to ack.
+    fn write(&self, out: &mut Sink<'_, impl Write>) -> std::io::Result<u32> {
+        let data = match self {
+            Shown::Output(data) => {
+                out.write(data)?;
+                data
+            }
+            Shown::Screen(data) => {
+                out.screen(data)?;
+                data
+            }
+        };
+        Ok(data.len() as u32)
+    }
+}
+
+fn shown(msg: &Incoming, pane_num: u32, pane_id: &str) -> Option<Shown> {
     match msg {
         Incoming::Binary(p) => match decode_data(p) {
-            Some((KIND_OUTPUT, n, data)) if n == pane_num => Some(data.to_vec()),
+            Some((KIND_OUTPUT, n, data)) if n == pane_num => Some(Shown::Output(data.to_vec())),
+            Some((KIND_SNAPSHOT, n, data)) if n == pane_num => Some(Shown::Screen(data.to_vec())),
             _ => None,
         },
         // JSON fallback for servers that still send pane.output events.
@@ -241,7 +305,8 @@ fn output_bytes(msg: &Incoming, pane_num: u32, pane_id: &str) -> Option<Vec<u8>>
                 return None;
             }
             let b64 = v.pointer("/data/data_b64").and_then(Value::as_str)?;
-            base64::engine::general_purpose::STANDARD.decode(b64).ok()
+            let data = base64::engine::general_purpose::STANDARD.decode(b64);
+            data.ok().map(Shown::Output)
         }
         _ => None,
     }
@@ -257,17 +322,68 @@ fn resize_frame(id: u64, pane_id: &str, cols: u16, rows: u16) -> Option<Vec<u8>>
     Some(frame)
 }
 
+/// The way to the server, for the threads of [`run_unix`], and the bytes that are not acked yet.
+#[cfg(unix)]
+struct Writer {
+    stream: Mutex<UnixStream>,
+    pane: u32,
+    /// The server counts them.
+    acks: bool,
+    unacked: AtomicU32,
+}
+
+#[cfg(unix)]
+impl Writer {
+    /// False when the connection is gone.
+    fn send(&self, frame: &[u8]) -> bool {
+        let sent = match self.stream.lock() {
+            Ok(mut s) => s.write_all(frame).is_ok(),
+            Err(_) => false,
+        };
+        self.send_acks();
+        sent
+    }
+
+    fn ack(&self, bytes: u32) {
+        self.unacked.fetch_add(bytes, Ordering::SeqCst);
+        self.send_acks();
+    }
+
+    /// Never waits: while a long paste goes to a program that does not read, output still has to
+    /// be shown. Whoever has the stream looks here again when it is done.
+    fn send_acks(&self) {
+        while self.acks && self.unacked.load(Ordering::SeqCst) >= ACK {
+            let Ok(mut s) = self.stream.try_lock() else {
+                return;
+            };
+            let bytes = self.unacked.swap(0, Ordering::SeqCst);
+            let (mut payload, mut frame) = (Vec::new(), Vec::new());
+            encode_ack(self.pane, bytes, &mut payload);
+            encode_frame(FRAME_BINARY, &payload, &mut frame);
+            if s.write_all(&frame).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_unix(
     conn: &mut Conn,
     pane_id: &str,
     pane_num: u32,
+    acks: bool,
     out: &mut Sink<'_, impl Write>,
 ) -> Result<End> {
     let Transport::Unix { stream, .. } = &conn.transport else {
         bail!("internal: unix attach on another transport");
     };
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let writer = Arc::new(Writer {
+        stream: Mutex::new(stream.try_clone()?),
+        pane: pane_num,
+        acks,
+        unacked: AtomicU32::new(0),
+    });
     let shutdown = stream.try_clone()?;
     let detached = Arc::new(AtomicBool::new(false));
     let ids = Arc::new(AtomicU64::new(1_000_000));
@@ -291,8 +407,7 @@ fn run_unix(
                     frame.clear();
                     encode_data(KIND_INPUT, pane_num, data, &mut payload);
                     encode_frame(FRAME_BINARY, &payload, &mut frame);
-                    let Ok(mut w) = writer.lock() else { break };
-                    if w.write_all(&frame).is_err() {
+                    if !writer.send(&frame) {
                         break;
                     }
                 }
@@ -317,8 +432,7 @@ fn run_unix(
                 let Some(frame) = resize_frame(id, &pane_id, cols, rows) else {
                     continue;
                 };
-                let Ok(mut w) = writer.lock() else { break };
-                if w.write_all(&frame).is_err() {
+                if !writer.send(&frame) {
                     break;
                 }
             }
@@ -336,8 +450,8 @@ fn run_unix(
                 });
             }
         };
-        if let Some(data) = output_bytes(&msg, pane_num, pane_id) {
-            out.write(&data)?;
+        if let Some(s) = shown(&msg, pane_num, pane_id) {
+            writer.ack(s.write(out)?);
         } else if let Incoming::Json(v) = &msg
             && let Some(code) = is_exit_for(v, pane_id)
         {
@@ -351,6 +465,7 @@ fn run_polling(
     conn: &mut Conn,
     pane_id: &str,
     pane_num: u32,
+    acks: bool,
     out: &mut Sink<'_, impl Write>,
 ) -> Result<End> {
     enum Cmd {
@@ -412,6 +527,7 @@ fn run_polling(
     }
     conn.set_read_timeout(Some(Duration::from_millis(8)))?;
     let mut payload = Vec::new();
+    let mut unacked = 0;
     loop {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -436,8 +552,13 @@ fn run_polling(
         }
         match conn.recv() {
             Ok(Some(msg)) => {
-                if let Some(data) = output_bytes(&msg, pane_num, pane_id) {
-                    out.write(&data)?;
+                if let Some(s) = shown(&msg, pane_num, pane_id) {
+                    unacked += s.write(out)?;
+                    if acks && unacked >= ACK {
+                        payload.clear();
+                        encode_ack(pane_num, std::mem::take(&mut unacked), &mut payload);
+                        conn.send_binary(&payload)?;
+                    }
                 } else if let Incoming::Json(v) = &msg
                     && let Some(code) = is_exit_for(v, pane_id)
                 {
@@ -480,16 +601,86 @@ mod tests {
     fn binary_output_filtered_by_pane() {
         let mut p = Vec::new();
         encode_data(KIND_OUTPUT, 3, b"hi", &mut p);
-        assert_eq!(
-            output_bytes(&Incoming::Binary(p.clone()), 3, "p3"),
-            Some(b"hi".to_vec())
-        );
-        assert_eq!(output_bytes(&Incoming::Binary(p), 4, "p4"), None);
+        let hi = Some(Shown::Output(b"hi".to_vec()));
+        assert_eq!(shown(&Incoming::Binary(p.clone()), 3, "p3"), hi);
+        assert_eq!(shown(&Incoming::Binary(p), 4, "p4"), None);
         let ev = json!({"event":"pane.output","data":{"pane":"p3","data_b64":"aGk="}});
+        assert_eq!(shown(&Incoming::Json(ev), 3, "p3"), hi);
+        let mut p = Vec::new();
+        encode_data(KIND_SNAPSHOT, 3, b"all", &mut p);
         assert_eq!(
-            output_bytes(&Incoming::Json(ev), 3, "p3"),
-            Some(b"hi".to_vec())
+            shown(&Incoming::Binary(p), 3, "p3"),
+            Some(Shown::Screen(b"all".to_vec()))
         );
+    }
+
+    /// Whatever the output was in the middle of, a snapshot is what the terminal shows after it.
+    #[test]
+    fn a_screen_replaces_what_was_there() {
+        let after = |before: &[u8], raw: bool| {
+            let mut out = Vec::new();
+            let mut sink = Sink {
+                out: &mut out,
+                filter: (!raw).then(filter::Filter::new),
+                buf: Vec::new(),
+            };
+            sink.write(b"above\r\n\r\n\r\n\r\n\r\n").unwrap();
+            sink.write(before).unwrap();
+            sink.screen("한글\r\nnew".as_bytes()).unwrap();
+            let mut term = lb_term::Terminal::new(20, 4, 100);
+            term.feed(&out);
+            assert_eq!(term.text(false, None), "한글\nnew");
+            assert!(term.text(true, None).starts_with("above\n"));
+            String::from_utf8(term.snapshot()).unwrap()
+        };
+        for before in [
+            &b"old \x1b[31"[..],
+            b"old \x1b[31;7;4mtext",
+            b"old \x1bPq#0;2;0;0;0#0~~",
+            b"old \xed\x95",
+            b"old \x1b]8;;https://a.example/",
+            b"old \x1b]8;;https://a.example/\x1b\\link",
+            b"\x1b[?1049hold\x1b[?1000h\x1b[?25l\x1b[2;3r",
+            b"\x1b[?1049h\x1b[?1h\x1b=\x1b[4h\x1b[?7l\x1b[?6h\x1b[5 qold",
+            b"\x1b)0\x0e\x1b[31mold\x1b[2;3r\x1b[?6h\x1b7",
+        ] {
+            for raw in [false, true] {
+                let what = String::from_utf8_lossy(before);
+                assert_eq!(after(before, raw), after(b"", raw), "{what:?}, raw {raw}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acks_are_summed_up_and_never_waited_for() {
+        let (ours, mut server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let w = Writer {
+            stream: Mutex::new(ours),
+            pane: 7,
+            acks: true,
+            unacked: AtomicU32::new(0),
+        };
+        let mut came = || {
+            let mut buf = [0; 100];
+            let n = server.read(&mut buf).unwrap_or(0);
+            let (kind, p, used) = lb_proto::frame::decode_frame(&buf[..n]).unwrap()?;
+            assert_eq!((kind, used), (FRAME_BINARY, n), "one frame");
+            lb_proto::frame::decode_ack(p)
+        };
+        w.ack(ACK - 1);
+        assert_eq!(came(), None);
+        w.ack(5);
+        assert_eq!(came(), Some((7, ACK + 4)));
+        // Another thread is writing a long paste.
+        let paste = w.stream.lock().unwrap();
+        w.ack(ACK);
+        w.ack(ACK);
+        drop(paste);
+        assert_eq!(came(), None);
+        assert!(w.send(b""));
+        assert_eq!(came(), Some((7, 2 * ACK)));
     }
 
     #[test]

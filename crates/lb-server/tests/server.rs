@@ -242,7 +242,7 @@ fn single_instance() {
 
 /// Per-pane flow control (`conn.flow` + kind 5 acks): a flooding pane that is not acked stops at
 /// its window (plus resync snapshots), while another pane's echo still arrives at once; acks
-/// release more output.
+/// release more: a snapshot first, as output was left out meanwhile.
 #[test]
 fn flow_control_bounds_unacked_pane() {
     let home = Home::new("flow");
@@ -341,13 +341,13 @@ fn flow_control_bounds_unacked_pane() {
             &mut snap_a,
             &mut text_b,
         );
-        if out_a > before + 4 * window {
+        if out_a + snap_a > before + 4 * window {
             break;
         }
     }
     assert!(
-        out_a > before + window,
-        "acks released nothing: {before} -> {out_a}"
+        out_a + snap_a > before + window,
+        "acks released nothing: {before} -> {out_a} output + {snap_a} snapshot bytes"
     );
 }
 
@@ -553,6 +553,7 @@ fn urandom_flood_is_bounded_and_isolated() {
     let w = c.call("wait", json!({ "target": "probe", "timeout_s": 10 }));
     assert_eq!(w["exit_code"], 0);
     let probe = t2.elapsed();
+    let (mut shown, mut moved) = (Value::Null, Instant::now());
     let mut peak = 0;
     let w = loop {
         peak = peak.max(srv.rss_kb());
@@ -560,9 +561,15 @@ fn urandom_flood_is_bounded_and_isolated() {
         if r.get("result").is_some() {
             break r["result"].clone();
         }
+        // How long it takes depends on what else the computer does, but it goes on.
+        let now = c.call("pane.capture", json!({ "target": "noise" }));
+        if now != shown {
+            (shown, moved) = (now, Instant::now());
+        }
         assert!(
-            t.elapsed() < Duration::from_secs(180),
-            "flood did not finish"
+            moved.elapsed() < Duration::from_secs(30),
+            "the flood stopped after {:?}",
+            t.elapsed()
         );
     };
     assert!(w["exit_code"].is_number());

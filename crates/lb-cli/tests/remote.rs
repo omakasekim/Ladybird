@@ -1,6 +1,7 @@
 //! End-to-end integration tests for remote access in `lb` against real TLS `ladybirdd` servers.
 #![cfg(unix)]
 
+use lb_common::testdir;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -19,8 +20,7 @@ impl TempDir {
     fn new() -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
-        // Short path under /tmp so Unix sockets stay well under macOS's 104-byte limit.
-        let p = PathBuf::from(format!("/tmp/lbr-{}-{id}", std::process::id()));
+        let p = testdir::short_root().join(format!("lbr-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -33,7 +33,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        testdir::remove(&self.0);
     }
 }
 
@@ -1123,6 +1123,7 @@ fn a_started_server_keeps_its_token_and_files_private() {
             .env("LADYBIRD_HOME", home.path())
             .env("HOME", home.path())
             .env("LADYBIRD_NO_OSASCRIPT", "1")
+            .env_remove("LADYBIRD_NO_AUTOSTART")
             .output()
             .unwrap();
         assert!(o.status.success(), "{args:?}: {o:?}");

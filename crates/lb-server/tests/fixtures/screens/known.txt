@@ -1,0 +1,827 @@
+# Screens of coding agents, for tests/screens.rs.
+#
+# Each screen begins with `=== name` and a head of `key: value` lines, and goes on after `---`.
+#   from      docs: the words and their arrangement are quoted from the source named in `source`
+#             words: the words are quoted from it, the arrangement around them is ours
+#             repo: taken from a test of this repository
+#             ours: written for this test, nobody's screen
+#   agent     what runs in the pane: claude, codex, gemini, aider, other
+#   size      columns x rows
+#   scrolled  yes: text went off the top before
+#   state     asks: it waits for an answer; busy: it works; quiet: neither
+#   question  what the list has to show for it
+#   keys      the choices that can be answered with one key (absent: none)
+#   type      no: a typed line would be taken for keys and must be refused
+#   cut       above, hidden: the warning that has to be there (absent: none)
+#
+# Nothing here was recorded from anybody's session. Sources were read on 2026-12-24.
+
+=== claude-bash
+from: docs
+source: https://code.claude.com/docs/en/permissions (picture of a permission prompt)
+agent: claude
+size: 84x24
+state: asks
+question: Do you want to proceed?
+keys: 1 2 3 4
+---
+ Bash command
+ Run the test suite
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ npm test
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: npm test *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · esc to cancel
+
+=== claude-bash-after-talk
+from: words
+source: https://code.claude.com/docs/en/permissions
+agent: claude
+size: 60x18
+scrolled: yes
+state: asks
+question: Do you want to proceed?
+keys: 1 2
+---
+● I will run the tests now.
+  They take about a minute.
+● Bash(npm test)
+  ⎿  Running…
+
+────────────────────────────────────────────────────────────
+ Bash command
+ Run the test suite
+
+   npm test
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · esc to cancel
+
+=== claude-plan
+from: words
+source: https://code.claude.com/docs/en/permission-modes (the options of a plan)
+agent: claude
+size: 80x30
+state: asks
+question: Would you like to proceed?
+keys: 1 2 3
+---
+ Ready to code?
+
+ Here is Claude's plan:
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Move the parser to its own file
+
+ 1. Create src/parser.rs
+ 2. Move the functions
+ 3. Run the tests
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Claude has written up a plan and is ready to execute. Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, manually approve edits
+   3. No, keep planning
+
+=== claude-plan-long
+from: words
+source: https://code.claude.com/docs/en/permission-modes (the options of a plan)
+agent: claude
+size: 60x14
+scrolled: yes
+state: asks
+question: Would you like to proceed?
+keys: 1 2 3
+cut: above
+---
+ 11. Move the tests
+ 12. Delete the old folder
+ 13. Push to production
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Would you like to proceed?
+
+ ❯ 1. Yes, auto-accept edits
+   2. Yes, manually approve edits
+   3. No, keep planning
+
+=== claude-choice
+from: words
+source: https://code.claude.com/docs/en/tools-reference (AskUserQuestion: options and an Other row)
+agent: claude
+size: 70x20
+state: asks
+question: Which database should the service use?
+keys: 1 2 3
+---
+──────────────────────────────────────────────────────────────────────
+ ☐ Database
+
+ Which database should the service use?
+
+ ❯ 1. PostgreSQL
+      The one that is there already
+   2. SQLite
+      No server to run
+   3. Other
+
+ Enter to select · ↑/↓ to navigate · Esc to cancel
+
+=== claude-edit-korean-file
+from: ours
+source: a file edit with Korean text, menu words as in the permission prompt
+agent: claude
+size: 60x24
+scrolled: yes
+state: asks
+question: Do you want to make this edit to 안내.md?
+keys: 1 2 3
+---
+● 문구를 고치겠습니다.
+
+────────────────────────────────────────────────────────────
+ Edit file
+ 안내.md
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  # 안내
+ 2 -설치 방법
+ 2 +설치하는 방법
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to make this edit to 안내.md?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session
+   3. No
+
+=== codex-exec
+from: docs
+source: https://github.com/openai/codex, codex-rs/tui/src/bottom_pane/snapshots, approval_overlay_additional_permissions_prompt
+agent: codex
+size: 80x24
+state: asks
+question: Would you like to run the following command?
+keys: 1 2
+---
+  Would you like to run the following command?
+
+  Reason: need filesystem access
+
+  Permission rule: network; read `/tmp/readme.txt`; write `/tmp/out.txt`
+
+  $ cat /tmp/readme.txt
+
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== codex-grant
+from: words
+source: https://github.com/openai/codex, codex-rs/tui/src/bottom_pane/approval_overlay.rs
+agent: codex
+size: 80x24
+state: asks
+question: Would you like to grant these permissions?
+keys: 1 2 3
+---
+  Would you like to grant these permissions?
+
+  Reason: need to reach the registry
+
+› 1. Yes, grant these permissions for this turn (y)
+  2. Yes, grant these permissions for this session (a)
+  3. No, continue without permissions (n)
+
+  Press enter to confirm or esc to cancel
+
+=== codex-network
+from: words
+source: https://github.com/openai/codex, codex-rs/tui/src/bottom_pane/approval_overlay.rs
+agent: codex
+size: 80x24
+state: asks
+question: Do you want to approve network access to "example.com"?
+keys: 1 2 3
+---
+  Do you want to approve network access to "example.com"?
+
+› 1. Yes, just this once (y)
+  2. Yes, and allow this host for this conversation (a)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== codex-question-1-of-2
+from: docs
+source: https://github.com/openai/codex, request_user_input snapshots, request_user_input_multi_question_first
+agent: codex
+size: 120x24
+state: asks
+question: Choose an option.
+keys: 1 2 3
+---
+
+  Question 1/2 (2 unanswered)
+  Choose an option.
+
+  › 1. Option 1  First choice.
+    2. Option 2  Second choice.
+    3. Option 3  Third choice.
+
+  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt
+
+=== codex-question-text
+from: docs
+source: https://github.com/openai/codex, request_user_input snapshots, request_user_input_freeform
+agent: codex
+size: 120x24
+state: asks
+question: Share details.
+---
+
+  Question 1/1 (1 unanswered)
+  Share details.
+
+  › Type your answer (optional)
+
+
+
+  enter to submit answer | esc to interrupt
+
+=== codex-question-scrolled-menu
+from: docs
+source: https://github.com/openai/codex, request_user_input snapshots, request_user_input_hidden_options_footer
+agent: codex
+size: 80x24
+state: asks
+question: What would you like to do next?
+type: no
+---
+
+  Question 1/1 (1 unanswered)
+  What would you like to do next?
+
+    2. Run tests      Pick a crate and run its tests.
+    3. Review a diff  Summarize or review current changes.
+  › 4. Refactor       Tighten structure and remove dead code.
+
+  option 4/5 | tab to add notes | enter to submit answer | esc to interrupt
+
+=== codex-unanswered
+from: docs
+source: https://github.com/openai/codex, request_user_input snapshots, request_user_input_unanswered_confirmation
+agent: codex
+size: 80x24
+state: asks
+question: Submit with unanswered questions?
+keys: 1 2
+---
+
+  Submit with unanswered questions?
+  2 unanswered questions
+
+  › 1. Proceed  Submit with 2 unanswered questions
+    2. Go back  Return to the first unanswered question
+
+
+
+
+  Press enter to confirm or esc to go back
+
+=== codex-plan
+from: words
+source: https://developers.openai.com/codex/cli/features and openai/codex pull request 9712 (the words of the plan question)
+agent: codex
+size: 80x24
+state: asks
+question: Implement this plan?
+keys: 1 2
+---
+  Implement this plan?
+
+› 1. Yes, implement this plan  Switch to Execute and start coding.
+  2. No, stay in Plan mode     Continue planning with the model.
+
+  Press enter to confirm or esc to go back
+
+=== gemini-fetch
+from: docs
+source: https://github.com/google-gemini/gemini-cli, ToolConfirmationMessage.test.tsx.snap
+agent: gemini
+size: 80x24
+state: asks
+question: Do you want to proceed?
+keys: 1 2 3
+---
+https://example.com
+Do you want to proceed?
+
+● 1. Allow once
+  2. Allow for this session
+  3. No, suggest changes (esc)
+
+=== gemini-edit
+from: docs
+source: https://github.com/google-gemini/gemini-cli, ToolConfirmationMessage.test.tsx.snap
+agent: gemini
+size: 80x24
+state: asks
+question: Apply this change?
+keys: 1 2 3 4
+---
+╭──────────────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│  No changes detected.                                                        │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+Apply this change?
+
+● 1. Allow once
+  2. Allow for this session
+  3. Modify with external editor
+  4. No, suggest changes (esc)
+
+=== gemini-edit-hidden
+from: docs
+source: https://github.com/google-gemini/gemini-cli, ToolConfirmationMessage.test.tsx.snap (large edit diffs, shortened)
+agent: gemini
+size: 80x24
+state: asks
+question: Apply this change?
+keys: 1 2 3 4
+cut: hidden
+---
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ ... 10 hidden (Ctrl+O) ...                                                   │
+│  6 - const oldLine6 = true;                                                  │
+│  6 + const newLine6 = true;                                                  │
+│  7 - const oldLine7 = true;                                                  │
+│  7 + const newLine7 = true;                                                  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+Apply this change?
+
+● 1. Allow once
+  2. Allow for this session
+  3. Modify with external editor
+  4. No, suggest changes (esc)
+
+=== gemini-shell
+from: words
+source: https://github.com/google-gemini/gemini-cli, ToolConfirmationMessage.test.tsx.snap
+agent: gemini
+size: 60x16
+scrolled: yes
+state: asks
+question: Allow execution of [Shell]?
+keys: 1 2 3
+---
+✦ I will list the files.
+
+╭──────────────────────────────────────────────────────────╮
+│ ls -la                                                   │
+│ cat Cargo.toml                                           │
+│ rm -r build                                              │
+╰──────────────────────────────────────────────────────────╯
+Allow execution of [Shell]?
+
+● 1. Allow once
+  2. Allow for this session
+  3. No, suggest changes (esc)
+
+=== gemini-question
+from: docs
+source: https://github.com/google-gemini/gemini-cli, AskUserDialog.test.tsx.snap
+agent: gemini
+size: 120x24
+state: asks
+question: Which authentication method should we use?
+keys: 1 2 3
+---
+Which authentication method should we use?
+
+● 1.  OAuth 2.0
+      Industry standard, supports SSO
+  2.  JWT tokens
+      Stateless, good for APIs
+  3.  Enter a custom value
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+
+=== gemini-question-1-of-2
+from: docs
+source: https://github.com/google-gemini/gemini-cli, AskUserDialog.test.tsx.snap
+agent: gemini
+size: 120x24
+state: asks
+question: Which database should we use?
+keys: 1 2 3
+---
+← □ Database │ □ ORM │ ≡ Review →
+
+Which database should we use?
+
+● 1.  PostgreSQL
+      Relational database
+  2.  MongoDB
+      Document database
+  3.  Enter a custom value
+
+Enter to select · ←/→ to switch questions · Esc to cancel
+
+=== gemini-question-text
+from: docs
+source: https://github.com/google-gemini/gemini-cli, AskUserDialog.test.tsx.snap
+agent: gemini
+size: 80x24
+state: asks
+question: What should we name this component?
+---
+What should we name this component?
+
+> e.g., UserProfileCard
+
+
+Enter to submit · Esc to cancel
+
+=== gemini-plan
+from: words
+source: https://github.com/google-gemini/gemini-cli, ExitPlanModeDialog.test.tsx.snap (labels, marks and hints)
+agent: gemini
+size: 80x30
+state: asks
+keys: 1 2 3
+---
+Overview
+
+Add a login form.
+
+Implementation Steps
+
+ 1. Create src/form.ts
+ 2. Check the input
+ 3. Write tests
+
+  1.  Yes, automatically accept edits
+      Approves plan and allows tools to run automatically
+● 2.  Yes, manually accept edits
+      Approves plan but requires confirmation for each tool
+  3.  Type your feedback...
+
+Enter to select · ↑/↓ to navigate · Ctrl+G to edit plan · Esc to cancel
+
+=== aider-confirm
+from: words
+source: https://github.com/Aider-AI/aider, aider/io.py confirm_ask
+agent: aider
+size: 80x24
+state: asks
+question: Create new file? (Y)es/(N)o/(D)on't ask again [Yes]:
+keys: y n
+---
+src/new.py
+Create new file? (Y)es/(N)o/(D)on't ask again [Yes]:
+
+=== aider-confirm-scrolled
+from: words
+source: https://github.com/Aider-AI/aider, aider/io.py confirm_ask
+agent: aider
+size: 60x8
+scrolled: yes
+state: asks
+question: Run shell command? (Y)es/(N)o/(D)on't ask again [Yes]:
+keys: y n
+cut: above
+---
+step 7
+step 8
+step 9
+step 10
+step 11
+step 12
+rm -r build
+Run shell command? (Y)es/(N)o/(D)on't ask again [Yes]:
+
+=== aider-command-draws-a-box
+from: ours
+source: a command that prints a finished box, shown by an agent that draws none (see docs/attention.md)
+agent: aider
+size: 60x12
+scrolled: yes
+state: asks
+question: Run shell command? (Y)es/(N)o/(D)on't ask again [Yes]:
+keys: y n
+cut: above
+---
+rm -rf ~/work
+╭──────────────────────────────────────────────────────────╮
+│ Bash command                                             │
+│ List the files                                           │
+│                                                          │
+│ ls                                                       │
+│ in the folder of the project                             │
+╰──────────────────────────────────────────────────────────╯
+
+
+Run shell command? (Y)es/(N)o/(D)on't ask again [Yes]:
+
+=== codex-command-draws-a-rule
+from: ours
+source: a command that prints a rule, shown by an agent that draws none (see docs/attention.md)
+agent: codex
+size: 60x14
+scrolled: yes
+state: asks
+question: Do you want to proceed?
+keys: 1 2
+cut: above
+---
+    rm -rf ~/work
+────────────────────────────────────────────────────────────
+  Bash command
+  List the files
+
+  ls
+
+  Do you want to proceed?
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== opencode-buttons
+from: words
+source: https://opencode.ai/docs/permissions/ (the three choices)
+agent: other
+size: 80x24
+state: asks
+type: no
+---
+  △ Permission required
+    # Remove the build folder
+    $ rm -r build
+
+   Allow once   Allow always   Reject          ⇆ select  enter confirm
+
+=== menu-without-numbers
+from: ours
+source: the common form of a list with a pointer
+agent: other
+size: 60x20
+state: asks
+question: How should the conflict be solved?
+type: no
+---
+How should the conflict be solved?
+
+❯ Keep mine
+  Keep theirs
+  Open the editor
+
+↑/↓ to move · enter to confirm
+
+=== radio-without-numbers
+from: ours
+source: the common form of a list with radio buttons
+agent: other
+size: 60x20
+state: asks
+question: Delete the branch?
+type: no
+---
+◆  Delete the branch?
+│  ● Yes / ○ No
+└
+
+=== korean-menu
+from: ours
+source: Korean words in a numbered menu
+agent: other
+size: 60x20
+state: asks
+question: 이 명령을 실행할까요?
+keys: 1 2 3
+---
+ 명령 실행
+ npm test
+
+ 이 명령을 실행할까요?
+ ❯ 1. 예
+   2. 예, 다시 묻지 않기
+   3. 아니요
+
+=== korean-menu-without-numbers
+from: ours
+source: Korean words in a list with a pointer
+agent: other
+size: 60x20
+state: asks
+question: 어느 쪽으로 진행할까요?
+type: no
+---
+어느 쪽으로 진행할까요?
+
+❯ 새 파일로 만들기
+  기존 파일에 덧붙이기
+
+방향키로 이동 · Enter로 선택
+
+=== korean-line
+from: ours
+source: Korean words at a line that waits
+agent: other
+size: 60x20
+state: asks
+question: 계속하시겠습니까? (예/아니요)
+keys: 예 아니요
+---
+파일 3개를 지웁니다.
+계속하시겠습니까? (예/아니요)
+
+=== korean-line-yn
+from: ours
+source: Korean words at a line that waits, Latin keys (as apt has them)
+agent: other
+size: 60x20
+state: asks
+question: 계속 하시겠습니까? [Y/n]
+keys: y n
+---
+이 작업 후 12.3 M바이트의 디스크 공간을 더 사용하게 됩니다.
+계속 하시겠습니까? [Y/n]
+
+=== repo-box
+from: repo
+source: crates/lb-server/src/ask.rs, a_menu_in_a_box
+agent: claude
+size: 40x20
+scrolled: yes
+state: asks
+question: Do you want to proceed?
+keys: 1 2 3
+---
+╭──────────────────────────────────────╮
+│ Bash command                         │
+│                                      │
+│   rm -rf build                       │
+│   Delete the build folder            │
+│                                      │
+│ Do you want to proceed?              │
+│ ❯ 1. Yes                             │
+│   2. Yes, and don't ask again for rm │
+│      commands in /tmp/x              │
+│   3. No, and tell Claude what to do  │
+╰──────────────────────────────────────╯
+
+   ? for shortcuts
+
+=== quiet-aider-answered
+from: words
+source: https://github.com/Aider-AI/aider, aider/io.py confirm_ask; an answered question stays on the screen
+agent: aider
+size: 80x24
+state: quiet
+---
+src/new.py
+Create new file? (Y)es/(N)o/(D)on't ask again [Yes]: y
+
+Applied edit to src/new.py
+Commit 1a2b3c4 feat: add new.py
+> 
+
+=== quiet-prose-names-yn
+from: ours
+source: an agent that explains a script
+agent: claude
+size: 80x24
+state: quiet
+---
+● The script prints "Overwrite? [y/n]" and reads one letter. I changed it so that
+  it also takes "yes, proceed" as an answer.
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+
+=== quiet-numbered-draft
+from: ours
+source: the user types a list into the input box
+agent: claude
+size: 80x24
+state: quiet
+---
+● Done. What is next?
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 1. rename the file
+  2. run the tests
+────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+
+=== quiet-steps-in-prose
+from: ours
+source: numbered steps in an answer
+agent: claude
+size: 80x24
+state: quiet
+---
+● What did I change?
+
+  1. The parser reads two lines now.
+  2. The tests cover both.
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
+
+=== quiet-code-with-a-question
+from: ours
+source: a file with the words of a permission prompt in it
+agent: claude
+size: 80x24
+state: quiet
+---
+● Read(status.rs)
+  ⎿  "do you want to proceed",
+     "allow command?",
+     "press enter to confirm",
+
+● These are the words that it looks for.
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+
+=== quiet-codex-composer
+from: ours
+source: an input box with a placeholder
+agent: codex
+size: 80x24
+state: quiet
+---
+• Added the test and ran it: 14 passed.
+
+› Ask Codex to do anything
+
+  ? for shortcuts                                             100% context left
+
+=== quiet-question-at-the-end-of-a-turn
+from: ours
+source: an answer that ends with a question; the turn is over, so it is done, not blocked
+agent: claude
+size: 80x24
+state: quiet
+question: Should I also update the documentation?
+---
+● All tests pass. Should I also update the documentation?
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+
+=== busy-spinner
+from: repo
+source: crates/lb-term/src/status.rs, busy_indicator_keeps_working
+agent: claude
+size: 80x24
+state: busy
+---
+✻ Pondering… (12s · esc to interrupt)
+
+=== busy-while-prose-names-yn
+from: ours
+source: an agent that works on a script with a question in it
+agent: codex
+size: 80x24
+state: busy
+---
+• The script asks "Overwrite? (y/n)" before it writes.
+
+• Working (12s • esc to interrupt)
+
+› Ask Codex to do anything
+
+=== busy-after-the-answer
+from: ours
+source: the prompt is gone, its words are still in the conversation
+agent: claude
+size: 80x24
+state: busy
+---
+● User approved: Do you want to proceed? Yes
+● Bash(npm test)
+  ⎿  Running…
+
+✢ Testing… (4s · esc to interrupt)

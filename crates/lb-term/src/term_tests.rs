@@ -73,6 +73,7 @@ fn blocks_from_osc133() {
     assert_eq!(
         ev,
         vec![
+            TermEvent::Prompt,
             TermEvent::CommandStart { block: 0 },
             TermEvent::CommandEnd {
                 block: 0,
@@ -525,4 +526,18 @@ fn selection_ending_before_a_wrapped_wide_char() {
     t.selection_start(SelectionKind::Simple, 0, 0, false);
     t.selection_update(0, 3, true);
     assert_eq!(t.selection_text().as_deref(), Some("abc한"));
+}
+
+/// A decomposed syllable is one wide cell: selecting it takes all of it, and the text stays as printed.
+#[test]
+fn decomposed_text_is_selected_whole_and_copied_as_printed() {
+    let han = "\u{1112}\u{1161}\u{11ab}";
+    let mut t = Terminal::new(10, 2, 10);
+    t.feed(format!("{han}\u{1100}\u{1173}\u{11af}e\u{301}x").as_bytes());
+    assert_eq!(t.cursor().col, 6);
+    for (from, to, want) in [(0, 0, han), (1, 1, han), (4, 4, "e\u{301}")] {
+        t.selection_start(SelectionKind::Simple, 0, from, false);
+        t.selection_update(0, to, true);
+        assert_eq!(t.selection_text().as_deref(), Some(want), "{from} to {to}");
+    }
 }

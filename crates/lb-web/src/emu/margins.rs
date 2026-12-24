@@ -89,6 +89,8 @@ impl Emu {
     /// Set (or, with `None`, drop) the margins. The cursor stays.
     pub(crate) fn set_margins(&mut self, lr: Option<(usize, usize)>) {
         self.ext.margins = lr;
+        self.margin_wrapped = Vec::new();
+        self.ext.hidden &= !crate::ext::hidden::WRAPPED;
         self.ext.update();
         self.fix_pending_wrap();
     }
@@ -133,6 +135,15 @@ impl Emu {
                 None => line.cells[l..=r].fill(blank),
             }
             line.wrapped &= !to_edge;
+        }
+        if let Some(w) = self.margin_wrapped.get_mut(rows) {
+            if up {
+                w.rotate_left(n);
+                w[height - n..].fill(false);
+            } else {
+                w.rotate_right(n);
+                w[..n].fill(false);
+            }
         }
         self.damage_all();
     }
@@ -284,14 +295,21 @@ impl Emu {
         self.ext.margins.is_some() || self.ext.rev_wrap || self.ext.rev_wrap_ext
     }
 
-    /// Did row `y` wrap into the next one? With margins only the server knows: a snapshot does
-    /// not say where a row wrapped at one.
+    /// Did row `y` wrap into the next one? After a snapshot only the server may know: the output
+    /// in one does not say where a row wrapped at a margin.
     fn wrapped_into_next(&mut self, y: usize) -> bool {
         if self.ext.margins.is_some() {
-            self.gfx.resync = true;
-            return false;
+            self.ext.needs(&mut self.gfx, crate::ext::hidden::WRAPPED);
+            return self.margin_wrapped.get(y).copied().unwrap_or(false);
         }
         self.scr().lines[y].wrapped
+    }
+
+    /// Rows erased to their end do not wrap any more.
+    pub(super) fn forget_wrapped(&mut self, rows: Range<usize>) {
+        if let Some(w) = self.margin_wrapped.get_mut(rows) {
+            w.fill(false);
+        }
     }
 
     /// CUB and BS: stop at the left margin. In reverse wraparound mode (with autowrap on) they go
@@ -353,6 +371,9 @@ impl Emu {
 
     /// Autowrap: to the left margin of the next line, scrolling at the bottom margin.
     fn margin_wrap(&mut self) {
+        let (y, rows) = (self.pos().0, self.rows);
+        self.margin_wrapped.resize(rows, false);
+        self.margin_wrapped[y] = true;
         self.margin_index();
         self.set_col(self.columns().0);
     }

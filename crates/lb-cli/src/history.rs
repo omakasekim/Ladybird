@@ -275,8 +275,19 @@ fn clip_left(s: &str, n: usize) -> String {
     format!("…{tail}")
 }
 
+/// The clock of the computer whose history it is, in seconds: that of an answer (milliseconds), or of
+/// this computer when a server from before 1.0 does not say.
+pub fn clock_of(answer: &Value) -> f64 {
+    answer["now"].as_f64().map_or_else(now_s, |ms| ms / 1000.0)
+}
+
+/// The same before anything was asked: "two hours ago" is about the clock of that computer.
+pub fn clock_there(conn: &mut Conn) -> Result<f64> {
+    let st = conn.call("state.get", json!({}))?;
+    Ok(st["now"].as_f64().unwrap_or_else(now_s))
+}
+
 pub fn history(ctx: &Ctx, a: HistoryArgs) -> Result<i32> {
-    let now = now_s();
     let mut conn = ctx.connect()?;
     if a.stats {
         let v = conn.call("history.stats", json!({}))?;
@@ -326,6 +337,7 @@ pub fn history(ctx: &Ctx, a: HistoryArgs) -> Result<i32> {
     }
     if let Some(id) = a.show {
         let v = clean_value(&conn.call("history.get", json!({ "id": id }))?);
+        let now = clock_of(&v);
         ctx.out(&v, || {
             let e = &v["entry"];
             let mut o = format!(
@@ -366,7 +378,13 @@ pub fn history(ctx: &Ctx, a: HistoryArgs) -> Result<i32> {
         ctx.out(&v, || format!("{} {}", s(&v["pane"], "id"), cmd))?;
         return Ok(0);
     }
+    let now = if a.since.is_some() || a.until.is_some() {
+        clock_there(&mut conn)?
+    } else {
+        now_s()
+    };
     let v = clean_value(&conn.call("history.search", search_params(&a, now)?)?);
+    let now = clock_of(&v);
     let entries = v["entries"].as_array().cloned().unwrap_or_default();
     ctx.out(&v, || render(&entries, now, a.output))?;
     Ok(if entries.is_empty() { 1 } else { 0 })
@@ -547,6 +565,15 @@ mod tests {
         }
         assert_eq!(join_dir(&link, "."), link);
         assert_eq!(join_dir(&link, "../other"), t.join("link").join("other"));
+    }
+
+    /// The ages are on the clock of the computer that says when it was.
+    #[test]
+    fn ages_go_by_the_clock_of_the_answer() {
+        let v = json!({ "now": 7_200_000, "entries": [{ "id": 1, "start": 3_600_000, "command": "ls" }] });
+        let entries = v["entries"].as_array().unwrap();
+        assert!(render(entries, clock_of(&v), false).contains("1h ago"));
+        assert!((clock_of(&json!({})) - now_s()).abs() < 5.0);
     }
 
     #[test]

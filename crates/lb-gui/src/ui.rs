@@ -1,5 +1,5 @@
-//! Drawing + input primitives for the chrome. Owned by the GUI-core agent (C), who implements
-//! `Painter` on the wgpu renderer. The chrome agent (D) builds only on this file and `model.rs`.
+//! Drawing + input primitives for the chrome. The core implements `Painter` on the wgpu
+//! renderer; the chrome builds only on this file and `model.rs`.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {

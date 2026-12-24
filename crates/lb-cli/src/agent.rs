@@ -4,7 +4,7 @@
 //! Spawn rules (command, initial prompt, resume) live in [`RULES`]; see docs/mcp.md.
 
 use crate::conn::{Incoming, ServerError};
-use crate::{Ctx, SplitArg, insert_opt, local_cwd, pane_line, send_bytes, str_of, text};
+use crate::{Ctx, SplitArg, insert_opt, local_cwd, overview, pane_line, send_bytes, str_of, text};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -164,7 +164,7 @@ pub enum AgentCmd {
     },
     /// List worktrees created by lb (from $LADYBIRD_HOME/worktrees).
     Worktrees,
-    /// List agent panes with their status.
+    /// What every agent does, what it waits for and since when (default).
     #[command(alias = "list")]
     Ls {
         /// Include every pane, not only agents.
@@ -221,8 +221,8 @@ pub enum AgentCmd {
     },
 }
 
-pub fn run(ctx: &Ctx, cmd: AgentCmd) -> Result<i32> {
-    match cmd {
+pub fn run(ctx: &Ctx, cmd: Option<AgentCmd>) -> Result<i32> {
+    match cmd.unwrap_or(AgentCmd::Ls { all: false }) {
         AgentCmd::Spawn {
             kind,
             prompt_file,
@@ -600,30 +600,14 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
     Ok(res)
 }
 
-fn now_unix_s() -> u64 {
+pub(crate) fn now_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn format_age(now_s: u64, since_s: u64) -> String {
-    if since_s == 0 {
-        return "-".to_string();
-    }
-    let d = now_s.saturating_sub(since_s);
-    if d < 60 {
-        format!("{d}s")
-    } else if d < 3600 {
-        format!("{}m", d / 60)
-    } else if d < 86400 {
-        format!("{}h", d / 3600)
-    } else {
-        format!("{}d", d / 86400)
-    }
-}
-
-fn shorten_cwd(path: &str, home: Option<&str>) -> String {
+pub(crate) fn shorten_cwd(path: &str, home: Option<&str>) -> String {
     let Some(h) = home.filter(|h| !h.is_empty()) else {
         return path.to_string();
     };
@@ -669,96 +653,17 @@ fn pane_status_fields(pane: &Value) -> (&str, Option<String>, Option<u64>) {
     (state, reason, since)
 }
 
-fn opt_dash(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("-")
-        .to_string()
-}
-
-fn render_ls_table(rows: &[Value], now_s: u64, all: bool) -> String {
-    if rows.is_empty() {
-        return if all {
-            "no panes\n".to_string()
-        } else {
-            "no agents\n".to_string()
-        };
-    }
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
-    let mut table: Vec<[String; 7]> = Vec::with_capacity(rows.len() + 1);
-    table.push([
-        "PANE".into(),
-        "LABEL".into(),
-        "AGENT".into(),
-        "STATE".into(),
-        "AGE".into(),
-        "REASON".into(),
-        "CWD".into(),
-    ]);
-    for r in rows {
-        let pane = str_of(r, "pane").to_string();
-        let label = opt_dash(r, "label");
-        let agent = opt_dash(r, "agent");
-        let state = str_of(r, "state").to_string();
-        let age = r
-            .get("since")
-            .and_then(Value::as_u64)
-            .map(|s| format_age(now_s, s))
-            .unwrap_or_else(|| "-".into());
-        let reason = opt_dash(r, "reason");
-        let cwd = shorten_cwd(str_of(r, "cwd"), home.as_deref());
-        table.push([pane, label, agent, state, age, reason, cwd]);
-    }
-    let mut widths = [0usize; 6];
-    for row in &table {
-        for (i, w) in widths.iter_mut().enumerate() {
-            *w = (*w).max(row[i].chars().count());
-        }
-    }
-    let mut out = String::new();
-    for row in &table {
-        for (i, w) in widths.iter().enumerate() {
-            let pad = w.saturating_sub(row[i].chars().count());
-            out.push_str(&row[i]);
-            for _ in 0..pad + 2 {
-                out.push(' ');
-            }
-        }
-        out.push_str(&row[6]);
-        out.push('\n');
-    }
-    out
-}
-
 fn ls(ctx: &Ctx, all: bool) -> Result<i32> {
-    let st = ctx.connect()?.call("state.get", json!({}))?;
-    let mut rows = Vec::new();
-    for (id, p) in sorted_panes(&st) {
-        if !all && !is_agent_pane(p) {
-            continue;
-        }
-        let (state, reason, since) = pane_status_fields(p);
-        rows.push(json!({
-            "pane": id,
-            "label": p.get("label").cloned().unwrap_or(Value::Null),
-            "agent": p.get("agent").cloned().unwrap_or(Value::Null),
-            "state": state,
-            "reason": reason,
-            "since": since,
-            "cwd": p.get("cwd").cloned().unwrap_or(json!("")),
-            "title": p.get("title").cloned().unwrap_or(json!("")),
-            "lineage": p.get("lineage").cloned().unwrap_or(Value::Null),
-            "git": p.get("git").cloned().unwrap_or(Value::Null),
-        }));
-    }
-    // The server's clock, which is the one the times are from; before 0.9 it did not say.
-    let now = st
-        .get("now")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(now_unix_s);
-    let payload = json!({ "agents": rows });
-    ctx.out(&payload, || render_ls_table(&rows, now, all))?;
+    let mut conn = ctx.connect()?;
+    let st = conn.call("state.get", json!({}))?;
+    let mut panes = sorted_panes(&st);
+    panes.retain(|(_, p)| all || is_agent_pane(p));
+    let rows = overview::rows(&mut conn, &st, panes)?;
+    ctx.out(&json!({ "agents": rows }), || {
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+        let cols = crate::attach::term_size().map(|(c, _)| usize::from(c));
+        overview::render(&rows, all, home.as_deref(), cols)
+    })?;
     Ok(0)
 }
 
@@ -972,9 +877,9 @@ fn watch(
         if state == previous {
             continue;
         }
-        if !cache.contains_key(pane_id)
-            && let Ok(st) = info_conn.call("state.get", json!({}))
-        {
+        // Asked every time: a shell becomes an agent's pane when one is started in it, a pane gets
+        // another label, and what was true at the first event may not have been all of it.
+        if let Ok(st) = info_conn.call("state.get", json!({})) {
             update_cache(&mut cache, &st);
         }
         let info = cache.get(pane_id).cloned().unwrap_or_default();
@@ -1101,10 +1006,71 @@ pub(crate) fn extract_prompt(screen: &str) -> String {
     lines[start..end].join("\n")
 }
 
-/// Collect waiting agent panes with their extracted permission prompts (shared with `mcp.rs`).
+/// The question of a waiting pane in full, from where it begins, or all of the screen when nobody can say
+/// where that is; and why something of it may be missing. Whoever answers has to have seen all of it.
+fn whole_prompt(ask: &Value) -> Option<(String, Option<String>)> {
+    let lines: Vec<&str> = ask["lines"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let from = ask["begins"].as_u64().unwrap_or(0) as usize;
+    let text = lines.get(from..).unwrap_or(&lines).join("\n");
+    let missing = ask["cut"].as_str().map(|why| {
+        match why {
+            "hidden" => "the agent left out some of the text",
+            "size" => "the text is too long to pass on",
+            _ => "the question may begin above the screen",
+        }
+        .to_string()
+    });
+    Some((text, missing))
+}
+
+/// The question of a waiting pane like [`whole_prompt`], from its row of `attention.list`. `None` for a
+/// server from before 0.9, which does not read questions, and for a pane that only rang the bell.
+fn asked(row: &Value) -> Option<(String, Option<String>)> {
+    let nothing = |why: &str| Some((String::new(), Some(why.to_string())));
+    if row["answered"] == true {
+        nothing("it has got an answer, and has not gone on yet")
+    } else if row["drawing"] == true {
+        nothing("the program is still drawing its question")
+    } else {
+        whole_prompt(&row["ask"])
+    }
+}
+
+/// A program that is drawing its question has done so in a moment, unless something moves beside it. If
+/// somebody typed just before, the server gives it 2 s to go on.
+const DRAWN_AFTER: Duration = Duration::from_secs(3);
+
+/// Collect waiting agent panes with their permission prompts (shared with `mcp.rs`).
 pub(crate) fn pending(ctx: &Ctx) -> Result<Vec<Value>> {
     let mut conn = ctx.connect()?;
-    let st = conn.call("state.get", json!({}))?;
+    let until = Instant::now() + DRAWN_AFTER;
+    let (st, asks) = loop {
+        let st = conn.call("state.get", json!({}))?;
+        let asks = match conn.call("attention.list", json!({ "agents": true })) {
+            Ok(v) => v,
+            // A server from before 0.6.
+            Err(e)
+                if e.downcast_ref::<ServerError>()
+                    .is_some_and(|se| se.code == "not_found") =>
+            {
+                json!({})
+            }
+            Err(e) => return Err(e),
+        };
+        let mut rows = asks["panes"].as_array().into_iter().flatten();
+        if !rows.any(|r| r["drawing"] == true) || Instant::now() >= until {
+            break (st, asks);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let ask_of = |id: &str| {
+        let row = asks["panes"].as_array()?.iter().find(|r| r["pane"] == id)?;
+        asked(row)
+    };
     let mut items = Vec::new();
     for (id, p) in sorted_panes(&st) {
         if !is_agent_pane(p) {
@@ -1114,17 +1080,23 @@ pub(crate) fn pending(ctx: &Ctx) -> Result<Vec<Value>> {
         if state != "waiting" {
             continue;
         }
-        let cap = match conn.call("pane.capture", json!({ "target": id, "lines": 40 })) {
-            Ok(v) => v,
-            Err(e)
-                if e.downcast_ref::<ServerError>()
-                    .is_some_and(|se| se.code == "not_found") =>
-            {
-                continue;
+        let (prompt, missing) = match ask_of(id) {
+            Some(p) => p,
+            None => {
+                let cap = match conn.call("pane.capture", json!({ "target": id, "lines": 40 })) {
+                    Ok(v) => v,
+                    Err(e)
+                        if e.downcast_ref::<ServerError>()
+                            .is_some_and(|se| se.code == "not_found") =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let text = extract_prompt(str_of(&cap, "text"));
+                (text, Some("only its last lines are here".to_string()))
             }
-            Err(e) => return Err(e),
         };
-        let prompt = extract_prompt(str_of(&cap, "text"));
         items.push(json!({
             "pane": id,
             "label": p.get("label").cloned().unwrap_or(Value::Null),
@@ -1132,6 +1104,7 @@ pub(crate) fn pending(ctx: &Ctx) -> Result<Vec<Value>> {
             "reason": reason,
             "since": since,
             "prompt": prompt,
+            "missing": missing,
         }));
     }
     Ok(items)
@@ -1165,6 +1138,16 @@ fn cmd_pending(ctx: &Ctx) -> Result<i32> {
                 out.push_str(&format!("  ({reason})"));
             }
             out.push('\n');
+            let missing = str_of(item, "missing");
+            if !missing.is_empty() {
+                out.push_str(&if str_of(item, "prompt").is_empty() {
+                    format!("  Nothing to answer: {missing}.\n")
+                } else {
+                    format!(
+                        "  Not all of it is here: {missing}. Read it in the pane before you answer.\n"
+                    )
+                });
+            }
             for line in str_of(item, "prompt").lines() {
                 if line.is_empty() {
                     out.push('\n');
@@ -1451,6 +1434,31 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_is_passed_on_in_full() {
+        let lines: Vec<String> = (0..60).map(|i| format!("step {i}")).collect();
+        let ask = json!({ "lines": lines, "begins": 10 });
+        let (text, missing) = whole_prompt(&ask).unwrap();
+        assert!(text.starts_with("step 10\n") && text.ends_with("step 59"));
+        assert_eq!((text.lines().count(), missing), (50, None));
+        // Where it begins is not known: all of it, and a warning when there may be more.
+        let ask = json!({ "lines": ["a", "b"], "cut": "above" });
+        let (text, missing) = whole_prompt(&ask).unwrap();
+        assert_eq!(text, "a\nb");
+        assert!(missing.unwrap().contains("above the screen"));
+        assert_eq!(whole_prompt(&Value::Null), None);
+        // Nothing to answer from here, and why.
+        for (row, why) in [
+            (json!({ "answered": true }), "has got an answer"),
+            (json!({ "drawing": true }), "still drawing"),
+        ] {
+            let (text, missing) = asked(&row).unwrap();
+            assert!(text.is_empty() && missing.unwrap().contains(why), "{row}");
+        }
+        assert_eq!(asked(&json!({ "pane": "p1" })), None);
+        assert_eq!(asked(&json!({ "ask": ask })), whole_prompt(&ask));
+    }
+
+    #[test]
     fn extract_prompt_claude_style() {
         let screen = "\
 Working on src/main.rs
@@ -1529,20 +1537,6 @@ line 10
         let out = extract_prompt(&screen);
         assert_eq!(out.lines().count(), 20);
         assert!(out.starts_with("Do you want to run this command?"));
-    }
-
-    #[test]
-    fn age_formatting() {
-        assert_eq!(format_age(100, 0), "-");
-        assert_eq!(format_age(100, 100), "0s");
-        assert_eq!(format_age(112, 100), "12s");
-        assert_eq!(format_age(159, 100), "59s");
-        assert_eq!(format_age(160, 100), "1m");
-        assert_eq!(format_age(280, 100), "3m");
-        assert_eq!(format_age(3700, 100), "1h");
-        assert_eq!(format_age(7300, 100), "2h");
-        assert_eq!(format_age(172900, 100), "2d");
-        assert_eq!(format_age(50, 100), "0s");
     }
 
     #[test]

@@ -420,16 +420,20 @@ fn masked(data: &[u8]) -> Vec<u8> {
     f
 }
 
-/// Does the other side end the connection?
+/// Does the other side end the connection? With a reset too, which is what a proxy's end becomes
+/// when something written to it was not read; macOS then refuses options on the socket (EINVAL).
 fn ends(mut s: TcpStream) -> bool {
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(5))) {
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+        return true;
+    }
     let t = Instant::now();
     let mut b = [0u8; 4096];
     while t.elapsed() < Duration::from_secs(5) {
         match s.read(&mut b) {
             Ok(0) => return true,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
         }
     }
     false

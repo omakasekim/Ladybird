@@ -28,3 +28,9 @@ needs 5% more instructions or 3% more memory than stored in `bench/limits/limits
 
 With the figures of 0.7.1 stored, 0.8.0 fails in five cases: four snapshots (8% to 17%) and TUI output
 in the browser (5%). That loss was found by hand at the time.
+
+## v1.0: decomposed text
+
+Find takes composed and decomposed text for the same. Rows without such marks cost what they did (`search`: 3,142 to 3,169
+instructions per row). On a screen where nearly every row has marks or emoji (`search unicode`, new) a row takes 9,341
+instructions, 6,090 in 0.9.0, where the text was not found.

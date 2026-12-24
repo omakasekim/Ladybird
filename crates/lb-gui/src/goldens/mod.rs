@@ -5,7 +5,7 @@
 //! dimming, quick-select hints and the copy-mode cursor, then the chrome with its modals) and
 //! renders it with the real wgpu renderer into an offscreen texture: no window, no surface.
 //! The pixels are compared with a PNG under `tests/goldens/<os>/` with a per-pixel tolerance, and
-//! the average colours of small squares with the one of the same name in `means/`.
+//! the average colour of every 8 px of a row or column, which has to be almost exact.
 //!
 //! - `LB_GOLDENS=update` (re)writes the PNGs instead of comparing.
 //! - `LB_GOLDENS_ONLY=name,name` runs only those scenes.
@@ -25,7 +25,7 @@ use crate::layout;
 use crate::model::AppState;
 use crate::render::text::Fonts;
 use crate::render::{Batch, Renderer};
-use crate::term::{PaneView, ViewStyle};
+use crate::term::{PaneView, SearchState, ViewStyle};
 use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
 
 /// A channel may differ by this much before a pixel counts as different.
@@ -38,11 +38,11 @@ pub const TILE: u32 = 16;
 /// At most this many pixels of one tile may differ.
 pub const MAX_TILE_DIFF: usize = 8;
 
-/// Side of the squares (px) whose average colour is stored next to the golden. A faint fill, a
-/// hairline or a dot is within the tolerances above, and lost in the rounding of the golden.
-pub const MEAN: u32 = 8;
-/// A channel of such an average may differ by this much.
-pub const MEAN_TOL: u8 = 1;
+/// Length of the pieces (px) of every row and column whose average colours are compared too. A faint
+/// fill, a hairline, a dot, or text that moved by a pixel is within the tolerances above.
+pub const STRIP: usize = 8;
+/// A channel of such an average may differ by this many levels.
+pub const STRIP_TOL: u32 = 1;
 
 /// Extra drawing on the overlay layer of one scene.
 #[derive(Clone, Debug, Default)]
@@ -53,6 +53,8 @@ pub enum Mode {
     Hints,
     /// Copy mode in the focused pane, after these vi keys.
     Copy(&'static str),
+    /// The focused pane, searched for this.
+    Find(&'static str),
 }
 
 /// One window to render.
@@ -74,9 +76,21 @@ pub struct Scene {
     pub locale: crate::i18n::Locale,
     /// The chrome frames up to the one that is kept (the last).
     pub frames: Vec<Input>,
-    /// Leave out this rectangle, border, text or icon of the chrome (counted in drawing order), to
+    /// Do this to one rectangle, border, text or icon of the chrome (counted in drawing order), to
     /// check that the comparison notices.
-    pub omit: Option<usize>,
+    pub fault: Option<(usize, Fault)>,
+}
+
+/// What can be wrong with something that is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    Missing,
+    /// Moved by logical px.
+    Moved(f32, f32),
+    /// Every channel of its colour is this many levels brighter (or darker).
+    Tinted(i32),
+    /// So much of its opacity is left.
+    Paler(f32),
 }
 
 /// One frame with the mouse outside the window.
@@ -108,35 +122,6 @@ impl Image {
         Image { w, h, rgb }
     }
 
-    /// Each channel rounded to 4 bits (error <= `QUANT_ERR`): far smaller PNGs, and the
-    /// comparison tolerance absorbs it.
-    pub fn quantized(&self) -> Image {
-        Image {
-            w: self.w,
-            h: self.h,
-            rgb: self.rgb.iter().map(|&c| quantize(c)).collect(),
-        }
-    }
-
-    /// The average colour of every `MEAN` square, one pixel each.
-    pub fn means(&self) -> Image {
-        let (w, h) = (self.w.div_ceil(MEAN), self.h.div_ceil(MEAN));
-        let mut sums = vec![[0u32; 4]; (w * h) as usize];
-        for (i, p) in self.rgb.as_chunks::<3>().0.iter().enumerate() {
-            let (x, y) = (i as u32 % self.w, i as u32 / self.w);
-            let sum = &mut sums[(y / MEAN * w + x / MEAN) as usize];
-            for (s, c) in sum.iter_mut().zip(p) {
-                *s += u32::from(*c);
-            }
-            sum[3] += 1;
-        }
-        let rgb = sums
-            .iter()
-            .flat_map(|&[r, g, b, n]| [r, g, b].map(|c| ((c + n / 2) / n) as u8))
-            .collect();
-        Image { w, h, rgb }
-    }
-
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
@@ -145,7 +130,7 @@ impl Image {
         let mut e = png::Encoder::new(f, self.w, self.h);
         e.set_depth(png::BitDepth::Eight);
         e.set_compression(png::Compression::Best);
-        // At most 256 colours (quantized goldens usually are): an indexed PNG, a third of
+        // At most 256 colours (close-ups of plain surfaces): an indexed PNG, a third of
         // the data before compression.
         let data = match self.palette() {
             Some((pal, idx)) => {
@@ -211,15 +196,6 @@ impl Image {
             rgb,
         })
     }
-}
-
-/// Largest change [`Image::quantized`] makes to a channel.
-pub const QUANT_ERR: u8 = 8;
-
-fn quantize(c: u8) -> u8 {
-    // 17 levels, 0 and 255 exact: 0, 16, 32, ..., 240, 255.
-    let q = ((u16::from(c) + 8) / 16 * 16).min(255) as u8;
-    if c >= 248 { 255 } else { q }
 }
 
 /// How two images differ.
@@ -306,22 +282,44 @@ pub fn compare(a: &Image, b: &Image) -> Option<(Diff, Image)> {
     ))
 }
 
-/// The first square whose average colour is over `MEAN_TOL` off: where it is in the frame (px), how
-/// far off, and how many there are. `means` was taken of the golden before it was rounded.
-pub fn compare_means(img: &Image, means: &Image) -> Option<((u32, u32), u8, usize)> {
-    let now = img.means();
-    if (now.w, now.h) != (means.w, means.h) {
-        return Some(((0, 0), u8::MAX, (now.w * now.h) as usize));
+/// The first strip of `STRIP` px in a row or column whose average colour is over `STRIP_TOL` off:
+/// where it begins, how far off it is, and how many there are.
+pub fn compare_strips(a: &Image, b: &Image) -> Option<((u32, u32), u32, usize)> {
+    let (w, h) = (a.w as usize, a.h as usize);
+    if (a.w, a.h) != (b.w, b.h) {
+        return Some(((0, 0), 255, 1));
     }
-    let off = |i: usize| {
-        let at = i * 3..i * 3 + 3;
-        let (a, b) = (&now.rgb[at.clone()], &means.rgb[at]);
-        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max()
+    let mut first = None;
+    let mut bad = 0;
+    // `len` pixels from `at`, `step` apart.
+    let mut strip = |at: usize, step: usize, len: usize| {
+        let off = (0..3)
+            .map(|c| {
+                let of = |img: &Image| -> u32 {
+                    (0..len)
+                        .map(|k| u32::from(img.rgb[(at + k * step) * 3 + c]))
+                        .sum()
+                };
+                of(a).abs_diff(of(b))
+            })
+            .max()
+            .unwrap_or(0);
+        if off > STRIP_TOL * len as u32 {
+            bad += 1;
+            first.get_or_insert((((at % w) as u32, (at / w) as u32), off.div_ceil(len as u32)));
+        }
     };
-    let mut bad = (0..(now.w * now.h) as usize)
-        .filter_map(|i| off(i).filter(|&d| d > MEAN_TOL).map(|d| (i as u32, d)));
-    let (i, d) = bad.next()?;
-    Some(((i % now.w * MEAN, i / now.w * MEAN), d, 1 + bad.count()))
+    for y in 0..h {
+        for x in (0..w).step_by(STRIP) {
+            strip(y * w + x, 1, STRIP.min(w - x));
+        }
+    }
+    for y in (0..h).step_by(STRIP) {
+        for x in 0..w {
+            strip(y * w + x, w, STRIP.min(h - y));
+        }
+    }
+    first.map(|(at, by)| (at, by, bad))
 }
 
 pub fn workspace_dir() -> PathBuf {
@@ -358,28 +356,47 @@ pub fn render(scene: &mut Scene) -> anyhow::Result<Image> {
     r
 }
 
-/// Draws everything except the `nth` rectangle, border, text or icon.
-struct Without<'a> {
+/// Draws everything, the `nth` rectangle, border, text or icon with a fault.
+struct Faulty<'a> {
     p: &'a mut dyn Painter,
     nth: usize,
+    fault: Fault,
 }
 
-impl Without<'_> {
-    fn skip(&mut self) -> bool {
+impl Faulty<'_> {
+    /// Whether the next operation is the one.
+    fn hit(&mut self) -> bool {
         let this = self.nth == 0;
         self.nth = self.nth.wrapping_sub(1);
         this
     }
+
+    /// Where to draw and in which colour, or `None` for not at all.
+    fn next(&mut self, r: Rect, color: Rgba) -> Option<(Rect, Rgba)> {
+        if !self.hit() {
+            return Some((r, color));
+        }
+        let [red, green, blue, alpha] = color.0;
+        match self.fault {
+            Fault::Missing => None,
+            Fault::Moved(x, y) => Some((Rect::new(r.x + x, r.y + y, r.w, r.h), color)),
+            Fault::Tinted(by) => {
+                let t = |c: f32| (c + by as f32 / 255.0).clamp(0.0, 1.0);
+                Some((r, Rgba([t(red), t(green), t(blue), alpha])))
+            }
+            Fault::Paler(left) => Some((r, Rgba([red, green, blue, alpha * left]))),
+        }
+    }
 }
 
-impl Painter for Without<'_> {
+impl Painter for Faulty<'_> {
     fn rect(&mut self, r: Rect, radius: f32, fill: Rgba) {
-        if !self.skip() {
+        if let Some((r, fill)) = self.next(r, fill) {
             self.p.rect(r, radius, fill);
         }
     }
     fn border(&mut self, r: Rect, radius: f32, width: f32, color: Rgba) {
-        if !self.skip() {
+        if let Some((r, color)) = self.next(r, color) {
             self.p.border(r, radius, width, color);
         }
     }
@@ -387,16 +404,16 @@ impl Painter for Without<'_> {
         self.p.shadow(r, radius, blur, color);
     }
     fn text(&mut self, x: f32, y: f32, text: &str, size: f32, weight: Weight, color: Rgba) -> f32 {
-        if self.skip() {
-            return self.p.measure(text, size, weight).0;
+        match self.next(Rect::new(x, y, 0.0, 0.0), color) {
+            Some((at, color)) => self.p.text(at.x, at.y, text, size, weight, color),
+            None => self.p.measure(text, size, weight).0,
         }
-        self.p.text(x, y, text, size, weight, color)
     }
     fn measure(&mut self, text: &str, size: f32, weight: Weight) -> (f32, f32) {
         self.p.measure(text, size, weight)
     }
     fn icon(&mut self, r: Rect, icon: Icon, color: Rgba) {
-        if !self.skip() {
+        if let Some((r, color)) = self.next(r, color) {
             self.p.icon(r, icon, color);
         }
     }
@@ -490,6 +507,15 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
             }
             copy_view = Some(cm.view(&t));
         }
+        if let (Mode::Find(what), true) = (&scene.mode, focused) {
+            let mut t = v.term.lock();
+            let find = lb_term::search::Search::new(what, None).map_err(anyhow::Error::msg)?;
+            let mut s = SearchState::new(find, &t);
+            s.search.run(&t);
+            s.finish(&mut t);
+            drop(t);
+            v.search = Some(s);
+        }
         if scene.scrolled != 0.0 {
             let now = std::time::Instant::now();
             v.scroll.pixels(scene.scrolled, now);
@@ -535,7 +561,7 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
         }
         let cellv = (cell.w / s, cell.h / s);
         match scene.mode {
-            Mode::None => {}
+            Mode::None | Mode::Find(_) => {}
             Mode::Hints => {
                 let pats = crate::term::hints::Patterns::from_settings(None);
                 let mut all = Vec::new();
@@ -593,12 +619,16 @@ fn render_frame(scene: &mut Scene) -> anyhow::Result<Image> {
             chrome_b.insts.clear();
             let mut p =
                 crate::render::painter::UiPainter::new(&mut r.glyphs, &mut chrome_b.insts, s);
-            let mut without;
-            let p: &mut dyn Painter = match scene.omit {
+            let mut faulty;
+            let p: &mut dyn Painter = match scene.fault {
                 None => &mut p,
-                Some(nth) => {
-                    without = Without { p: &mut p, nth };
-                    &mut without
+                Some((nth, fault)) => {
+                    faulty = Faulty {
+                        p: &mut p,
+                        nth,
+                        fault,
+                    };
+                    &mut faulty
                 }
             };
             chrome.draw(p, input, &scene.state, &cl);
@@ -680,25 +710,21 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
             None => full,
         };
         let path = dir.join(format!("{}.png", sc.name));
-        let means = dir.join("means").join(format!("{}.png", sc.name));
         if update {
-            for (i, path) in [(img.quantized(), &path), (img.means(), &means)] {
-                if let Err(e) = i.save(path) {
-                    fails.push(format!("{}: write {}: {e}", sc.name, path.display()));
-                }
+            if let Err(e) = img.save(&path) {
+                fails.push(format!("{}: write {}: {e}", sc.name, path.display()));
             }
             continue;
         }
-        let load = |p: &Path| Image::load(p).map_err(|e| (p.to_owned(), e));
-        let (golden, means) = match load(&path).and_then(|g| Ok((g, load(&means)?))) {
-            Ok(both) => both,
+        let golden = match Image::load(&path) {
+            Ok(golden) => golden,
             // LB_GOLDENS_EXTRA scenes are for looking at (LB_GOLDENS_OUT); none are stored.
             Err(_) if extra => continue,
-            Err((at, e)) => {
+            Err(e) => {
                 fails.push(format!(
                     "{}: no golden at {} ({e}); run with LB_GOLDENS=update",
                     sc.name,
-                    at.display()
+                    path.display()
                 ));
                 continue;
             }
@@ -716,9 +742,10 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
                     sc.name, d.pixels, d.total, d.max_delta, d.tile, d.tile_at
                 ))
             }
-            Some(_) => compare_means(&img, &means).map(|(at, by, n)| {
+            Some((_, vis)) => compare_strips(&img, &golden).map(|(at, by, n)| {
+                let _ = vis.save(&scratch.join(format!("{}.diff.png", sc.name)));
                 format!(
-                    "{}: the average colour of {n} {MEAN}x{MEAN} squares is off, by {by} levels in \
+                    "{}: the average colour of {n} strips of {STRIP} px is off, by {by} levels in \
                      the first one, at {at:?}",
                     sc.name
                 )

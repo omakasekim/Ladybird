@@ -1,4 +1,4 @@
-//! Grapheme clustering for emoji sequences (owned by the graphics agent).
+//! Grapheme clustering for emoji sequences.
 //!
 //! Keeps emoji ZWJ sequences, emoji modifier sequences, regional indicator pairs,
 //! VS16 emoji presentation sequences, and tag sequences in a single grid cell

@@ -26,6 +26,24 @@ pub(crate) struct Needles {
     text: Vec<u8>,
 }
 
+/// Grid lines to search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Range {
+    pub first: i32,
+    pub last: i32,
+    /// Some cells compare as another char than their own ([`composed_char`]).
+    pub composed: bool,
+}
+
+/// The char a cell compares as: its own with the cell's marks composed.
+#[inline]
+pub(crate) fn composed_char(c: &Cell) -> char {
+    if c.extra.is_none() {
+        return c.c;
+    }
+    crate::compose::base_of(c.c, c.zerowidth().unwrap_or(&[]))
+}
+
 impl Needles {
     /// For the pattern given to `RegexSearch::new`, which makes a pattern without capitals case
     /// insensitive.
@@ -44,21 +62,38 @@ impl Needles {
         }
     }
 
-    /// Ranges of grid lines (first, last) within `first..=last` that a match can lie in, in order.
-    /// Rows the engine reads as one line stay together; with [`line_start`](Self::line_start) each
-    /// range is one such line.
-    pub fn candidates(&mut self, rows: &mut Rows<'_>, first: i32, last: i32) -> Vec<(i32, i32)> {
-        if self.finders.is_empty() && !self.line_start {
-            return vec![(first, last)];
+    /// Ranges of grid lines within `first..=last` that a match can lie in, in order. Rows the
+    /// engine reads as one line stay together; with [`line_start`](Self::line_start) each range is
+    /// one such line. `marks`: some cells may have marks to compose (`compose.rs`).
+    pub fn candidates(
+        &mut self,
+        rows: &mut Rows<'_>,
+        first: i32,
+        last: i32,
+        marks: bool,
+    ) -> Vec<Range> {
+        if self.finders.is_empty() && !self.line_start && !marks {
+            return vec![Range {
+                first,
+                last,
+                composed: false,
+            }];
         }
-        let mut out: Vec<(i32, i32)> = Vec::new();
+        let mut out: Vec<Range> = Vec::new();
         let mut start = first;
         self.text.clear();
-        let mut odd = false;
+        let (mut odd, mut composed) = (false, false);
         for l in first..=last {
             let row = rows.row(l);
+            let whole = if marks {
+                let (whole, changed) = push_composed(row, &mut self.text);
+                composed |= changed;
+                whole
+            } else {
+                push_chars(row, &mut self.text)
+            };
             odd |= self.finders.is_empty()
-                || !push_chars(row, &mut self.text)
+                || !whole
                 // The blank a wide char left counts when what follows is not searched.
                 || (l == last && crate::search::ends_in_a_spacer(row));
             let wraps = crate::snapshot::wraps(row);
@@ -74,13 +109,21 @@ impl Needles {
             }
             if odd || self.found() {
                 match out.last_mut() {
-                    Some(o) if o.1 + 1 == start && !self.line_start => o.1 = l,
-                    _ => out.push((start, l)),
+                    Some(o)
+                        if o.last + 1 == start && !self.line_start && o.composed == composed =>
+                    {
+                        o.last = l;
+                    }
+                    _ => out.push(Range {
+                        first: start,
+                        last: l,
+                        composed,
+                    }),
                 }
             }
             start = l + 1;
             self.text.clear();
-            odd = false;
+            (odd, composed) = (false, false);
         }
         out
     }
@@ -107,6 +150,40 @@ fn finders(prefixes: &Seq) -> Vec<Finder<'static>> {
         return Vec::new();
     }
     all.iter().map(|l| Finder::new(l).into_owned()).collect()
+}
+
+/// [`push_chars`] with the marks of each cell composed; also whether that changed anything.
+fn push_composed(row: &[Cell], out: &mut Vec<u8>) -> (bool, bool) {
+    let mut start = 0;
+    for (i, cell) in row.iter().enumerate() {
+        if cell.extra.is_none() {
+            continue;
+        }
+        let c = composed_char(cell);
+        if c == cell.c {
+            continue;
+        }
+        let before = &row[start..i];
+        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+        if !push_chars(before, out)
+            || before
+                .last()
+                .is_some_and(|c| c.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER))
+            || cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            || row
+                .get(i + 1)
+                .is_some_and(|s| s.flags.contains(Flags::WIDE_CHAR_SPACER))
+                != wide
+        {
+            return (false, true);
+        }
+        let mut b = [0; 4];
+        out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        start = i + 1 + usize::from(wide);
+    }
+    (push_chars(&row[start..], out), start > 0)
 }
 
 /// The chars of a row as the engine gets them: each cell's own char, without the spacers of wide

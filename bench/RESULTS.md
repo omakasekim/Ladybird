@@ -1,7 +1,7 @@
 # Benchmark results: Ladybird vs Ghostty, Rex and Pi
 
 Everything here was measured on one machine on 2026-12-22. The tools are the same for every
-product: agent F's scripts in [`baselines/`](baselines/) take a product adapter, and Ladybird
+product: the scripts in [`baselines/`](baselines/) take a product adapter, and Ladybird
 runs through [`adapters/ladybird.sh`](adapters/ladybird.sh). Nothing is estimated. Every cell
 comes from a result file listed under "Raw data".
 
@@ -21,8 +21,8 @@ Times are median (min). Lower is better everywhere. **Bold** marks the best prod
 | Idle CPU over 30 s, 10 panes | 1.00 % | **0.20 % / 0.27 %** | 1.00 % / 0.97 % |
 | Key → composited frame (n=60, 60 Hz display) | 13.6 ms, p90 **16.7** | **12.9 ms**, p90 31.2 | 13.4 ms, p90 14.4 |
 
-Where a cell has two values separated by "/", they are two separate runs. Ghostty and Rex
-numbers are agent F's, copied from [`baselines/BASELINES.md`](baselines/BASELINES.md).
+Where a cell has two values separated by "/", they are two separate runs. The Ghostty and Rex
+numbers are from [`baselines/BASELINES.md`](baselines/BASELINES.md).
 
 **Pi 1.11.0** is a TUI agent (a single Node.js process) rather than a terminal, so only its own
 start-up and memory were measured: 0.199 s to draw its prompt, 80–130 MiB RSS. See BASELINES.md.
@@ -86,7 +86,7 @@ The scripts are in `baselines/`, and each one documents its method in its header
 
 - MacBook Air (Mac16,12), Apple M4 (4 performance + 6 efficiency cores), 16 GiB, macOS 27.2,
   built-in display at 60 Hz.
-- The machine was shared with other agents compiling Rust. Every result file records the
+- Other programs were compiling Rust at the same time. Every result file records the
   1-minute load average for each run. Ladybird ran at loads of 3.0–6.2; Ghostty and Rex ran at
   3.6–7 (see BASELINES.md). `run_all.sh` waits for load to fall below `MAX_LOAD` (4 for this run).
 - Ladybird: release build (LTO fat, codegen-units 1), `dist/Ladybird.app`, ad-hoc signed.

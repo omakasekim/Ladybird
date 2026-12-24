@@ -182,8 +182,11 @@ fn a_failed_save_is_reported_and_retried_until_it_works() {
     let mut ev = subscribe(&s);
 
     // The fault: a directory where state.json has to go.
-    std::fs::rename(&state, h.dir.join("state.keep")).unwrap();
-    std::fs::create_dir(&state).unwrap();
+    // The server may be saving at this moment and put the file back in between.
+    until("the directory", 10, || {
+        let _ = std::fs::rename(&state, h.dir.join("state.keep"));
+        std::fs::create_dir(&state).is_ok()
+    });
     std::fs::write(state.join("x"), "").unwrap();
     c.call("session.create", json!({ "name": "during" }));
     let body = notice(&mut ev, "Ladybird cannot save");

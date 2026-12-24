@@ -5,6 +5,7 @@
 mod common;
 
 use common::Server;
+use lb_common::testdir;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -31,12 +32,12 @@ impl std::ops::Deref for Tmp {
 
 impl Drop for Tmp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        testdir::remove(&self.0);
     }
 }
 
 fn tmp(name: &str) -> Tmp {
-    let d = PathBuf::from(format!("/tmp/lbdx-{name}-{}", std::process::id()));
+    let d = testdir::short_root().join(format!("lbdx-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("user")).unwrap();
     std::fs::create_dir_all(d.join("lbhome")).unwrap();

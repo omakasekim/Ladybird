@@ -2128,14 +2128,14 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "lb_ai"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "lb_cli"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2149,6 +2149,7 @@ dependencies = [
  "lb_proto",
  "lb_remote",
  "lb_server",
+ "lb_term",
  "libc",
  "pollster",
  "regex",
@@ -2160,13 +2161,14 @@ dependencies = [
  "tokio",
  "toml",
  "tungstenite",
+ "unicode-width",
  "wgpu",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "lb_common"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -2175,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "lb_config"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "lb_common",
  "lb_proto",
@@ -2187,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "lb_conformance"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "lb_term",
  "libc",
@@ -2195,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "lb_fuzz"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "lb_common",
@@ -2211,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "lb_gui"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -2256,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "lb_limits"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "lb_term",
@@ -2267,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "lb_proto"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2275,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "lb_remote"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2283,6 +2285,7 @@ dependencies = [
  "cbc",
  "des",
  "futures-util",
+ "lb_common",
  "lb_proto",
  "md5",
  "pkcs8",
@@ -2300,7 +2303,7 @@ dependencies = [
 
 [[package]]
 name = "lb_server"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2333,7 +2336,7 @@ dependencies = [
 
 [[package]]
 name = "lb_term"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -2357,9 +2360,10 @@ dependencies = [
 
 [[package]]
 name = "lb_web"
-version = "0.9.0"
+version = "1.0.0"
 dependencies = [
  "lb_term",
+ "memchr",
  "miniz_oxide 0.8.9",
  "unicode-width",
  "vte",

@@ -74,6 +74,23 @@ pub fn pulse(time: f64) -> f32 {
     (0.5 + 0.5 * (time * std::f64::consts::TAU / PULSE_PERIOD).sin()) as f32
 }
 
+/// The tabs share the strip. When they do not fit, the next one shows less than half of itself:
+/// enough to say that there are more, and never only a sliver.
+fn tab_w(avail: f32, n: usize) -> f32 {
+    const PEEK: f32 = 0.4;
+    let n = n as f32;
+    let even = (avail - GAP * (n - 1.0)) / n;
+    if even >= TAB_MIN_W {
+        return even.min(TAB_MAX_W).floor();
+    }
+    let whole = ((avail - TAB_MIN_W * PEEK) / (TAB_MIN_W + GAP))
+        .floor()
+        .max(1.0);
+    ((avail - GAP * whole) / (whole + PEEK))
+        .clamp(TAB_MIN_W, TAB_MAX_W)
+        .floor()
+}
+
 fn slot_at(x: f32, left: f32, tw: f32, n: usize) -> usize {
     (((x - left) + (tw + GAP) * 0.5) / (tw + GAP))
         .floor()
@@ -217,13 +234,7 @@ impl TabBar {
 
         let avail = (tabs_right - left).max(0.0);
         let strip = Rect::new(left, bar.y, avail, bar.h);
-        let tw = if n == 0 {
-            0.0
-        } else {
-            ((avail - GAP * (n as f32 - 1.0)) / n as f32)
-                .clamp(TAB_MIN_W, TAB_MAX_W)
-                .floor()
-        };
+        let tw = if n == 0 { 0.0 } else { tab_w(avail, n) };
         let content_w = if n == 0 {
             0.0
         } else {
@@ -468,7 +479,10 @@ impl TabBar {
 
         // [attention] a small accent mark on background tabs with news (agents.rs badge rule).
         if !is_active && super::agents::tab_has_badge(tab, row.sv) {
-            widgets::dot(cx.p, r.right() - 5.0, r.y + 5.0, 5.0, t.accent, None);
+            // Where the close button appears under the pointer.
+            if !h.hover {
+                widgets::dot(cx.p, r.right() - 16.0, r.y + r.h * 0.5, 5.0, t.accent, None);
+            }
         }
 
         let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);

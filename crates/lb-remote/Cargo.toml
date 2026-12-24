@@ -37,4 +37,5 @@ des = { version = "0.9", optional = true }
 md5 = { version = "0.8", optional = true }
 
 [dev-dependencies]
+lb_common = { path = "../lb-common" }
 tempfile = "3"

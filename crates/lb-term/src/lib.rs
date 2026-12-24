@@ -9,7 +9,8 @@
 //!   regex search), plus direct access to the alacritty `Term` via [`Terminal::term`];
 //! - input encoders (keys incl. the kitty protocol, mouse, paste, focus) in [`input`];
 //! - link detection in [`links`];
-//! - [`status::StatusTracker`]: working / waiting / done heuristics and agent detection.
+//! - [`status::StatusTracker`]: working / waiting / done heuristics and agent detection;
+//! - [`question`]: is there a question on the screen, and its choices.
 //!
 //! Only the server should send [`TermEvent::Reply`] bytes back to the PTY. A GUI-side mirror
 //! terminal calls `set_replies(false)` (or ignores them), or the program sees every answer twice.
@@ -18,6 +19,7 @@ pub mod bidi;
 mod charset;
 mod cold;
 mod compact;
+pub mod compose;
 mod counting;
 mod emoji;
 mod exact;
@@ -32,6 +34,7 @@ mod needles;
 mod osc;
 pub mod palette;
 pub mod process;
+pub mod question;
 mod rect;
 pub mod search;
 mod snapshot;
@@ -92,6 +95,8 @@ pub enum TermEvent {
     Resume(Vec<String>),
     /// OSC 7711 `label=`; empty = cleared.
     Label(String),
+    /// OSC 133 A: a shell shows its prompt.
+    Prompt,
     /// OSC 133 C: a command started running (block id).
     CommandStart { block: u64 },
     /// OSC 133 D: the command finished.
@@ -944,7 +949,33 @@ impl Terminal {
             self.slack.resized();
         }
         self.mode_state.resize(size.cols, size.rows);
+        self.tell_tab_stops(old_cols);
+        if let Some(kept) = &mut self.mode_state.xt.alt_kept {
+            kept.resize(false, size.rows, size.cols);
+            kept.truncate();
+            compact::mark(kept);
+        }
         self.view.clear();
+    }
+
+    /// Give alacritty the tab stops of the columns from `from` on, where it has just put defaults.
+    fn tell_tab_stops(&mut self, from: usize) {
+        use alacritty_terminal::index::Column;
+        use alacritty_terminal::vte::ansi::{Handler, TabulationClearMode};
+        let tabs = &self.mode_state.tabs;
+        if (from..tabs.len()).all(|i| tabs[i] == i.is_multiple_of(8)) {
+            return;
+        }
+        let at = self.term.grid().cursor.point.column;
+        for (i, stop) in tabs.iter().enumerate().skip(from) {
+            self.term.grid_mut().cursor.point.column = Column(i);
+            if *stop {
+                self.term.set_horizontal_tabstop();
+            } else {
+                self.term.clear_tabs(TabulationClearMode::Current);
+            }
+        }
+        self.term.grid_mut().cursor.point.column = at;
     }
 
     pub fn cols(&self) -> u16 {
@@ -1262,6 +1293,11 @@ impl Terminal {
         self.extra.evicted as i64 - self.cold.len() as i64
     }
 
+    /// Lines of scrollback stored for the primary screen, whichever screen is active.
+    pub fn primary_history(&self) -> usize {
+        (self.top_abs() - self.first_stored_line()) as usize
+    }
+
     /// Command blocks, oldest first (OSC 133). Includes the open block, if any.
     ///
     /// ```
@@ -1445,6 +1481,7 @@ impl Terminal {
                     ended_ms: None,
                 });
                 self.shell.cmd_at = None;
+                out.push(TermEvent::Prompt);
             }
             osc::MarkKind::CommandStart => {
                 if let Some(b) = self.shell.open.as_mut() {
@@ -1755,14 +1792,35 @@ impl Terminal {
     /// open synchronized update, and an escape sequence or image transfer cut short, come last,
     /// so the output that follows completes them.
     pub fn snapshot(&mut self) -> Vec<u8> {
+        self.snapshot_last(usize::MAX)
+    }
+
+    /// A [`snapshot`](Self::snapshot) with the newest `lines` lines of scrollback only, for a
+    /// client that would take too long for all of them. There are more when an image on the screen
+    /// begins further up. The web client is told when older ones were left out.
+    ///
+    /// ```
+    /// use lb_term::Terminal;
+    /// let mut a = Terminal::new(20, 2, 100);
+    /// a.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    /// let mut b = Terminal::new(20, 2, 100);
+    /// b.feed_snapshot(&a.snapshot_last(1));
+    /// assert_eq!(b.text(true, None), "two\nthree\nfour");
+    /// ```
+    pub fn snapshot_last(&mut self, lines: usize) -> Vec<u8> {
+        let (stored, top) = (self.first_stored_line(), self.top_abs());
+        let mut first = stored.max(top.saturating_sub_unsigned(lines as u64));
+        if first > stored {
+            first = self.gfx.snapshot_first(first, top).max(stored);
+        }
+        let lines = (top - first) as usize;
         // Images: transmitted first, placements re-created at their lines, virtual ones last.
-        let top = self.top_abs();
         let mut prelude = Vec::new();
         let mut trailer = Vec::new();
         let (primary, alt): (Vec<i32>, Vec<i32>) = if self.gfx.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            self.gfx.snapshot_images(&mut prelude);
+            self.gfx.snapshot_images(first, &mut prelude);
             self.gfx.snapshot_virtual(&mut trailer);
             (
                 self.gfx
@@ -1802,17 +1860,18 @@ impl Terminal {
             &self.mode_state,
             &hooks,
             &self.cold,
+            lines,
         );
         let drawing = [
             &o.bytes[..o.images.start],
             &o.bytes[o.images.end..o.trailer],
         ];
-        let mut out = exact::header(self, &drawing, o.bytes.len(), o.unsure);
-        if out.is_empty() {
-            out = o.bytes;
-        } else {
-            out.extend_from_slice(&o.bytes);
-        }
+        let (head, end) = exact::header(self, lines, &drawing, o.bytes.len(), o.unsure);
+        let mut out = match head.is_empty() {
+            true => o.bytes,
+            false => [head, o.bytes].concat(),
+        };
+        out.extend_from_slice(&end);
         match self.mode_state.xt.single_shift {
             Some(alacritty_terminal::vte::ansi::CharsetIndex::G2) => {
                 out.extend_from_slice(b"\x1bN")

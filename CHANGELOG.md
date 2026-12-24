@@ -1,6 +1,99 @@
 # Changelog
 
-All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
+All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
+and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
+
+## 1.0.0 (2026-12-25)
+
+The first version with a public repository.
+
+### Moving from herdr
+- **`lb import herdr`** makes herdr's workspaces, tabs, splits, folders, names and agents here. It shows what it would make and asks
+  first; herdr is only read. An agent waits at the prompt of its pane with the command that goes on with its own conversation, because it
+  may still be at work in herdr; `--run` starts those that have ended there. Run it again at any time: only what is new is added.
+- **herdr's keys** are a recipe: `require("recipes.herdr-keys").setup {}` in init.lua, then ctrl+b and c, v, h j k l and so on.
+  `{ prefix = "ctrl+a" }` changes the first key of all of them.
+- docs/moving-from-herdr.md: what is called what, what works differently, and what herdr does better.
+- Fixed: importing a session file with damaged scrollback could leave panes behind that belonged to no session.
+
+### Agents
+- **`lb agent`** shows what every agent is doing, what it waits for and since when, who waits for you first (`--json` too).
+  It is `lb agent ls` with more in it; an agent whose turn ended with a question shows as *asks back*.
+- **Questions are recognised by how they look**, not by their words: menus with and without numbers, plans, diffs, buttons,
+  several questions in a row, English and Korean. On 44 screens from the agents' documentation and our tests,
+  0.9 missed 14 of 34 questions and took 5 of 10 other screens for one; now none.
+- **Nothing hidden goes unsaid**: a question of which the agent folded a part has a warning, and a command that prints a box
+  can no longer make a cut question look whole.
+- Fixed: `lb agent pending` and the MCP tool `pending_prompts` showed only the last lines of a long command, without
+  a word about it. They show all of it, or say what is missing.
+- Fixed: a question could be noticed up to three seconds late when the server had another pane to look at first
+  (30 with a silent command somewhere).
+- Fixed: a new shell counted as *working* until its prompt had been quiet for a while, and then as *done*.
+- Fixed: when an agent asked again at once, the time since it waits was that of the first question.
+- Fixed: a question that went away by itself left its pane *waiting*.
+- **A question stays the same question.** What you are typing on the phone is still there when the agent's screen
+  moves, rings, changes its size or asks the same again; before, the field was emptied a moment after it appeared.
+  When the agent asks something else, the field is emptied for certain.
+- Fixed: a second tap on an answer could go to the next question, which nobody had seen yet. A question that has its
+  answer is not offered again, unless the agent asks it once more.
+- Fixed: a tap right after a question appeared was sometimes dropped without a word. The page now says so when it does
+  not send one.
+- Ages and `--since` in `lb history` stay right when the computer's clock is set.
+- Fixed: a shell that opened after a restart in the place of an agent that is no longer installed still counted as one.
+
+### Reliability
+- Fixed: answering a `[y/n]` from the phone, the window or `lb` could also answer the next question. The Enter that follows the
+  answer is sent only while the question is still there.
+- Fixed: `lb agent watch` never noticed an agent started by hand in a shell it already knew, and kept old labels.
+- Fixed: a server that ended while it replaced the state backup of the last version could leave none that anyone would find.
+- Fixed: a damaged `state.json` was announced, and backed up, as that of an older Ladybird.
+- Fixed: Aider and other agents run by the Python of python.org or Homebrew on macOS were not recognised as agents.
+- Fixed: on a Mac a new pane now and then failed with "failed to openpty" when several programs opened terminals at the same
+  moment. macOS refuses one at times although hundreds are free. It is asked again now, for a third of a second.
+- The Linux archives no longer contain the user name of whoever packed them, or macOS metadata files.
+
+### Text and browser
+- **Korean file names are found by typing them.** macOS writes names decomposed (`ㅎ ㅏ ㄴ`); find, in a pane and in all panes,
+  now takes both ways of writing for the same, for accented letters too. Copying gives the text as it was printed.
+- Fixed: the app drew decomposed Korean with its letters squeezed side by side.
+- **Images appear at once in the browser**: sixel, and PNG and JPEG sent the iTerm2 way. They took up to 0.6 s.
+  National character sets, saved modes and soft resets are drawn there directly too.
+- Fixed: the browser carried out titles, colours and images that the program had cancelled.
+- Tab stops survive a narrower window, and the old way to the alternate screen (`CSI ? 47 h`) keeps its text, as in xterm.
+- Fixed: a program that used that old way could crash its pane when the window got smaller.
+- **Ctrl+C is quick on a slow link.** When a program prints without end, the server now keeps no more on the way to a phone than
+  its link carries in about a second. At 100 KB/s the prompt is there about half a second after ctrl+c, and a second and a half at
+  most with text that compresses badly; it took up to half a minute, and up to a minute. Older lines come when you scroll up to them.
+- **`lb attach` and `lb ssh` do the same.** After a flood that your terminal could not keep up with they went on showing old lines
+  and no prompt. Now they show the pane as it is.
+- Fixed: while a pane printed without end, what other panes and clients typed could wait for seconds.
+- Fixed: after detaching, an open link, application keys, insert mode or the cursor's shape could stay in your own terminal.
+
+### Window
+- **Popups have a soft shadow**, in light and dark, instead of a grey band with an edge.
+- **The find count follows new output.** Matches appear and go as the pane prints; the match you are at and the view stay.
+- **The palette finds more.** An agent by its name in English or Korean ("claude", "클로드"), every pane, "keys" or "단축키"
+  for a list of all shortcuts, and a chord such as `cmd+d` for what it does.
+- **A lost connection says what happened and what to do**, without a socket path. A changed certificate has its own words.
+  The technical reason is in Settings, under Servers.
+- **Less memory when quiet**: macOS gets the memory of compressed scrollback back when the app is started from Finder, the
+  Dock or Spotlight. Measured without a screen, 20 quiet panes needed 144 MiB before and need 47 with it.
+- A window that nobody sees draws at most once a second, and at once when it is seen again.
+- Fixed: the text cursor of an empty field stood in the first letter of its hint.
+- Fixed: tabs that do not fit showed a sliver of the next one; now enough of it to read.
+- Fixed: in small lists the fade at the edge covered the text of the last row.
+- Fixed: a switch that is off could hardly be seen in light themes.
+- Fixed: in a review, a line that was cut by just its last character did not have the mark that says so.
+- Fixed: "1 need you", "1 uncommitted files are"; a half-cut hint in the AI panel; dots, marks and grey text out of line.
+
+### Building it yourself
+- Fixed: `scripts/bundle-macos.sh` and `packaging/linux/make-tarball.sh` stopped with an error at the very end on a computer
+  that had never built Ladybird, because the check of the licence notices needs crates that only other systems use. They are
+  fetched now.
+- Fixed: on an arm64 Linux computer `make-tarball.sh` tried to build for x86_64. It builds for the computer it runs on, and the
+  archive names the glibc its programs really need.
+- The documents are written for readers from outside. New: a history of the protocol for authors of other clients
+  (`docs/contract-history.md`).
 
 ## 0.9.0 (2026-12-24)
 
@@ -536,9 +629,8 @@ connections, SSH tested against the real OpenSSH, and long histories in a tenth 
   fails with its output instead of hanging the run.
 
 ### Limits
-- The web client's browser end-to-end suite was not run in a real browser this release (no
-  headless browser on disk and no downloads allowed); the jsdom smoke test passes 39/39 and
-  the oracle tests compare against `lb_term`.
+- The web client's browser end-to-end suite was not run in a real browser for this release; the
+  jsdom smoke test passes 39/39 and the oracle tests compare against `lb_term`.
 - Local AI answers with the 1.5b model (`qwen2.5:1.5b`, the default) are hint-level only: in a
   live check it named a type error correctly but also invented a problem and gave no concrete
   fix. Larger models were not tested.

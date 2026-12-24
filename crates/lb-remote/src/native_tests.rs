@@ -17,7 +17,7 @@ impl Env {
     fn new() -> Env {
         let dir = tempfile::Builder::new()
             .prefix("lbn")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let key = random_key();
         let key_path = dir.path().join("id_test");

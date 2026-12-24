@@ -696,10 +696,10 @@ impl LayoutsPicker {
         }
         cx.p.pop_clip();
         if self.list.top > 0 {
-            widgets::edge_fade(cx.p, list.inset(HAIRLINE, 0.0), false, t.surface);
+            widgets::row_fade(cx.p, list.inset(HAIRLINE, 0.0), false, t.surface);
         }
         if self.list.top + rows < n {
-            widgets::edge_fade(cx.p, list.inset(HAIRLINE, 0.0), true, t.surface);
+            widgets::row_fade(cx.p, list.inset(HAIRLINE, 0.0), true, t.surface);
         }
         if wide {
             let x = area.x + lw + 4.0;
@@ -742,13 +742,13 @@ impl LayoutsPicker {
         let n =
             cx.m.wrap(cx.p, &text, FONT_SM, Weight::Regular, max, 2)
                 .len() as f32;
-        12.0 + Self::text_h(cx.state, n) + lines * (BTN_H + 8.0) + 4.0
+        12.0 + self.text_h(cx.state, n) + lines * (BTN_H + 8.0) + 4.0
     }
 
     /// Height of the footer's sentence with the gap below. It keeps its line while details
-    /// load, so nothing jumps.
-    fn text_h(st: &AppState, lines: f32) -> f32 {
-        if lines == 0.0 && none_yet(st) {
+    /// load, so nothing jumps; there are none while a name is typed.
+    fn text_h(&self, st: &AppState, lines: f32) -> f32 {
+        if lines == 0.0 && (none_yet(st) || self.mode != Mode::List) {
             0.0
         } else {
             lines.max(1.0) * 16.0 + 8.0
@@ -774,7 +774,7 @@ impl LayoutsPicker {
                 max,
             );
         }
-        y += Self::text_h(cx.state, n);
+        y += self.text_h(cx.state, n);
         let last = buttons.len().saturating_sub(1);
         let mut out = None;
         self.buttons.clear();

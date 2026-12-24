@@ -1,4 +1,4 @@
-//! Adapter over `lb_config` (agent B): config loading, themes and the Lua action host.
+//! Adapter over `lb_config`: config loading, themes and the Lua action host.
 
 pub use lb_config::Host;
 use lb_proto::{ConfigResult, Theme};

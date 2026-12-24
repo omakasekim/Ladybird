@@ -24,6 +24,14 @@
 	<string>@VERSION@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<!-- malloc gives the memory of compressed scrollback back (lb-gui main.rs, docs/ARCHITECTURE.md). -->
+	<key>LSEnvironment</key>
+	<dict>
+		<key>LADYBIRD_MALLOC_SET</key>
+		<string>1</string>
+		<key>MallocSpaceEfficient</key>
+		<string>1</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>

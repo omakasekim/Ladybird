@@ -6,6 +6,7 @@
 
 use super::Ctx;
 use super::data;
+use super::settings::pin_mismatch;
 use super::style::*;
 use super::widgets::{self, hit};
 use crate::i18n::{self, K};
@@ -43,6 +44,10 @@ pub struct Toast {
     lines: Vec<String>,
     /// The server in view went away: its id and when.
     lost: Option<(String, f64)>,
+    /// It is there, but with another certificate.
+    lost_moved: bool,
+    /// The width the advice was wrapped for.
+    lost_width: f32,
     /// The last frame said that it is away.
     lost_said: bool,
     /// What a screen reader has to be told (the app takes it after the frame).
@@ -183,6 +188,7 @@ impl Toast {
             Some((id, at)) if *id == sv.id => *at,
             _ => {
                 self.lines.clear();
+                self.lost_moved = false;
                 self.lost = Some((sv.id.clone(), now));
                 now
             }
@@ -200,18 +206,22 @@ impl Toast {
         if !was {
             self.say = Some(title.clone());
         }
-        let why = match &sv.conn {
-            Conn::Offline(m) => m.lines().next().unwrap_or_default(),
-            _ => "",
-        };
-        self.lines.truncate(1);
-        let line = if why.is_empty() {
-            i18n::t(K::ConnRetry).to_owned()
-        } else {
-            format!("{} · {why}", i18n::t(K::ConnRetry))
-        };
-        if self.lines.first() != Some(&line) {
-            self.lines = vec![line];
+        // What to do. The reason itself is technical: Settings, under Servers, has it.
+        let moved = matches!(&sv.conn, Conn::Offline(m) if pin_mismatch(m).is_some());
+        // Between two attempts the last answer still holds.
+        let moved = moved || (self.lost_moved && sv.conn == Conn::Connecting);
+        let width = card_w(cx) - 2.0 * PAD;
+        if self.lines.is_empty() || moved != self.lost_moved || width != self.lost_width {
+            self.lost_moved = moved;
+            self.lost_width = width;
+            let text = if moved {
+                i18n::t(K::ConnLostCert).to_owned()
+            } else if data::is_local(sv) {
+                i18n::t(K::ConnLostLocalDo).to_owned()
+            } else {
+                i18n::f(K::ConnLostDo, &[&sv.name])
+            };
+            self.lines = wrap(cx, &text, width, 3);
         }
         self.draw_card(cx, bottom, &title, cx.t.waiting);
     }
@@ -273,7 +283,7 @@ impl Toast {
         }
     }
 
-    /// A title and up to two lines.
+    /// A title and a few lines.
     fn draw_card(&mut self, cx: &mut Ctx, bottom: f32, title: &str, color: crate::ui::Rgba) {
         let t = cx.t;
         let w = card_w(cx);
@@ -484,7 +494,8 @@ mod tests {
         assert!(!p.has_text("stopped"));
         assert!(out.iter().any(|i| matches!(i, Intent::RedrawIn(_))));
         let (p, _) = frame(&mut ch, &st, 2.0, None);
-        assert!(p.has_text("server stopped") && p.has_text("server closed the connection"));
+        assert!(p.has_text("server stopped") && p.has_text("starting it again"));
+        assert!(!p.has_text("closed the connection"), "no technical reason");
         let said = ch.toast.say.take();
         assert_eq!(said.as_deref(), Some("The Ladybird server stopped"));
         conn(&mut st, Conn::Connecting);
@@ -494,6 +505,39 @@ mod tests {
         conn(&mut st, Conn::Online);
         let (p, _) = frame(&mut ch, &st, 61.0, None);
         assert!(!p.has_text("server stopped"));
+    }
+
+    /// Another computer: which one, and what to do; a changed certificate needs something else.
+    #[test]
+    fn a_lost_computer_is_named_and_the_advice_fits() {
+        let mut st = with_error(None);
+        let f = crate::model::Focus {
+            server: "build".into(),
+            session: "s9".into(),
+            tab: "t9".into(),
+            pane: "p1".into(),
+        };
+        st.focus = Some(f);
+        let conn = |st: &mut AppState, c: Conn| st.servers.get_mut("build").unwrap().conn = c;
+        let sock = "/Users/me/.ladybird/ladybird.sock: No such file or directory (os error 2)";
+        conn(&mut st, Conn::Offline(sock.into()));
+        let mut ch = Chrome::default();
+        frame(&mut ch, &st, 0.0, None);
+        let (p, _) = frame(&mut ch, &st, 2.0, None);
+        assert!(
+            p.has_text("Connection to build-box lost") && p.has_text("keeps trying to reconnect")
+        );
+        assert!(!p.has_text(".sock") && !p.has_text("os error"));
+        let pin = "the certificate of build:7711 does NOT match; lb known forget build:7711";
+        conn(&mut st, Conn::Offline(pin.into()));
+        let (p, _) = frame(&mut ch, &st, 3.0, None);
+        assert!(p.has_text("certificate has changed") && !p.has_text("network"));
+        conn(&mut st, Conn::Connecting);
+        let (p, _) = frame(&mut ch, &st, 4.0, None);
+        assert!(
+            p.has_text("certificate has changed"),
+            "no flicker between attempts"
+        );
     }
 
     #[test]

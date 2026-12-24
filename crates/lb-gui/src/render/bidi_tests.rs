@@ -1,4 +1,4 @@
-//! Offscreen render tests for bidi display and complex-script shaping (bidi agent;
+//! Offscreen render tests for bidi display and complex-script shaping (see
 //! docs/bidi.md). Renders to a texture (no window, no surface) and writes PNG strips to
 //! `.scratch/bidi/` for inspection. Needs the macOS fonts Geeza Pro, Arial Hebrew, Kohinoor
 //! Devanagari and Thonburi (or any face the fallback finds); a missing script skips with a note.

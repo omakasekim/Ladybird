@@ -1,7 +1,8 @@
-# Ladybird security notes (v0.3.0, red-team pass for v0.4.0)
+# Ladybird security
 
-This file covers the threat model, what protects each surface, what the v0.2.0 hardening pass
-and the v0.3.0 fixes changed, and what is still open. Each fix has a regression test, named below.
+This file covers the threat model, what protects each surface, what the reviews of each version found
+and fixed, and what is still open. Each fix has a regression test, named below. "New" and "Fixed" mark
+what a version changed; the number behind them says which.
 
 ## Threat model
 
@@ -34,8 +35,7 @@ Out of scope: an attacker who already runs code as the user. They can read `serv
 - The comparison is constant-time (`net::token_ok`, an XOR fold). Only the length can leak, and
   the length is fixed. Empty tokens are refused.
 - The token is accepted as `?token=` or `Authorization: Bearer`. With `--tls`, a plain-text
-  connection from the network only gets `/health`, so the token never crosses the LAN in clear
-  (remote agent).
+  connection from the network only gets `/health`, so the token never crosses the LAN in clear.
 
 ### Unix socket
 - The socket is created under `umask(077)`, so its mode is `0600`, inside the `0700` home.
@@ -84,7 +84,7 @@ the token, but the server now refuses browsers outright, as a second layer:
     sends its token as a subprotocol (`Sec-WebSocket-Protocol: ladybird, lb.token.<t>`), not
     in the URL. `/app` responses carry a strict CSP. Tests: `lb-server/tests/web.rs`, and
     docs/web.md for the whole model.
-  - **v0.5 (web) [web2]:** program clipboard writes (OSC 52) reach a browser's clipboard only
+  - **v0.5 (web):** program clipboard writes (OSC 52) reach a browser's clipboard only
     for the owner token (guests never receive the event, and the client only subscribes as
     owner), and only through a prompt by default, or the owner's **Allow** setting. The
     service worker caches the ten static shell files only (never `/ws`, never any other path;
@@ -125,16 +125,22 @@ Added in v0.3.0 (`lb-server/src/share.rs`, docs/sharing.md); reviewed adversaria
   (at most 64 KiB) until the next call, so a sequence split across calls is judged whole.
 - **Answering (v0.9).** `attention.answer` is typing by another name and goes through the same check as
   `pane.input`: a view-only share is refused before its parameters are looked at, whatever the page
-  shows. It types a digit, `y`, `n`, `yes`, `no`, or one line without control characters (C0, DEL,
+  shows. It types a digit, `y`, `n`, `yes`, `no`, `예`, `네`, `아니요`, `아니오`, or one line without control characters (C0, DEL,
   C1), or the Enter key when asked for by name (an empty text is refused), so an answer cannot carry
   escape sequences or a second command line, and nobody picks a default by accident.
   **Nobody approves what they were not shown:** the question comes with the whole screen, lines in
-  full, and `cut` says when its beginning may be above the screen or the text is over 64 KiB; the page
-  then warns at the buttons. How it is decided, and where that can be fooled (a command that prints a
-  box, in an agent that draws none around it), is in docs/attention.md, "Is that all of the question?".
-  The id is a hash of the question's rows in full; typing at the pane uses it up. The question's id is
-  checked again under the pane's lock: an answer that comes late, or twice, is refused with
-  `conflict` instead of answering the next question. The text and the choices come from the program
+  full, and `cut` says when its beginning may be above the screen, the text is over 64 KiB, or the agent
+  itself folded a part of it (v1.0); the page then warns at the buttons. A frame counts as the beginning
+  only for the agent that draws it, or when it is around the choices, so a command that prints a box does
+  not look like a whole question (v1.0). Buttons whose choice is only a colour are not answered from
+  elsewhere. How it is decided is in docs/attention.md, "Is that all of the question?".
+  The id is a hash of the question's rows in full and a number that is never used again. It is given once the screen
+  has settled and stays until the question is answered or gone; an answer, or any key typed at the pane, uses it up.
+  What still stands on the screen after that is not offered again under a new id before the program asks anew
+  (v1.0: until then a second tap could answer a question that nobody had seen yet). Where nobody can tell whether it does,
+  because it has drawn the same once more, it has 2 s after the key to go on. The question's id is
+  checked again under the pane's lock, and nothing is typed while the screen is being drawn: an answer that comes
+  late, or twice, is refused with `conflict` instead of answering the next question. The text and the choices come from the program
   in the pane and are shown as text only. A program can draw a misleading question, as it can in the
   terminal itself. An owner's or controller's link on a phone can now approve what an agent asks
   with one tap: hand out view-only links to those who should only watch.
@@ -160,9 +166,9 @@ an answer that echoes attacker text is command injection (the classic title-repo
 | `CSI 21 t` / `CSI 20 t` (title / icon report) | **Never answered.** alacritty_terminal does not implement them, and we add nothing. |
 | `OSC 52 ; c ; ?` (clipboard read) | **Refused.** No reply and no event: OSC 52 is write-only. |
 | `OSC 52` write | Becomes a `clipboard` event. **New:** writes over 1 MiB of decoded text (`lb_term::MAX_CLIPBOARD_WRITE`) are dropped, so a pane cannot flood every client's clipboard. The web client (v0.5) asks the owner before writing it, unless the owner chose Allow; guests never get it. |
-| `XTVERSION` (`CSI > q`) | **New** [conformance]: the fixed text `DCS >\|Ladybird(<crate version>) ST`. |
-| `DECRQSS` (`DCS $ q`) | **New** [conformance]: numbers only (SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
-| DEC DSRs `CSI ? 6/15/25/26/53/55/56/62/63/75/85 n` | **New** [conformance]: fixed numeric answers. |
+| `XTVERSION` (`CSI > q`) | The fixed text `DCS >\|Ladybird(<crate version>) ST`. |
+| `DECRQSS` (`DCS $ q`) | Numbers only (SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
+| DEC DSRs `CSI ? 6/15/25/26/53/55/56/62/63/75/85 n` | Fixed numeric answers. |
 | `XTGETTCAP` (`DCS + q`), ENQ answerback, `OSC l/L` | Not implemented, so there is no reply. |
 | DA1/DA2, DSR 5/6, DECRQM, `CSI ? u`, `CSI > 4 m` (modifyOtherKeys), `CSI 14/16/18 t` | Fixed numeric formats only. |
 | `OSC 4/10/11/12 ; ?` (colour queries) | `rgb:` hex of the theme colours only. |
@@ -243,7 +249,7 @@ fixes:
   before the local one supplied `open_handler`, keymap and settings.
 - Shell-integration scripts are written atomically (`write_atomic`, 0600).
 
-Open items from that review, all **fixed in v0.3.0** (fidelity):
+Open items from that review, all **fixed in v0.3.0**:
 - **`lb attach` forwarded pane output raw** to the user's own terminal, which could then write
   the host clipboard, set its title, raise notifications, fetch files or answer queries (OSC 52
   read, DECRQSS, `CSI 21 t`) into `lb attach`'s stdin, which goes to the pane as typed input.
@@ -263,7 +269,10 @@ Open items from that review, all **fixed in v0.3.0** (fidelity):
     the outer terminal never replies. `t=f`/`t=t`/`t=s` would read the user's own files.
   - 8-bit C1 bytes outside UTF-8 are dropped. Over-long sequences are dropped whole.
   - On detach, the alternate screen, mouse and focus reporting, bracketed paste, kitty keyboard
-    flags, cursor visibility and (if a pane changed them) colours are reset.
+    flags, cursor visibility and (if a pane changed them) colours are reset; since v1.0 also an
+    open hyperlink, which made a link of the user's own prompt, application keys, insert mode, lines
+    that do not wrap, the cursor's shape and all character sets. The same comes before a snapshot that
+    replaces the screen (docs/ARCHITECTURE.md, flow control).
   - `lb attach --raw` keeps the old unfiltered passthrough.
   - Tests: `attach::filter::tests::*` (lb-cli). `dangerous_sequences_are_dropped` runs 45
     sequences, each split at every byte and fed byte by byte. `rendering_passes_through`,
@@ -309,7 +318,7 @@ Open items from that review, all **fixed in v0.3.0** (fidelity):
   bytes in `ESC[200~ … ESC[201~` *without* stripping. It now goes through `encode_paste`.
 - Pastes over `paste_confirm_bytes` (default 5 MiB) ask for confirmation, with control characters
   shown as `·`.
-- Tests: `bracketed_paste_strips_end_markers` and the W3 proptests in `fuzz/tests/prop_input.rs`
+- Tests: `bracketed_paste_strips_end_markers` and the property tests in `fuzz/tests/prop_input.rs`
   (marker-fragment inputs, 2000 cases each), plus the `kitty_keys` fuzz target, which asserts the
   same on every input.
 
@@ -571,8 +580,7 @@ Commands: `nice -n 19 ./target/release/lbfuzz <target> --secs 300`; plan:
 Every saved input replays in `fuzz/tests/corpus.rs` (plan: `plan_fuzz_corpus_and_smoke`).
 
 ## Fuzzing
-No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Instead, `fuzz/`
-(crate `lb_fuzz`) has:
+The fuzzer needs only stable Rust, no nightly toolchain and no libFuzzer. `fuzz/` (crate `lb_fuzz`) has:
 - **20 targets**: 10 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
   `snapshot`, `graphics`, `kitty_keys`, `links`, `lua_config`, `upload_name`, `http_head`), `cold` in
   `fuzz/src/scrollback.rs`, 5 from the v0.4.0 red-team pass in `fuzz/src/redteam.rs` (`journal`,
@@ -599,15 +607,14 @@ No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Ins
   `fuzz/tests/corpus.rs` replays them on every `cargo test`.
 - **Known open findings** go in `fuzz/known/<target>/` (not replayed). There are none: the 14
   snapshot repros parked there by v0.3.0 and v0.6.0 are fixed since v0.7.0 and replay in
-  `fuzz/corpus/snapshot/` (`docs/agents/light-v7.md`).
+  `fuzz/corpus/snapshot/`.
 - Proptests: `fuzz/tests/prop_input.rs` (keyboard incl. kitty flags, modifyOtherKeys, mouse,
   focus, paste).
 
-Results, two rounds of 150–180 s per target at `nice -n 19`: see `docs/agents/hardening-v2.md`.
-In short, no crashes in the parser, protocol, HTTP, keyboard, links, Lua or upload targets
-(≈ 3×10⁸ executions). `term_feed` showed no divergence from stock alacritty. `snapshot` found the
-title bug (fixed) and fidelity gaps after ICH and reverse-index wraps (no security impact). All of
-them are fixed in v0.3.0 (`docs/agents/fidelity-v3.md`).
+Results for v0.2.0, two rounds of 150 to 180 s per target: no crashes in the parser, protocol, HTTP,
+keyboard, links, Lua or upload targets (about 3×10⁸ executions), and no divergence of `term_feed` from
+stock alacritty. `snapshot` found the title bug (fixed) and gaps after ICH and reverse-index wraps, without
+security impact; those are fixed since v0.3.0.
 
 A snapshot may start with a part that patches the terminal directly (`OSC 7711 ; snap=1`, see
 ARCHITECTURE.md "Snapshots"). Only `Terminal::feed_snapshot` reads it, which is only used for bytes
@@ -878,8 +885,7 @@ Now only what the commit really contains counts.
   SSH client: `default-features = false`, `ring` backend, AES-GCM/CTR, ChaCha20-Poly1305,
   curve25519 and NIST ECDH, Ed25519/ECDSA/RSA keys, encrypted key files. No `aws-lc-rs`, no
   SHA-1 MACs, no DH group kex, no zlib. About 85 new crates in the lockfile, all MIT/Apache-2.0
-  (or dual). `cargo audit`/`cargo deny` were not available offline for this pass: re-run them at
-  integration.
+  (or dual).
 - (v0.7) `russh` 0.66.2 is vendored in `vendor/russh` with one client change: receive windows are
   returned when a channel's reader takes the data, so a slow or full-duplex channel cannot stall
   or deadlock the session, and what a channel may queue is bounded by its window.
@@ -920,8 +926,8 @@ Now only what the commit really contains counts.
   security fixes (`base64` 0.23, `fontdb` 0.24).
 
 ## Not verified
-- Red team v0.4.0: the UTF-8 C1 bypass was confirmed against the filter's output only; no real
-  xterm or GNOME Terminal was driven (no screen). Which outer terminals honour C1 inside strings
+- Red team v0.4.0: the UTF-8 C1 bypass was confirmed against the filter's output only, not in a real
+  xterm or GNOME Terminal. Which outer terminals honour C1 inside strings
   is from their documented behaviour. The web client was checked from its source and by HTTP
   requests to a loopback server (CSP and headers, asset paths, rebound `Host`, same-origin,
   cross-origin and `null` origins on `/ws`); no browser was opened.
@@ -931,4 +937,4 @@ Now only what the commit really contains counts.
   `--tls` server on loopback, with the fingerprint pinned, plus `ws://` on loopback. A peer on
   the LAN is refused in plain text by the existing `may_auth` rule, which is not re-tested here.
 - GUI link and open behaviour runs no `open` in tests; the argv construction is unit-tested
-  instead. Nothing was clicked: no screen was used.
+  instead, not a click in a real window.

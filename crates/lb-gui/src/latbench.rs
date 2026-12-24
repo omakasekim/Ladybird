@@ -1,4 +1,4 @@
-//! Headless key-to-frame latency under an output flood (latency agent; never opens a window).
+//! Headless key-to-frame latency under an output flood (never opens a window).
 //!
 //! Pane A is flooded with the 100 MiB mixed corpus while keys are typed into pane B. A small
 //! in-process model of the app runs both ways:

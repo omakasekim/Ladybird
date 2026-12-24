@@ -223,13 +223,13 @@ fn tab_stops_round_trip_and_resize() {
     b.feed(b"\r\n\tY");
     assert_same_screen(&a, &b, "cleared tabs live HT");
 
-    // Resize growing adds default every-8 stops for new columns, keeping existing custom ones.
+    // Growing keeps the custom stops; TBC 3 cleared those of the new columns too, as in xterm.
     let mut r = Terminal::new(12, 4, 10);
     r.feed(b"\x1b[3g\x1b[5G\x1bH");
     r.resize(24, 4);
     assert!(r.mode_state.tabs[4]);
     assert!(!r.mode_state.tabs[8]);
-    assert!(r.mode_state.tabs[16]);
+    assert!(!r.mode_state.tabs[16]);
     let snap = r.snapshot();
     let mut r2 = Terminal::new(24, 4, 10);
     r2.feed(&snap);
@@ -315,6 +315,7 @@ fn gfx_hooks_primary_history_and_screen() {
         &a.mode_state,
         &hooks,
         &a.cold,
+        usize::MAX,
     )
     .bytes;
     assert_eq!(
@@ -361,6 +362,7 @@ fn gfx_hooks_verify_exact_cursor_line_in_rebuilder() {
         &a.mode_state,
         &hooks,
         &a.cold,
+        usize::MAX,
     )
     .bytes;
     assert_eq!(seen.borrow().len(), requested.len());
@@ -443,6 +445,7 @@ fn gfx_hooks_alt_screen_and_1_row_terminal() {
         &a.mode_state,
         &hooks,
         &a.cold,
+        usize::MAX,
     )
     .bytes;
     assert_eq!(*seen.borrow(), vec![(-2, false), (-1, false), (0, false)]);
@@ -474,6 +477,7 @@ fn gfx_hooks_alt_screen_and_1_row_terminal() {
         &a.mode_state,
         &hooks,
         &a.cold,
+        usize::MAX,
     )
     .bytes;
     assert_eq!(
@@ -504,6 +508,7 @@ fn snapshot_direct_signature_works_with_none_hooks() {
         &a.mode_state,
         &GfxHooks::none(),
         &a.cold,
+        usize::MAX,
     )
     .bytes;
     let mut b = Terminal::new(20, 4, 10);

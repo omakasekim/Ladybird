@@ -414,7 +414,7 @@ mod tests {
     fn native_ssh_server_asks_for_the_key_then_connects() {
         let d = tempfile::Builder::new()
             .prefix("lbg")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -520,7 +520,7 @@ mod tests {
     fn rig(trust: bool) -> Rig {
         let d = tempfile::Builder::new()
             .prefix("lbg")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)

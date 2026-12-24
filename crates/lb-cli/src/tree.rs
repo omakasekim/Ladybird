@@ -442,7 +442,7 @@ fn decode_file_with_limit(bytes: &[u8], max_decompressed: usize) -> Result<Value
     bail!("not a Ladybird session file")
 }
 
-fn read_capped(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let label = if path == Path::new("-") {
         let stdin = std::io::stdin();

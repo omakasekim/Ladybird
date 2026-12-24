@@ -86,13 +86,24 @@ impl Filter {
         }
     }
 
-    /// Bytes that undo what a pane may have left set in the outer terminal: alternate screen,
-    /// mouse and focus reporting, bracketed paste, kitty keyboard flags, hidden cursor, margins
-    /// (setting them moves the cursor, so it is saved around that), protection, reverse
-    /// wraparound, national character sets, colours.
+    /// What comes next does not continue what came before.
+    pub fn restart(&mut self) {
+        *self = Filter {
+            touched_colors: self.touched_colors,
+            ..Filter::new()
+        };
+    }
+
+    /// Bytes that undo what a pane may have left set in the outer terminal: keyboard flags of xterm
+    /// (first, for some terminals take that for an underline) and kitty, colours and attributes, an
+    /// open link, alternate screen, mouse and focus reporting, bracketed paste, application keys,
+    /// insert and newline mode, lines that do not wrap, a hidden cursor or one of another shape,
+    /// margins (setting them moves the cursor, so it is saved around that), protection, reverse
+    /// wraparound, character sets.
     pub fn reset_bytes(&self) -> Vec<u8> {
-        let mut v = b"\x1b[0m\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\
-\x1b[?2004l\x1b[=0u\x1b[?25h\x1b7\x1b[?69l\x1b[r\x1b8\x1b[0\"q\x1b[?45l\x1b[?1045l\x1b[?42l\x1b(B\x0f"
+        let mut v = b"\x1b[>4m\x1b[0m\x1b]8;;\x1b\\\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\
+\x1b[?1006l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[20l\x1b[?7h\x1b[=0u\x1b[?25h\x1b[0 q\
+\x1b7\x1b[?69l\x1b[r\x1b8\x1b[0\"q\x1b[?45l\x1b[?1045l\x1b[?42l\x1b(B\x1b)B\x1b*B\x1b+B\x0f"
             .to_vec();
         if self.touched_colors {
             v.extend_from_slice(b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
@@ -795,5 +806,36 @@ mod tests {
         let r = f.reset_bytes();
         assert!(r.windows(4).any(|w| w == b"]111"));
         assert!(r.windows(8).any(|w| w == b"\x1b[?1049l"));
+    }
+
+    /// What a pane leaves on, checked with an emulator in the place of the user's terminal.
+    #[test]
+    fn nothing_is_left_after_a_reset() {
+        let state = |left: &[u8]| {
+            let mut t = lb_term::Terminal::new(30, 5, 100);
+            t.feed(b"$ lb attach\r\n");
+            t.feed(left);
+            t.feed(&Filter::new().reset_bytes());
+            t.feed(b"\r\n\x1b7$ ");
+            String::from_utf8(t.snapshot()).unwrap()
+        };
+        for left in [
+            &b"\x1b[31;7;4m"[..],
+            b"\x1b]8;;https://a.example/\x1b\\",
+            b"\x1b[?1h\x1b=",
+            b"\x1b[4h\x1b[20h",
+            b"\x1b[?7l",
+            b"\x1b[5 q\x1b[?25l",
+            b"\x1b[>4;2m",
+            b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1005h\x1b[?1006h\x1b[?1016h\x1b[?2004h",
+            b"\x1b)0\x0e",
+            b"\x1b*0\x1b+0\x1b(0",
+            b"\x1b[1\"q",
+            b"\x1b[?45h\x1b[?1045h\x1b[?42h",
+        ] {
+            // The filter lets all of it through, or there would be nothing to undo.
+            assert_eq!(run_split(left), left);
+            assert_eq!(state(left), state(b""), "{:?}", String::from_utf8_lossy(left));
+        }
     }
 }

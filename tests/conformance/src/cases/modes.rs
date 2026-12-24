@@ -50,13 +50,9 @@ pub fn cases() -> Vec<Case> {
             ),
             decset_more_fix_not_supported
         ),
-        case!(
-            Modes,
-            KnownFail(
-                "47 switches screens but re-entering finds the alternate screen blank: alacritty_terminal Term::swap_alt always runs inactive_grid.reset_region(..) on entry (used by xterm::alt_screen_no_save); xterm 47 keeps the alternate buffer's contents"
-            ),
-            decset_altbuf
-        ),
+        case!(Modes, Pass, decset_altbuf),
+        case!(Modes, Pass, decset_altbuf_kept_through_a_resize),
+        case!(Modes, Pass, decset_altbuf_cleared_by_1049),
         case!(Modes, Pass, decset_opt_altbuf),
         case!(Modes, Pass, decset_opt_altbuf_cursor),
         case!(Modes, Pass, decset_opt_altbuf_cursor_clears_alt_on_enter),
@@ -341,6 +337,24 @@ fn alt_buffer_walk(mode: u32, clear_on_leave: bool, saves_cursor: bool, moves_on
 /// 47: switch screens; the alternate screen keeps its contents.
 fn decset_altbuf() {
     alt_buffer_walk(47, false, false, false);
+}
+
+fn decset_altbuf_kept_through_a_resize() {
+    let mut t = Vt::new();
+    t.w(decset(47)).w(cup(1, 2)).w("abcdef").w(decreset(47));
+    t.t.resize(4, 24);
+    t.t.resize(80, 30);
+    t.w(decset(47));
+    t.assert_rect(1, 2, 6, 2, &["abcd  "]);
+}
+
+fn decset_altbuf_cleared_by_1049() {
+    let mut t = Vt::new();
+    t.w(decset(47)).w(cup(1, 1)).w("abc").w(decreset(47));
+    t.w(decset(1049));
+    t.assert_rect(1, 1, 3, 1, &["   "]);
+    t.w(decreset(1049)).w(decset(47));
+    t.assert_rect(1, 1, 3, 1, &["   "]);
 }
 
 /// 1047: like 47, but leaving clears the alternate screen first.

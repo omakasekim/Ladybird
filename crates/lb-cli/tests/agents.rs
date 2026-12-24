@@ -9,7 +9,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use common::{Server, path_str};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
-use std::process::{Child, Stdio};
+use std::path::PathBuf;
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -27,23 +28,6 @@ impl ChildGuard {
 
     fn as_mut(&mut self) -> &mut Child {
         self.0.as_mut().expect("child already taken")
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
-        let t = Instant::now();
-        loop {
-            if let Some(status) = self.as_mut().try_wait().unwrap() {
-                self.0 = None;
-                return status;
-            }
-            if t.elapsed() >= timeout {
-                let mut c = self.0.take().unwrap();
-                let _ = c.kill();
-                let _ = c.wait();
-                panic!("child process did not exit within {timeout:?}");
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 }
 
@@ -85,6 +69,36 @@ fn wait_for_state(srv: &Server, id: &str, want: &str) {
         let state = pane["status"]["state"].as_str()?;
         (state == want).then_some(())
     });
+}
+
+/// `lb agent watch` with these arguments, once it listens, and the file with what it says. Events from
+/// before are lost, and macOS takes half a second or more for the first start of a new `lb`. So a
+/// pane of its own changes its status until the watcher has said so.
+fn watcher(srv: &Server, args: &[&str]) -> (ChildGuard, PathBuf) {
+    let said = srv.home.join("watch.out");
+    let watch = ChildGuard::new(
+        srv.lb_cmd()
+            .args(["agent", "watch"])
+            .args(args)
+            .stdout(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let other = srv.script("gemini", "#!/bin/bash\nexec sleep 600\n");
+    let pane = srv.call(
+        "run",
+        json!({ "command": [path_str(&other)], "label": "other" }),
+    );
+    let id = pane["pane"]["id"].as_str().unwrap();
+    let mut states = ["working", "idle"].iter().cycle();
+    srv.until(30, "the watcher to listen", || {
+        let state = states.next().unwrap();
+        srv.call("status.set", json!({ "target": id, "state": state }));
+        let text = std::fs::read_to_string(&said).unwrap();
+        text.contains(" other ").then_some(())
+    });
+    srv.call("pane.close", json!({ "target": id }));
+    (watch, said)
 }
 
 fn list_items<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
@@ -335,6 +349,57 @@ fn agent_ls_filters_plain_panes() {
     );
 }
 
+/// Whoever answers from here sees all of the command, or is told that they do not.
+#[test]
+fn pending_shows_a_long_command_in_full() {
+    let srv = Server::start("long");
+    let menu =
+        "printf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n'\nsleep 600\n";
+    let ask = |label: &str, steps: usize| {
+        let body = format!(
+            "#!/bin/bash\nprintf 'Bash command\\nrm -rf everything\\n'\nfor i in $(seq {steps}); do echo \"step $i;\"; done\n{menu}"
+        );
+        let bin = srv.script(label, &body);
+        let v = srv.json(&[
+            "agent",
+            "spawn",
+            "codex",
+            "--bin",
+            path_str(&bin),
+            "--label",
+            label,
+        ]);
+        wait_for_state(&srv, v["pane"]["id"].as_str().unwrap(), "waiting");
+    };
+    ask("fits", 14);
+    ask("scrolled", 60);
+    let v = srv.json(&["agent", "pending"]);
+    let of = |label: &str| {
+        let l = v["pending"].as_array().unwrap();
+        l.iter().find(|p| p["label"] == label).unwrap().clone()
+    };
+    let fits = of("fits");
+    assert!(
+        fits["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf everything"),
+        "{fits}"
+    );
+    assert_eq!(fits["missing"], Value::Null, "{fits}");
+    let scrolled = of("scrolled");
+    assert!(
+        scrolled["missing"]
+            .as_str()
+            .unwrap_or("")
+            .contains("above the screen"),
+        "{scrolled}"
+    );
+    let human = srv.lb(&["agent", "pending"]);
+    let text = String::from_utf8_lossy(&human.stdout).to_string();
+    assert_eq!(text.matches("Not all of it is here").count(), 1, "{text}");
+}
+
 #[test]
 fn approval_routing_pending_answer_and_wait() {
     let srv = Server::start("aprv");
@@ -417,41 +482,49 @@ fn approval_routing_pending_answer_and_wait() {
 fn watch_on_waiting_exits_after_count() {
     let srv = Server::start("wtch");
     let claude = srv.script("claude", common::FAKE_AGENT);
-    let b = path_str(&claude);
     let hook_file = srv.home.join("watch.log");
     let hook_cmd = format!(
         "echo \"$LB_PANE $LB_STATE $LB_LABEL\" >> {}",
         path_str(&hook_file)
     );
+    let spawned = srv.json(&[
+        "agent",
+        "spawn",
+        "claude",
+        "--bin",
+        path_str(&claude),
+        "--label",
+        "a1",
+        "--prompt",
+        "watch me",
+    ]);
+    let id = spawned["pane"]["id"].as_str().unwrap();
+    wait_for_state(&srv, id, "waiting");
 
+    let said = srv.home.join("watch.out");
     let mut watch = ChildGuard::new(
         srv.lb_cmd()
             .args(["agent", "watch", "--count", "2", "--on-waiting", &hook_cmd])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(std::fs::File::create(&said).unwrap())
             .spawn()
             .unwrap(),
     );
-    std::thread::sleep(Duration::from_millis(300));
-
-    let spawned = srv.json(&[
-        "agent", "spawn", "claude", "--bin", b, "--label", "a1", "--prompt", "watch me",
-    ]);
-    let id = spawned["pane"]["id"].as_str().unwrap();
+    // Nobody knows from when on it listens. Of two changes in a row, one is to `waiting`.
+    let mut states = ["working", "waiting"].iter().cycle();
+    let status = srv.until(30, "the watcher to end", || {
+        let state = states.next().unwrap();
+        srv.call("status.set", json!({ "target": id, "state": state }));
+        watch.as_mut().try_wait().unwrap()
+    });
+    assert!(status.success(), "lb agent watch exited with {status}");
+    let text = std::fs::read_to_string(&said).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
 
     let expected = format!("{id} waiting a1");
     srv.until(10, "on-waiting hook output", || {
         let s = std::fs::read_to_string(&hook_file).ok()?;
         s.contains(&expected).then_some(())
     });
-
-    // If working->waiting was only one observed change, answer to emit done as the second.
-    if watch.as_mut().try_wait().unwrap().is_none() {
-        let _ = srv.lb(&["agent", "answer", "a1", "1"]);
-    }
-
-    let status = watch.wait_exit(Duration::from_secs(15));
-    assert!(status.success(), "lb agent watch exited with {status}");
 }
 
 #[test]
@@ -471,15 +544,7 @@ fn watch_on_failed_hook() {
         path_str(&hook_file)
     );
 
-    let mut watch = ChildGuard::new(
-        srv.lb_cmd()
-            .args(["agent", "watch", "--count", "3", "--on-failed", &hook_cmd])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    std::thread::sleep(Duration::from_millis(300));
+    let (_watch, said) = watcher(&srv, &["--on-failed", &hook_cmd]);
 
     let spawned = srv.json(&[
         "agent",
@@ -504,15 +569,56 @@ fn watch_on_failed_hook() {
     );
 
     let expected = format!("{id} failed f1");
-    srv.until(10, "on-failed hook output", || {
-        let s = std::fs::read_to_string(&hook_file).ok()?;
-        s.contains(&expected).then_some(())
-    });
-
-    if watch.as_mut().try_wait().unwrap().is_none() {
-        let _ = watch.as_mut().kill();
-        let _ = watch.as_mut().wait();
+    let t = Instant::now();
+    while !std::fs::read_to_string(&hook_file).is_ok_and(|s| s.contains(&expected)) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "no {expected:?} from the hook; the watcher said:\n{}",
+            std::fs::read_to_string(&said).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// An agent that is started by hand in a shell the watcher has known for longer, and a label that
+/// comes later still.
+#[test]
+fn watch_follows_a_shell_that_becomes_an_agent() {
+    let srv = Server::start("wshell");
+    // Says nothing about itself, as most agents: its output has to do.
+    let script = srv.script(
+        "agent.sh",
+        "#!/bin/bash\nfor i in {1..25}; do echo \"step $i\"; sleep 0.1; done\n\
+         printf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n'\nread -r -n 1\n",
+    );
+    let shell = srv.call("run", json!({ "command": ["/bin/sh"] }));
+    let id = shell["pane"]["id"].as_str().unwrap();
+    srv.until(20, "an idle shell", || {
+        (srv.pane(id)["status"]["state"] == "idle").then_some(())
+    });
+    let hook_file = srv.home.join("seen.log");
+    let hook = format!(
+        "echo \"$LB_PANE $LB_STATE $LB_AGENT $LB_LABEL\" >> {}",
+        path_str(&hook_file)
+    );
+    let (_watch, _) = watcher(&srv, &["--on-change", &hook]);
+    let seen = |what: &str| {
+        srv.until(10, what, || {
+            std::fs::read_to_string(&hook_file)
+                .ok()?
+                .contains(what)
+                .then_some(())
+        });
+    };
+    // A process by the name of the agent, as its own program would be.
+    let line = format!(
+        "/bin/bash -c 'exec -a claude /bin/bash {}'\n",
+        path_str(&script)
+    );
+    srv.call("pane.input", json!({ "target": id, "data": line }));
+    seen(&format!("{id} working claude"));
+    srv.call("pane.label", json!({ "target": id, "label": "late" }));
+    seen(&format!("{id} waiting claude late"));
 }
 
 #[test]

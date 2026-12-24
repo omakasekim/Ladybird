@@ -11,6 +11,7 @@
 mod common;
 
 use common::Server;
+use lb_common::testdir;
 use lb_proto::frame::{FRAME_BINARY, FRAME_JSON, decode_frame, encode_frame};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -328,7 +329,7 @@ struct OldServer {
 
 impl OldServer {
     fn start(old: &Old, name: &str) -> OldServer {
-        let home = PathBuf::from(format!("/tmp/lbc-{name}-{}", std::process::id()));
+        let home = testdir::short_root().join(format!("lbc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("user")).unwrap();
         let child = Command::new(old.dir.join("ladybirdd"))
@@ -363,7 +364,7 @@ impl Drop for OldServer {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.home);
+        testdir::remove(&self.home);
     }
 }
 
@@ -602,7 +603,7 @@ struct ProxyHome(PathBuf);
 
 impl Drop for ProxyHome {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        testdir::remove(&self.0);
     }
 }
 

@@ -246,7 +246,10 @@ pub fn attach_filter(data: &[u8]) {
         assert!(
             matches!(
                 e,
-                TermEvent::Bell | TermEvent::CommandStart { .. } | TermEvent::CommandEnd { .. }
+                TermEvent::Bell
+                    | TermEvent::Prompt
+                    | TermEvent::CommandStart { .. }
+                    | TermEvent::CommandEnd { .. }
             ),
             "attach filter let {e:?} through: {lossy:?}"
         );

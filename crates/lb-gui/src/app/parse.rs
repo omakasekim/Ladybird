@@ -174,6 +174,9 @@ impl App {
             }
             if c.dirty || c.reset {
                 any = true;
+                if let Some(s) = &mut v.search {
+                    s.touch(c.reset);
+                }
                 if self
                     .parse
                     .key_pending

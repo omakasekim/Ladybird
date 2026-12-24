@@ -134,6 +134,41 @@ impl Drive {
         }
     }
 
+    /// Sleeps as the event loop does, until something wakes it or `most` is over; true if a frame was
+    /// drawn then.
+    pub fn sleep(&mut self, most: Duration) -> bool {
+        let now = Instant::now();
+        // A frame asked for from outside the loop wakes it.
+        let asked = self.app.needs_redraw && self.app.redraw_at.is_none();
+        let next = if asked {
+            Some(now)
+        } else {
+            self.app.next_deadline(now)
+        };
+        let wait = next.map_or(most, |t| t.saturating_duration_since(now).min(most));
+        if let Ok(ev) = self.events.recv_timeout(wait) {
+            self.app.on_user_event(ev);
+            while let Ok(ev) = self.events.try_recv() {
+                self.app.on_user_event(ev);
+            }
+        }
+        if !self.app.backlog.is_empty() || self.app.pump_again {
+            self.app.pump();
+        }
+        self.app.on_timers();
+        self.app.pumped = false;
+        self.app.collect_parsed();
+        let now = Instant::now();
+        self.app.flush_resizes(now);
+        self.app.pump_paste();
+        self.app.search_tick();
+        let before = self.app.last_frame;
+        if self.app.needs_redraw {
+            self.app.draw_when_due(now);
+        }
+        self.app.last_frame != before
+    }
+
     /// Turns until `ok`, or fails saying `what` did not come.
     #[track_caller]
     pub fn until(&mut self, what: &str, ok: impl Fn(&App) -> bool) {

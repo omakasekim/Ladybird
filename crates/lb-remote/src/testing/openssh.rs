@@ -168,31 +168,33 @@ pub fn user() -> Result<String> {
     Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
-/// Every live descendant of `pid`, children before their own children.
-fn descendants(pid: u32) -> Vec<u32> {
-    let Ok(out) = run(Command::new("ps").args(["-A", "-o", "pid=,ppid="])) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out);
-    let table: Vec<(u32, u32)> = text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace().map(str::parse::<u32>);
-            Some((f.next()?.ok()?, f.next()?.ok()?))
-        })
-        .collect();
-    let mut found = vec![pid];
-    let mut i = 0;
-    while let Some(&parent) = found.get(i) {
-        for (p, pp) in &table {
-            if *pp == parent && !found.contains(p) {
-                found.push(*p);
-            }
+/// Every live descendant of `pid`, children before their own children. Asked of `pgrep`, not `ps`:
+/// macOS starts no setuid program in a sandbox, and `scripts/gate.sh` runs the tests in one.
+fn descendants(pid: u32) -> Result<Vec<u32>> {
+    let mut found: Vec<u32> = Vec::new();
+    let mut parents = vec![pid];
+    while !parents.is_empty() {
+        let list: Vec<String> = parents.iter().map(u32::to_string).collect();
+        let out = Command::new("pgrep")
+            .args(["-P", &list.join(",")])
+            .stdin(Stdio::null())
+            .output()?;
+        // 1 says that there are none.
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(Error::other(format!(
+                "pgrep failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
         }
-        i += 1;
+        parents = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .filter(|p| !found.contains(p))
+            .collect();
+        found.extend(&parents);
     }
-    found.remove(0);
-    found
+    Ok(found)
 }
 
 fn signal(sig: &str, pids: &[u32]) {
@@ -458,7 +460,8 @@ impl Sshd {
     /// listener: clients see their connection drop and can connect again at once.
     pub fn kill_connections(&self) {
         if let Some(r) = &self.running {
-            signal("-KILL", &descendants(r.pid));
+            let found = descendants(r.pid).expect("the processes of the connections");
+            signal("-KILL", &found);
         }
     }
 
@@ -467,7 +470,10 @@ impl Sshd {
         let Some(mut r) = self.running.take() else {
             return;
         };
-        let children = descendants(r.pid);
+        let children = descendants(r.pid).unwrap_or_else(|e| {
+            eprintln!("what sshd {} runs is not ended: {e}", r.pid);
+            Vec::new()
+        });
         signal("-KILL", &[r.pid]);
         signal("-KILL", &children);
         drop(r.shell.stdin.take());

@@ -1,5 +1,5 @@
-//! Client-side state shared by the GUI core and the chrome. Owned by the GUI-core agent (C);
-//! the chrome agent (D) reads it and changes the GUI only through `Intent`s.
+//! Client-side state shared by the GUI core and the chrome. The core keeps it; the chrome only
+//! reads it, and changes the GUI through `Intent`s.
 
 use lb_proto::model::{Pane, Session, Status};
 use std::collections::BTreeMap;

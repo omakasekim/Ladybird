@@ -331,11 +331,18 @@ mod tests {
         let mut m = Matcher::new();
         m.set_query("se 12 lab");
         let mut out = Vec::new();
-        let t = std::time::Instant::now();
-        m.rank(items.iter().map(String::as_str), &mut out);
-        let el = t.elapsed();
-        assert!(!out.is_empty());
-        // Generous bound for debug builds; release is far faster.
-        assert!(el.as_millis() < 500, "{el:?}");
+        // Generous bound for debug builds; release is far faster. The computer may be busy with
+        // something else in the middle of one measurement, but hardly of all of them.
+        let mut took = Vec::new();
+        for _ in 0..8 {
+            let t = std::time::Instant::now();
+            m.rank(items.iter().map(String::as_str), &mut out);
+            took.push(t.elapsed());
+            assert!(!out.is_empty());
+            if took.last().unwrap().as_millis() < 500 {
+                return;
+            }
+        }
+        panic!("{took:?}");
     }
 }

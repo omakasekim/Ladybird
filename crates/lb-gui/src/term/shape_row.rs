@@ -1,4 +1,4 @@
-//! Complex-script runs of one row (bidi agent; docs/bidi.md): which visual cells are drawn by
+//! Complex-script runs of one row (docs/bidi.md): which visual cells are drawn by
 //! one shaped cluster instead of one glyph per cell. See render/text/complex.rs.
 
 use lb_term::alacritty_terminal::term::cell::Cell;

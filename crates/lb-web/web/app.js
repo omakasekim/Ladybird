@@ -86,10 +86,15 @@ const KO = {
   'Nothing waits for you.': '기다리는 패널이 없습니다.', 'Show': '보기', 'Send': '보내기', 'Your answer': '답변', 'Password': '비밀번호',
   'Answer for {0}': '{0}에 보낼 답변', 'It rang the bell.': '벨이 울렸습니다.', 'Sent to {0}.': '{0}에 보냈습니다.',
   'View only: this link cannot answer.': '보기 전용 링크로는 답할 수 없습니다.',
-  'Not sent: {0} does not ask that any more.': '보내지 않았습니다. {0}의 질문이 바뀌었거나 끝났습니다.', 'Not sent: {0}': '보내지 않았습니다: {0}',
+  'Not sent: {0} does not ask that just now.': '보내지 않았습니다. {0}의 질문이 바뀌었거나 끝났거나, 화면이 바뀌는 중입니다.', 'Not sent: {0}': '보내지 않았습니다: {0}',
+  'Not sent: this has just changed. Press again if you mean it.': '보내지 않았습니다. 방금 내용이 바뀌었습니다. 맞으면 다시 누르세요.',
+  'It waits, but its screen is still changing.': '답을 기다리지만 화면이 아직 바뀌고 있습니다.',
+  'It has its answer. If it goes on waiting, answer in the pane.': '답을 받았습니다. 계속 기다리면 패널에서 답하세요.',
   'Yes': '예', 'No': '아니요', 'Press Enter': 'Enter 누르기', 'Type an answer first.': '먼저 답을 입력하세요.',
   'Go to the start of the text': '글의 처음으로', 'Open the pane': '패널 열기',
   'Not all of it is here: the text goes on above the screen, and the question may begin there.': '전부 보이지 않습니다. 화면 위로 글이 이어지고, 질문이 거기서 시작될 수 있습니다.',
+  'Not all of it is here: the agent left out some of the text. Unfold it in the pane.': '전부 보이지 않습니다. 에이전트가 글의 일부를 접어 두었습니다. 창에서 펼쳐 보세요.',
+  'Answer in the pane: nobody can tell from here which button is chosen.': '창에서 답하세요. 어느 버튼이 선택되어 있는지 여기서는 알 수 없습니다.',
   'Not all of it is here: the text is too long.': '전부 보이지 않습니다. 글이 너무 깁니다.',
   'Ladybird does not know these choices. Enter takes the marked one.': 'Ladybird가 알지 못하는 선택지입니다. Enter를 누르면 표시된 항목이 선택됩니다.',
   'Agent fleets': '에이전트 플릿', 'No fleets.': '플릿이 없습니다.', 'check {0}': '검사 {0}', 'merged': '병합됨', 'chosen': '선택됨', 'cleaned': '정리됨',
@@ -243,7 +248,7 @@ async function onOpen(ws) {
   $('login').hidden = true; $('bar').hidden = false;
   // Sent together: one round trip on a slow link instead of three.
   const [, , info] = await Promise.all([
-    call('conn.binary', { deflate: true }), call('conn.flow', { window: FLOW_WINDOW }), call('server.info')]);
+    call('conn.binary', { deflate: true }), call('conn.flow', { window: FLOW_WINDOW, lines: SCROLLBACK }), call('server.info')]);
   S.role = info.role || 'owner';
   S.label = info.label || null;
   call('presence.set', { name: load('lb.name') || 'web' }).catch(() => {});
@@ -406,7 +411,7 @@ function onMessage(data) {
   if (!v.term || v.attaching || !v.attached) return;
   if (kind === 1) { v.term.feed(b.subarray(5)); v.afterFeed(); }
   // A resync snapshot (after an overflow) is the server's truth: no re-attach for it.
-  else if (kind === 3 || kind === 6) v.load(b.subarray(5), kind === 6);
+  else if (kind === 3 || kind === 6) { v.asked = -1; v.load(b.subarray(5), kind === 6); }
 }
 
 function onEvent(kind, d) {
@@ -722,7 +727,7 @@ function imgKey(d, fmt, w, h, z) {
 function imgPut(data, fmt, w, h, z) {
   const key = imgKey(data, fmt, w, h, z);
   if (!IMG.cache.has(key)) {
-    IMG.cache.set(key, { key, fmt, w, h, z, blob: new Blob([data], fmt === 100 ? { type: 'image/png' } : {}),
+    IMG.cache.set(key, { key, fmt, w, h, z, blob: new Blob([data], fmt >= 100 ? { type: fmt === 100 ? 'image/png' : 'image/jpeg' } : {}),
       bmp: null, state: 'new', last: imgFrame, fails: 0 });
     if (IMG.cache.size > 32) imgSweepSoon();
   }
@@ -753,7 +758,7 @@ async function imgDecode(e) {
   e.state = 'busy';
   try {
     let bmp;
-    if (e.fmt === 100) bmp = await createImageBitmap(e.blob);
+    if (e.fmt >= 100) bmp = await createImageBitmap(e.blob);
     else {
       const bpp = e.fmt === 24 ? 3 : 4, n = e.w * e.h;
       const raw = e.z ? await inflate(e.blob, n * bpp) : new Uint8Array(await e.blob.arrayBuffer());
@@ -844,6 +849,7 @@ class View {
     this.wheel = 0; this.syncSince = null;
     this.imgs = new Map(); // image id -> { gen, key } (key into IMG.cache)
     this.gfxRev = -1; this.cellPx = [8, 16]; this.resyncTimer = null; this.lastResync = 0;
+    this.olderTimer = null; this.loadedAt = 0; this.asked = -1;
     this.mouse = null; // last reported mouse cell (and held button)
     this.bind();
   }
@@ -868,6 +874,8 @@ class View {
     let ok = true;
     if (!compressed) this.term.feed(bytes); else ok = this.term.feed_deflated(bytes);
     if (back) this.term.scroll(back);
+    this.loadedAt = performance.now();
+    if (back) this.older();
     this.term.gfx_resync();
     this.schedule();
     this.mirrorSoon();
@@ -875,7 +883,7 @@ class View {
     return ok;
   }
 
-  // Sixel, iTerm2 and kitty features this client does not mirror: re-attach for a snapshot,
+  // GIFs, kitty features this client does not mirror and the like: re-attach for a snapshot,
   // which carries every image as a kitty transmission (server-decoded) at its place.
   resyncSoon() {
     if (this.resyncTimer) return;
@@ -885,6 +893,19 @@ class View {
       this.lastResync = performance.now();
       if (this.attached && !this.attaching && S.views.get(this.num) === this) this.attach();
     }, wait);
+  }
+
+  // On a slow link the server leaves old lines out of a snapshot. Whoever scrolls up to the oldest
+  // one here gets some more, once the pane has been quiet for a moment.
+  older() {
+    clearTimeout(this.olderTimer);
+    const wanted = () => !this.sel && this.term?.lacks_older() && this.term.display_offset() === this.term.history_len();
+    if (!wanted()) return;
+    this.olderTimer = setTimeout(() => {
+      const have = this.term?.history_len();
+      if (!wanted() || have === this.asked || !this.attached || this.attaching) return;
+      this.attach(4 * have + 500).then(() => { this.asked = have; });
+    }, Math.max(0, this.loadedAt + 1500 - performance.now()));
   }
 
   schedule() {
@@ -931,10 +952,12 @@ class View {
     this.schedule();
   }
 
-  async attach() {
+  async attach(want = 0) {
     this.attaching = true;
     try {
-      const r = await call('pane.attach', { target: this.id });
+      // The first screen must not wait for a long history: whoever wants more of it scrolls up.
+      const most = want ? { lines: Math.min(want, SCROLLBACK) } : { lines: SCROLLBACK, bytes: FLOW_WINDOW };
+      const r = await call('pane.attach', { target: this.id, ...most });
       if (!S.views.has(this.num)) return;
       this.unacked = 0;
       if (r.pane?.cols && r.pane?.rows && (r.pane.cols !== this.cols || r.pane.rows !== this.rows)) {
@@ -946,8 +969,9 @@ class View {
         this.cellPx = [Math.max(1, r.cell_px[0] | 0), Math.max(1, r.cell_px[1] | 0)];
         this.term.set_cell_px(this.cellPx[0], this.cellPx[1]);
       }
-      const z = r.snapshot_z_b64;
-      if (!this.load(b64(z || r.snapshot_b64 || ''), !!z)) throw new Error('damaged snapshot');
+      const z = r.snapshot_z_b64, text = z || r.snapshot_b64 || '';
+      ack(this, text.length);
+      if (!this.load(b64(text), !!z)) throw new Error('damaged snapshot');
       this.attached = true;
       this.el.querySelector('.gone')?.remove();
     } catch (e) {
@@ -963,6 +987,7 @@ class View {
   destroy() {
     if (this.attached) call('pane.detach', { target: this.id }).catch(() => {});
     clearTimeout(this.resyncTimer);
+    clearTimeout(this.olderTimer);
     clearTimeout(this.mirrorTimer);
     clearTimeout(this.press);
     clearInterval(this.edge);
@@ -1429,6 +1454,7 @@ class View {
       return;
     }
     this.term.scroll(n);
+    if (n > 0) this.older();
     this.schedule();
     this.mirrorSoon();
     updateTail();
@@ -1909,7 +1935,7 @@ $('reconn').addEventListener('click', wake);
 // see them; answering is typing, and the server refuses it to view-only links. `fleets`: an
 // overview for the owner. What programs print is only ever set as text.
 let sheet = null, sheetTimer = null, sheetBusy = false, movedAt = 0;
-const cards = new Map(); // pane id -> { el, key, sent }
+const cards = new Map(); // pane id -> what askCard returns
 // Taps this soon after the list changed were meant for what was there before.
 const SETTLE_MS = 500;
 const SHEET_MS = 2500;
@@ -1997,32 +2023,57 @@ function showPane(id) {
   }
 }
 
+// What there is to press and to fill in.
+const askForm = (a) => JSON.stringify([a.choices, a.text, a.enter, a.secret]);
+
 function showAsks(rows) {
   const list = $('sheet-list');
-  rows = rows.filter((r) => r.ask || waits(r)).sort((a, b) => !a.ask - !b.ask || a.since - b.since);
+  // One that only rang comes after those that ask, also while a question is drawn or has its answer.
+  const asks = (r) => r.ask || r.answered || r.drawing;
+  rows = rows.filter((r) => asks(r) || waits(r)).sort((a, b) => !asks(a) - !asks(b) || a.since - b.since);
+  list.querySelector('.none')?.remove();
   const live = new Set(rows.map((r) => r.pane));
   let moved = false;
   for (const [id, c] of cards) if (!live.has(id)) { c.el.remove(); cards.delete(id); moved = true; }
-  rows.forEach((r, i) => {
-    // A card stays as it is while the question does: somebody may be typing into it.
-    const key = JSON.stringify([r.ask?.id, r.ask?.cut, S.role, lang]);
+  const shown = rows.map((r) => {
     let c = cards.get(r.pane);
-    if (c?.key !== key) {
-      const n = { key, el: askCard(r), sent: false };
+    // A card stays until its pane asks something else: somebody may be typing into it. The same words
+    // under another id are the same to whoever types.
+    const stays = c?.made === S.role + lang && (r.ask
+      ? c.form === askForm(r.ask) && (c.id === r.ask.id || c.wording === r.ask.wording) : asks(r) || !c.form);
+    if (!stays) {
+      const n = askCard(r);
       const held = c?.el.contains(document.activeElement);
-      if (c) c.el.replaceWith(n.el);
+      c?.el.replaceWith(n.el);
       cards.set(r.pane, n);
       if (held) n.el.querySelector('h3').focus();
       c = n;
       moved = true;
     }
-    if (list.children[i] !== c.el) { list.insertBefore(c.el, list.children[i] || null); moved = true; }
-    c.el.querySelector('.age').textContent = ago(r.elapsed_s);
-    if (r.ask && showQuestion(c.el, r.ask.lines.join('\n'))) moved = true;
+    return c;
   });
+  if (arrange(list, shown.map((c) => c.el))) moved = true;
+  rows.forEach((r, i) => { if (shown[i].show(r)) moved = true; });
   if (moved) movedAt = performance.now();
-  list.querySelector('.none')?.remove();
   if (!rows.length) list.append(el('li', 'none', tr('Nothing waits for you.')));
+}
+
+// Put the cards in this order. The one with the focus stays where it is and the others go around it:
+// an element that is moved loses the focus, and a phone closes its keyboard then.
+function arrange(list, els) {
+  const held = els.find((e) => e.parentNode === list && e.contains(document.activeElement));
+  let next = list.firstElementChild, moved = false;
+  for (const e of els) {
+    while (e === held && next !== held) {
+      const other = next;
+      next = other.nextElementSibling;
+      held.after(other);
+      moved = true;
+    }
+    if (e === next) next = e.nextElementSibling;
+    else { list.insertBefore(e, next); moved = true; }
+  }
+  return moved;
 }
 
 // The whole screen of the pane is in the card, the question at its end: that is in view first. Text
@@ -2039,6 +2090,15 @@ function showQuestion(li, text) {
   return q.offsetHeight !== height;
 }
 
+const CUT = {
+  above: 'Not all of it is here: the text goes on above the screen, and the question may begin there.',
+  hidden: 'Not all of it is here: the agent left out some of the text. Unfold it in the pane.',
+  size: 'Not all of it is here: the text is too long.',
+};
+const ANSWERED = 'It has its answer. If it goes on waiting, answer in the pane.';
+
+// The card of a pane that waits. `show` brings a newer row of the list into it, without touching what
+// somebody typed, and says whether anything in it moved.
 function askCard(r) {
   const name = r.label || r.title || r.pane;
   const li = el('li', 'card');
@@ -2047,11 +2107,26 @@ function askCard(r) {
   h.tabIndex = -1;
   head.append(el('i', 'dot waiting'), h);
   if (r.agent) head.append(el('span', 'dim', r.agent));
-  head.append(el('span', 'age dim'), button('small', tr('Show'), () => showPane(r.pane)));
+  const age = el('span', 'age dim');
+  head.append(age, button('small', tr('Show'), () => showPane(r.pane)));
   head.lastChild.setAttribute('aria-label', `${tr('Show')}: ${name}`);
-  li.append(head);
+  const state = el('p', 'dim');
+  li.append(head, state);
   const ask = r.ask;
-  if (!ask) { li.append(el('p', 'dim', tr('It rang the bell.'))); return li; }
+  // `open`: it can be answered. `sent`: when it was, from here.
+  const c = { el: li, made: S.role + lang, form: ask && askForm(ask), id: null, wording: null, open: false, sent: 0 };
+  if (!ask) {
+    c.show = (r) => {
+      age.textContent = ago(r.elapsed_s);
+      const text = tr(r.answered ? ANSWERED : r.drawing ? 'It waits, but its screen is still changing.' : 'It rang the bell.');
+      if (state.textContent === text) return false;
+      state.textContent = text;
+      return true;
+    };
+    return c;
+  }
+  state.textContent = tr(ANSWERED);
+  state.hidden = true;
   const q = el('pre');
   // Scrolls by keyboard too.
   q.tabIndex = 0;
@@ -2066,31 +2141,69 @@ function askCard(r) {
   box.append(q, up);
   li.append(box);
   // Next to the buttons, and part of what a screen reader says for each of them.
-  let note = null;
-  if (ask.cut) {
-    const p = el('p', 'note');
-    note = el('span', '', tr(ask.cut === 'size' ? 'Not all of it is here: the text is too long.'
-      : 'Not all of it is here: the text goes on above the screen, and the question may begin there.'));
-    note.id = 'cut-' + r.pane;
-    p.append(note, button('small', tr('Open the pane'), () => showPane(r.pane)));
-    li.append(p);
-  }
-  if (S.role === 'viewer') { li.append(el('p', 'dim', tr('View only: this link cannot answer.'))); return li; }
+  const cut = el('p', 'note'), why = el('span');
+  why.id = 'cut-' + r.pane;
+  cut.append(why, button('small', tr('Open the pane'), () => showPane(r.pane)));
+  let input = null;
+  const acts = () => li.querySelectorAll('.act button, .act input');
+  // Whoever types goes on typing when somebody else has answered: the same may be asked again.
+  const enable = () => {
+    for (const e of acts()) {
+      const off = !!c.sent || (!c.open && e !== input);
+      if (off && e === document.activeElement) h.focus();
+      e.disabled = off;
+    }
+  };
+  c.show = (r) => {
+    age.textContent = ago(r.elapsed_s);
+    // Nobody knows yet what comes of it.
+    if (!r.ask && !r.answered) return false;
+    let moved = false;
+    if (r.ask) {
+      moved = showQuestion(li, r.ask.lines.join('\n'));
+      const text = r.ask.cut ? tr(CUT[r.ask.cut] || CUT.above) : '';
+      if (why.textContent !== text) {
+        why.textContent = text;
+        if (text) box.after(cut); else cut.remove();
+        for (const e of acts()) if (text) e.setAttribute('aria-describedby', why.id); else e.removeAttribute('aria-describedby');
+        moved = true;
+      }
+      // A server from before 1.0 does not send it.
+      c.wording = r.ask.wording || r.ask.id;
+      // It is asked again, or another choice is marked: a tap on its way was not meant for this.
+      if (r.ask.id !== c.id) { c.id = r.ask.id; c.sent = 0; moved = true; }
+    }
+    c.open = !!r.ask;
+    enable();
+    // Most programs go on at once: nothing has to be said about an answer from here until they do not.
+    const told = !!r.answered && !(c.sent && performance.now() - c.sent < 2000);
+    if (state.hidden === told) { state.hidden = !told; moved = true; }
+    return moved;
+  };
+  if (S.role === 'viewer') { li.append(el('p', 'dim', tr('View only: this link cannot answer.'))); return c; }
   const send = async (what) => {
-    const c = cards.get(r.pane);
-    if (c?.el !== li || c.sent || performance.now() - movedAt < SETTLE_MS) return;
-    c.sent = true;
-    const set = (on) => { for (const b of li.querySelectorAll('.act button, .act input')) b.disabled = on; };
-    set(true);
+    if (cards.get(r.pane) !== c || c.sent) return;
+    if (!c.open || performance.now() - movedAt < SETTLE_MS) {
+      $('sheet-msg').textContent = c.open ? tr('Not sent: this has just changed. Press again if you mean it.')
+        : tr('Not sent: {0} does not ask that just now.', name);
+      return;
+    }
+    const at = c.sent = performance.now(), typing = !!input && document.activeElement === input;
+    enable();
     h.focus();
     let msg;
     try {
-      await call('attention.answer', { target: r.pane, ask: ask.id, ...what });
+      await call('attention.answer', { target: r.pane, ask: c.id, ...what });
       msg = tr('Sent to {0}.', name);
+      // The same may be asked again.
+      if (input) input.value = '';
     } catch (e) {
-      msg = e.code === 'conflict' ? tr('Not sent: {0} does not ask that any more.', name) : tr('Not sent: {0}', e.message);
-      c.sent = false;
-      set(false);
+      msg = e.code === 'conflict' ? tr('Not sent: {0} does not ask that just now.', name) : tr('Not sent: {0}', e.message);
+      if (c.sent === at) {
+        c.sent = 0;
+        enable();
+        if (typing && document.activeElement === h) input.focus();
+      }
     }
     $('sheet-msg').textContent = msg;
     sheetSoon(300);
@@ -2104,22 +2217,22 @@ function askCard(r) {
     }
     li.append(box);
   }
-  if (!ask.text && !ask.choices.length) li.append(el('p', 'dim', tr('Ladybird does not know these choices. Enter takes the marked one.')));
+  if (!ask.text && !ask.choices.length) li.append(el('p', 'dim', tr(ask.enter ? 'Ladybird does not know these choices. Enter takes the marked one.'
+    : 'Answer in the pane: nobody can tell from here which button is chosen.')));
   if (ask.text) {
     const f = el('form', 'act line');
-    const i = el('input');
-    i.type = ask.secret ? 'password' : 'text';
-    i.autocomplete = 'off'; i.spellcheck = false;
-    i.setAttribute('autocapitalize', 'off');
-    i.placeholder = tr(ask.secret ? 'Password' : 'Your answer');
-    i.setAttribute('aria-label', tr('Answer for {0}', name));
-    const b = el('button', '', tr('Send'));
-    f.append(i, b);
+    input = el('input');
+    input.type = ask.secret ? 'password' : 'text';
+    input.autocomplete = 'off'; input.spellcheck = false;
+    input.setAttribute('autocapitalize', 'off');
+    input.placeholder = tr(ask.secret ? 'Password' : 'Your answer');
+    input.setAttribute('aria-label', tr('Answer for {0}', name));
+    f.append(input, el('button', '', tr('Send')));
     f.onsubmit = (e) => {
       e.preventDefault();
       // Enter alone takes a default or what is marked: only the button that says so sends it.
-      if (i.value.trim()) send({ text: i.value });
-      else { $('sheet-msg').textContent = tr('Type an answer first.'); i.focus(); }
+      if (input.value.trim()) send({ text: input.value });
+      else { $('sheet-msg').textContent = tr('Type an answer first.'); input.focus(); }
     };
     li.append(f);
   }
@@ -2128,8 +2241,7 @@ function askCard(r) {
     line.append(button('enter', '\u23ce ' + tr('Press Enter'), () => send({ enter: true })));
     li.append(line);
   }
-  if (note) for (const e of li.querySelectorAll('.act button, .act input')) e.setAttribute('aria-describedby', note.id);
-  return li;
+  return c;
 }
 
 const FLEET_DOT = { queued: 'idle', starting: 'working', running: 'working', checking: 'working', done: 'done',
@@ -2348,5 +2460,12 @@ window.__lb = {
     if (!v?.m) return null;
     const { cw, ch } = v.m;
     return [...v.ctx.getImageData(Math.floor((col + 0.5) * cw), Math.floor((row + 0.5) * ch), 1, 1).data];
+  },
+  // All pixels of a cell, to compare one with another.
+  cellImage: (paneId, row, col) => {
+    const v = [...S.views.values()].find((x) => x.id === paneId) || focusView();
+    if (!v?.m) return null;
+    const { cw, ch } = v.m;
+    return v.ctx.getImageData(Math.round(col * cw), Math.round(row * ch), Math.floor(cw), Math.floor(ch)).data.join();
   },
 };

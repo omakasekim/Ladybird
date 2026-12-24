@@ -1,5 +1,5 @@
-//! xterm conformance fixes on top of `alacritty_terminal` (owned by the conformance agent; see
-//! docs/conformance.md and tests/conformance).
+//! xterm conformance fixes on top of `alacritty_terminal` (see docs/conformance.md and
+//! tests/conformance).
 //!
 //! `Counting` (the handler wrapper) calls into here where alacritty 0.26 differs from xterm:
 //! - CUU/CUD/CNL/CPL stop at the scroll margins when the cursor is inside them, and do not
@@ -12,12 +12,12 @@
 //!   1016 (SGR-pixel mouse) are implemented, and DECRQM reports them;
 //! - DECSTR soft reset, XTVERSION, DECRQSS, DECXCPR and the fixed-answer DEC DSRs;
 //! - SS2/SS3 single shifts;
-//! - bidi modes (bidi agent): BDSM `CSI 8 h/l`, SCP `CSI Ps SP k`, DECSET 2500/2501, with
+//! - bidi modes: BDSM `CSI 8 h/l`, SCP `CSI Ps SP k`, DECSET 2500/2501, with
 //!   DECRQM.
 //!
 //! Every reply here is fixed text or numbers (docs/SECURITY.md "Terminal replies").
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -32,7 +32,7 @@ use crate::margins;
 use crate::rect::{self, PROTECTED};
 
 /// State alacritty has no place for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct State {
     /// DECOM saved by DECSC, per screen (0 = primary, 1 = alternate).
     pub saved_origin: [bool; 2],
@@ -41,6 +41,9 @@ pub(crate) struct State {
     /// The alternate screen was entered with 47/1047 (no cursor save): the primary screen's
     /// saved cursor from before, to put back on exit (alacritty's swap overwrites it).
     pub alt_saved: Option<alacritty_terminal::grid::Cursor<Cell>>,
+    /// The alternate screen as `CSI ? 47 l` left it, for 47 or 1047 to come back to. 1049 clears that
+    /// screen, and alacritty does so whatever it is entered with. `None`: it is blank.
+    pub alt_kept: Option<Box<Grid<Cell>>>,
     /// Pending SS2/SS3: the next printed char uses this charset slot.
     pub single_shift: Option<CharsetIndex>,
     /// DECRQSS (`DCS $ q`) being collected: the request bytes (at most 4).
@@ -54,7 +57,7 @@ pub(crate) struct State {
     pub alt_decsc: bool,
     /// Inside `insert_input` (IRM printing), to call the plain `input` once.
     pub irm_busy: bool,
-    /// BDSM (ANSI mode 8), SCP, DECSET 2500/2501 (bidi.rs; bidi agent).
+    /// BDSM (ANSI mode 8), SCP, DECSET 2500/2501 (bidi.rs).
     pub bidi: crate::bidi::BidiMode,
     /// DECLRMM (mode 69): `CSI s` sets the left and right margins (`margins.rs`).
     pub lrmm: bool,
@@ -344,8 +347,14 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
             }
             true
         }
-        PrivateMode::Unknown(47 | 1047) => {
+        PrivateMode::Unknown(n @ (47 | 1047)) => {
+            // 1047 clears the alternate screen when it leaves it, 47 does not: the `rmcup` of
+            // terminfo's `xterm-r6` clears it itself, before `CSI ? 47 l`.
+            let kept = (!on && *n == 47 && screen(h) == 1).then(|| take_screen(h));
             alt_screen_no_save(h, on);
+            if let Some(kept) = kept {
+                h.mode.xt.alt_kept = kept;
+            }
             true
         }
         PrivateMode::Unknown(42) => {
@@ -427,6 +436,7 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
                 h.mode.xt.saved_national[0] = h.mode.xt.national;
                 h.mode.xt.wrapped = Vec::new();
                 h.mode.xt.alt_saved = None;
+                h.mode.xt.alt_kept = None;
             } else if !on && alt {
                 if h.mode.xt.alt_saved.is_some() {
                     // Entered with 47/1047: leave the same way.
@@ -449,17 +459,41 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
     }
 }
 
+/// Take the contents of the alternate screen, which is the active one, unless it is blank.
+fn take_screen(h: &mut Counting<'_>) -> Option<Box<Grid<Cell>>> {
+    let g = h.term.grid_mut();
+    let (rows, cols) = (g.screen_lines(), g.columns());
+    if (0..rows).all(|l| g[Line(l as i32)].is_clear()) {
+        return None;
+    }
+    let mut blank = Grid::new(rows, cols, 0);
+    blank.cursor = g.cursor.clone();
+    blank.saved_cursor = g.saved_cursor.clone();
+    let mut kept = std::mem::replace(g, blank);
+    kept.cursor = Default::default();
+    kept.saved_cursor = Default::default();
+    Some(Box::new(kept))
+}
+
 /// 47 / 1047: switch screens without saving the cursor. The cursor (position, pen, charsets)
 /// is shared between the screens, as in xterm, and the primary screen's DECSC slot survives.
 fn alt_screen_no_save(h: &mut Counting<'_>, on: bool) {
     let alt = screen(h) == 1;
-    h.mode.xt.wrapped = Vec::new();
+    if on != alt {
+        h.mode.xt.wrapped = Vec::new();
+    }
     if on && !alt {
         let saved = h.term.grid().saved_cursor.clone();
         h.term.swap_alt();
         h.mode.xt.alt_saved = Some(saved);
         h.mode.xt.saved_origin[1] = false;
         h.mode.xt.saved_national[1] = Default::default();
+        if let Some(mut kept) = h.mode.xt.alt_kept.take() {
+            let g = h.term.grid_mut();
+            kept.cursor = g.cursor.clone();
+            kept.saved_cursor = g.saved_cursor.clone();
+            *g = *kept;
+        }
     } else if !on && alt {
         let cursor = h.term.grid().cursor.clone();
         h.term.swap_alt();
@@ -885,6 +919,7 @@ pub(crate) fn set_tabs(h: &mut Counting<'_>, every: u16) {
         h.term.grid_mut().cursor.point.column = Column(c);
         h.set_horizontal_tabstop();
     }
+    h.mode.default_tabs();
     h.term.grid_mut().cursor.point.column = saved;
 }
 

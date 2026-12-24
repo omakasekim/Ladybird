@@ -5,6 +5,9 @@
 //! while !s.step(&term, 2000) { /* yield to the event loop, redraw the count */ }
 //! let (i, n) = (s.nearest(term.cursor_abs_line(), false), s.count());
 //! ```
+//! A pattern finds text however its accents and Korean syllables are stored: as single chars or taken
+//! apart (`compose.rs`).
+//!
 //! Positions are absolute lines (see [`Terminal::viewport_to_abs`]), so they stay valid while
 //! output arrives. After the content changes a lot, start a new `Search`.
 
@@ -17,7 +20,7 @@ use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::term::{Config, Term};
 
 use crate::Terminal;
-use crate::needles::Needles;
+use crate::needles::{Needles, Range, composed_char};
 
 /// Escape `s` so [`Search::new`] matches it literally (the GUI's plain-text search fallback).
 ///
@@ -59,6 +62,10 @@ pub struct Search {
     floor: Option<i64>,
     /// Compressed scrollback rows (cold.rs) are searched in a scratch grid, decoded per chunk.
     scratch: Option<Term<VoidListener>>,
+    /// An empty pattern finds nothing.
+    blank: bool,
+    /// Matches kept by [`refresh`](Self::refresh), until the lines below them are searched.
+    kept: usize,
 }
 
 /// Is there, at the end of this last row of a range, the blank left by a wide char that went to the
@@ -73,6 +80,7 @@ pub(crate) fn ends_in_a_spacer(row: &[Cell]) -> bool {
 impl Search {
     /// `case_sensitive`: `None` = smart case (case-insensitive unless the pattern has capitals).
     pub fn new(pattern: &str, case_sensitive: Option<bool>) -> Result<Search, String> {
+        let pattern = &*crate::compose::pattern(pattern, true);
         let pat = match case_sensitive {
             Some(true) => format!("(?-i){pattern}"),
             Some(false) => format!("(?i){pattern}"),
@@ -89,6 +97,8 @@ impl Search {
             limit: 100_000,
             floor: None,
             scratch: None,
+            blank: pattern.is_empty(),
+            kept: 0,
         })
     }
 
@@ -105,6 +115,30 @@ impl Search {
 
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Searches again what output may have changed since the last time: the lines from `from` (absolute)
+    /// to the end, or all of them (`None`: the lines were numbered anew, by another width say). The
+    /// matches above stay. Goes on with [`step`](Self::step).
+    pub fn refresh(&mut self, t: &Terminal, from: Option<i64>) {
+        self.scratch = None;
+        self.next_abs = None;
+        self.done = self.blank;
+        self.floor = from.map(|from| {
+            let top = t.top_abs();
+            let mut rows = t.rows_view();
+            let (first, last) = (i64::from(rows.top()), i64::from(rows.bottom()));
+            let mut line = (from - top).clamp(first, last) as i32;
+            // A match may begin further up in the same wrapped line.
+            while line > rows.top() && crate::snapshot::wraps(rows.row(line - 1)) {
+                line -= 1;
+            }
+            top + i64::from(line)
+        });
+        let (first, floor) = (t.first_abs_line(), self.floor.unwrap_or(i64::MIN));
+        self.matches
+            .retain(|m| m.start.0 >= first && m.end.0 < floor);
+        self.kept = self.matches.len();
     }
 
     /// Scan about `max_lines` more lines (newest first). Returns true when the whole scrollback
@@ -137,21 +171,28 @@ impl Search {
         while start_line > first_line && crate::snapshot::wraps(rows.row(start_line - 1)) {
             start_line -= 1;
         }
-        let ranges = self.needles.candidates(&mut rows, start_line, end_line);
+        let ranges = self
+            .needles
+            .candidates(&mut rows, start_line, end_line, t.extra.marks);
         let last_column = term.grid().last_column();
         let hot = -(term.grid().history_size() as i32);
-        for (from, to) in ranges {
+        for Range {
+            first: from,
+            last: to,
+            composed,
+        } in ranges
+        {
             if self.done {
                 break;
             }
-            if from >= hot && !ends_in_a_spacer(rows.row(to)) {
+            if from >= hot && !composed && !ends_in_a_spacer(rows.row(to)) {
                 let start = Point::new(Line(from), Column(0));
                 let end = Point::new(Line(to), last_column);
                 self.collect(term, start, end, top_abs);
                 continue;
             }
-            // Some of these lines are compressed, or the engine would run past the last one: search
-            // a copy of them.
+            // Some of these lines are compressed, have marks to compose, or the engine would run past
+            // the last one: search a copy of them.
             let n = (to - from + 1) as usize;
             let cols = last_column.0 + 1;
             let mut scratch = self
@@ -169,6 +210,13 @@ impl Search {
             for i in 0..n {
                 scratch.grid_mut()[Line(i as i32)][..].clone_from_slice(rows.row(from + i as i32));
             }
+            if composed {
+                for i in 0..n {
+                    for cell in &mut scratch.grid_mut()[Line(i as i32)][..] {
+                        cell.c = composed_char(cell);
+                    }
+                }
+            }
             for cell in &mut scratch.grid_mut()[Line(n as i32 - 1)][..] {
                 cell.flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
             }
@@ -183,6 +231,11 @@ impl Search {
         }
         if self.done {
             self.scratch = None;
+            let over = self.matches.len().saturating_sub(self.limit);
+            if std::mem::take(&mut self.kept) > 0 && over > 0 {
+                self.sort();
+                self.matches.drain(..over);
+            }
         }
         self.done
     }
@@ -196,7 +249,7 @@ impl Search {
                 end: (base + i64::from(e.line.0), e.column.0),
             });
             self.sorted = false;
-            if self.matches.len() >= self.limit {
+            if self.matches.len() - self.kept >= self.limit {
                 self.done = true;
                 break;
             }
@@ -342,6 +395,56 @@ mod tests {
         assert!(Search::new("(", None).is_err());
     }
 
+    /// Searching again only what is new gives what a new search gives, whatever was printed.
+    #[test]
+    fn refresh_finds_what_a_new_search_finds() {
+        let mut t = Terminal::new(10, 4, 60);
+        t.feed(b"foo 1\r\nx\r\nfoo 2\r\n");
+        let mut s = Search::new("foo", None).unwrap();
+        s.run(&t);
+        assert_eq!(s.count(), 2);
+        let screen = |t: &Terminal| t.top_abs();
+        for (what, out) in [
+            ("a line", "foo 3\r\n".to_owned()),
+            ("a part of a line", "fo".to_owned()),
+            ("its rest", "o\r\n".to_owned()),
+            ("over the end of the row", "12345678foo\r\n".to_owned()),
+            ("a row that goes on", "1234567890".to_owned()),
+            ("in the next row", "1234567fo".to_owned()),
+            ("and in the third", "o and foo\r\n".to_owned()),
+            ("nothing", String::new()),
+            (
+                "a screen drawn again",
+                "\x1b[2;1Hfoo\x1b[K\x1b[3;1H\x1b[J".to_owned(),
+            ),
+            ("more than the scrollback", "foo\r\nbar\r\n".repeat(50)),
+        ] {
+            let from = screen(&t);
+            t.feed(out.as_bytes());
+            s.refresh(&t, Some(from));
+            while !s.step(&t, 7) {}
+            let mut new = Search::new("foo", None).unwrap();
+            new.run(&t);
+            assert_eq!(s.matches(), new.matches(), "after {what}");
+        }
+        assert!(s.count() > 20);
+        // Another width numbers the lines anew.
+        t.resize(5, 4);
+        s.refresh(&t, None);
+        s.run(&t);
+        let mut new = Search::new("foo", None).unwrap();
+        new.run(&t);
+        assert_eq!(s.matches(), new.matches(), "all of it");
+        // With too many matches the newest stay.
+        s.limit = 5;
+        let from = screen(&t);
+        t.feed(b"foo\r\nfoo\r\n");
+        s.refresh(&t, Some(from));
+        s.run(&t);
+        assert_eq!(s.count(), 5);
+        assert_eq!(s.matches().last().unwrap().start.0, t.cursor_abs_line() - 1);
+    }
+
     #[test]
     fn visible_segments() {
         let mut t = Terminal::new(20, 4, 100);
@@ -369,11 +472,53 @@ mod tests {
         assert_eq!(find("^(xx|yy) +$"), [(0, 0), (2, 0)]);
     }
 
+    /// Text with its accents and Korean syllables taken apart is found by typing it, and the reverse,
+    /// in the same cells; also as a regular expression, in compressed scrollback and across a wrap.
+    #[test]
+    fn decomposed_text_is_the_same_text() {
+        let (nfd_han, nfd_geul) = ("\u{1112}\u{1161}\u{11ab}", "\u{1100}\u{1173}\u{11af}");
+        let nfd = format!("a {nfd_han}{nfd_geul}.txt re\u{301}sume\u{301} E\u{302}\u{301}x");
+        let nfc = "a 한글.txt résumé Ếx";
+        let mut t = Terminal::new(12, 4, 2000);
+        t.feed(format!("{nfd}\r\n{nfc}\r\n").as_bytes());
+        let mut cold = Terminal::new(12, 4, 2000);
+        cold.feed(format!("{nfd}\r\n{nfc}\r\n{}", "x\r\n".repeat(1500)).as_bytes());
+        cold.compact();
+        assert!(cold.frozen_rows() > 4);
+        let nfd_both = format!("{nfd_han}{nfd_geul}");
+        for t in [&t, &cold] {
+            for (patterns, start, end) in [
+                (["한글", &nfd_both], (0, 2), (0, 5)),
+                (["한.\\.", &format!("{nfd_han}.\\.")], (0, 2), (0, 6)),
+                (["[가-힣]+", "[\u{1100}\u{1161}-힣]+"], (0, 2), (0, 5)),
+                // Over the end of the row.
+                (["résumé", "re\u{301}sume\u{301}"], (0, 11), (1, 4)),
+                (["ếx", "e\u{302}\u{301}x"], (1, 6), (1, 7)),
+                (["é e?", "e\u{301} e?"], (1, 4), (1, 5)),
+            ] {
+                for p in patterns {
+                    let mut s = Search::new(p, Some(false)).unwrap();
+                    s.run(t);
+                    let at = |row: i64| SearchMatch {
+                        start: (start.0 + row, start.1),
+                        end: (end.0 + row, end.1),
+                    };
+                    assert_eq!(s.matches(), [at(0), at(2)], "{p:?}");
+                }
+            }
+            for p in ["하글", "resume", "ㅎ"] {
+                let mut s = Search::new(p, None).unwrap();
+                s.run(t);
+                assert_eq!(s.count(), 0, "{p}");
+            }
+        }
+    }
+
     /// Skipping the lines that cannot match changes no result: whole, in small steps, within a
     /// few lines, and in compressed scrollback.
     #[test]
     fn skipping_lines_loses_no_match() {
-        const PARTS: [&str; 26] = [
+        const PARTS: [&str; 28] = [
             "ab",
             "error",
             "ERROR 42",
@@ -385,6 +530,8 @@ mod tests {
             "漢字かな",
             "👩\u{200d}💻",
             "e\u{301}",
+            "é",
+            "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}",
             "K",
             "\u{212a}",
             "\r\n",
@@ -401,7 +548,7 @@ mod tests {
             "\x1b[?7l",
             "\x1b[?7h",
         ];
-        const PATTERNS: [&str; 12] = [
+        const PATTERNS: [&str; 13] = [
             "error",
             "ERROR",
             "error|한글",
@@ -414,6 +561,7 @@ mod tests {
             "or[ -]4",
             "글가|字か",
             "  e",
+            "é[ab]",
         ];
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut below = |n: usize| {

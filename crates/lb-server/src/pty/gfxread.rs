@@ -431,7 +431,8 @@ mod tests {
         ));
         rt.inject(b"--restarted--");
         rt.epoch.fetch_add(1, Ordering::SeqCst);
-        tx.send(()).unwrap();
+        // Err when the read was dropped before a pool thread picked it up, see below: that is no failure.
+        let _ = tx.send(());
         let mut acc = Vec::new();
         wait_for(&c, &mut acc, b"--restarted--".len());
         assert_eq!(acc, b"--restarted--");

@@ -248,6 +248,40 @@ fn scrollback_search_across_panes() {
     assert_eq!(r["counts"], json!({ p2.as_str(): 3001, p3.as_str(): 1 }));
     assert_eq!(m[1]["span"], json!([12, 18]));
     assert_eq!(r["truncated"], true);
+    // Text taken apart, as macOS writes file names, is the same text; the answer has it as it is.
+    let r = c.call(
+        "pane.split",
+        json!({ "target": p2, "direction": "down", "command": ["/bin/sh", "-c", "printf 'x \\341\\204\\222\\341\\205\\241\\341\\206\\253.txt cafe\\314\\201 end\\n한 café\\n'; sleep 30"] }),
+    );
+    let p4 = r["pane"]["id"].as_str().unwrap().to_string();
+    c.wait_text(&p4, "end", 15);
+    let nfd = "x \u{1112}\u{1161}\u{11ab}.txt cafe\u{301} end";
+    for (pattern, literal, hit, other) in [
+        ("한.", false, "\u{1112}\u{1161}\u{11ab}.", "한 "),
+        (
+            "\u{1112}\u{1161}\u{11ab}",
+            true,
+            "\u{1112}\u{1161}\u{11ab}",
+            "한",
+        ),
+        ("fé", true, "fe\u{301}", "fé"),
+        ("fe\u{301}", false, "fe\u{301}", "fé"),
+    ] {
+        let r = c.call(
+            "search.scrollback",
+            json!({ "pattern": pattern, "literal": literal, "panes": [p4] }),
+        );
+        let m = r["matches"].as_array().unwrap();
+        let found: Vec<&str> = m
+            .iter()
+            .map(|m| {
+                let at = |i: usize| m["span"][i].as_u64().unwrap() as usize;
+                &m["text"].as_str().unwrap()[at(0)..at(1)]
+            })
+            .collect();
+        assert_eq!(found, [hit, other], "{pattern:?}: {r}");
+        assert_eq!(m[0]["text"], nfd);
+    }
     let bad = c.call_raw("search.scrollback", json!({ "pattern": "(" }));
     assert!(bad.get("error").is_some());
     // Reveal: focuses the pane and broadcasts the line.

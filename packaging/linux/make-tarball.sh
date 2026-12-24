@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # Build Ladybird for Linux and pack ladybird-<version>-<arch>-linux.tar.gz.
 #
-#   packaging/linux/make-tarball.sh                          # x86_64, release
+#   packaging/linux/make-tarball.sh                          # for this computer; on a Mac for x86_64
 #   packaging/linux/make-tarball.sh --target aarch64-unknown-linux-gnu
 #   packaging/linux/make-tarball.sh --skip-build             # pack existing binaries
 #   packaging/linux/make-tarball.sh --no-gui                 # server + CLI only (headless hosts)
 #
-# On Linux it uses plain cargo. Elsewhere (macOS) it cross-links with `cargo zigbuild` if
+# For the computer it runs on it uses plain cargo; the programs then need the glibc of that computer,
+# or a newer one. Otherwise (macOS, another processor) it cross-links with `cargo zigbuild` if
 # installed, else with `zig cc` wrappers; glibc floor 2.28 (Debian 10, RHEL 8, Ubuntu 20.04).
 # The GUI links no system libraries: Wayland, X11, Vulkan and EGL are loaded at run time.
 # Env: OUT_DIR (default <repo>/dist), GLIBC (default 2.28), CARGO_BUILD_JOBS (default 4),
-# CARGO_TARGET_DIR (zig path default: <repo>/target/xc).
+# CARGO_TARGET_DIR (zig path default: <repo>/target/xc), HOST_LB (an lb of these sources that runs here;
+# the man pages of a cross build come from it. Default: one that scripts/gen-man.sh finds or builds).
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 target=x86_64-unknown-linux-gnu
+if [ "$(uname -s)" = Linux ]; then target=$(rustc -vV | sed -n 's/^host: //p'); fi
 skip_build=0
 gui=1
 while [ $# -gt 0 ]; do
@@ -22,7 +25,7 @@ while [ $# -gt 0 ]; do
         --target=*) target="${1#--target=}"; shift ;;
         --skip-build) skip_build=1; shift ;;
         --no-gui) gui=0; shift ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -34,6 +37,8 @@ glibc=${GLIBC:-2.28}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 # Keep build-machine paths (home directory, checkout) out of the shipped binaries' panic messages.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$HOME=~"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 pkgs=(-p lb_server -p lb_cli)
 bins=(ladybirdd lb lb-probe)
 if [ "$gui" = 1 ]; then pkgs+=(-p lb_gui); bins+=(ladybird); fi
@@ -49,8 +54,8 @@ if [ "$skip_build" = 0 ]; then
     elif cargo zigbuild --help >/dev/null 2>&1; then
         nice -n 15 cargo zigbuild --release --target "$target.$glibc" "${pkgs[@]}"
     elif command -v zig >/dev/null 2>&1; then
-        wrap=$(mktemp -d)
-        trap 'rm -rf "$wrap"' EXIT
+        wrap="$tmp/wrap"
+        mkdir "$wrap"
         ztarget="$arch-linux-gnu.$glibc"
         cat > "$wrap/cc" <<WRAP
 #!/bin/sh
@@ -76,7 +81,7 @@ WRAP
 fi
 
 name="ladybird-$version-$arch-linux"
-stage=$(mktemp -d)
+stage="$tmp/stage"
 root="$stage/$name"
 app=dev.ladybird.Ladybird
 mkdir -p "$root/bin" "$root/share/applications" "$root/share/metainfo" \
@@ -86,10 +91,14 @@ for b in "${bins[@]}"; do
     [ -x "$src" ] || { echo "missing $src (build first or drop --skip-build)" >&2; exit 1; }
     install -m 755 "$src" "$root/bin/$b"
 done
+# The glibc the programs need is read from them, not assumed: the newest version they name.
+floor=$({ LC_ALL=C grep -aoh 'GLIBC_[0-9][0-9.]*' "$root"/bin/* || true; } | sed 's/GLIBC_//' |
+    sort -t. -k1,1n -k2,2n | tail -1)
+[ -n "$floor" ] || { echo "the programs name no glibc version: not built for $target?" >&2; exit 1; }
 # Man pages and shell completions. They are the same on every platform, so when the target lb
 # cannot run here (a cross build) gen-man.sh uses a host build of lb instead.
-gen="$stage/gen"
-host_lb=""
+gen="$tmp/gen"
+host_lb=${HOST_LB:-}
 if "$root/bin/lb" __man --help >/dev/null 2>&1; then host_lb="$root/bin/lb"; fi
 "$repo/scripts/gen-man.sh" "$gen" "$host_lb" >/dev/null
 mkdir -p "$root/share/man/man1" "$root/share/bash-completion/completions" \
@@ -98,7 +107,6 @@ install -m 644 "$gen"/man/man1/*.1 "$root/share/man/man1/"
 install -m 644 "$gen/completions/lb.bash" "$root/share/bash-completion/completions/lb"
 install -m 644 "$gen/completions/_lb" "$root/share/zsh/site-functions/_lb"
 install -m 644 "$gen/completions/lb.fish" "$root/share/fish/vendor_completions.d/lb.fish"
-rm -rf "$gen"
 here="$repo/packaging/linux"
 # Our licence, and those of everything linked into the programs.
 "$repo/scripts/gen-notices.py" --check
@@ -116,7 +124,7 @@ for s in 16 32 64 128 256 512; do
     fi
 done
 cat > "$root/README" <<TXT
-Ladybird $version for Linux ($arch, glibc >= $glibc)
+Ladybird $version for Linux ($arch, glibc >= $floor)
 
   ./install.sh                 # into ~/.local (bin, desktop entry, icons, systemd user unit)
   ./install.sh --prefix DIR    # elsewhere
@@ -129,11 +137,16 @@ Optional: systemctl --user enable --now ladybirdd
 TXT
 mkdir -p "$out"
 tarball="$out/$name.tar.gz"
-tar -C "$stage" -czf "$tarball" "$name"
-rm -rf "$stage"
+# Neither the name of whoever packs it nor macOS's own files (._name) belong in it.
+if tar --version | grep -q bsdtar; then
+    owner=(--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
+else
+    owner=(--owner=root:0 --group=root:0)
+fi
+COPYFILE_DISABLE=1 tar -C "$stage" "${owner[@]}" -czf "$tarball" "$name"
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 else
     (cd "$out" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
 fi
-echo "$tarball ($(du -h "$tarball" | cut -f1))"
+echo "$tarball ($(du -h "$tarball" | cut -f1), glibc >= $floor)"

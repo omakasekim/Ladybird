@@ -65,6 +65,22 @@ fn particles_follow_the_word_before_them() {
 }
 
 #[test]
+fn words_go_with_their_count() {
+    let prev = current();
+    set(Locale::En);
+    let body = |c, n| f(K::RvConfirmMergeBody, &[c, n]);
+    assert_eq!(body("1", "3"), "1 commit, 3 files.");
+    assert_eq!(body("0", "1"), "0 commits, 1 file.");
+    let first = |n| f(K::RvConfirmCommit, &[n]);
+    assert_eq!(first("1"), "1 uncommitted file is committed first.");
+    assert_eq!(first("12"), "12 uncommitted files are committed first.");
+    assert_eq!(f(K::AgAsking, &["1"]), "1 needs you");
+    // What is put in is left as it is.
+    assert_eq!(f(K::CloseAsk, &["a[b|c]"]), "Close a[b|c]?");
+    set(prev);
+}
+
+#[test]
 fn korean_table_is_korean() {
     // Guard against copy-pasted English: most Korean strings contain Hangul. The exceptions
     // are pure formats like "{0}, {1}".

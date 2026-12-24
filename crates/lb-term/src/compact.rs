@@ -69,17 +69,19 @@ pub(crate) fn on_primary<R>(
 /// keep to it: colours of old lines showed up in new ones. Marked as written to the end, every row
 /// is cleared in full the next time.
 pub(crate) fn mark_written(term: &mut Term<Listener>) {
-    fn mark(grid: &mut Grid<Cell>) {
-        for l in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
-            let _ = &mut grid[Line(l)][..];
-        }
-    }
     if term.mode().contains(TermMode::ALT_SCREEN) {
         mark(term.grid_mut());
         on_primary(term, |t| mark(t.grid_mut()));
     } else {
         mark(term.grid_mut());
         on_alternate_grid(term, mark);
+    }
+}
+
+/// [`mark_written`] for one grid.
+pub(crate) fn mark(grid: &mut Grid<Cell>) {
+    for l in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+        let _ = &mut grid[Line(l)][..];
     }
 }
 
@@ -363,6 +365,8 @@ pub(crate) struct Rows<'a> {
     pub grid: &'a Grid<Cell>,
     cold: Option<Reader<'a>>,
     frozen: usize,
+    /// History lines to read at most.
+    most: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -374,13 +378,20 @@ impl<'a> Rows<'a> {
             cold: cold
                 .filter(|c| !c.is_empty())
                 .map(|c| Reader::new(c, grid.columns())),
+            most: usize::MAX,
         }
+    }
+
+    /// The same with the newest `lines` lines of history only.
+    pub fn last(mut self, lines: usize) -> Rows<'a> {
+        self.most = lines;
+        self
     }
 
     /// The oldest line.
     #[inline]
     pub fn top(&self) -> i32 {
-        -((self.grid.history_size() + self.frozen) as i32)
+        -((self.grid.history_size() + self.frozen).min(self.most) as i32)
     }
 
     /// The last screen line.

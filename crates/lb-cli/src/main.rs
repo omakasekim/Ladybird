@@ -16,13 +16,16 @@ mod fleet;
 mod forward;
 #[cfg(test)]
 mod fuzz_targets;
+mod herdr;
 mod history;
 mod home;
+mod import;
 mod init;
 mod layout;
 mod man;
 mod mcp;
 mod open;
+mod overview;
 mod plan;
 mod record;
 mod review;
@@ -151,7 +154,8 @@ enum Cmd {
         #[arg(long, short)]
         timeout: Option<f64>,
     },
-    /// Panes that need you: waiting for approval or input, stalled, bell, finished, unread.
+    /// Panes that need you: waiting for approval or input, stalled, bell, finished, unread (all
+    /// agents at a glance: lb agent).
     Attention {
         #[command(subcommand)]
         cmd: Option<attention::AttnCmd>,
@@ -370,15 +374,20 @@ enum Cmd {
         #[command(subcommand)]
         cmd: tree::SessionCmd,
     },
+    /// Bring the workspaces of another terminal multiplexer over as sessions (herdr).
+    Import {
+        #[command(subcommand)]
+        cmd: import::ImportCmd,
+    },
     /// Workspace layouts: list, show, save a session as one, load one as a session.
     Layout {
         #[command(subcommand)]
         cmd: layout::LayoutCmd,
     },
-    /// Spawn, list, watch and answer coding agents (claude, codex, gemini, agy).
+    /// What every agent does and waits for; spawn, watch and answer agents (claude, codex, gemini, agy).
     Agent {
         #[command(subcommand)]
-        cmd: agent::AgentCmd,
+        cmd: Option<agent::AgentCmd>,
     },
     /// Run a plan: a DAG of commands and agents in panes (run, status, cancel, resume, ls).
     Plan {
@@ -710,6 +719,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Tree(a) => tree::tree(ctx, a),
         Cmd::Branch(a) => tree::branch(ctx, a),
         Cmd::Session { cmd } => tree::session(ctx, cmd),
+        Cmd::Import { cmd } => import::run(ctx, &cmd),
         Cmd::Layout { cmd } => layout::run(ctx, cmd),
         Cmd::Agent { cmd } => agent::run(ctx, cmd),
         Cmd::Plan { cmd } => plan::run(ctx, cmd),
@@ -1462,8 +1472,8 @@ mod tests {
         ];
         for e in std::fs::read_dir(root.join("docs")).unwrap().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            // Generated from this program; the campaign files are plans, not manuals.
-            if name.ends_with(".md") && name != "cli.md" && !name.starts_with("CAMPAIGN") {
+            // cli.md is generated from this program.
+            if name.ends_with(".md") && name != "cli.md" {
                 files.push(e.path());
             }
         }

@@ -69,8 +69,12 @@ impl Emu {
                 *c = blank;
             }
         }
-        if cols.end == line.cells.len() && !line.cells[cols.end - 1].protected() {
+        let last = cols.end == line.cells.len();
+        if last && !line.cells[cols.end - 1].protected() {
             line.wrapped = false;
+        }
+        if last {
+            self.forget_wrapped(y..y + 1);
         }
         self.repair_row(y);
     }
@@ -160,8 +164,7 @@ impl Emu {
             Ok(b @ (32..=126 | 160..=255)) => char::from(b),
             _ => return,
         };
-        // A national set may make another char of it.
-        self.gfx.resync |= self.ext.translates(c);
+        let c = self.translate(c);
         let cur = self.scr().cursor;
         let ch = cur.charsets[self.active_charset].map(c);
         if ch.width() != Some(1) {

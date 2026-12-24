@@ -10,7 +10,7 @@ use lb_proto::model::{
     Agent, Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab,
 };
 use lb_proto::{ErrorCode, RpcError, StateSnapshot};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -331,7 +331,9 @@ pub struct Server {
     /// A pane was closed: give its memory back at the next round of [`scroll_flusher`].
     freed: AtomicBool,
     pub tick: Notify,
-    pub ticker_idle: AtomicBool,
+    /// When [`ticker`] looks at the panes next, see [`Server::look_by`].
+    ticker_until: AtomicU64,
+    epoch: Instant,
     pub config: RwLock<ConfigState>,
     pub lua: OnceLock<LuaHandle>,
     /// request id → (connection id, reply)
@@ -439,7 +441,8 @@ impl Server {
             scroll_dirty: Notify::new(),
             freed: AtomicBool::new(false),
             tick: Notify::new(),
-            ticker_idle: AtomicBool::new(true),
+            ticker_until: AtomicU64::new(NO_END),
+            epoch: Instant::now(),
             config: RwLock::new(ConfigState::default()),
             lua: OnceLock::new(),
             ui_pending: Mutex::new(HashMap::new()),
@@ -748,9 +751,10 @@ impl Server {
             num,
             pane.cols,
             pane.rows,
-            pane.agent.is_some(),
+            pane.agent,
             self.scrollback_lines(),
         );
+        rt.set_shell(&pane.command);
         if let Err(e) = pty::spawn_parser(self, &rt) {
             self.model.lock().remove_pane(num);
             return Err(ApiErr::internal(format!("thread: {e}")));
@@ -792,6 +796,7 @@ impl Server {
         rows: u16,
     ) -> anyhow::Result<Option<u32>> {
         let mut argv = pty::resolve_argv(command.to_vec());
+        rt.set_shell(&argv);
         // Only interactive shells get the integration (never `sh -c ...` or scripts).
         if pty::is_interactive_shell(&argv)
             && self.setting_bool("shell_integration", true)
@@ -851,7 +856,7 @@ impl Server {
         {
             let mut inner = rt.inner.lock();
             inner.tracker.on_restart();
-            inner.tracker.set_agent(pane.agent.is_some());
+            inner.set_agent(pane.agent);
             inner.attn.on_restart();
             let last = inner.stamp();
             done.status = last;
@@ -923,14 +928,43 @@ impl Server {
 
     /// `status.set`: what a program says about itself.
     pub fn set_status(&self, rt: &PaneRt, state: StatusState, reason: Option<String>) {
+        let cfg = self.attn.get();
         let mut done = rt.published.lock();
-        {
+        let (attention, due) = {
             let mut g = rt.inner.lock();
-            g.tracker.set_manual(state, reason.clone());
+            let inner = &mut *g;
+            inner.tracker.set_manual(state, reason.clone());
+            inner.attn.on_status(state);
+            let attention = crate::attention::refresh(inner, Instant::now(), &cfg);
             // States found before this one no longer count.
-            done.status = g.stamp();
+            let last = inner.stamp();
+            done.status = last;
+            done.attention = last;
+            (attention, inner.attn.look_due(&inner.tracker))
+        };
+        self.store(
+            rt,
+            Some((state, reason, StatusSource::Protocol)),
+            false,
+            attention,
+        );
+        drop(done);
+        if due.is_some() {
+            self.look_by(due);
         }
-        self.store(rt, Some((state, reason, StatusSource::Protocol)), None);
+    }
+
+    /// Output arrived in a pane whose status is to be looked at by `due` (None: at no known time).
+    /// Wakes [`ticker`] if it would sleep longer than that, for another pane's sake or for good.
+    pub fn look_by(&self, due: Option<Instant>) {
+        let due = due.map_or(NO_END - 1, |d| self.ticker_ms(d));
+        if self.ticker_until.fetch_min(due, Ordering::SeqCst) > due {
+            self.tick.notify_one();
+        }
+    }
+
+    fn ticker_ms(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_millis() as u64
     }
 
     /// Publish what a parse, a tick or the user changed in a pane.
@@ -964,9 +998,28 @@ impl Server {
                 let m = self.model.lock();
                 m.panes.get(&rt.num).is_some_and(|p| p.exit_code.is_none())
             })
-            .map(|t| (t.state, t.reason, t.source));
-        let attention = attention.filter(|a| pty::newer(&mut done.attention, a.stamp));
-        self.store(rt, status, attention);
+            .map(|t| {
+                let next = t.state == StatusState::Waiting && t.questions != done.questions;
+                done.questions = t.questions;
+                ((t.state, t.reason, t.source), next)
+            });
+        let (status, next_question) = status.unzip();
+        let mut late = false;
+        let attention = attention.filter(|a| {
+            let newer = pty::newer(&mut done.attention, a.stamp);
+            late = !newer && a.tell;
+            newer
+        });
+        self.store(rt, status, next_question.unwrap_or(false), attention);
+        if late {
+            // The later state is out already, but it did not say that the question has changed.
+            let m = self.model.lock();
+            let now = m.panes.get(&rt.num).map(|p| p.attention.clone());
+            drop(m);
+            if let Some(a) = now {
+                self.emit("pane.attention", json!({ "pane": rt.id, "attention": a }));
+            }
+        }
     }
 
     /// Publish the state a pane has now, whether it changed or not.
@@ -980,11 +1033,13 @@ impl Server {
 
     /// Put a pane's new state in the model, then wake `wait` once with all of it (it answers
     /// from the model), then send the events. The caller holds `rt.published`, which keeps the
-    /// three in order between threads.
+    /// three in order between threads. With `next_question` the state counts from now also when
+    /// it is the same: one question followed another.
     fn store(
         &self,
         rt: &PaneRt,
         status: Option<(StatusState, Option<String>, StatusSource)>,
+        next_question: bool,
         attention: Option<crate::attention::Change>,
     ) {
         let had_status = status.is_some();
@@ -993,7 +1048,7 @@ impl Server {
             let mut p = m.panes.get_mut(&rt.num);
             let status = status.and_then(|(state, reason, source)| {
                 let p = p.as_mut()?;
-                if p.status.state == state && p.status.reason == reason {
+                if p.status.state == state && p.status.reason == reason && !next_question {
                     return None;
                 }
                 let new = Status {
@@ -1005,7 +1060,7 @@ impl Server {
                 Some((new.clone(), std::mem::replace(&mut p.status, new)))
             });
             let news = match (&attention, p) {
-                (Some(a), Some(p)) if p.attention != a.state => {
+                (Some(a), Some(p)) if p.attention != a.state || a.tell => {
                     p.attention = a.state.clone();
                     true
                 }
@@ -1090,7 +1145,7 @@ impl Server {
             }
         };
         if changed {
-            rt.inner.lock().tracker.set_agent(agent.is_some());
+            rt.inner.lock().set_agent(agent);
             self.changed();
         }
     }
@@ -1192,7 +1247,7 @@ impl Server {
                 }
                 self.git_refresh(num);
             }
-            TermEvent::Progress { .. } | TermEvent::Reply(_) => {}
+            TermEvent::Progress { .. } | TermEvent::Reply(_) | TermEvent::Prompt => {}
         }
     }
 
@@ -1609,9 +1664,10 @@ impl Server {
             num,
             pane.cols,
             pane.rows,
-            pane.agent.is_some(),
+            pane.agent,
             self.scrollback_lines(),
         );
+        rt.set_shell(&pane.command);
         if let Err(e) = pty::spawn_parser(self, &rt) {
             // No parse pool: no pane can work, but the model stays as saved.
             crate::log(&format!("restore p{num}: thread: {e}"));
@@ -1656,6 +1712,9 @@ impl Server {
                     Err(e)
                 } else {
                     note(&pane.command, &e, "");
+                    // No agent, and what it prints first is a greeting.
+                    rt.inner.lock().set_agent(None);
+                    rt.set_shell(&shell);
                     self.spawn_into(rt, &shell, &pane.cwd, Vec::new(), pane.cols, pane.rows)
                         .map(|pid| (pid, Some(shell)))
                 }
@@ -1942,44 +2001,66 @@ pub async fn scroll_flusher(srv: Arc<Server>) {
     }
 }
 
+/// [`ticker`] has no time to wake up at, or is looking at the panes right now.
+const NO_END: u64 = u64::MAX;
+/// The least time between two looks. The parser asks for one after every batch, and without a pause
+/// [`ticker`] would keep its runtime thread for as long as a flood lasts.
+const TICK_GAP: Duration = Duration::from_millis(20);
+
+/// See what time has changed in a pane; returns when to look again.
+fn look_at(
+    srv: &Arc<Server>,
+    rt: &Arc<PaneRt>,
+    mut g: MutexGuard<'_, PaneInner>,
+) -> Option<Instant> {
+    let cfg = srv.attn.get();
+    let inner = &mut *g;
+    let (status, attention) = crate::attention::tick(inner, Instant::now(), &cfg);
+    let next = [
+        inner.tracker.next_deadline(),
+        inner.attn.next_deadline(&inner.tracker, &cfg),
+    ];
+    drop(g);
+    if status.is_some() || attention.is_some() {
+        srv.publish(rt, status, attention);
+    }
+    next.into_iter().flatten().min()
+}
+
 /// Drives time-based status heuristics. Sleeps exactly until the next deadline; with no
 /// deadline it waits for output (idle CPU 0).
 pub async fn ticker(srv: Arc<Server>) {
     loop {
-        srv.ticker_idle.store(true, Ordering::SeqCst);
+        srv.ticker_until.store(NO_END, Ordering::SeqCst);
         srv.redate();
+        // The wait has no end while every pane rests: a pane closed meanwhile must not be kept
+        // here with its whole history, so both lists go before it.
         let rts: Vec<Arc<PaneRt>> = srv.panes.lock().values().cloned().collect();
-        let now = Instant::now();
+        let mut busy = Vec::new();
         let mut next: Option<Instant> = None;
-        let acfg = srv.attn.get();
-        for rt in &rts {
-            let (t, a) = {
-                let mut g = rt.inner.lock();
-                let inner = &mut *g;
-                let changed = inner.tracker.tick_with_screen(now, &inner.term).is_some();
-                let a = crate::attention::refresh(inner, now, &acfg);
-                for d in [
-                    inner.tracker.next_deadline(),
-                    inner.attn.next_deadline(&inner.tracker, &acfg),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    next = Some(next.map_or(d, |n| n.min(d)));
-                }
-                (changed.then(|| tracked(inner)), a)
-            };
-            if t.is_some() || a.is_some() {
-                srv.publish(rt, t, a);
+        let mut by = |d: Option<Instant>| next = next.into_iter().chain(d).min();
+        for rt in rts {
+            if let Some(g) = rt.inner.try_lock() {
+                by(look_at(&srv, &rt, g));
+            } else {
+                busy.push(rt);
             }
         }
-        // The wait has no end while every pane rests: a pane closed meanwhile must not be kept
-        // here with its whole history.
-        drop(rts);
+        if !busy.is_empty() {
+            // A flood keeps its pane's lock for most of the time. What else a runtime thread has to
+            // do, like reading what clients type, must not wait for that.
+            let srv = srv.clone();
+            let look = move || {
+                busy.iter()
+                    .filter_map(|rt| look_at(&srv, rt, rt.inner.lock()))
+                    .min()
+            };
+            by(tokio::task::spawn_blocking(look).await.ok().flatten());
+        }
         match next {
             Some(d) => {
-                srv.ticker_idle.store(false, Ordering::SeqCst);
-                let d = d.max(Instant::now() + Duration::from_millis(20));
+                let d = d.max(Instant::now() + TICK_GAP);
+                srv.ticker_until.store(srv.ticker_ms(d), Ordering::SeqCst);
                 tokio::select! {
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => {}
                     _ = srv.tick.notified() => {}
@@ -1987,6 +2068,7 @@ pub async fn ticker(srv: Arc<Server>) {
             }
             None => srv.tick.notified().await,
         }
+        tokio::time::sleep(TICK_GAP).await;
     }
 }
 
@@ -1995,6 +2077,7 @@ pub struct Tracked {
     state: StatusState,
     reason: Option<String>,
     source: StatusSource,
+    questions: u64,
     stamp: u64,
 }
 
@@ -2009,6 +2092,7 @@ pub fn tracked(inner: &mut PaneInner) -> Tracked {
         } else {
             StatusSource::Heuristic
         },
+        questions: inner.attn.question.followed(),
         stamp,
     }
 }
@@ -2202,6 +2286,35 @@ mod publish_tests {
         assert!(!file.exists());
     }
 
+    /// A flood has its pane locked for most of the time and asks for a look after every batch. What
+    /// else a runtime thread has to do, like reading what clients type, goes on meanwhile.
+    #[test]
+    fn a_busy_pane_does_not_hold_up_the_runtime() {
+        let (_rt, srv, p, _home) = pane("busy");
+        let srv = Arc::new(srv);
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (done, is_done) = std::sync::mpsc::channel();
+        let flood = std::thread::spawn(move || {
+            let _inner = p.inner.lock();
+            locked.send(()).unwrap();
+            is_done.recv_timeout(Duration::from_secs(10)).is_ok()
+        });
+        is_locked.recv().unwrap();
+        let one = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        one.block_on(async {
+            tokio::spawn(ticker(srv.clone()));
+            for _ in 0..100 {
+                srv.tick.notify_one();
+                tokio::task::yield_now().await;
+            }
+            done.send(()).ok();
+        });
+        assert!(flood.join().unwrap(), "the only thread waited for the pane");
+    }
+
     /// What a parse of `out` finds, not published yet.
     fn parse(
         srv: &Server,
@@ -2215,13 +2328,14 @@ mod publish_tests {
             g.attn.on_event(&ev);
             changed |= match ev {
                 TermEvent::Bell => g.tracker.on_bell(now),
+                TermEvent::Prompt => g.tracker.on_prompt(),
                 TermEvent::CommandStart { .. } => g.tracker.on_command_start(now),
                 TermEvent::CommandEnd { exit_code, .. } => g.tracker.on_command_end(now, exit_code),
                 _ => false,
             };
         }
         changed |= g.tracker.on_output(now, out);
-        g.attn.on_output(now);
+        g.attn.on_output(now, out);
         let a = crate::attention::refresh(&mut g, now, &srv.attn.get());
         (changed.then(|| tracked(&mut g)), a)
     }

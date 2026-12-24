@@ -35,6 +35,8 @@ clap = { version = "4.5", default-features = false, features = ["std", "derive",
 clap_complete = "4.6"
 clap_mangen = "0.3"
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+# Columns of Korean and other wide text in tables (lb_term has it too).
+unicode-width = "0.2"
 # Session export files (zstd), pure Rust.
 ruzstd = "0.9"
 # lb-probe only (same versions/features as lb-gui, so the build is shared).
@@ -62,6 +64,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 # Integration tests run a real ladybirdd in-process-tree (see tests/common).
 lb_server = { path = "../lb-server" }
+# What a terminal shows that `lb attach` writes to.
+lb_term = { path = "../lb-term" }
 # The in-process russh server for `lb ssh` loopback tests.
 lb_remote = { path = "../lb-remote", features = ["tokio", "ssh", "test-server"] }
 base64.workspace = true

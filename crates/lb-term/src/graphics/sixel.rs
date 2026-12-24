@@ -1,4 +1,7 @@
 //! Sixel decoder (DCS P1;P2;P3 q ... ST). Streaming: bytes arrive via `feed`.
+//!
+//! The web client (`lb-web`) includes this file with `#[path]`: keep it free of everything else in
+//! this crate.
 
 use std::time::Instant;
 
@@ -32,6 +35,29 @@ pub(crate) struct Sixel {
     pub rgba: Vec<u8>,
 }
 
+/// What stops an image that takes too long: a few bytes can ask for millions of pixels.
+pub(crate) trait Guard {
+    /// Asked every [`DEADLINE_CHECK_INTERVAL`] bytes and at the end.
+    fn late(&mut self) -> bool;
+    /// About to fill `pixels` for one sixel. False: do not.
+    #[inline]
+    fn may_fill(&mut self, _pixels: u64) -> bool {
+        true
+    }
+    /// About to make room for an image of `pixels`. False: do not.
+    #[inline]
+    fn may_grow(&mut self, _pixels: u64) -> bool {
+        true
+    }
+}
+
+/// A deadline.
+impl Guard for Instant {
+    fn late(&mut self) -> bool {
+        Instant::now() >= *self
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Normal,
@@ -40,11 +66,11 @@ enum State {
     Repeat,
 }
 
-pub(crate) struct SixelDecoder {
+pub(crate) struct SixelDecoder<G = Instant> {
     bg: [u8; 4],
     max_w: u32,
     max_h: u32,
-    deadline: Instant,
+    guard: G,
     bytes_since_check: usize,
 
     regs: [[u8; 4]; 256],
@@ -109,16 +135,10 @@ fn hls_to_rgb(h: u32, l: u32, s: u32) -> [u8; 4] {
     [r, g, b, 255]
 }
 
-impl SixelDecoder {
+impl<G: Guard> SixelDecoder<G> {
     /// `params`: the DCS parameters (P1 aspect, P2 background mode, P3 grid). `bg`: colour of
     /// unset pixels when P2 is not 1 (P2 = 1: unset pixels are transparent).
-    pub(crate) fn new(
-        params: &[u16],
-        bg: [u8; 4],
-        max_w: u32,
-        max_h: u32,
-        deadline: Instant,
-    ) -> Self {
+    pub(crate) fn new(params: &[u16], bg: [u8; 4], max_w: u32, max_h: u32, guard: G) -> Self {
         let p2 = params.get(1).copied().unwrap_or(0);
         let bg = if p2 == 1 { [0, 0, 0, 0] } else { bg };
         let mut regs = [[0u8; 4]; 256];
@@ -129,7 +149,7 @@ impl SixelDecoder {
             bg,
             max_w,
             max_h,
-            deadline,
+            guard,
             bytes_since_check: 0,
             regs,
             color_idx: 0,
@@ -165,7 +185,7 @@ impl SixelDecoder {
             self.bytes_since_check += chunk.len();
             if self.bytes_since_check >= DEADLINE_CHECK_INTERVAL {
                 self.bytes_since_check = 0;
-                if Instant::now() >= self.deadline {
+                if self.guard.late() {
                     self.poisoned = true;
                     return;
                 }
@@ -413,6 +433,14 @@ impl SixelDecoder {
             self.overflow = true;
             return;
         }
+        if count > 1
+            && !self
+                .guard
+                .may_fill(u64::from(count) * u64::from(highest + 1))
+        {
+            self.poisoned = true;
+            return;
+        }
         if (end_x > self.buf_w || end_y >= self.buf_h)
             && !self.grow_buf(end_x, self.y.saturating_add(6).min(self.max_h), false)
         {
@@ -471,6 +499,10 @@ impl SixelDecoder {
             self.overflow = true;
             return false;
         };
+        if !self.guard.may_grow(total as u64) {
+            self.poisoned = true;
+            return false;
+        }
         if self
             .buf
             .try_reserve(total.saturating_sub(self.buf.len()))
@@ -495,9 +527,15 @@ impl SixelDecoder {
         true
     }
 
+    /// Did [`Guard`] stop it?
+    #[allow(dead_code)] // the web client asks the server then
+    pub(crate) fn gave_up(&self) -> bool {
+        self.poisoned
+    }
+
     /// `None`: empty, too big, timed out or invalid.
     pub(crate) fn finish(mut self) -> Option<Sixel> {
-        if self.poisoned || self.overflow || Instant::now() >= self.deadline {
+        if self.poisoned || self.overflow || self.guard.late() {
             return None;
         }
         if self.state == State::Raster {

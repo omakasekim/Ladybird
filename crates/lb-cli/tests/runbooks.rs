@@ -418,13 +418,13 @@ fn prompts_in_a_terminal_mask_secrets() {
         "pane.input",
         json!({ "target": id, "data": "hunter2-xyz\n" }),
     );
-    srv.until(15, "step ran", || {
-        std::fs::read_to_string(dir.join("got.txt")).ok()
+    // The shell makes the file before the step writes into it.
+    let got = srv.until(15, "step ran", || {
+        std::fs::read_to_string(dir.join("got.txt"))
+            .ok()
+            .filter(|t| t.ends_with('\n'))
     });
-    assert_eq!(
-        std::fs::read_to_string(dir.join("got.txt")).unwrap(),
-        "2.0.1|hunter2-xyz\n"
-    );
+    assert_eq!(got, "2.0.1|hunter2-xyz\n");
     srv.until(10, "finished", || {
         (sidecar(&book)["state"] == "succeeded").then_some(())
     });

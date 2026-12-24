@@ -1,31 +1,29 @@
-# Ladybird architecture (v0.1 contract)
+# Ladybird architecture
 
 Ladybird is a fast, native (all-Rust) GUI terminal multiplexer for people who run many coding agents and shells at once.
 A long-lived server owns every terminal; GUI windows, browsers and the `lb` CLI are thin clients
 that attach, detach and reattach without killing anything.
 
-This file is the contract between the parts. If you need to change it, change it here first and
-note the change in `docs/CONTRACT-CHANGES.md` (one line: who, what, why) so the other parts can follow.
+This file is the contract between the parts: what the server, the window, `lb` and the browser client
+rely on. A change to the protocol is made here first and noted in `docs/CONTRACT-CHANGES.md` (one line:
+what and why). Which version knows what, up to 0.7: `docs/contract-history.md`.
 
-## Parts and owners
+## Parts
 
-| Path | What | Owner |
-|---|---|---|
-| `crates/lb-proto` | Shared protocol types (serde). Pure data, no I/O. | server agent (A) |
-| `crates/lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events (no web UI) | server agent (A) |
-| `crates/lb-term` | Terminal state per pane: emulator, scrollback, OSC/status parsing, agent detection | term agent (B) |
-| `crates/lb-config` | Lua config (`init.lua`), keybindings, key modes, actions, themes list | term agent (B) |
-| `crates/lb-gui` core: `app.rs main.rs model.rs ui.rs render/ term/ layout/ net/ input/` | GUI core: wgpu renderer, terminal view, input, layout tree, connections, keybinding engine | GUI-core agent (C) |
-| `crates/lb-gui/src/chrome/`, `crates/lb-gui/src/theme/` | GUI chrome: tab bar, sidebar, picker, palette, activity, settings, themes | GUI-chrome agent (D) |
-| `crates/lb-cli`, `assets/` (icon), `packaging/`, `skills/`, `docs/` (except ARCHITECTURE), `README.md`, `scripts/`, `tests/e2e/`, `bench/` | CLI, app bundle, icon, docs, e2e tests, benchmarks | CLI agent (E) |
-| `crates/lb-common` (v0.5) | Small pure helpers shared by the binaries: WCAG contrast, crash reports, timestamps, private dirs, atomic writes, SHA-256, the Markdown runbook parser. serde only, no Lua. | shared |
-| `crates/lb-remote` (v0.2) | Remote servers: `servers.json` registry, URLs, TLS pinning (`known_servers.json`), SSH transport, port forwarding | remote |
-| `crates/lb-web` (v0.4) | Browser client (WASM), served by the server at `/app` (docs/web.md) | web |
-| `fuzz/`, `tests/conformance/` | Fuzz targets and corpora; terminal conformance suite (docs/conformance.md) | shared |
-
-Owners per campaign are listed in `docs/CAMPAIGN-*.md`; the table above is the original split.
-
-Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.md` or report it.
+| Path | What |
+|---|---|
+| `crates/lb-proto` | Shared protocol types (serde). Pure data, no I/O. |
+| `crates/lb-server` | `ladybirdd`: PTYs, model, persistence, sockets, events |
+| `crates/lb-term` | Terminal state per pane: emulator, scrollback, OSC/status parsing, agent detection |
+| `crates/lb-config` | Lua config (`init.lua`), keybindings, key modes, actions, themes list |
+| `crates/lb-gui` | `ladybird`, the window. Core: `app.rs main.rs model.rs ui.rs render/ term/ layout/ net/ input/` (wgpu renderer, terminal view, input, layout tree, connections, keybinding engine). Chrome: `chrome/ theme/` (tab bar, sidebar, picker, palette, activity, settings, themes) |
+| `crates/lb-cli` | `lb`, with `lb mcp` and `lb agent` |
+| `crates/lb-common` | Small pure helpers shared by the binaries: WCAG contrast, crash reports, timestamps, private dirs, atomic writes, SHA-256, git worktrees, the Markdown runbook parser. No Lua. |
+| `crates/lb-remote` | Remote servers: `servers.json` registry, URLs, TLS pinning (`known_servers.json`), SSH transport and client, port forwarding |
+| `crates/lb-web` | Browser client (WASM), served by the server at `/app` (docs/web.md) |
+| `crates/lb-ai` | Client for a language model on this computer (`lb ask`, `lb explain`) |
+| `fuzz/`, `tests/conformance/`, `tests/goldens/`, `tests/e2e/` | Fuzz targets and corpora, the terminal conformance suite (docs/conformance.md), images of the window (docs/goldens.md), end-to-end tests |
+| `bench/`, `scripts/`, `packaging/`, `assets/`, `skills/` | Benchmarks, build and release scripts, the app bundle and the Linux archives, the icon, the skill for agents |
 
 ## Runtime layout
 
@@ -70,10 +68,21 @@ Two kinds of frames share one connection:
   `u8 5, u32 LE pane, u32 LE bytes`, counting the payloads of kind 1 output and kind 3 snapshot frames after
   their 5-byte header (decoded `pane.output`/`pane.resync` bytes for JSON clients). Output past the window
   waits in that pane's server-side hold, so it never delays control messages or other panes; a hold past
-  4 MiB is dropped and the pane resyncs (the snapshot is sent regardless of credit and counts as in flight).
+  its limit is dropped and the pane resyncs from a snapshot.
   Acks for unknown panes or beyond what is in flight are clamped. Clients that never call `conn.flow` see no
   change. The GUI acks when a pane's parser has consumed the bytes (`LB_FLOW=0` turns it off,
   `LB_FLOW_WINDOW` sets the window).
+  - (v1.0) What is in flight or held is shown before the answer to ctrl+c. So the server measures by the
+    acks how much a client takes in a second, over at least 250 ms and only while output waits for it, and
+    keeps the window (64 KiB up to the one granted) and the hold (64 KiB to 4 MiB) to about that. A
+    snapshot counts as in flight, waits until at most half the window is, and comes at most every 0.5 s.
+    A client may ack as late as it likes: after 5 s without an ack it gets its whole window.
+  - (v1.0) `conn.flow {"window": n, "lines": m}`: resync snapshots with at most `m` lines of history, and
+    with fewer on a slow link, so that one takes about half a second. When older lines were left out, the
+    snapshot ends in `OSC 7711 ; has=<letters> ST` with an `h` among the letters; `pane.attach` gets them.
+    The page asks for 5,000 lines, `lb attach` and `lb ssh` for none: their terminal has its own history.
+  - (v1.0) A snapshot is made on a thread of its own. Neither the I/O loop nor a runtime thread waits for it:
+    output that comes meanwhile is sent right after it (`PaneRt::packed`, `FeedQ::send_rest`).
 - Compressed snapshots (optional, additive, v0.8): after `conn.binary {"deflate": true}` snapshots from 4 KiB
   on come as raw deflate: resyncs as binary kind 6 (`u8 6, u32 LE pane, deflate`) instead of kind 3, and
   `pane.attach` answers `snapshot_z_b64` instead of `snapshot_b64`. Acks count the compressed bytes.
@@ -127,10 +136,13 @@ Panes
 - `pane.label { target, label|null }`.
 - `pane.resize { target, cols, rows }` (client viewport; server resizes PTY; last writer wins).
 - `pane.input { target, data }` (UTF-8 string) or `{ target, data_b64 }`.
-- `pane.attach { target }` → `{ pane: Pane, snapshot_b64 }`. snapshot = bytes that, written into a fresh
+- `pane.attach { target, lines?, bytes? }` → `{ pane: Pane, snapshot_b64 }`. snapshot = bytes that, written into a fresh
   terminal of the same size, reproduce scrollback + current screen + cursor (lb-term `snapshot()`;
   exact with `feed_snapshot()`, see "Snapshots").
   After attach the client receives `pane.output` events for that pane. Attach is per-connection.
+  (v1.0) `lines`: the most history the snapshot has; `bytes`: history that would make it larger (compressed, if
+  the client asked for that) is left out. A client that names either acks the base64 text like output if it uses
+  flow control, and gets output that the server has not parsed yet, if that is much, with a resync right after.
   The result also carries `cell_px: [w, h]`, the cell size the pane's images are measured in
   (docs/graphics.md "Sizing"; the web client uses it).
 - `pane.detach { target }`.
@@ -185,7 +197,7 @@ Added in v0.2 to v0.4 (parameters: `lb api <method>`, which reads the server's `
   (used by `lb do`; not listed by `api.list`), `config.error { message }` (Lua host → server log; internal, not listed).
 - Panes: `pane.clear { target }`, `pane.feed { target, data|data_b64, flush? }`,
   `pane.tap { target, on? }`, `pane.reveal { target, line }`.
-- Sessions: `session.tree { session? }`, `session.export { session?, scrollback? }`, `session.import { doc, name?, run? }`.
+- Sessions: `session.tree { session? }`, `session.export { session?, scrollback? }`, `session.import { doc, name?, into?, run? }`.
 - Sharing and presence: `share.create`, `share.list`, `share.revoke`, `presence.set`, `presence.list` (docs/sharing.md).
 - TCP forwarding: `tcp.forward { channel, port, host? }`, `tcp.close { channel }` (binary kind 4).
 - History and search: `history.search`, `history.get`, `history.delete`, `history.prune`, `history.stats`,
@@ -209,7 +221,7 @@ Added in v0.6
   since, unread, bell, finished? }` (additive, omitted when empty). `attention.list { agents?, needs? }` →
   `{ panes: [{ pane, label, title, agent, state, reason, since, elapsed_s, attention, exit_code, last_line, cwd,
   session, tab }] }`;
-  a pane that asks something has `ask { id, lines, choices, text, enter, secret, cut? }`, and `attention.answer { target, ask,
+  a pane that asks something has `ask { id, wording, lines, begins?, choices, text, enter, secret, cut? }` once its screen has settled (until then `drawing: true`, and `answered: true` after an answer), and `attention.answer { target, ask,
   choice | text | enter }` (v0.9) types the answer if it still asks the same.
   `attention.ack { target }` clears unread/bell/finished. `wait` gains `until: "done"|"exit"|"idle"|"prompt"` and
   `fresh` (only a command that ends after the call counts) and its result gains `attention`. New event
@@ -284,6 +296,8 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
 terminal output: any terminal can show it. A terminal of the same size that takes it with
 `Terminal::feed_snapshot` (or `SnapshotReader`, in pieces) is then equal to the original in every
 cell, cursor, mode, stack, image and line of history, and stays equal with the output that follows.
+`Terminal::snapshot_last(n)` is the same with the newest `n` lines of history only, for a slow link; when that left
+older ones out, `has=h` at its end says so.
 
 A few states cannot be reached by output that starts on an empty screen: half a wide character in
 the last column, a soft wrap on the last row, a pending wrap on a row that already wraps, a cursor
@@ -307,12 +321,13 @@ they showed before. A program cannot send one, since only the first byte of a sn
   folds, selections and a change of width turn them back into plain rows first. No reader sees a
   difference: `cold_tests.rs` and the fuzz target `cold` compare with a terminal that never compresses.
 - Setting `scrollback_compress`, on by default, applies at once in both directions.
-- macOS malloc keeps the pages of freed rows. `ladybirdd` therefore starts itself over once, with the
+- macOS malloc keeps the pages of freed rows. The app sets `MallocSpaceEfficient=1` for the window in
+  Info.plist, and the window drops it at once (`lb-gui/src/main.rs`). `ladybirdd` for the same reason starts itself over once, with the
   same pid, as `MallocSpaceEfficient=1` is only read at that point (`lb-server/src/limits.rs`). Panes do
   not inherit it. With glibc the server calls `malloc_trim` after compressing or closing panes. In a
   Debian 13 container (aarch64), 20 full panes take 37.9 (35.6-40.1) MiB of PSS with the call and
   368.0 (353.7-380.9) without it; after closing them 9.4 (8.3-10.2) and
-  311.6 (263.9-318.9). RSS falls with it there. docs/agents/light-v7.md has all runs.
+  311.6 (263.9-318.9). RSS falls with it there.
 
 `bench/footprint.py`, physical footprint of `ladybirdd` in MiB, median (lowest-highest), Apple M4, full =
 11,000 lines printed into 10,000 of scrollback:
@@ -351,7 +366,7 @@ Lua API: `set bind unbind mode action on run send capture notify ui.pick ui.inpu
 
 ## GUI (`crates/lb-gui`, binary `ladybird`)
 
-Pure Rust, no web view, no immediate-mode toolkit. Goals: faster than Ghostty, Rex and Pi on
+Pure Rust, no web view, no immediate-mode toolkit. Goals: at least as fast as the fastest terminals in
 throughput, input latency, startup, idle CPU and memory; and a clean, quiet look.
 
 - Window/event loop: `winit`. Rendering: `wgpu` (Metal on macOS) with our own pipelines:
@@ -367,9 +382,9 @@ throughput, input latency, startup, idle CPU and memory; and a clean, quiet look
     forwards output, locks a pane briefly to build its damaged rows, and draws a key's echo in an early
     frame (`app/parse.rs`), so a flooding pane cannot delay typing in another. `LB_PARSE_THREAD=0` parses
     on the UI thread instead.
-- Module ownership: core agent (C) owns `app.rs main.rs model.rs render/ term/ layout/ net/ input/`
-  and the `ui.rs` primitive API; chrome agent (D) owns `chrome/ theme/` and builds on `ui.rs` only.
-- `ui.rs` (C defines, D consumes) — immediate drawing + hit testing for the chrome:
+- The core (`app.rs main.rs model.rs render/ term/ layout/ net/ input/`) implements the primitives in
+  `ui.rs`; the chrome (`chrome/ theme/`) builds on `ui.rs` and `model.rs` only.
+- `ui.rs`: immediate drawing + hit testing for the chrome:
   ```rust
   pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
   pub struct Rgba(pub [f32; 4]);
@@ -387,7 +402,7 @@ throughput, input latency, startup, idle CPU and memory; and a clean, quiet look
       fn push_clip(&mut self, r: Rect); fn pop_clip(&mut self);
   }
   ```
-  Chrome entry points (D implements, C calls each frame that needs a redraw):
+  Chrome entry points, which the core calls each frame that needs a redraw:
   `chrome::layout(window: Rect, state: &AppState) -> ChromeLayout { sidebar: Option<Rect>, tabbar: Rect, workspace: Rect, statusbar: Option<Rect> }`
   `chrome::draw(p: &mut dyn Painter, input: &Input, state: &AppState, l: &ChromeLayout) -> Vec<Intent>`
   `chrome::wants_keyboard(state: &AppState) -> bool` (an overlay has focus; keys go to chrome, not the pane).
@@ -421,32 +436,32 @@ Output human-readable by default, `--json` everywhere. The full, generated refer
   idle CPU 0 %; RSS < 60 MB with 10 panes; 50 panes without slowdown. Measure, do not assume.
 - No telemetry, no network calls except to configured servers.
 
-## Addendum 1 (lead, 2026-12-22): parity primitives, kept minimal
+## Terminal and workspace details
 
-No new components, no webview, no plugin host (customization = Lua `init.lua` + `lb` CLI/shell hooks only).
+No webview, no plugin host: customization is Lua `init.lua` and the `lb` CLI and shell hooks.
 
-**Terminal (B parses, A stores/exposes, C renders/acts)**
-- OSC 7 cwd (already in contract): new splits/tabs inherit it.
+**Terminal**
+- OSC 7 cwd: new splits and tabs inherit it.
 - OSC 8 hyperlinks: kept per cell (alacritty hyperlink ids); cmd+click opens. Hover shows the target URL in a small tooltip.
-- OSC 52 clipboard write only (read requests ignored, never answered). C writes it to the system clipboard; it works through SSH/tmux.
+- OSC 52 clipboard write only (read requests ignored, never answered). The window writes it to the system clipboard; it works through SSH/tmux.
 - OSC 133 shell integration (A/B/C/D markers, plus `D;<exit>`), tracked as **command blocks**:
   `Block { id: u64, prompt_line: i64, cmd_line: i64, output_start: i64, output_end: Option<i64>, exit_code: Option<i32>, command: Option<String> }`
   (absolute line numbers in scrollback-space). lb-term exposes `blocks()`. When markers exist, exit status comes from them, not heuristics.
   - The server ships zsh/bash/fish integration snippets. It injects them automatically for shells it spawns via ZDOTDIR / `--rcfile` / XDG wrappers, with no user file edits and opt-out with setting `shell_integration = false`.
-  - New methods: `pane.blocks { target, last?: n }` → `{ blocks }`; `pane.capture` gains `block: "last" | <id>` (that block's output only) and `lines` already exists.
+  - Methods: `pane.blocks { target, last?: n }` → `{ blocks }`; `pane.capture` takes `block: "last" | <id>` (that block's output only) or `lines`.
   - GUI actions: `block.prev`, `block.next` (scroll to prompts), `block.copy_output` (last or the block under the cursor). Failed blocks get a thin red mark in the gutter (no other decoration).
 - File links: detect `path:line[:col]` (also `path(line,col)`, `--> path:line:col`, `at path:line`) in visible text, relative to the pane cwd, existing files only (checked off the render thread, cached).
   - Cmd+click, or hint mode (action `hints.open`: label every link/path on screen with 1–2 letters, type to open), opens it.
-  - The handler is setting `open_handler`, a template with `{file} {line} {col}`. Default: `$VISUAL`/`$EDITOR` if it is a GUI-capable command such as `code -g {file}:{line}:{col}`, `zed {file}:{line}:{col}` or `subl`, else `open {file}`. Run it via the server for remote panes? No: the GUI opens local files only. Remote file links copy the path instead.
+  - The handler is setting `open_handler`, a template with `{file} {line} {col}`. Default: `$VISUAL`/`$EDITOR` if it is a GUI-capable command such as `code -g {file}:{line}:{col}`, `zed {file}:{line}:{col}` or `subl`, else `open {file}`. The GUI opens local files only; a file link in a remote pane copies the path.
 - Search: `search.open` → regex (Rust `regex` via alacritty RegexSearch) over the whole scrollback, run incrementally/off the frame path. It shows the match count (`3/41`) and prev/next (enter / shift+enter), plus a case toggle. There must be no jank on 100k-line scrollbacks.
 - Keyboard: the full kitty keyboard protocol (CSI > flags u push, CSI < u pop, CSI ? u query, CSI = flags u set; disambiguate, report events, alternates, all keys as escapes, associated text) plus xterm modifyOtherKeys fallback. Cmd/Ctrl/Shift+Enter, Ctrl+Tab and similar must reach TUIs distinctly when the app has asked for them.
 - Synchronized output (DEC mode 2026): the GUI does not present a pane's frame while it is inside a sync update (150 ms safety timeout). The snapshot preserves the mode.
 
 **Workspace**
-- Git info (A computes, read-only, off-thread, throttled to at most 1 per 2 s per repo, triggered by cwd change or a quiet period after a command finishes): `Pane.git: Option<GitInfo { repo: String, branch: Option<String>, dirty: bool, ahead: u32, behind: u32 }>` (additive `#[serde(default)]`).
+- Git info (the server computes it, read-only, off-thread, throttled to at most 1 per 2 s per repo, triggered by cwd change or a quiet period after a command finishes): `Pane.git: Option<GitInfo { repo: String, branch: Option<String>, dirty: bool, ahead: u32, behind: u32 }>` (additive `#[serde(default)]`).
   - Use a fast read: parse `.git/HEAD`, plus `git status --porcelain=v2 --branch -uno` with a timeout, run with low priority. No libgit2 unless measured faster.
-  - D shows `repo · branch` plus a dot when dirty, in the sidebar and as a tab tooltip; the tab title stays clean.
-- CLI (E):
+  - The window shows `repo · branch` plus a dot when dirty, in the sidebar and as a tab tooltip; the tab title stays clean.
+- CLI:
   - `lb open [file[:line[:col]]]`: no argument opens the GUI; with a file it uses `open_handler` (the GUI's code and policy: `lb_common::open`); with an http(s)/mailto/file URL it opens what a click would.
   - `lb capture L --last-block | --block ID | -n N`; `lb blocks L`; `lb send`; `lb wait`; `lb notify`.
   - `lb diff L`: capture the last block and, if it looks like a unified diff, print it clean (for agent hand-off).

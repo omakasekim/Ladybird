@@ -15,7 +15,7 @@ Status words:
 |---|---|---|---|
 | macOS arm64 / x86_64 | built, run, full test suite | built, run | built, run |
 | Linux aarch64 (glibc ≥ 2.28) | built, run: container smoke test, plus the server's whole test suite | built, run: smoke test plus the CLI test suite | built, run: real window under Xvfb with Mesa (lavapipe Vulkan, llvmpipe GL) in a container, driven by xdotool ([live harness](#live-gui-harness-packaginglinuxlive)); unit tests run |
-| Linux x86_64 (glibc ≥ 2.28) | built, run: container smoke test under Docker's amd64 emulation | built, run: smoke test | built (release, links); not run |
+| Linux x86_64 (glibc ≥ 2.28) | built, run: the released archive installed, used and removed in a container under Docker's amd64 emulation | built, run: the same | built (release, links); starts and prints its version, no window yet |
 | FreeBSD x86_64 | checked | checked | checked |
 | Windows x86_64 (gnu) | checked | checked | checked |
 | Windows x86_64 (msvc) | not checked (needs an MSVC sysroot such as cargo-xwin) | not checked | not checked |
@@ -80,7 +80,7 @@ lb_term, lb_config, lb_server, lb_cli and lb_gui. Result: 747 passed, 0 failed, 
 
 | File | What |
 |---|---|
-| `make-tarball.sh` | Builds and packs `dist/ladybird-<ver>-<arch>-linux.tar.gz` plus a `.sha256`. On Linux it uses plain cargo. On macOS it cross-links with `cargo zigbuild` or `zig cc` (glibc floor 2.28). Flags: `--target`, `--no-gui`, `--skip-build`. |
+| `make-tarball.sh` | Builds and packs `dist/ladybird-<ver>-<arch>-linux.tar.gz` plus a `.sha256`. For the computer it runs on it uses plain cargo, and the programs need that computer's glibc or a newer one; the archive's README names the version. For another one (always on macOS) it cross-links with `cargo zigbuild` or `zig cc` (glibc floor 2.28). Flags: `--target`, `--no-gui`, `--skip-build`. |
 | `install.sh` | Shipped inside the tarball. Installs into `~/.local`, or `--prefix DIR`: binaries, desktop entry, hicolor icons (16 to 512 px plus SVG), AppStream metainfo and a systemd user unit. Supports `--uninstall`. Never uses sudo. |
 | `dev.ladybird.Ladybird.desktop` | Desktop entry (TerminalEmulator, StartupWMClass matches the app id). |
 | `dev.ladybird.Ladybird.metainfo.xml` | AppStream metadata. |
@@ -206,5 +206,7 @@ glibc 2.41).
 - No BSD or Windows GUI has run.
 - On Windows nothing has run: ConPTY output and input, pipe accept, console raw mode.
 - FreeBSD binaries have not run.
-- The x86_64 Linux test suite was not run (only the smoke test). The glibc 2.28 floor was checked
+- The x86_64 Linux window: it needs a display server and a graphics driver, and there is no amd64 image with Xvfb
+  and Mesa here. `packaging/linux/live/` builds one, which needs the network.
+- The x86_64 Linux test suite was not run (only the smoke test, on emulated hardware). The glibc 2.28 floor was checked
   from symbol versions, not by running on an old distribution.

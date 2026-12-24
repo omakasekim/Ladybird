@@ -54,7 +54,7 @@ lb.resume_rule("claude", { "claude", "--continue" })
 | `platform`, `home`, `version`, `recipes` | Read-only values (`recipes` lists the built-in recipe names). |
 
 `require("name")` loads `name.lua`, `name/init.lua` or `lua/name.lua` from the Ladybird home folder.
-`require("recipes.<name>")` loads a built-in recipe (agent-grid, review-loop, dev-stack, project, git-flow, notify-on-wait, ssh-hosts, theme-schedule, scratchpad, broadcast-input) unless `recipes/<name>.lua` exists in the home folder. See docs/recipes.md and examples/init.lua.
+`require("recipes.<name>")` loads a built-in recipe (agent-grid, review-loop, dev-stack, project, git-flow, notify-on-wait, ssh-hosts, theme-schedule, scratchpad, broadcast-input, herdr-keys) unless `recipes/<name>.lua` exists in the home folder. See docs/recipes.md and examples/init.lua.
 
 ## Keys
 

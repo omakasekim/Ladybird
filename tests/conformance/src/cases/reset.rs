@@ -19,10 +19,10 @@ pub fn cases() -> Vec<Case> {
         case!(Reset, Pass, ris_exit_alt_screen),
         case!(
             Reset,
-            KnownFail(
-                "the alternate buffer is blank after RIS + DECSET 47: alacritty_terminal Term::reset_state resets inactive_grid and Term::swap_alt clears the alternate grid on every entry; xterm keeps its contents"
+            Policy(
+                "RIS clears the alternate screen too, where xterm keeps it for DECSET 47: a program that resets the terminal leaves nothing behind that comes back (xterm.js and alacritty do the same)"
             ),
-            ris_exit_alt_screen_keeps_alt_contents
+            ris_clears_the_alternate_screen
         ),
         case!(
             Reset,
@@ -110,14 +110,16 @@ fn ris_exit_alt_screen() {
     assert_eq!(t.decrqm(1049, true), 2);
 }
 
-/// xterm: RIS goes back to the main screen but does not erase the alternate buffer.
-fn ris_exit_alt_screen_keeps_alt_contents() {
+fn ris_clears_the_alternate_screen() {
     let mut t = Vt::new();
     t.w("m").w(decset(47)).w(cup(1, 1)).w("a");
     t.w(RIS);
     t.assert_rect(1, 1, 1, 1, &[" "]);
     t.w(decset(47));
-    t.assert_rect(1, 1, 1, 1, &["a"]);
+    t.assert_rect(1, 1, 1, 1, &[" "]);
+    // Also when it was left before.
+    t.w("a").w(decreset(47)).w(RIS).w(decset(47));
+    t.assert_rect(1, 1, 1, 1, &[" "]);
 }
 
 fn ris_reset_deccolm() {

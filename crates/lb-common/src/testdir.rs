@@ -5,6 +5,26 @@ use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+/// Where the folders with sockets in them are: directly in `/tmp`, because the path of a Unix
+/// socket has to be short (104 bytes on macOS), and the system's temporary directory there is long
+/// already. `scripts/gate.sh` names a folder of its own in `LB_TEST_TMP`, so that nothing stays
+/// behind when it is stopped in the middle of a test.
+pub fn short_root() -> PathBuf {
+    std::env::var_os("LB_TEST_TMP").map_or_else(|| "/tmp".into(), PathBuf::from)
+}
+
+/// Deletes a test's folder with everything in it. A program that is still on its way out may add a
+/// file in between (a shell writes its history last), so this is tried for a second.
+pub fn remove(dir: &Path) {
+    for _ in 0..50 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 
 /// Deleted with everything in it when dropped. Reads as the folder's path.
 #[derive(Debug)]
@@ -17,10 +37,9 @@ impl TestDir {
         TestDir::within(&std::env::temp_dir(), name)
     }
 
-    /// The same directly in `/tmp`: the path of a Unix socket has to be short (104 bytes on
-    /// macOS), and the system's temporary directory there is long already.
+    /// The same in [`short_root`], for sockets.
     pub fn short(name: &str) -> TestDir {
-        TestDir::within(Path::new("/tmp"), name)
+        TestDir::within(&short_root(), name)
     }
 
     fn within(parent: &Path, name: &str) -> TestDir {
@@ -38,13 +57,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        // A program that is still on its way out may add a file in between.
-        for _ in 0..5 {
-            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        remove(&self.0);
     }
 }
 
@@ -89,6 +102,32 @@ mod tests {
         .join();
         assert!(failed.is_err());
         assert!(!rx.recv().unwrap().exists());
+    }
+
+    /// As shells do when their server ends: they write into their home until they are gone.
+    #[test]
+    fn a_folder_that_still_gets_files_is_deleted_too() {
+        let dir = TestDir::short("busy").to_path_buf();
+        for round in 0..20 {
+            std::fs::create_dir_all(&dir).unwrap();
+            let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let writer = std::thread::spawn({
+                let (dir, started) = (dir.clone(), started.clone());
+                move || {
+                    started.wait();
+                    let t = std::time::Instant::now();
+                    let mut n = 0;
+                    while t.elapsed() < Duration::from_millis(30) {
+                        let _ = std::fs::write(dir.join(n.to_string()), "x");
+                        n += 1;
+                    }
+                }
+            });
+            started.wait();
+            remove(&dir);
+            writer.join().unwrap();
+            assert!(!dir.exists(), "round {round}");
+        }
     }
 
     #[test]

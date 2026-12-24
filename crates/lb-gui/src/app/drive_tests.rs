@@ -1,5 +1,5 @@
-//! Everyday tasks through the window's own input (docs/agents/daily-v9.md has the list), each on a
-//! real server in a folder of its own. `LB_DRIVE_OUT=dir` also writes what was on screen.
+//! Everyday tasks through the window's own input, each on a real server in a folder of its own.
+//! `LB_DRIVE_OUT=dir` also writes what was on screen.
 
 use super::*;
 use crate::chrome::data;
@@ -132,6 +132,85 @@ fn find_in_the_pane() {
     d.found(2, 2);
     d.key("escape");
     assert_eq!(d.complaints(), [""; 0]);
+}
+
+/// The count follows what the pane prints meanwhile; the match and the view stay where they are.
+#[test]
+fn the_find_count_follows_new_output() {
+    let Some(mut d) = Drive::new("findnew", SIZE, EN) else {
+        return;
+    };
+    let gate = d.app.home.join("user/go");
+    d.run("seq 1 200 | sed 's/^/row needle /'", "\nrow needle 200");
+    d.prompt();
+    // It prints as soon as the file is there, and once more a second time.
+    let wait = "for i in 1 2; do until [ -e go ]; do sleep .05; done; rm go; \
+                echo \"new n\"eedle $i; done";
+    d.app.test_clipboard = Some(format!("cd ~; {wait}"));
+    d.key("cmd+v");
+    d.key("enter");
+    d.key("cmd+f");
+    d.typed("needle");
+    d.found(201, 201);
+    for _ in 0..60 {
+        d.key("up");
+    }
+    d.found(141, 201);
+    let (line, view) = (d.current_line(), d.screen());
+    std::fs::write(&gate, "").unwrap();
+    d.found(141, 202);
+    assert_eq!(d.current_line(), line);
+    assert_eq!(d.screen(), view, "the view stays");
+    std::fs::write(&gate, "").unwrap();
+    d.found(141, 203);
+    // Down to the new ones.
+    d.key("cmd+a");
+    d.typed("new needle");
+    d.found(2, 2);
+    assert_eq!(d.current_line(), "new needle 2");
+    // A cleared pane has nothing left to find.
+    d.key("escape");
+    d.key("cmd+f");
+    d.found(2, 2);
+    let (server, pane) = d.app.focused_key().unwrap();
+    let num = d.app.panes[&(server.clone(), pane)].num;
+    let clear = b"PS1=; printf '\\033[H\\033[2J\\033[3J'\r";
+    d.app.net.input(&server, num, clear);
+    d.found(0, 0);
+    // An idle search costs nothing.
+    d.rest(300);
+    assert!(
+        !d.app.needs_redraw
+            && d.app.panes.values().all(|v| {
+                v.search
+                    .as_ref()
+                    .is_none_or(|s| s.search.is_done() && s.due().is_none())
+            })
+    );
+}
+
+/// A window that nobody sees draws once a second, and at once when it is seen again.
+#[test]
+fn a_hidden_window_hardly_draws() {
+    let Some(mut d) = Drive::new("hidden", SIZE, EN) else {
+        return;
+    };
+    d.rest(300);
+    let frames = |d: &mut Drive, ms: u64| {
+        let t = Instant::now();
+        let mut n = 0;
+        while let Some(left) = Duration::from_millis(ms).checked_sub(t.elapsed()) {
+            d.app.redraw();
+            n += usize::from(d.sleep(left));
+        }
+        n
+    };
+    assert!(frames(&mut d, 300) > 5);
+    d.app.on_window_event(WindowEvent::Occluded(true));
+    let n = frames(&mut d, 1500);
+    assert!((1..=2).contains(&n), "{n}");
+    d.app.on_window_event(WindowEvent::Occluded(false));
+    assert!(d.sleep(Duration::ZERO), "drawn at once");
 }
 
 #[test]
@@ -460,4 +539,93 @@ fn a_small_window() {
     d.key("escape");
     d.key("cmd+p");
     d.shot("small-palette");
+}
+
+/// Not a test: what a window at rest costs, with `LB_PANES` panes (1) of which `LB_PER_TAB` (all) are
+/// in one tab, each with 10,000 lines. The event loop sleeps as the real one does. `LB_SECS` (10) for
+/// each line.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement"]
+fn a_window_at_rest() {
+    fn env(name: &str, or: usize) -> usize {
+        std::env::var(name).map_or(or, |v| v.parse().unwrap())
+    }
+    fn cpu() -> Duration {
+        let mut u = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage fills the struct it is given.
+        let u = unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, u.as_mut_ptr()), 0);
+            u.assume_init()
+        };
+        let d = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+        d(u.ru_utime) + d(u.ru_stime)
+    }
+    let (n, secs) = (env("LB_PANES", 1), env("LB_SECS", 10));
+    let per = env("LB_PER_TAB", n);
+    let Some(mut d) = Drive::new("rest", (1600, 1000), EN) else {
+        return;
+    };
+    let call = |d: &mut Drive, method: &str, params: Value| {
+        let was = d.app.state.servers[LOCAL].panes.len();
+        let id = d.app.net.call(LOCAL, method, params);
+        d.app.calls.insert(id, Pending::Opened);
+        d.until(method, |a| a.state.servers[LOCAL].panes.len() == was + 1);
+    };
+    let ids = |d: &Drive| -> Vec<String> {
+        let mut v: Vec<_> = d.app.state.servers[LOCAL].panes.keys().cloned().collect();
+        v.sort_by_key(|p| p[1..].parse::<u32>().unwrap());
+        v
+    };
+    for i in 1..n {
+        let k = i % per;
+        if k == 0 {
+            let session = d.focus().session;
+            call(
+                &mut d,
+                "tab.create",
+                serde_json::json!({ "session": session }),
+            );
+        } else {
+            let all = ids(&d);
+            // Halves a pane of this tab, the largest first.
+            let level = usize::BITS - k.leading_zeros();
+            let target = &all[i - k + k - (1 << (level - 1))];
+            let direction = if level % 2 == 1 { "right" } else { "below" };
+            call(
+                &mut d,
+                "pane.split",
+                serde_json::json!({ "target": target, "direction": direction }),
+            );
+        }
+    }
+    for p in ids(&d) {
+        let data = "clear; seq -f 'line %.0f of ordinary output' 10000\r";
+        let params = serde_json::json!({ "target": p, "data": data });
+        d.app.net.call(LOCAL, "pane.input", params);
+    }
+    d.rest(3000 + 100 * n as u64);
+    let at_rest = |d: &mut Drive, what: &str| {
+        let (t, c) = (Instant::now(), cpu());
+        let (mut frames, mut wakes) = (0, 0);
+        let all = Duration::from_secs(secs as u64);
+        while let Some(left) = all.checked_sub(t.elapsed()) {
+            frames += usize::from(d.sleep(left));
+            wakes += 1;
+        }
+        let used = (cpu() - c).as_secs_f64() / t.elapsed().as_secs_f64();
+        println!(
+            "rest.{what}: {n} panes, {} in view: cpu {:.2} %, {frames} frames, {wakes} wakes in {secs} s, {:.1} MiB",
+            d.app.panes.len(),
+            used * 100.0,
+            crate::perfbench::footprint_mib()
+        );
+    };
+    at_rest(&mut d, "quiet");
+    let busy = serde_json::json!({ "target": "p1", "data": "sleep 1000\r" });
+    d.app.net.call(LOCAL, "pane.input", busy);
+    d.rest(1500);
+    at_rest(&mut d, "a program runs");
+    d.app.on_window_event(WindowEvent::Occluded(true));
+    at_rest(&mut d, "a program runs, hidden");
 }

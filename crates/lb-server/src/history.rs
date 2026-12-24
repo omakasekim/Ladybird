@@ -8,8 +8,11 @@
 //! database: it applies the exclude patterns, redacts secrets, inserts in batched transactions,
 //! prunes by age and size, and answers queries.
 //!
-//! Store choice (measured, docs/agents/history-v3.md): SQLite with FTS5, a trigram index over
-//! commands (substring search) and a word index over output.
+//! Store choice, measured on an Apple M4 with 100,000 commands of about 1 KB of output each:
+//! SQLite with FTS5, a trigram index over commands (substring search) and a word index over
+//! output. One row costs 30 µs in batches; most searches take 0.2 to 3 ms, one that reads
+//! or matches everything up to 19 ms. A JSON-lines file scanned in memory was quicker to write,
+//! but kept every row resident and had neither retention nor filters.
 //!
 //! Settings (`ladybird.set { history = { ... } }`, all optional):
 //! `enabled` (true), `retention_days` (365, 0 = forever), `max_mb` (256), `output_lines` (20),
@@ -30,6 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod dates;
+use dates::Dates;
 
 /// Records waiting for the writer; beyond this they are dropped (never block the parser).
 const QUEUE: usize = 4096;
@@ -222,6 +228,8 @@ pub struct Record {
     pub cwd: Option<String>,
     pub exit: Option<i32>,
     pub start_ms: i64,
+    /// The same moment as time since the computer started ([`dates`]).
+    pub up_ms: Option<i64>,
     pub dur_ms: Option<i64>,
     pub pane: String,
     pub session: Option<String>,
@@ -321,7 +329,7 @@ enum Job {
 }
 
 struct Start {
-    wall_ms: i64,
+    clocks: crate::shareclock::Reading,
     at: Instant,
     cwd: Option<String>,
     branch: Option<String>,
@@ -485,7 +493,7 @@ impl History {
         self.starts.lock().insert(
             rt.num,
             Start {
-                wall_ms: now_ms(),
+                clocks: crate::shareclock::now(),
                 at: Instant::now(),
                 cwd,
                 branch,
@@ -536,20 +544,26 @@ impl History {
             let cwd = m.panes.get(&rt.num).map(|p| p.cwd.clone());
             (session, cwd)
         };
-        let (start_ms, dur_ms, cwd, branch) = match start {
+        let (clocks, dur_ms, cwd, branch) = match start {
             Some(s) => (
-                s.wall_ms,
+                s.clocks,
                 Some(s.at.elapsed().as_millis() as i64),
                 s.cwd,
                 s.branch,
             ),
-            None => (now_ms(), None, cwd_now.filter(|c| !c.is_empty()), None),
+            None => (
+                crate::shareclock::now(),
+                None,
+                cwd_now.filter(|c| !c.is_empty()),
+                None,
+            ),
         };
         let rec = Record {
             command,
             cwd,
             exit,
-            start_ms,
+            start_ms: i64::try_from(clocks.wall_ms).unwrap_or(i64::MAX),
+            up_ms: i64::try_from(clocks.up_ms).ok(),
             dur_ms,
             pane: rt.id.clone(),
             session,
@@ -601,10 +615,14 @@ impl History {
     pub fn search(&self, q: Query) -> ApiResult<Value> {
         let mut v = self.ask(|r| Job::Search(Box::new(q), r))?;
         v["dropped"] = json!(self.dropped.load(Ordering::Relaxed));
+        // The clock that `start` is on: the one of this computer, not of whoever reads it.
+        v["now"] = json!(now_ms());
         Ok(v)
     }
     pub fn get(&self, id: i64) -> ApiResult<Value> {
-        self.ask(|r| Job::Get(id, r))
+        let mut v = self.ask(|r| Job::Get(id, r))?;
+        v["now"] = json!(now_ms());
+        Ok(v)
     }
     pub fn delete(&self, q: Query, id: Option<i64>) -> ApiResult<Value> {
         self.ask(|r| Job::Delete(Box::new(q), id, r))
@@ -687,6 +705,7 @@ pub fn open_db(path: &Path) -> anyhow::Result<Connection> {
         "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;",
     )?;
     db.execute_batch(SCHEMA)?;
+    dates::upgrade(&db)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -800,6 +819,7 @@ fn writer(
         crate::log(&format!("history: prune: {e}"));
     }
     let mut last_prune = Instant::now();
+    let mut dates: Option<Dates> = None;
     let mut batch: Vec<Record> = Vec::with_capacity(BATCH);
     loop {
         let job = match deferred.pop_front() {
@@ -866,13 +886,16 @@ fn writer(
                 }
             }
             Job::Search(q, reply) => {
-                let _ = reply.send(search(&db, &q).map_err(|e| e.to_string()));
+                let r = look(&mut dates, &db).and_then(|d| search(&db, &q, d));
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
             Job::Get(id, reply) => {
-                let _ = reply.send(get(&db, id).map_err(|e| e.to_string()));
+                let r = look(&mut dates, &db).and_then(|d| get(&db, id, d));
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
             Job::Delete(q, id, reply) => {
-                let _ = reply.send(delete(&db, &q, id).map_err(|e| e.to_string()));
+                let r = look(&mut dates, &db).and_then(|d| delete(&db, &q, id, d));
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
             Job::Prune(reply) => {
                 let _ = reply.send(
@@ -882,7 +905,8 @@ fn writer(
                 );
             }
             Job::Stats(reply) => {
-                let _ = reply.send(stats(&db, &path).map_err(|e| e.to_string()));
+                let r = look(&mut dates, &db).and_then(|d| stats(&db, &path, d));
+                let _ = reply.send(r.map_err(|e| e.to_string()));
             }
         }
     }
@@ -890,6 +914,18 @@ fn writer(
         write_batch(&mut db, &mut batch, &path, &report);
     }
     let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+/// The start of entries on the clock as it is now, for one query.
+fn look<'a>(dates: &'a mut Option<Dates>, db: &Connection) -> anyhow::Result<&'a Dates> {
+    let now = crate::shareclock::now();
+    if let Some(d) = dates {
+        d.update(db, &now)?;
+    }
+    Ok(match dates {
+        Some(d) => d,
+        None => dates.insert(Dates::new(db, &now)?),
+    })
 }
 
 /// Write `batch` and empty it. On an error the records stay for the next try (at most
@@ -984,18 +1020,21 @@ fn insert(db: &Connection, batch: &mut [Record]) -> rusqlite::Result<()> {
     if batch.is_empty() {
         return Ok(());
     }
+    // The database may be a new one since the last batch (`replace_damaged`).
+    let now = crate::shareclock::now();
+    let boot = Dates::boot_of(db, &now)?;
     let tx = db.unchecked_transaction()?;
     {
         let mut st = tx.prepare_cached(
-            "INSERT INTO cmd(command, cwd, exit, start_ms, dur_ms, pane, session, host, branch, out_head, out_tail, out_lines)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO cmd(command, cwd, exit, start_ms, dur_ms, pane, session, host, branch, out_head, out_tail, out_lines, up_ms, boot)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         for r in batch.iter() {
             st.execute(rusqlite::params![
                 r.command,
                 r.cwd,
                 r.exit,
-                r.start_ms,
+                dates::started(r.start_ms, r.up_ms, &now),
                 r.dur_ms,
                 r.pane,
                 r.session,
@@ -1003,7 +1042,9 @@ fn insert(db: &Connection, batch: &mut [Record]) -> rusqlite::Result<()> {
                 r.branch,
                 r.head,
                 r.tail,
-                r.out_lines
+                r.out_lines,
+                r.up_ms,
+                r.up_ms.map(|_| boot)
             ])?;
         }
     }
@@ -1029,7 +1070,7 @@ fn like(s: &str) -> String {
 }
 
 /// WHERE clause and params for the filters (not the text query when it's a regex).
-fn filters(q: &Query) -> (String, Vec<Sql>) {
+fn filters(q: &Query, start: &str) -> (String, Vec<Sql>) {
     let mut w: Vec<String> = Vec::new();
     let mut a: Vec<Sql> = Vec::new();
     if let Some(text) = q.query.as_deref().filter(|_| !q.regex) {
@@ -1110,11 +1151,11 @@ fn filters(q: &Query) -> (String, Vec<Sql>) {
         }
     }
     if let Some(t) = q.since_ms {
-        w.push("start_ms >= ?".into());
+        w.push(format!("{start} >= ?"));
         a.push(Sql::Integer(t));
     }
     if let Some(t) = q.until_ms {
-        w.push("start_ms < ?".into());
+        w.push(format!("{start} < ?"));
         a.push(Sql::Integer(t));
     }
     if let Some(id) = q.before_id {
@@ -1129,8 +1170,10 @@ fn filters(q: &Query) -> (String, Vec<Sql>) {
     (clause, a)
 }
 
-const COLS: &str =
-    "id, command, cwd, exit, start_ms, dur_ms, pane, session, host, branch, out_lines";
+/// The columns of [`row_json`]; `start` is [`Dates::start`].
+fn cols(start: &str) -> String {
+    format!("id, command, cwd, exit, {start}, dur_ms, pane, session, host, branch, out_lines")
+}
 
 fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(json!({
@@ -1148,9 +1191,9 @@ fn row_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn search(db: &Connection, q: &Query) -> anyhow::Result<Value> {
+fn search(db: &Connection, q: &Query, dates: &Dates) -> anyhow::Result<Value> {
     let t = Instant::now();
-    let (clause, args) = filters(q);
+    let (clause, args) = filters(q, dates.start());
     let re = match (&q.query, q.regex) {
         (Some(r), true) => Some(build_regex(r).map_err(|e| anyhow::anyhow!(e.message))?),
         _ => None,
@@ -1164,8 +1207,10 @@ fn search(db: &Connection, q: &Query) -> anyhow::Result<Value> {
     // dedupe in Rust), stop at `limit` results.
     let stream = re.is_some() || q.unique;
     let sql_limit = if stream { i64::MAX } else { q.limit as i64 };
-    let sql =
-        format!("SELECT {COLS}{outcols} FROM cmd {clause} ORDER BY id DESC LIMIT {sql_limit}");
+    let sql = format!(
+        "SELECT {}{outcols} FROM cmd {clause} ORDER BY id DESC LIMIT {sql_limit}",
+        cols(dates.start())
+    );
     let mut st = db.prepare_cached(&sql)?;
     let mut rows = st.query(params_from_iter(args.iter()))?;
     let mut out = Vec::new();
@@ -1207,9 +1252,10 @@ fn search(db: &Connection, q: &Query) -> anyhow::Result<Value> {
     Ok(json!({ "entries": out, "scanned": scanned, "ms": t.elapsed().as_secs_f64() * 1000.0 }))
 }
 
-fn get(db: &Connection, id: i64) -> anyhow::Result<Value> {
+fn get(db: &Connection, id: i64, dates: &Dates) -> anyhow::Result<Value> {
     let mut st = db.prepare_cached(&format!(
-        "SELECT {COLS}, out_head, out_tail FROM cmd WHERE id = ?"
+        "SELECT {}, out_head, out_tail FROM cmd WHERE id = ?",
+        cols(dates.start())
     ))?;
     let mut rows = st.query([id])?;
     let Some(r) = rows.next()? else {
@@ -1221,14 +1267,14 @@ fn get(db: &Connection, id: i64) -> anyhow::Result<Value> {
     Ok(json!({ "entry": e }))
 }
 
-fn delete(db: &Connection, q: &Query, id: Option<i64>) -> anyhow::Result<Value> {
+fn delete(db: &Connection, q: &Query, id: Option<i64>, dates: &Dates) -> anyhow::Result<Value> {
     let n = match id {
         Some(id) => db.execute("DELETE FROM cmd WHERE id = ?", [id])?,
         None => {
             if q.regex {
                 anyhow::bail!("delete takes plain queries only");
             }
-            let (clause, args) = filters(q);
+            let (clause, args) = filters(q, dates.start());
             if clause.is_empty() {
                 anyhow::bail!("refusing to delete everything without a filter (use all=true)");
             }
@@ -1251,7 +1297,8 @@ fn db_bytes(db: &Connection) -> rusqlite::Result<u64> {
 
 /// Drop entries past the retention age, then the oldest until the database fits `max_bytes`.
 fn prune(db: &Connection, cfg: &Cfg) -> rusqlite::Result<u64> {
-    prune_at(db, cfg, now_ms())
+    let now = crate::shareclock::now();
+    prune_at(db, cfg, now_ms(), &Dates::new(db, &now)?)
 }
 
 #[cfg(test)]
@@ -1304,11 +1351,14 @@ fn clock_is_plausible(db: &Connection, now: i64) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
-fn prune_at(db: &Connection, cfg: &Cfg, now: i64) -> rusqlite::Result<u64> {
+fn prune_at(db: &Connection, cfg: &Cfg, now: i64, dates: &Dates) -> rusqlite::Result<u64> {
     let mut n = 0u64;
     if cfg.retention_days > 0 && clock_is_plausible(db, now)? {
         let cut = now - (cfg.retention_days as i64) * DAY_MS;
-        n += db.execute("DELETE FROM cmd WHERE start_ms < ?", [cut])? as u64;
+        n += db.execute(
+            &format!("DELETE FROM cmd WHERE {} < ?", dates.start()),
+            [cut],
+        )? as u64;
     }
     for _ in 0..64 {
         if db_bytes(db)? <= cfg.max_bytes {
@@ -1330,9 +1380,12 @@ fn prune_at(db: &Connection, cfg: &Cfg, now: i64) -> rusqlite::Result<u64> {
     Ok(n)
 }
 
-fn stats(db: &Connection, path: &Path) -> anyhow::Result<Value> {
+fn stats(db: &Connection, path: &Path, dates: &Dates) -> anyhow::Result<Value> {
     let (count, oldest, newest): (i64, Option<i64>, Option<i64>) = db.query_row(
-        "SELECT COUNT(*), MIN(start_ms), MAX(start_ms) FROM cmd",
+        &format!(
+            "SELECT COUNT(*), MIN({0}), MAX({0}) FROM cmd",
+            dates.start()
+        ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -1363,6 +1416,7 @@ mod tests {
             cwd: Some(cwd.into()),
             exit: Some(exit),
             start_ms,
+            up_ms: None,
             dur_ms: Some(5),
             pane: "p1".into(),
             session: Some("main".into()),
@@ -1733,7 +1787,7 @@ mod tests {
         h.close();
     }
 
-    /// Insert/search cost; numbers recorded in docs/agents/history-v3.md.
+    /// Insert and search cost; the module documentation has a result.
     /// `cargo test -p lb_server --release --lib history::tests::bench -- --ignored --nocapture`
     #[test]
     #[ignore]

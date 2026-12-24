@@ -1,4 +1,4 @@
-//! Bidi control sequences and right-to-left / complex-script text in the grid (bidi agent;
+//! Bidi control sequences and right-to-left / complex-script text in the grid (see
 //! docs/bidi.md). xterm has no bidi support, so these follow the Terminal WG recommendation
 //! "BiDi in Terminal Emulators" (Policy) and wcwidth (Pass). Display reordering itself is
 //! render-time only and tested in lb_term (bidi_tests.rs) and lb_gui (render/bidi_tests.rs).

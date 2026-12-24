@@ -83,6 +83,11 @@ const RULES: &[Rule] = &[
         &["asks something else now"],
         "lb attention shows the new question",
     ),
+    (
+        &["has its answer already"],
+        "its program has not gone on yet; lb capture PANE shows what it does",
+    ),
+    (&["is drawing something just now"], "try again in a moment"),
     // Layouts, sessions as files, configuration.
     (&["no saved layout"], "lb layout ls lists them"),
     (&["no layout "], "lb layout ls lists them"),

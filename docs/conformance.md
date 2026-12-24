@@ -2,7 +2,7 @@
 
 How closely `lb_term` (the pane emulator: alacritty_terminal 0.26 plus the forked vte parser
 in `crates/lb-term/src/vt/`) follows xterm and the DEC VT standards. The evidence is a suite of
-840 headless cases in `tests/conformance/` (crate `lb_conformance`).
+844 headless cases in `tests/conformance/` (crate `lb_conformance`).
 
 ```sh
 nice -n 15 cargo test -p lb_conformance                 # run everything, print the scoreboard
@@ -60,7 +60,8 @@ dispatch additions in the vte fork. Each one has cases in the suite.
 | DECSTR `CSI ! p` | ignored | soft reset (fork) |
 | SS2/SS3, LS2/LS3 (`ESC N/O/n/o`) | ignored | implemented (fork) |
 | DECCOLM `CSI ? 3 h/l` | cleared the screen and margins | ignored (xterm's default `c132` off); DECRQM ?3 = 4 |
-| 47 / 1047 / 1048 | treated as unknown | implemented; the cursor is shared between screens as in xterm |
+| 47 / 1047 / 1048 | treated as unknown | implemented; the cursor is shared between screens as in xterm; 47 keeps the alternate screen's text |
+| Tab stops when the width changes | cut off, and defaults in new columns | kept, also beyond the screen; TBC 3 clears those too |
 | HT with a pending wrap | line break | stays in the last column, wrap still pending |
 | CBT | stayed put with no stop to the left; kept a pending wrap | column 1; clears the wrap |
 | DECST8C `CSI ? 5 W` | no-op | stops every 8 columns |
@@ -74,7 +75,7 @@ dispatch additions in the vte fork. Each one has cases in the suite.
 | `CSI = flags ; mode u` (kitty) | changed the active flags, not the stack entry, so `CSI ? u` and later pops were wrong | changes the top entry |
 | `CSI > u` at stack depth 4096 | **panicked** (`title_stack.remove(0)` on the wrong stack): any program could crash the pane | bounded, no panic |
 | `CSI 16 t` | no reply | `CSI 6 ; h ; w t` (cell size) |
-| `CSI 22;1 t` / `23;1 t` | pushed/popped the window title | no-op (there is no icon title) |
+| `CSI 22;1 t` / `23;1 t` | pushed/popped the window title | no-op (there is no icon title). Vim 9.1 sends `22;2t 22;1t` and later `23;2t 23;1t` |
 | XTVERSION, DECRQSS, DECXCPR, DEC DSRs | no reply | fixed replies (SECURITY.md "Terminal replies") |
 | SGR-pixels mouse 1016 | unknown | mode tracked, `input::encode_mouse_px` encodes it |
 | DECLRMM `CSI ? 69 h/l`, DECSLRM `CSI Pl;Pr s` | ignored / SCOSC | left and right margins: printing, wrapping, LF/RI/IND/NEL, CR, BS, HT, CUF/CUB, CUP/CHA/VPA in DECOM, SU/SD, IL/DL, ICH/DCH, insert mode, DECALN, CPR, DECRQSS `s` |
@@ -124,20 +125,31 @@ compared.
 
 ## Not sure what xterm does
 
-There is no xterm on the machine these were written on. The points below follow the DEC manuals
-or memory of xterm's source, and were not compared with xterm itself.
+There is no xterm, no copy of its control sequence document and no esctest on the machine these were written on. The points
+below follow the DEC manuals or memory of xterm's source, and were not compared with xterm itself.
+What other sources there say (xterm.js 6 and its comments, terminfo's `xterm-new`) is noted.
+
+Settled in v1.0:
+
+- Cells erased by DECSED and DECSEL take the pen's background colour: terminfo says `bce` for xterm, and xterm.js
+  erases with the background in both, protected cells or not.
+- DECSTR puts ASCII back into all character sets: xterm.js does the same, and terminfo's `rs2` relies on `CSI ! p`.
+
+Still open:
 
 - Setting or resetting DECLRMM homes the cursor.
-- Cells erased by DECERA, DECSERA, DECSED and DECSEL take the pen's background colour.
+- Cells erased by DECERA and DECSERA take the pen's background colour, like all other erasing.
 - HT stops at the right margin; CBT does not stop at the left one.
 - ICH, DCH and an insert-mode print do nothing special outside the margins.
 - Mode 45 goes back only over a line that was wrapped; 1045 always, and from the top margin to the
-  bottom one.
-- Without DECNRCM the national sets other than UK print ASCII. DECSTR resets DECNRCM.
+  bottom one. xterm.js does the first too, but its source calls that a deliberate difference from xterm. Which
+  version of xterm it means is not said.
+- Without DECNRCM the national sets other than UK print ASCII. DECSTR resets DECNRCM. (xterm.js has no
+  mode 42 and always takes the national sets.)
 - XTRESTORE of a mode that was never saved does nothing.
 - DECRQSS for DECSLRM is answered even while DECLRMM is off.
 - DECFRA takes the characters 32 to 126 and 160 to 255.
-- `rgbi:` intensities are taken as linear steps, not corrected for a screen.
+- `rgbi:` intensities are taken as linear steps, not corrected for a screen. (xterm.js refuses `rgbi:`.)
 
 Checked against other terminals instead, with random programs on a small screen:
 
@@ -151,13 +163,6 @@ Checked against other terminals instead, with random programs on a small screen:
   line drawing where the VT100 has a blank. The programs move the cursor after a reverse wrap,
   because xterm.js counts a pending wrap as one more column.
 
-## Open items
-
-- `lb-gui` `app/mouse.rs` still calls `encode_mouse`. To honour mode 1016 it has to call
-  `lb_term::input::encode_mouse_px` with the pointer's pixel position in the pane.
-- `crates/lb-web/src/emu.rs` does not have margins, protection, rectangles, national sets and
-  reverse wraparound. It notices them and asks the server for a snapshot (docs/web.md).
-
 <!-- scoreboard:start (generated by `LB_CONFORMANCE_WRITE=1 cargo test -p lb_conformance`) -->
 
 | Area | Passed | Passed (policy) | Failed | Not supported | Cases |
@@ -165,30 +170,22 @@ Checked against other terminals instead, with random programs on a small screen:
 | Cursor movement | 87 | 1 | 0 | 0 | 88 |
 | Margins and scrolling (DECSTBM, DECOM, DECSLRM) | 61 | 0 | 0 | 0 | 61 |
 | Erase / insert / delete | 121 | 1 | 0 | 0 | 122 |
-| Tabs | 43 | 0 | 2 | 0 | 45 |
+| Tabs | 46 | 0 | 0 | 0 | 46 |
 | Character sets | 35 | 0 | 0 | 5 | 40 |
 | SGR (incl. underline styles, 58/59) | 35 | 0 | 0 | 3 | 38 |
-| DECSET / SM modes | 47 | 3 | 1 | 3 | 54 |
+| DECSET / SM modes | 50 | 3 | 0 | 3 | 56 |
 | DECRQM | 36 | 4 | 0 | 28 | 68 |
 | Device reports (DA, DSR, CPR, XTVERSION, DECRQSS) | 54 | 1 | 0 | 2 | 57 |
 | OSC colour queries and sets | 53 | 3 | 0 | 8 | 64 |
-| XTWINOPS policy | 23 | 17 | 1 | 3 | 44 |
+| XTWINOPS policy | 24 | 18 | 0 | 3 | 45 |
 | Paste, focus, mouse encodings | 20 | 1 | 0 | 2 | 23 |
 | Kitty keyboard flags | 18 | 0 | 0 | 0 | 18 |
 | Synchronized output (2026) | 9 | 1 | 0 | 0 | 10 |
 | Character width and graphemes | 30 | 0 | 0 | 1 | 31 |
-| RIS / DECSTR | 47 | 0 | 1 | 1 | 49 |
+| RIS / DECSTR | 47 | 1 | 0 | 1 | 49 |
 | vttest-style screens | 16 | 0 | 0 | 0 | 16 |
 | Real PTY round trips | 11 | 1 | 0 | 0 | 12 |
-| **Total** | **746** | **33** | **5** | **56** | **840** |
-
-**Known failures**
-
-- Tabs `resize_wider_after_tbc_3_has_no_new_stops`: alacritty TabStops::resize gives every new column the default every-8 stops, even after TBC 3; xterm keeps one fixed tab-stop table, so cleared stops stay cleared
-- Tabs `resize_narrow_then_wide_keeps_custom_stop`: alacritty TabStops::resize truncates the table when narrowing and refills it with defaults when widening, so a custom stop beyond the narrow width is lost; xterm keeps it
-- DECSET / SM modes `decset_altbuf`: 47 switches screens but re-entering finds the alternate screen blank: alacritty_terminal Term::swap_alt always runs inactive_grid.reset_region(..) on entry (used by xterm::alt_screen_no_save); xterm 47 keeps the alternate buffer's contents
-- XTWINOPS policy `xterm_winops_push_icon_and_window_pop_icon`: CSI 22;0 t pushes window and icon titles as one entry on Term's single title stack: 23;1 t (icon only) is now a no-op, but the following 23;2 t then has no separate window entry to pop
-- RIS / DECSTR `ris_exit_alt_screen_keeps_alt_contents`: the alternate buffer is blank after RIS + DECSET 47: alacritty_terminal Term::reset_state resets inactive_grid and Term::swap_alt clears the alternate grid on every entry; xterm keeps its contents
+| **Total** | **753** | **35** | **0** | **56** | **844** |
 
 **Not supported (the fallback is tested)**
 
@@ -280,9 +277,11 @@ Checked against other terminals instead, with random programs on a small screen:
 - XTWINOPS policy `xterm_winops_maximize`: CSI 9;Ps t (maximize) is ignored
 - XTWINOPS policy `xterm_winops_fullscreen`: CSI 10;Ps t (full screen) is ignored
 - XTWINOPS policy `xterm_winops_decslpp`: CSI Ps t with Ps >= 24 (DECSLPP, set lines per page) is ignored
+- XTWINOPS policy `xterm_winops_push_icon_and_window_pop_icon`: window and icon titles have a stack each, as in xterm.js, where xterm has one of pairs: Vim saves with 22;2 t and 22;1 t and restores in the same order, 23;2 t and then 23;1 t
 - XTWINOPS policy `sm_title_set_utf8_query_hex`: query modes (CSI > 2 t / > 3 t) only change title reports, which are never answered
 - Paste, focus, mouse encodings `paste_bracketed_strips_end_marker`: an end marker inside a bracketed paste is removed (xterm passes it through, letting pasted text escape the bracket)
 - Synchronized output (2026) `sync_large_update_is_bounded`: the buffer is bounded: an update that never ends is applied once it reaches alacritty's cap instead of growing memory
+- RIS / DECSTR `ris_clears_the_alternate_screen`: RIS clears the alternate screen too, where xterm keeps it for DECSET 47: a program that resets the terminal leaves nothing behind that comes back (xterm.js and alacritty do the same)
 - Real PTY round trips `pty_title_report_silent`: title report (CSI 21 t) is never answered
 
 <!-- scoreboard:end -->

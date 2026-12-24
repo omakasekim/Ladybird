@@ -149,11 +149,12 @@ pub fn cases() -> Vec<Case> {
         ),
         case!(
             Winops,
-            KnownFail(
-                "CSI 22;0 t pushes window and icon titles as one entry on Term's single title stack: 23;1 t (icon only) is now a no-op, but the following 23;2 t then has no separate window entry to pop"
+            Policy(
+                "window and icon titles have a stack each, as in xterm.js, where xterm has one of pairs: Vim saves with 22;2 t and 22;1 t and restores in the same order, 23;2 t and then 23;1 t"
             ),
             xterm_winops_push_icon_and_window_pop_icon
         ),
+        case!(Winops, Pass, xterm_winops_push_and_pop_as_vim_does),
         case!(Winops, Pass, xterm_winops_push_icon_pop_icon),
         case!(Winops, Pass, xterm_winops_pop_empty_stack_is_noop),
         case!(Winops, Pass, xterm_winops_pop_reports_title_event),
@@ -471,7 +472,7 @@ fn xterm_winops_push_icon_then_window_then_pop_both() {
     assert_eq!(t.t.title(), "win");
 }
 
-/// Pop icon only: the window title stays what it was set to after the push.
+/// Pop icon only: the window title stays what it was set to after the push, and can still be popped.
 fn xterm_winops_push_icon_and_window_pop_icon() {
     let mut t = Vt::new();
     t.w(osc("0;both"));
@@ -484,11 +485,17 @@ fn xterm_winops_push_icon_and_window_pop_icon() {
         "popping the icon name changed the window title"
     );
     t.w(t_("23;2"));
-    assert_eq!(
-        t.t.title(),
-        "x",
-        "the stack entry was already used up by the icon pop"
-    );
+    assert_eq!(t.t.title(), "both", "its own entry is still there");
+}
+
+/// What `vim` prints with 'title' and 'icon' set (t_ST, t_Si, t_RT, t_Ri).
+fn xterm_winops_push_and_pop_as_vim_does() {
+    let mut t = Vt::new();
+    set_title(&mut t, "shell");
+    t.w(t_("22;2")).w(t_("22;1"));
+    t.w(osc("2;file.rs - VIM")).w(osc("1;file.rs"));
+    t.w(t_("23;2")).w(t_("23;1"));
+    assert_eq!(t.t.title(), "shell");
 }
 
 fn xterm_winops_push_icon_pop_icon() {

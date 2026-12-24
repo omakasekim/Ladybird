@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const DIR: &str = "backups";
+/// In front of the name of a copy that is being made, and of the one it replaces.
+const NEW: &str = ".new-";
+const EARLIER: &str = ".old-";
 /// Copies kept, not counting this version's.
 const KEEP: usize = 4;
 /// How long the copy of another version is kept. (With a clock that jumps ahead they go early; the
@@ -31,11 +34,11 @@ const LONGEST: Duration = Duration::from_secs(14 * 86_400);
 const OLD: &str = "before-0.9";
 
 /// The version that saved this home last; `None` for one before 0.9. Outer `None`: there is no
-/// state yet.
+/// state yet, or none that can be read. A damaged file does not say who wrote it, but its copy does.
 fn saved_by(home: &Path) -> Option<Option<String>> {
-    let raw = std::fs::read(home.join(SNAPSHOT)).ok()?;
-    let v: Option<Value> = serde_json::from_slice(&raw).ok();
-    Some(v.and_then(|v| v.get("saved_by")?.as_str().map(String::from)))
+    let read = |f: &str| serde_json::from_slice(&std::fs::read(home.join(f)).ok()?).ok();
+    let v: Value = read(SNAPSHOT).or_else(|| read(PREVIOUS))?;
+    Some(v.get("saved_by").and_then(Value::as_str).map(String::from))
 }
 
 /// A version as a folder name. It comes from a file.
@@ -64,6 +67,7 @@ pub struct Found {
 
 /// Before the saved state is read: keep it if another version wrote it.
 pub fn on_start(home: &Path) -> Found {
+    tidy(&home.join(DIR));
     let Some(last) = saved_by(home).filter(|l| l.as_deref() != Some(VERSION)) else {
         return Found::default();
     };
@@ -132,11 +136,7 @@ pub fn on_stop(home: &Path) {
 fn keep(home: &Path, name: &str) -> std::io::Result<PathBuf> {
     let dir = home.join(DIR);
     crate::make_private_dir(&dir)?;
-    let (to, tmp) = (dir.join(name), dir.join(format!(".new-{name}")));
-    let clear = |p: &Path| match std::fs::remove_dir_all(p) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
+    let (to, tmp) = (dir.join(name), dir.join(format!("{NEW}{name}")));
     clear(&tmp)?;
     let made = (|| {
         crate::make_private_dir(&tmp)?;
@@ -168,10 +168,63 @@ fn keep(home: &Path, name: &str) -> std::io::Result<PathBuf> {
         let _ = clear(&tmp);
         return Err(e);
     }
-    clear(&to)?;
-    std::fs::rename(&tmp, &to)?;
+    // Deleting takes a while with many panes. The earlier copy is moved away first, so whenever this
+    // ends there is a whole one: [`tidy`] finishes what a killed server began.
+    let earlier = dir.join(format!("{EARLIER}{name}"));
+    clear(&earlier)?;
+    match std::fs::rename(&to, &earlier) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let _ = clear(&tmp);
+            return Err(e);
+        }
+        _ => {}
+    }
+    if let Err(e) = std::fs::rename(&tmp, &to) {
+        let _ = std::fs::rename(&earlier, &to);
+        let _ = clear(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = clear(&earlier) {
+        crate::log(&format!("backup: {}: {e}", earlier.display()));
+    }
     prune(&dir, name);
     Ok(to)
+}
+
+fn clear(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// After a server that was killed while it made a copy.
+fn tidy(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut left: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(NEW) || n.starts_with(EARLIER))
+        .collect();
+    // The earlier ones first: they say whether the new one was finished.
+    left.sort_by_key(|n| n.starts_with(NEW));
+    for n in left {
+        let path = dir.join(&n);
+        let done = match n.strip_prefix(EARLIER) {
+            // Killed between the two renames: the new copy was whole by then.
+            Some(name) if !dir.join(name).exists() => {
+                std::fs::rename(dir.join(format!("{NEW}{name}")), dir.join(name))
+                    .and_then(|()| clear(&path))
+                    .or_else(|_| std::fs::rename(&path, dir.join(name)))
+            }
+            _ => clear(&path),
+        };
+        if let Err(e) = done {
+            crate::log(&format!("backup: {}: {e}", path.display()));
+        }
+    }
 }
 
 /// A second name for the same file, or a real copy where there are no links or it is one itself.
@@ -240,6 +293,7 @@ fn prune(dir: &Path, just_made: &str) -> usize {
         .flatten()
         .filter(|e| e.file_name() != just_made && e.file_name() != VERSION)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     all.sort();
@@ -344,8 +398,9 @@ mod tests {
 
     #[test]
     fn only_the_newest_are_kept() {
-        let h = home("bk-many", "1.0.0", "s");
-        for v in ["1.0.0", "2.0.0", "3.0.0", "4.0.0", "5.0.0", "6.0.0"] {
+        // Versions that this program can never have again: the copy of its own is never deleted.
+        let h = home("bk-many", "0.1.0", "s");
+        for v in ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"] {
             write(&h, v, v);
             keep(&h, v).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -355,7 +410,62 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, ["3.0.0", "4.0.0", "5.0.0", "6.0.0"]);
+        assert_eq!(left, ["0.3.0", "0.4.0", "0.5.0", "0.6.0"]);
+    }
+
+    #[test]
+    fn a_damaged_state_is_not_taken_for_an_older_one() {
+        let h = home("bk-damaged", "", "theirs");
+        on_start(&h);
+        write(&h, VERSION, "mine");
+        std::fs::copy(h.join(SNAPSHOT), h.join(PREVIOUS)).unwrap();
+        on_stop(&h);
+        for damaged in ["", "{\"session\": \"mi"] {
+            // A file of its own: in place it would change the linked copy too.
+            std::fs::remove_file(h.join(SNAPSHOT)).unwrap();
+            std::fs::write(h.join(SNAPSHOT), damaged).unwrap();
+            assert_eq!(on_start(&h).notice, None, "{damaged:?}");
+            assert!(has(&h, VERSION, "mine"), "{damaged:?}");
+            assert!(has(&h, OLD, "theirs"), "{damaged:?}");
+        }
+        // Both: nobody knows.
+        std::fs::write(h.join(PREVIOUS), "").unwrap();
+        assert_eq!(on_start(&h).notice, None);
+        assert!(has(&h, VERSION, "mine") && has(&h, OLD, "theirs"));
+        // And one of another version is still seen to be that.
+        std::fs::write(h.join(PREVIOUS), "{\"saved_by\":\"99.1.0\"}").unwrap();
+        assert!(on_start(&h).notice.unwrap().contains("Ladybird 99.1.0"));
+    }
+
+    /// Every place where a server can be killed while it makes a copy, as it leaves the folder.
+    #[test]
+    fn a_copy_that_was_interrupted_is_finished_or_undone() {
+        let h = home("bk-half", VERSION, "first");
+        on_stop(&h);
+        let dir = h.join(DIR);
+        let (own, new, old) = (
+            dir.join(VERSION),
+            dir.join(format!("{NEW}{VERSION}")),
+            dir.join(format!("{EARLIER}{VERSION}")),
+        );
+        let make = |at: &Path, session: &str| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join(SNAPSHOT), format!("{{\"session\":\"{session}\"}}")).unwrap();
+        };
+        let only = |session: &str, when: &str| {
+            assert_eq!(on_start(&h).notice, None, "{when}");
+            assert!(has(&h, VERSION, session), "{when}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{when}");
+        };
+        std::fs::create_dir(&new).unwrap();
+        only("first", "while copying");
+        std::fs::rename(&own, &old).unwrap();
+        make(&new, "second");
+        only("second", "between the renames");
+        std::fs::create_dir(&old).unwrap();
+        only("second", "while deleting the earlier one");
+        std::fs::rename(&own, &old).unwrap();
+        only("second", "no new one after all");
     }
 
     // Windows does not open a folder as a file.

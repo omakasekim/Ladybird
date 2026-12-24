@@ -13,6 +13,7 @@
 //! Children get HOME, SHELL and LADYBIRD_NO_OSASCRIPT=1 (never a notification on screen).
 #![allow(dead_code)]
 
+use lb_common::testdir;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -49,8 +50,8 @@ pub struct Server {
 
 impl Server {
     pub fn start(name: &str) -> Server {
-        let home = PathBuf::from(format!(
-            "/tmp/lbc-{}-{}-{}",
+        let home = testdir::short_root().join(format!(
+            "lbc-{}-{}-{}",
             name,
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
@@ -232,7 +233,7 @@ impl Drop for Server {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.home);
+        testdir::remove(&self.home);
     }
 }
 

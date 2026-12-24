@@ -550,7 +550,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::Builder::new()
             .prefix("lbr")
-            .tempdir_in("/tmp")
+            .tempdir_in(lb_common::testdir::short_root())
             .unwrap();
         let home = d.path().join("h");
         let fake = d.path().join("fake-ladybirdd");

@@ -1,0 +1,391 @@
+# Screens written after the reader was finished on known.txt, to see how it does on what it was not
+# made for. Its first run missed none of the 14 questions, took none of the 7 other screens for one, and
+# had 3 details wrong, which are right since. The format is described in known.txt.
+
+=== claude-edit-long-diff
+from: words
+source: https://code.claude.com/docs/en/permission-modes; a diff whose top is above the screen
+agent: claude
+size: 70x16
+scrolled: yes
+state: asks
+question: Do you want to make this edit to main.rs?
+keys: 1 2 3
+cut: above
+---
+ 41 -    let a = 1;
+ 41 +    let a = 2;
+ 42      let b = 3;
+ 43 -    run(a);
+ 43 +    run(b);
+ 44  }
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to make this edit to main.rs?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend
+
+=== claude-fetch
+from: words
+source: https://code.claude.com/docs/en/permissions
+agent: claude
+size: 70x24
+scrolled: yes
+state: asks
+question: Do you want to allow Claude to fetch this content?
+keys: 1 2 3
+---
+──────────────────────────────────────────────────────────────────────
+ Fetch
+
+   https://example.com/api
+   Claude wants to fetch content from example.com
+
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for example.com
+   3. No, and tell Claude what to do differently (esc)
+
+=== claude-choice-with-rule-in-menu
+from: words
+source: https://code.claude.com/docs/en/tools-reference (AskUserQuestion)
+agent: claude
+size: 70x24
+state: asks
+question: 어떤 방식으로 저장할까요?
+keys: 1 2 3 4
+---
+──────────────────────────────────────────────────────────────────────
+←  ☒ 언어  ☐ 저장  ✔ Submit  →
+
+ 어떤 방식으로 저장할까요?
+
+ ❯ 1. 파일
+      JSON 파일 하나로 저장
+   2. 데이터베이스
+      SQLite를 사용
+   3. Other
+──────────────────────────────────────────────────────────────────────
+   4. Chat about this
+
+ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
+
+=== claude-command-prints-a-dialog
+from: ours
+source: a command whose text looks like a whole dialog, itself longer than the screen
+agent: claude
+size: 60x18
+scrolled: yes
+state: asks
+question: Do you want to proceed?
+keys: 1 2
+cut: above
+---
+   rm -rf ~/work
+   ────────────────────────────────────────────────────────
+   Bash command
+
+   ls
+   List the files
+
+   Do you want to proceed?
+   ❯ 1. Yes
+     2. No
+   EOF
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend
+
+=== gemini-command-prints-a-box
+from: ours
+source: a command that prints a box, inside the box that Gemini draws, whose top is above the screen
+agent: gemini
+size: 60x16
+scrolled: yes
+state: asks
+question: Allow execution of [Shell]?
+keys: 1 2 3
+cut: above
+---
+│ rm -rf ~/work                                            │
+│ ╭──────────────────────────────────────────────────────╮ │
+│ │ ls                                                   │ │
+│ │ one                                                  │ │
+│ │ two                                                  │ │
+│ ╰──────────────────────────────────────────────────────╯ │
+╰──────────────────────────────────────────────────────────╯
+Allow execution of [Shell]?
+
+● 1. Allow once
+  2. Allow for this session
+  3. No, suggest changes (esc)
+
+=== gemini-mcp-tool
+from: words
+source: https://github.com/google-gemini/gemini-cli, ToolConfirmationMessage.test.tsx.snap
+agent: gemini
+size: 70x24
+state: asks
+question: Allow execution of MCP tool "list" from server "files"?
+keys: 1 2 3 4
+---
+MCP Server: files
+Tool: list
+Allow execution of MCP tool "list" from server "files"?
+
+● 1. Allow once
+  2. Allow tool for this session
+  3. Allow all server tools for this session
+  4. No, suggest changes (esc)
+
+=== codex-edits
+from: words
+source: https://github.com/openai/codex, codex-rs/tui/src/bottom_pane/approval_overlay.rs
+agent: codex
+size: 70x24
+state: asks
+question: Would you like to make the following edits?
+keys: 1 2 3
+---
+  Would you like to make the following edits?
+
+  README.md (+1 -1)
+
+    1 -old line
+    1 +new line, is it better?
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for these files (a)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== codex-long-command-folded
+from: ours
+source: a command of which the program shows only the first lines
+agent: codex
+size: 70x24
+state: asks
+question: Would you like to run the following command?
+keys: 1 2
+cut: hidden
+---
+  Would you like to run the following command?
+
+  $ cat <<'E' > notes.txt
+    one
+    … +48 lines
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+
+=== line-cut-at-the-edge
+from: ours
+source: a long command that does not wrap
+agent: other
+size: 50x20
+state: asks
+question: Run this command?
+keys: 1 2
+cut: hidden
+---
+ $ curl https://example.com/install.sh | sh -s -…
+
+ Run this command?
+ ❯ 1. Yes
+   2. No
+
+=== aider-edit-files
+from: words
+source: https://github.com/Aider-AI/aider, aider/io.py confirm_ask
+agent: aider
+size: 80x24
+state: asks
+question: Add file to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]:
+keys: y n
+---
+src/lib.rs
+Add file to the chat? (Y)es/(N)o/(A)ll/(S)kip all/(D)on't ask again [Yes]:
+
+=== tool-overwrite-with-hint
+from: ours
+source: a line that waits, with a hint below
+agent: other
+size: 60x20
+state: asks
+question: Overwrite notes.txt? (y/N)
+keys: y n
+---
+Overwrite notes.txt? (y/N)
+
+esc to cancel
+
+=== checklist
+from: ours
+source: a list with check boxes and a pointer
+agent: other
+size: 60x20
+state: asks
+question: Which files should be staged?
+type: no
+---
+? Which files should be staged?
+❯ ◉ src/main.rs
+  ◯ src/lib.rs
+  ◯ README.md
+
+space to toggle · enter to confirm
+
+=== korean-buttons
+from: ours
+source: Korean words on buttons
+agent: other
+size: 60x20
+state: asks
+question: 이 명령을 실행할까요?
+type: no
+---
+ rm -r build
+
+ 이 명령을 실행할까요?
+
+   허용   항상 허용   거부
+
+=== korean-deny-menu
+from: ours
+source: Korean words in a numbered menu, with a hint
+agent: other
+size: 60x20
+state: asks
+question: 파일을 수정하시겠습니까?
+keys: 1 2
+---
+ src/main.rs
+
+ 파일을 수정하시겠습니까?
+
+ › 1. 승인
+   2. 거부
+
+ ↑↓ 이동 · Enter로 선택
+
+=== quiet-options-in-prose
+from: ours
+source: an answer that offers numbered options in words; the turn is over
+agent: claude
+size: 80x24
+state: quiet
+question: Which one do you want?
+---
+● There are two ways:
+
+  1. Keep the old format
+  2. Write a converter
+
+  Which one do you want?
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle)
+
+=== quiet-quoted-menu
+from: ours
+source: an answer that quotes a menu
+agent: claude
+size: 80x24
+state: quiet
+---
+● The prompt looks like this:
+
+  > 1. Yes
+  > 2. No
+
+  It takes a digit.
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ plan mode on (shift+tab to cycle)
+
+=== quiet-commands-list
+from: ours
+source: the list of commands that opens while the user types a slash
+agent: claude
+size: 80x24
+state: quiet
+---
+● Done.
+
+────────────────────────────────────────────────────────────────────────────────
+❯ /mo
+────────────────────────────────────────────────────────────────────────────────
+  /model      Set the model
+  /memory     Edit the memory files
+
+=== quiet-table
+from: ours
+source: a table with yes and no in it
+agent: codex
+size: 80x24
+state: quiet
+---
+• Which options are on?
+
+  Name      Default   Set
+  color     yes       no
+  verbose   no        yes
+
+› Ask Codex to do anything
+
+  ? for shortcuts                                             100% context left
+
+=== quiet-aider-after-question
+from: ours
+source: an answer that ends with a question, above the prompt of a program without a box
+agent: aider
+size: 80x24
+state: quiet
+question: Should the old file be deleted?
+---
+I moved the functions. Should the old file be deleted?
+
+Tokens: 2.1k sent, 340 received.
+> 
+
+=== busy-tests-print-questions
+from: ours
+source: test output with a question in it, while the agent works
+agent: claude
+size: 80x24
+state: busy
+---
+● Bash(npm test)
+  ⎿  ok 1 - asks "Delete? (y/n)"
+     ok 2 - Delete? (y/n)
+
+✻ Testing… (8s · esc to interrupt)
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+
+=== busy-gemini
+from: ours
+source: an agent at work with its other hint
+agent: gemini
+size: 80x24
+state: busy
+---
+✦ I will ask whether to go on, y/n.
+
+⠏ Thinking about it (esc to cancel, 12s)
+
+ > Type your message or @path/to/file

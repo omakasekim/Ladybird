@@ -50,7 +50,7 @@ synchronous, single-binary CLI.
 | `session_tree` | `session?` | The fork forest (same as `lb tree --json`) |
 | `attention` | `agents?`, `all?` | Panes that need the user (docs/attention.md): `attention.need` (approval, input, stalled, bell, prompt), `unread`, `bell`, `finished` (exit code), with state, `last_line`, `elapsed_s`, session and tab. `all` includes quiet panes |
 | `ack_attention` | `target` | Clears unread, bell and finished on a pane, as if the user looked at it |
-| `pending_prompts` | none | Agents in `waiting`, with the prompt text taken from their screen. Answer one with `send` |
+| `pending_prompts` | none | Agents in `waiting`, with the question in full as `prompt`; `missing` says why a part of it, or all, is not there (then read the pane first): "it has got an answer, and has not gone on yet" means do not answer it again. Answer one with `send` |
 | `spawn_agent` | `kind`, `prompt?`, `label?`, `worktree?` (true or a name), `base?`, `cwd?`, `split?`, `target?`, `session?`, `args?`, `bin?` | Starts an agent with its resume rule. With `worktree`, in a new git worktree on branch `lb/NAME` (docs/plans.md) |
 | `finish_agent` | `target`, `mode?` (report, merge, pr, discard), `into?`, `commit?`, `keep?`, `force?` | Finishes an agent's worktree. `discard` refuses unmerged work and `merge` refuses a dirty main checkout unless `force`; `pr` never force-pushes and needs `gh` |
 | `plan_run` | `plan` (TOML text) or `path`, `cwd?` | Starts a plan (a DAG of commands and agents) in the background and returns its id |
@@ -186,7 +186,9 @@ Imported files are treated as untrusted:
 
 Server methods (additive, `lb api` lists them): `pane.fork {target, direction?, label?, block?}`,
 `run {..., target?, resume?, agent?, lineage?}`, `session.tree {session?}`,
-`session.export {session?, scrollback?}` and `session.import {doc, name?, run?}`.
+`session.export {session?, scrollback?}` and `session.import {doc, name?, into?, run?}`. With `into` (id
+or name of a session) the tabs are added to that session, and what it shows stays as it is.
+`lb import herdr` builds its sessions this way ([moving-from-herdr.md](moving-from-herdr.md)).
 
 ## 3. Agent supervisor
 
@@ -197,7 +199,7 @@ lb agent spawn claude|codex|gemini|agy [--prompt TEXT | --prompt-file F] [--labe
                [--worktree [NAME] [--worktree-root DIR] [--base REF]] [-- EXTRA ARGS]
 lb agent finish PANE|NAME [--merge|--pr|--discard] [--into BRANCH] [--commit [MSG]] [--keep] [--force]
 lb agent worktrees
-lb agent ls [--all]
+lb agent [ls [--all]]    # what each does, what it waits for, since when
 lb agent watch [--on-waiting CMD] [--on-failed CMD] [--on-done CMD] [--on-change CMD] [--all] [--count N]
 lb agent pending
 lb agent answer PANE KEYS [--enter] [--raw] [--force]

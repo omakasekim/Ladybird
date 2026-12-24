@@ -642,16 +642,26 @@ impl FleetView {
         let foot = self.foot(cx, w);
         let rows = rows(foot.height);
         self.list.clamp(n, rows);
-        let body = if n == 0 {
+        // No fleet: one sentence under the title, and nothing below it.
+        let none = self.shown(st).is_none();
+        let head = if none { 40.0 } else { HEADER_H };
+        let body = if none && foot.height <= 12.0 {
+            48.0
+        } else if n == 0 {
             72.0
         } else {
             rows as f32 * ROW + 8.0
         };
-        let r = Rect::new(x, top, w, HEADER_H + 2.0 * HAIRLINE + body + foot.height);
+        let below = if none && foot.height <= 12.0 {
+            0.0
+        } else {
+            HAIRLINE + foot.height
+        };
+        let r = Rect::new(x, top, w, head + HAIRLINE + body + below);
         self.panel = r;
         let t = cx.t;
         widgets::panel(cx.p, r, t);
-        let (header, rest) = r.take_top(HEADER_H);
+        let (header, rest) = r.take_top(head);
         let mut pressed = self.draw_header(cx, header);
         let (line, rest) = rest.take_top(HAIRLINE);
         cx.p.rect(line, 0.0, t.hairline);
@@ -671,9 +681,11 @@ impl FleetView {
                 );
             }
         }
-        let (line, rest) = rest.take_top(HAIRLINE);
-        cx.p.rect(line, 0.0, t.hairline);
-        pressed = pressed.or(foot.draw(cx, rest, self.on));
+        if below > 0.0 {
+            let (line, rest) = rest.take_top(HAIRLINE);
+            cx.p.rect(line, 0.0, t.hairline);
+            pressed = pressed.or(foot.draw(cx, rest, self.on));
+        }
         if !keys {
             // As above.
         } else if let Some(b) = pressed {
@@ -878,10 +890,10 @@ impl FleetView {
         }
         cx.p.pop_clip();
         if self.list.top > 0 {
-            widgets::edge_fade(cx.p, area, false, t.surface);
+            widgets::row_fade(cx.p, area, false, t.surface);
         }
         if self.list.top + rows < n {
-            widgets::edge_fade(cx.p, area, true, t.surface);
+            widgets::row_fade(cx.p, area, true, t.surface);
         }
         if ticks {
             cx.want_redraw_in(1.0);

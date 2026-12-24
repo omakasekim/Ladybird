@@ -5,8 +5,10 @@
   scripts/gen-notices.py            write the file
   scripts/gen-notices.py --check    exit 1 when the file is out of date
 
-Offline: it reads `cargo metadata` and the crate sources cargo already has. It fails when a crate
-has neither a licence file nor a licence expression.
+It reads `cargo metadata` and the sources of the crates. After a first build cargo has only those for
+the computer it runs on, and fetches the rest here, in the versions and with the checksums of
+Cargo.lock; CARGO_NET_OFFLINE=true forbids that. It fails when a crate has neither a licence file nor a
+licence expression.
 """
 
 import json
@@ -32,17 +34,22 @@ NAMES = re.compile(r"^(un)?(licen[cs]e|copying|copyright|notice)", re.I)
 SKIP = {".rs", ".toml", ".py", ".sh", ".html"}
 
 
+def metadata(target):
+    """What cargo knows about the crates of one platform."""
+    cargo = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target],
+        cwd=REPO, stdout=subprocess.PIPE,
+    )
+    if cargo.returncode:
+        sys.exit(f"{target}: cargo could not read its crates (above). If they are missing: cargo fetch --locked")
+    return json.loads(cargo.stdout)
+
+
 def shipped():
     """{(name, version): package} for every third-party crate linked into a shipped program."""
     found = {}
     for target, roots in TARGETS.items():
-        meta = json.loads(
-            subprocess.run(
-                ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
-                 "--filter-platform", target],
-                cwd=REPO, check=True, stdout=subprocess.PIPE,
-            ).stdout
-        )
+        meta = metadata(target)
         packages = {p["id"]: p for p in meta["packages"]}
         nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
         members = set(meta["workspace_members"])

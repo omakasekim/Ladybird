@@ -169,16 +169,19 @@ fn main() -> ExitCode {
     c.work("snapshot compressed", row, || (), |()| cold.snapshot());
     let t = fed(&colour);
     c.work("text", row, || (), |()| t.text(true, None));
-    c.work(
-        "search",
-        row,
-        || (),
-        |()| {
-            let mut s = Search::new("needle|zzz+", None).expect("a valid pattern");
-            s.run(&t);
-            s.count()
-        },
-    );
+    let marked = fed(&unicode);
+    for (name, t) in [("search", &t), ("search unicode", &marked)] {
+        c.work(
+            name,
+            row,
+            || (),
+            |()| {
+                let mut s = Search::new("needle|zzz+", None).expect("a valid pattern");
+                s.run(t);
+                s.count()
+            },
+        );
+    }
     c.work("compress", row, || fed(&colour), Terminal::compact);
     c.work(
         "resize",

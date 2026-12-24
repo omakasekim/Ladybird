@@ -220,3 +220,76 @@ fn korean_finds_by_both_languages() {
     }
     i18n::set(prev);
 }
+
+/// An agent is found by its name, whatever its title says, also alone in its tab.
+#[test]
+fn agents_and_panes_are_found_by_name() {
+    let mut p = P::new();
+    let sv = p.st.servers.get_mut("local").unwrap();
+    let lone = sv.panes.get_mut("p5").unwrap();
+    lone.agent = Some(lb_proto::model::Agent::Claude);
+    lone.title = "Fix the login form".into();
+    for q in ["claude", "클로드"] {
+        let found = p.find(q);
+        for t in ["claude", "Fix the login form", "Agents overview"] {
+            assert!(found.iter().any(|x| x == t), "{q}: {t} not in {found:?}");
+        }
+    }
+    let found = p.find("에이전트 codex");
+    assert_eq!(
+        found.first().map(String::as_str),
+        Some("codex"),
+        "{found:?}"
+    );
+    // The action comes before the panes that the word finds as well.
+    let found = p.find("agent");
+    let at = |t: &str| found.iter().position(|x| x == t);
+    assert!(at("Agents overview") < at("codex"), "{found:?}");
+}
+
+#[test]
+fn keys_are_found_and_listed() {
+    let mut p = P::new();
+    for q in ["keys", "shortcuts", "단축키"] {
+        let found = p.find(q);
+        assert_eq!(
+            found.first().map(String::as_str),
+            Some("Keyboard shortcuts"),
+            "{q}"
+        );
+    }
+    let out = p.enter();
+    assert!(
+        !out.iter().any(|i| matches!(i, Intent::SetOverlay { .. })),
+        "{out:?}"
+    );
+    let (r, _) = p.frame(&Input::default());
+    assert!(r.has_text("Split right"));
+    let all: Vec<String> = p.c.finder.shown().map(str::to_owned).collect();
+    let keymap = &p.st.config.as_ref().unwrap().keymap;
+    assert!(!all.is_empty() && all.len() <= keymap.len(), "{all:?}");
+    // It narrows by typing, and a row does what it says.
+    assert_eq!(p.action("split right").0, "split.right");
+    // The next time it is the whole palette again.
+    p.st.overlays.palette = false;
+    p.frame(&Input::default());
+    p.st.overlays.palette = true;
+    p.frame(&Input::default());
+    assert!(p.c.finder.shown().count() > all.len());
+}
+
+#[test]
+fn a_chord_finds_what_it_does() {
+    let mut p = P::new();
+    let keys = &p.st.config.as_ref().unwrap().keymap;
+    let raw = keys
+        .iter()
+        .find(|b| b.action == "split.right")
+        .unwrap()
+        .keys
+        .clone();
+    assert_eq!(p.action(&raw).0, "split.right");
+    let mut hint = String::new();
+    crate::chrome::data::format_keys(&raw, &mut hint);
+    assert_eq!(p.action(&hint.to_lowercase()).0, "split.right");
+}

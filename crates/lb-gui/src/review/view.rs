@@ -508,14 +508,14 @@ impl ReviewView {
         let room = 460.0f32.min(panel.w - 32.0) - 40.0;
         let lines = cx.m.wrap(cx.p, &body, FONT_SM, Weight::Regular, room, 4);
         let extra = lines.len().saturating_sub(1) as f32 * 16.0;
-        let d = Self::dialog_rect(panel, 150.0 + extra);
+        let d = Self::dialog_rect(panel, 118.0 + extra);
         cx.p.rect(d, RADIUS_LG, t.surface);
         cx.p.border(d, RADIUS_LG, HAIRLINE, t.hairline);
         let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Bold);
         cx.m.draw_fit(
             cx.p,
             d.x + 20.0,
-            d.y + 18.0,
+            d.y + 16.0,
             &title,
             FONT_LG,
             Weight::Bold,
@@ -526,7 +526,7 @@ impl ReviewView {
             cx.m.draw_fit(
                 cx.p,
                 d.x + 20.0,
-                d.y + 22.0 + lh + i as f32 * 16.0,
+                d.y + 24.0 + lh + i as f32 * 16.0,
                 &body[*a..*b],
                 FONT_SM,
                 Weight::Regular,

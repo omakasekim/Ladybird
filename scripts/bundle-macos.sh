@@ -16,7 +16,8 @@ Options:
 
 Environment variables:
   OUT_DIR        Output directory for Ladybird.app (default: <repo>/dist).
-  TARGET_DIR     Directory containing release binaries (default: <repo>/target/release).
+  TARGET_DIR     Directory containing release binaries (default: release in CARGO_TARGET_DIR,
+                 or else in <repo>/target).
 EOF
 }
 
@@ -46,7 +47,7 @@ ICON_SRC="${REPO_ROOT}/assets/Ladybird.icns"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
 # Keep build-machine paths (home directory, checkout) out of the shipped binaries' panic messages.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$REPO_ROOT=. --remap-path-prefix=$HOME=~"
-TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/release}"
+TARGET_DIR="${TARGET_DIR:-${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/release}"
 
 if [[ ! -f "${CARGO_TOML}" ]]; then
 	printf 'Error: Cargo.toml not found at %s\n' "${CARGO_TOML}" >&2

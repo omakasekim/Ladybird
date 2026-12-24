@@ -14,6 +14,8 @@ use crate::i18n::Locale;
 use crate::model::{AiView, AppState, UiRequest};
 use crate::ui::Rect;
 
+mod shots;
+
 const SIZE: (f32, f32) = (720.0, 440.0);
 const NARROW: (f32, f32) = (440.0, 300.0);
 
@@ -61,7 +63,7 @@ fn scene(name: &str, th: Th, scale: f32, st: AppState) -> Scene {
         crop: None,
         locale: crate::i18n::Locale::En,
         frames: super::still(),
-        omit: None,
+        fault: None,
     }
 }
 
@@ -336,7 +338,7 @@ fn review(th: Th) -> Scene {
 index 1111111..2222222 100644\n\
 --- a/src/main.rs\n\
 +++ b/src/main.rs\n\
-@@ -1,6 +1,7 @@ fn main() {\n \
+@@ -1,5 +1,6 @@ fn main() {\n \
 fn main() {\n\
 -    println!(\"hi\");\n\
 +    println!(\"hello\"); // greet\n\
@@ -359,7 +361,7 @@ const REVIEW_CODE: &str = "diff --git a/crates/lb-term/src/scroll.rs b/crates/lb
 index 1111111..2222222 100644\n\
 --- a/crates/lb-term/src/scroll.rs\n\
 +++ b/crates/lb-term/src/scroll.rs\n\
-@@ -12,15 +12,17 @@ impl Viewport {\n     \
+@@ -12,9 +12,10 @@ impl Viewport {\n     \
 /// Rows above the live screen.\n     \
 #[inline]\n\
 -    pub fn scroll(&mut self, delta: i32) -> bool {\n\
@@ -373,8 +375,8 @@ return false; // nothing moved\n         \
 -        println!(\"scrolled {}\", next);\n\
 +        tracing::debug!(target: \"scroll\", offset = next, limit, \"scrolled to {} of {} (한글 로그)\", next, limit);\n         \
 self.offset = next;\n\
-@@ -70,6 +72,7 @@ mod tests {\n     \
-fn clamps_to_history() {\n\
+@@ -70,4 +71,5 @@ mod tests {\n     \
+fn clamps_to_history() {\n \
 \t\tlet mut v = Viewport::new(80, 24);\n\
 -        assert_eq!(v.scroll(-1), false);\n\
 +        assert!(!v.scroll(-1, HISTORY_MAX), \"the live screen is the end\");\n\
@@ -414,13 +416,29 @@ fn review_code(th: Th, scale: f32) -> Scene {
     sc
 }
 
+/// What git would say of `diff`: files, added and removed lines. Counted here, not with the reader of
+/// the popup, so that its list and its headline can disagree in a picture if one of them is wrong.
+fn diff_stat(diff: &str) -> (usize, usize, usize) {
+    let lines = |mark: char, header: &str| {
+        diff.lines()
+            .filter(|l| l.starts_with(mark) && !l.starts_with(header))
+            .count()
+    };
+    let files = diff
+        .lines()
+        .filter(|l| l.starts_with("diff --git "))
+        .count();
+    (files, lines('+', "+++ "), lines('-', "--- "))
+}
+
 fn review_of(name: &str, th: Th, scale: f32, diff: &'static str) -> Scene {
+    let (files, insertions, deletions) = diff_stat(diff);
     let wt = |name: &str| {
         serde_json::json!({
             "name": name, "label": format!("{name}-agent"), "pane": "p1",
             "branch": format!("lb/{name}"), "path": format!("/repo/.ladybird/worktrees/{name}"),
-            "repo": "/repo", "into": "main", "ahead": 2, "dirty": 0, "files": 3,
-            "insertions": 3, "deletions": 1
+            "repo": "/repo", "into": "main", "ahead": 2, "dirty": 0, "files": files,
+            "insertions": insertions, "deletions": deletions
         })
     };
     let list = serde_json::json!({ "worktrees": [wt("fix-a"), wt("fix-b")] }).to_string();
@@ -452,11 +470,15 @@ fn review_remote(th: Th, locale: Locale, ask: bool) -> Scene {
     use crate::review::source::Remote;
     let prev = crate::i18n::current();
     crate::i18n::set(locale);
+    let (files, insertions, deletions) = diff_stat(REVIEW_CODE);
     let attempt = |id: &str, dirty: u64| {
         serde_json::json!({
             "id": id, "state": "done", "cleaned": false,
             "worktree": { "branch": format!("lb/import-{id}"), "path": format!("/w/import-{id}") },
-            "work": { "commits": 2, "files": 3, "insertions": 9, "deletions": 5, "uncommitted": dirty },
+            "work": {
+                "commits": 2, "files": files, "insertions": insertions, "deletions": deletions,
+                "uncommitted": dirty,
+            },
         })
     };
     let list = serde_json::json!({ "fleet": {
@@ -895,7 +917,10 @@ pub fn all() -> Vec<Scene> {
     // Surfaces that the scenes above do not show, each in one theme and one language.
     for (name, th, locale, size) in [
         ("palette-search", Th::Dark, Locale::En, SIZE),
+        ("palette-keys", Th::Light, Locale::Ko, SIZE),
         ("picker", Th::Light, Locale::En, SIZE),
+        ("fleet-none", Th::Light, Locale::En, SIZE),
+        ("fleet", Th::Light, Locale::En, NARROW),
         ("history", Th::Light, Locale::Ko, SIZE),
         ("find-all", Th::Dark, Locale::En, SIZE),
         ("find-all", Th::Light, Locale::Ko, SIZE),
@@ -974,26 +999,34 @@ fn rendering_is_deterministic() {
     assert_eq!(d.pixels, 0, "{d:?}");
 }
 
-/// Whatever is not drawn fails the comparison, however small or faint it is. The badge counts and
-/// icons of the sidebar are some twenty pixels, far below `MAX_DIFF_FRACTION` of the window: a
-/// golden without the sidebar's "Overview" button went unnoticed that way, and later one without
-/// the active tab's background, five levels from the bar's.
+/// Whatever is missing, moved by a pixel, or a little off in its colour fails the comparison,
+/// however small or faint it is. The badge counts and icons of the sidebar are some twenty pixels, far
+/// below `MAX_DIFF_FRACTION` of the window, and the active tab is five levels from the bar.
 #[test]
-fn a_missing_control_is_noticed() {
+fn a_fault_in_any_control_is_noticed() {
+    use super::Fault;
     use crate::chrome::testing::{Op, Recorder};
-    for th in [Th::Dark, Th::Light] {
+    for (th, faults) in [
+        (
+            Th::Dark,
+            &[Fault::Missing, Fault::Moved(0.0, 1.0), Fault::Tinted(6)][..],
+        ),
+        (
+            Th::Light,
+            &[Fault::Missing, Fault::Moved(1.0, 0.0), Fault::Paler(0.75)],
+        ),
+    ] {
         let mut sc = chrome(th, 1.0);
-        let Ok(full) = super::render(&mut sc) else {
+        let Ok(golden) = super::render(&mut sc) else {
             println!("SKIP: no GPU adapter");
             return;
         };
-        let (golden, means) = (full.quantized(), full.means());
         let mut rec = Recorder::default();
         let cl = sc
             .chrome
             .layout(Rect::new(0.0, 0.0, sc.size.0, sc.size.1), &sc.state);
         sc.chrome.draw(&mut rec, &super::still()[0], &sc.state, &cl);
-        // The operations that `Scene::omit` counts, in the same order.
+        // The operations that `Scene::fault` counts, in the same order.
         let drawn: Vec<String> = rec
             .ops
             .iter()
@@ -1006,43 +1039,69 @@ fn a_missing_control_is_noticed() {
             })
             .collect();
         assert!(drawn.iter().any(|t| t == "Overview"), "{drawn:?}");
-        for (nth, what) in drawn.iter().enumerate() {
-            let mut sc = chrome(th, 1.0);
-            sc.omit = Some(nth);
-            let img = super::render(&mut sc).expect("rendered before");
-            let (d, _) = super::compare(&img, &golden).expect("same size");
-            // What something else covers, or has the colour of what is behind it, cannot be seen.
-            let step = |(a, b): (&u8, &u8)| a.abs_diff(*b);
-            let seen = img.rgb.iter().zip(&full.rgb).map(step).max() > Some(2);
-            assert!(
-                !seen || !d.ok() || super::compare_means(&img, &means).is_some(),
-                "{} without {what:?}: {d:?}",
-                sc.name
-            );
+        for fault in faults {
+            // A missing one for each; of the others every third is enough.
+            let step = if *fault == Fault::Missing { 1 } else { 3 };
+            let mut seen = 0;
+            for (nth, what) in drawn.iter().enumerate().step_by(step) {
+                let mut sc = chrome(th, 1.0);
+                sc.fault = Some((nth, *fault));
+                let img = super::render(&mut sc).expect("rendered before");
+                // What something else covers, or has the colour of what is behind it, cannot be seen.
+                let step = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+                if img.rgb.iter().zip(&golden.rgb).map(step).max() <= Some(2) {
+                    continue;
+                }
+                seen += 1;
+                let (d, _) = super::compare(&img, &golden).expect("same size");
+                assert!(
+                    !d.ok() || super::compare_strips(&img, &golden).is_some(),
+                    "{}: {fault:?} {what:?}: {d:?}",
+                    sc.name
+                );
+            }
+            assert!(seen * step * 2 > drawn.len(), "{fault:?}: only {seen}");
         }
     }
 }
 
 #[test]
-fn faint_and_tiny_differences_show_in_the_averages() {
+fn faint_and_tiny_differences_show_in_the_strips() {
     let grey = |c: u8| super::Image {
         w: 20,
         h: 12,
         rgb: vec![c; 20 * 12 * 3],
     };
     let a = grey(100);
-    let m = a.means();
-    assert_eq!((m.w, m.h), (3, 2), "the squares at the edges are smaller");
-    assert!(m.rgb.iter().all(|&c| c == 100));
-    assert_eq!(super::compare_means(&a, &m), None);
-    assert_eq!(super::compare_means(&grey(101), &m), None);
-    assert_eq!(super::compare_means(&grey(102), &m), Some(((0, 0), 2, 6)));
-    // Two pixels of the last square but one in the first row.
-    let mut b = grey(100);
-    for x in [12, 13] {
-        b.rgb[x * 3] = 200;
+    assert_eq!(super::compare_strips(&a, &a), None);
+    assert_eq!(super::compare_strips(&grey(101), &a), None);
+    // Three pieces in each of 12 rows, two in each of 20 columns.
+    assert_eq!(
+        super::compare_strips(&grey(102), &a),
+        Some(((0, 0), 2, 3 * 12 + 2 * 20))
+    );
+    // A one pixel line, five levels from what is behind it: across, and down.
+    let (mut across, mut down) = (grey(100), grey(100));
+    for i in 0..12 {
+        across.rgb[(9 * 20 + i) * 3] = 105;
+        down.rgb[(i * 20 + 13) * 3] = 105;
     }
-    assert_eq!(super::compare_means(&b, &m), Some(((8, 0), 3, 1)));
+    assert_eq!(
+        super::compare_strips(&across, &a),
+        Some(((0, 9), 5, 2 + 12)),
+        "a whole piece, a half one, and one of four pixels in every column"
+    );
+    assert_eq!(
+        super::compare_strips(&down, &a),
+        Some(((13, 0), 5, 2)),
+        "five levels in one pixel of eight are too little across"
+    );
+    let small = super::Image {
+        w: 1,
+        h: 1,
+        rgb: vec![100; 3],
+    };
+    assert_eq!(super::compare_strips(&small, &a), Some(((0, 0), 255, 1)));
 }
 
 #[test]
@@ -1095,27 +1154,30 @@ fn compare_counts_pixels_over_the_tolerance() {
     assert!(super::compare(&a, &c).is_none());
 }
 
+/// A golden is stored as it was rendered, with few colours (an indexed PNG) and with many.
 #[test]
-fn quantized_goldens_stay_within_the_tolerance() {
-    const { assert!(super::QUANT_ERR < super::CHANNEL_TOL) };
-    let rgb: Vec<u8> = (0..=255).collect();
-    let a = super::Image {
-        w: 1,
-        h: 256 / 3,
-        rgb: rgb[..255].to_vec(),
-    };
-    let q = a.quantized();
-    for (x, y) in a.rgb.iter().zip(&q.rgb) {
-        assert!(x.abs_diff(*y) <= super::QUANT_ERR, "{x} -> {y}");
+fn a_stored_golden_is_exact() {
+    for many in [false, true] {
+        let img = super::Image {
+            w: 40,
+            h: 20,
+            rgb: (0..40 * 20 * 3u32)
+                .map(|i| {
+                    if many {
+                        (i * 7 % 251) as u8
+                    } else {
+                        (i / 3 % 5 * 50) as u8
+                    }
+                })
+                .collect(),
+        };
+        let dir = super::workspace_dir().join(".scratch/goldens");
+        let path = dir.join(format!("roundtrip-{}-{many}.png", std::process::id()));
+        img.save(&path).expect("save");
+        let back = super::Image::load(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((back.w, back.h, back.rgb), (img.w, img.h, img.rgb));
     }
-    assert_eq!((q.rgb[0], q.rgb[254]), (0, 255));
-    // Indexed PNG round trip.
-    let dir = super::workspace_dir().join(".scratch/goldens");
-    let path = dir.join(format!("roundtrip-{}.png", std::process::id()));
-    q.save(&path).expect("save");
-    let back = super::Image::load(&path).expect("load");
-    let _ = std::fs::remove_file(&path);
-    assert_eq!((back.w, back.h, back.rgb), (q.w, q.h, q.rgb));
 }
 
 #[test]

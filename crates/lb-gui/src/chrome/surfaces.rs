@@ -209,6 +209,9 @@ pub fn all() -> Vec<Surface> {
             st.overlays.palette = true;
         })
         .typing("la"),
+        surface("palette-keys", |st| st.overlays.palette = true)
+            .key(Key::Enter)
+            .typing("shortcuts"),
         surface("palette-none", |st| st.overlays.palette = true).typing("qqqq"),
         surface("picker", |st| st.overlays.picker = true),
         surface("history", history),

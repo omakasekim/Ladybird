@@ -286,7 +286,7 @@ fn install_api(
                             ));
                         }
                     }
-                    // text = { bidi = "implicit" | "off" } (bidi agent; docs/bidi.md).
+                    // text = { bidi = "implicit" | "off" } (docs/bidi.md).
                     "text" => {
                         let LV::Table(tt) = v else {
                             return Err(lua_err("text must be a table { bidi = ... }"));

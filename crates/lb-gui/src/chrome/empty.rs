@@ -144,6 +144,7 @@ impl EmptyView {
         if !lines.is_empty() {
             let r = Rect::new(x, y, w, box_h - 12.0);
             cx.p.rect(r, RADIUS_SM, t.surface2);
+            cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
             for (i, (a, b)) in lines.iter().enumerate() {
                 cx.m.draw_fit(
                     cx.p,

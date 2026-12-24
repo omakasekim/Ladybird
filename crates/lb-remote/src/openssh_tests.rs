@@ -21,7 +21,7 @@ fn tempdir() -> tempfile::TempDir {
     // Short: Unix socket paths under it must stay below 104 bytes.
     tempfile::Builder::new()
         .prefix("lbo")
-        .tempdir_in("/tmp")
+        .tempdir_in(lb_common::testdir::short_root())
         .unwrap()
 }
 

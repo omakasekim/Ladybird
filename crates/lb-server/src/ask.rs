@@ -7,15 +7,29 @@
 //! lock of the pane, and one id answers once.
 //!
 //! Nobody approves what they were not shown: `lines` is the whole screen, and when that is not the
-//! whole question, `cut` says so ([`begins`] tells the cases apart).
+//! whole question, `cut` says so ([`begins`] tells the cases apart, [`folded`] finds what the agent
+//! itself left out).
+//!
+//! A question gets its id when the screen has settled, and keeps it until it is answered or gone:
+//! [`Standing`] knows which one that is.
 //!
 //! The lines and the choices come from the program and are only text. What is written into the pane
-//! is a digit, `y`, `n`, `yes` or `no` from the table below, or the one line the user typed.
+//! is a digit, one of the words of [`yes_no`], or the one line the user typed.
 
-use crate::attention::line_asks;
+mod keys;
+mod standing;
+
+pub use keys::Keys;
+pub(crate) use standing::Look;
+pub use standing::Standing;
+
 use crate::pty::PaneInner;
 use crate::server::{ApiErr, ApiResult, Server};
-use lb_proto::model::Need;
+use lb_proto::model::Agent;
+use lb_term::Terminal;
+use lb_term::question::{
+    self, MARKS, is_buttons, is_frame, line_asks, menu, pointer_list, unframed, yes_no,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,13 +41,13 @@ const FREE_ROWS: usize = 4;
 /// So many rows with text between a rule or the top of a box and the menu, and they are what the
 /// question is about. Fewer are the question alone, below the end of a diff or a command.
 const ABOUT: usize = 3;
-/// Rows of hints below a menu at most. With more, it is an old one that the program left behind.
-const HINTS: usize = 6;
 /// Longest typed answer, in chars.
 const MAX_TEXT: usize = 4000;
 /// Between a typed answer and its Enter: agents take a burst that ends in one for a paste, and
 /// put it into their input box as a line break.
 const ENTER_AFTER: Duration = Duration::from_millis(60);
+/// An answer waits so long at most for a screen on which something is being drawn.
+const DRAWN_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -47,7 +61,12 @@ pub struct Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
     pub id: String,
+    /// The same for all questions with the same words, whichever choice is marked: what somebody has
+    /// typed for one of them is an answer to the next as well.
+    pub wording: String,
     pub lines: Vec<String>,
+    /// Which of `lines` the question begins with, when that is known. Above is the conversation.
+    pub begins: Option<usize>,
     pub choices: Vec<Choice>,
     /// A typed line is an answer. Not in a menu, where its first digit would choose.
     pub text: bool,
@@ -65,25 +84,84 @@ pub enum Cut {
     Above,
     /// More text than [`MAX_BYTES`].
     Size,
+    /// The agent itself left out lines, or the end of one: `... 10 hidden (Ctrl+O) ...`.
+    Hidden,
 }
 
 /// The screen of a pane, as far as a question is concerned.
 #[derive(Clone, Debug, Default)]
 pub struct Screen {
-    /// Every row from the top to the last one with text.
+    /// Every line from the top to the last one with text ([`lb_term::question::lines`]).
     pub rows: Vec<String>,
+    /// The number that each of them has among all lines the pane ever had.
+    pub at: Vec<i64>,
     pub cols: usize,
+    pub height: usize,
     /// There is text above the top, and the screen is full: something may have been pushed off.
     pub above: bool,
-    /// The row where the output of the running command begins, if the shell says so (OSC 133)
+    /// Which of `rows` the output of the running command begins with, if the shell says so (OSC 133)
     /// and it is on the screen.
     pub command: Option<usize>,
+    /// In which of them the cursor stands behind a question.
+    pub waits: Option<usize>,
+    /// Who drew it, as far as is known: only some agents draw frames ([`begins`]).
+    pub agent: Option<Agent>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has read a screen ([`Screen::of`]).
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Screen {
+    /// Reads every cell of it: once it has settled, or for an answer, but not for each key.
+    pub fn of(term: &Terminal, agent: Option<Agent>) -> Screen {
+        #[cfg(test)]
+        READS.set(READS.get() + 1);
+        let (cols, height) = (usize::from(term.cols()), usize::from(term.rows()));
+        let history = term.history_size();
+        let top = term.first_abs_line() + history as i64;
+        let (at, rows): (Vec<i64>, Vec<String>) =
+            lb_term::question::lines(term).into_iter().unzip();
+        let broken = |l: &String| lb_term::question::width(l).saturating_sub(1) / cols.max(1);
+        let last = at.last().zip(rows.last());
+        let last = last.map_or(top - 1, |(at, l)| at + broken(l) as i64);
+        // Text that was erased below still counts as far as the cursor.
+        let used = last.max(term.cursor_abs_line()) + 1 - top;
+        Screen {
+            above: history > 0 && used + FREE_ROWS as i64 > height as i64,
+            command: term
+                .blocks_iter()
+                .next_back()
+                .filter(|b| b.output_end.is_none() && b.output_start >= top)
+                .and_then(|b| at.iter().position(|a| *a >= b.output_start)),
+            waits: cursor_asks(term)
+                .then(|| at.iter().rposition(|a| *a <= term.cursor_abs_line()))
+                .flatten(),
+            cols,
+            height,
+            at,
+            rows,
+            agent,
+        }
+    }
+}
+
+/// Whether the cursor stands behind a question (`Password:`, `Continue? `, `[y/N]`, `> `).
+pub fn cursor_asks(term: &Terminal) -> bool {
+    let c = term.cursor();
+    let Some(row) = c.row else { return false };
+    let text = term.row_text(row);
+    let before: String = text.chars().take(c.col).collect();
+    line_asks(&before)
 }
 
 impl Ask {
     fn json(&self) -> Value {
         let mut v = json!({
             "id": self.id,
+            "wording": self.wording,
             "lines": self.lines,
             "choices": self.choices.iter()
                 .map(|c| json!({ "key": c.key, "text": c.text }))
@@ -92,62 +170,41 @@ impl Ask {
             "enter": self.enter,
             "secret": self.secret,
         });
+        if let Some(n) = self.begins {
+            v["begins"] = json!(n);
+        }
         if let Some(c) = self.cut {
             v["cut"] = json!(match c {
                 Cut::Above => "above",
                 Cut::Size => "size",
+                Cut::Hidden => "hidden",
             });
         }
         v
     }
 }
 
-/// The question a pane waits with, if it does.
-pub fn current(inner: &PaneInner) -> Option<Ask> {
-    let need = inner.attn.current().need?;
-    if !matches!(need, Need::Approval | Need::Input) {
+/// The question of a pane that can be answered now, if there is one.
+pub fn current(inner: &mut PaneInner) -> Option<&Ask> {
+    let (term, agent) = (&inner.term, inner.agent);
+    if !inner.attn.asks() {
         return None;
     }
-    let term = &inner.term;
-    let height = usize::from(term.rows());
-    let mut rows = Vec::new();
-    term.screen_tail(height, &mut rows);
-    let history = term.history_size();
-    let top = term.first_abs_line() + history as i64;
-    let on_screen = |abs: i64| usize::try_from(abs - top).ok();
-    // Text that was erased below still counts as far as the cursor.
-    let used = rows
-        .len()
-        .max(on_screen(term.cursor_abs_line()).map_or(0, |r| r + 1));
-    let screen = Screen {
-        above: history > 0 && used + FREE_ROWS > height,
-        command: term
-            .blocks_iter()
-            .next_back()
-            .filter(|b| b.output_end.is_none())
-            .and_then(|b| on_screen(b.output_start)),
-        cols: usize::from(term.cols()),
-        rows,
-    };
-    Some(read(&screen, inner.attn.asked()))
+    inner.attn.question.offered(|| Screen::of(term, agent))
 }
 
-/// `current` for `attention.list`.
-pub fn list_entry(inner: &PaneInner) -> Option<Value> {
-    current(inner).map(|a| a.json())
-}
-
-fn frame(c: char) -> bool {
-    ('\u{2500}'..='\u{257f}').contains(&c)
-}
-
-/// The line without the border of a box around it. Its indentation stays.
-fn unframed(line: &str) -> &str {
-    let line = line.trim_end_matches(|c: char| c.is_whitespace() || frame(c));
-    let inner = line.trim_start_matches(|c: char| c.is_whitespace() || frame(c));
-    match line[..line.len() - inner.len()].rfind(frame) {
-        Some(i) => line[i..].trim_start_matches(frame),
-        None => line,
+/// Put it into the pane's row of `attention.list`. When a pane waits for an answer and there is none to
+/// give, the row says why.
+pub fn list_entry(inner: &mut PaneInner, row: &mut Value) {
+    if !inner.attn.asks() {
+        return;
+    }
+    if let Some(a) = current(inner) {
+        row["ask"] = a.json();
+    } else if inner.attn.question.answered() {
+        row["answered"] = json!(true);
+    } else {
+        row["drawing"] = json!(true);
     }
 }
 
@@ -169,27 +226,88 @@ fn indent(line: &str) -> usize {
 
 /// Read the question off a screen. `asked` tells two questions with the same words apart.
 pub fn read(screen: &Screen, asked: u64) -> Ask {
+    let (ask, text) = examine(screen);
+    Ask {
+        id: text.id(asked),
+        ..ask
+    }
+}
+
+/// The question on a screen without an id yet, and the rows that say which one it is.
+fn examine(screen: &Screen) -> (Ask, standing::Text) {
     let rows = &screen.rows;
     let mut text: Vec<String> = rows.iter().map(|l| clean(unframed(l))).collect();
     let last = text.iter().rposition(|l| !l.is_empty()).unwrap_or(0);
     let menu = menu(&text);
-    // Below a menu there are hints and status lines, which may change while it waits.
-    let (first, end) = menu.as_ref().map_or((last, last), |m| (m.first, m.last));
+    // Below the choices or the line that waits there are hints and status lines, which may change
+    // meanwhile. What is not understood can go on to the last line.
+    let (first, end) = match &menu {
+        Some(m) => (m.first, m.last),
+        None => question::find(rows, screen.cols)
+            .map(|q| (q.row, q.last))
+            .or(screen.waits.map(|r| (r, r)))
+            .unwrap_or((last, last)),
+    };
     let start = begins(screen, &text, first, end, menu.is_some());
     let choices = match &menu {
-        Some(m) => m.choices.clone(),
-        None => text.get(last).map_or_else(Vec::new, |l| yes_no(l)),
+        Some(m) => m
+            .items
+            .iter()
+            .map(|i| Choice {
+                key: i.number.to_string(),
+                text: i.text.clone(),
+                enter: false,
+            })
+            .collect(),
+        None => text.get(end).map_or_else(Vec::new, |l| words(l)),
     };
-    let line = text.get(last).is_some_and(|l| line_asks(l));
-    let can_type = menu.is_none() && (line || !choices.is_empty() || !pointer_menu(&text));
+    let line = text.get(end).is_some_and(|l| line_asks(l));
+    let shown = text.iter().rev().filter(|l| !l.is_empty());
+    // Which button is chosen is only seen by its colour: Enter would take one that nobody was shown.
+    let buttons = menu.is_none() && !line && shown.take(4).any(|l| is_buttons(l));
+    let pointed = pointer_list(&text).is_some();
+    let can_type = menu.is_none() && (line || !choices.is_empty() || !(buttons || pointed));
     let secret = can_type
-        && text.get(last).is_some_and(|l| {
+        && text.get(end).is_some_and(|l| {
             let l = l.to_lowercase();
             ["password", "passphrase", "passcode", "비밀번호", "암호"]
                 .iter()
                 .any(|w| l.contains(w))
         });
-    let id = question_id(rows, &text, &start, end, asked);
+    let mut which = standing::Text {
+        open: !matches!(start, Start::At(_)),
+        cut: start == Start::Cut || start == Start::Unknown && screen.above,
+        size: (screen.cols, screen.height),
+        drawn: (screen.cols, screen.height),
+        digits: menu.is_some(),
+        mark: match &menu {
+            Some(m) => m
+                .items
+                .iter()
+                .filter(|i| i.marked)
+                .map(|i| i.number.to_string())
+                .collect(),
+            None => {
+                let own = text.iter().take(end + 1).skip(first);
+                own.filter(|l| l.trim_start().starts_with(MARKS))
+                    .cloned()
+                    .collect()
+            }
+        },
+        screen: rows.clone(),
+        at: screen.at.clone(),
+        end,
+        ..standing::Text::default()
+    };
+    for (i, row) in covered(rows, &text, &start, end) {
+        which.own += usize::from(i >= first);
+        which.of.push(i);
+        which.full.push(rows[i].trim_end().to_string());
+        which.rows.push(row);
+    }
+    if !which.open {
+        which.sure = which.rows.len();
+    }
 
     // What all lines are indented by is the padding of the box.
     let pad = text
@@ -214,26 +332,37 @@ pub fn read(screen: &Screen, asked: u64) -> Ask {
         _ if from > start.row() => Some(Cut::Size),
         Start::Cut => Some(Cut::Above),
         Start::Unknown if screen.above => Some(Cut::Above),
+        _ if (start.row()..=end).any(|i| folded(screen, i)) => Some(Cut::Hidden),
         _ => None,
     };
-    let mut lines = text.split_off(from);
-    // One blank line between two parts is enough.
-    lines.dedup_by(|b, a| a.is_empty() && b.is_empty());
+    let known = matches!(start, Start::At(_)) && cut != Some(Cut::Size);
+    let mut lines: Vec<String> = Vec::new();
+    let mut begins = None;
+    for (i, l) in text.into_iter().enumerate().skip(from) {
+        // One blank line between two parts is enough.
+        if l.is_empty() && lines.last().is_none_or(String::is_empty) {
+            continue;
+        }
+        if known && i >= start.row() && !l.is_empty() {
+            begins.get_or_insert(lines.len());
+        }
+        lines.push(l);
+    }
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
-    if lines.first().is_some_and(String::is_empty) {
-        lines.remove(0);
-    }
-    Ask {
-        id,
+    let ask = Ask {
+        id: String::new(),
+        wording: which.wording(),
         lines,
+        begins,
         text: can_type,
-        enter: menu.is_none(),
+        enter: menu.is_none() && !buttons,
         choices,
         secret,
         cut,
-    }
+    };
+    (ask, which)
 }
 
 /// Where a question begins.
@@ -259,15 +388,29 @@ impl Start {
 /// Go up from the last row of a question to where it begins. An agent's conversation has nearly
 /// always scrolled, so text above the screen alone means nothing; what the question is drawn in does:
 ///
-/// - The sides of a box lead to its top, or off the screen.
-/// - A rule across the whole width is where a question without a box begins, and so is the top of a
-///   box that lies above the question. But a diff has a rule at its end too: with fewer than
-///   [`ABOUT`] rows below it, what the question is about is still to come.
+/// - The sides of a box around the choices lead to its top, or off the screen.
+/// - Claude draws a rule across the whole width above a question without a box. But a diff has a rule
+///   at its end too: with fewer than [`ABOUT`] rows below it, what the question is about is still
+///   to come.
+/// - Gemini draws a box around the command or the diff, above the question.
 /// - In a shell with OSC 133 the output of the running command is all that can belong to it.
+///
+/// What the question is about can contain a rule or a box as well: a command that prints one looks
+/// the same. So a frame that does not enclose the choices counts only for an agent that draws it, and
+/// only where that agent's own text cannot be: Claude indents all that is below its rule, and
+/// what Gemini shows is inside its box. Nothing that a command prints can be around the choices.
 fn begins(screen: &Screen, text: &[String], first: usize, last: usize, menu: bool) -> Start {
     if let Some(r) = screen.command.filter(|r| *r <= last) {
         return Start::At(r);
     }
+    let column = |row: &str| row.chars().take_while(|c| c.is_whitespace()).count();
+    // The question's own rows: the choices, and what stands right above them.
+    let own = first.saturating_sub(2)..=last;
+    let indented = screen.rows.iter().enumerate().all(|(i, r)| {
+        !own.contains(&i) || text.get(i).is_none_or(String::is_empty) || column(r) > 0
+    });
+    let rules = screen.agent == Some(Agent::Claude) && indented;
+    let boxes = screen.agent == Some(Agent::Gemini);
     let whole = |row: &str| {
         let row = row.trim_end();
         row.chars().count() + 2 >= screen.cols && row.chars().all(|c| matches!(c, '─' | '━' | '═'))
@@ -275,12 +418,14 @@ fn begins(screen: &Screen, text: &[String], first: usize, last: usize, menu: boo
     // Rows with text above the menu (or up to the question's own line), and in the box above it.
     let (mut about, mut inside) = (0, 0);
     let mut side: Option<usize> = None;
+    // The box of this side is around the choices.
+    let mut around = false;
     for i in (0..=last.min(screen.rows.len().saturating_sub(1))).rev() {
         let Some(row) = screen.rows.get(i) else {
             return Start::Unknown;
         };
         let counts = usize::from(!text[i].is_empty() && (i < first || !menu));
-        let col = row.chars().take_while(|c| c.is_whitespace()).count();
+        let col = column(row);
         let edge = row.trim_start().chars().next().unwrap_or(' ');
         if let Some(c) = side {
             if c == col && matches!(edge, '│' | '┃' | '║' | '├' | '┠' | '╟' | '┣' | '╠')
@@ -290,21 +435,21 @@ fn begins(screen: &Screen, text: &[String], first: usize, last: usize, menu: boo
                 continue;
             }
             side = None;
-            let found = about >= ABOUT || (inside > 0 && about > inside);
+            let trusted = around || (boxes && c == 0);
+            let found = trusted && (about >= ABOUT || (inside > 0 && about > inside));
             if c == col && matches!(edge, '╭' | '┌' | '┏' | '╔') {
                 if found {
                     return Start::At(i);
                 }
                 continue;
             }
-            if found {
-                return Start::At(i + 1);
-            }
+            // The sides end without a top: nothing says that this is where the box began.
         }
         if matches!(edge, '│' | '┃' | '║' | '╰' | '└' | '┗' | '╚') {
             side = Some(col);
+            around = i == last;
             inside = counts;
-        } else if whole(row) && about >= ABOUT {
+        } else if rules && whole(row) && about >= ABOUT {
             return Start::At(i);
         }
         about += counts;
@@ -316,41 +461,88 @@ fn begins(screen: &Screen, text: &[String], first: usize, last: usize, menu: boo
     }
 }
 
-/// The id of a question: a hash of its rows as they are on the screen, in full, from where it
-/// begins to the end of its menu. What is above does not matter then.
+/// Whether this row says that the agent left something out: folded lines, a list that goes on, or a
+/// line whose end did not fit.
+fn folded(screen: &Screen, row: usize) -> bool {
+    let Some(row) = screen.rows.get(row) else {
+        return false;
+    };
+    let row = row.trim_end_matches(|c: char| c.is_whitespace() || is_frame(c));
+    let l = unframed(row).trim().to_lowercase();
+    // The last column with text, inside a box or not.
+    let end = lb_term::question::width(row);
+    if l.ends_with('…') && end + 5 >= screen.cols {
+        return true;
+    }
+    let more = l.starts_with(['↓', '↑', '▼', '▲']) && (l.contains("more") || l.contains("더"));
+    let dots = l.contains('…') || l.contains("...") || l.contains("ctrl");
+    more || dots
+        && [
+            "hidden",
+            "more line",
+            "lines omitted",
+            "truncated",
+            "to expand",
+            "to show more",
+            "to see more",
+            "view all",
+            "show all",
+            "줄 더",
+            "줄 숨",
+            "줄 생략",
+            "모두 보기",
+            "펼치기",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+        || dots && lines_left_out(&l)
+}
+
+/// `… +12 lines`, `[… 12 lines]`.
+fn lines_left_out(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '(' | ')' | '…'))
+        .filter(|w| !w.is_empty() && *w != "...")
+        .collect();
+    let count = |w: &str| {
+        let w = w.trim_start_matches('+');
+        !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit())
+    };
+    words.len() <= 6
+        && words
+            .windows(2)
+            .any(|w| count(w[0]) && matches!(w[1], "line" | "lines" | "rows"))
+}
+
+/// The rows that say which question it is, as they are on the screen, in full, from where it begins to
+/// the end of its menu, each with its number. What is above does not matter then.
 ///
 /// When nothing says where it begins, every row above counts, for it may belong to the question,
 /// except what is no part of one: a row that is only a clock, or an agent's own spinner. Above a gap
 /// of two blank rows, digits and symbols do not count, so that a status line there can go on.
-/// Too much in the id costs a second look; too little would answer something else.
-fn question_id(rows: &[String], text: &[String], start: &Start, last: usize, asked: u64) -> String {
-    let mut hashed = asked.to_le_bytes().to_vec();
+/// Too much costs a second look; too little would answer something else.
+fn covered(rows: &[String], text: &[String], start: &Start, last: usize) -> Vec<(usize, String)> {
     let from = start.row();
     let whole = rows.get(from..=last).unwrap_or(rows);
-    let loose = !matches!(start, Start::At(_) | Start::Cut);
-    let gap = (loose)
+    let loose = *start == Start::Unknown;
+    let gap = loose
         .then(|| (1..whole.len()).rfind(|&i| text[i].is_empty() && text[i - 1].is_empty()))
         .flatten()
         .unwrap_or(0);
-    for (i, row) in whole.iter().enumerate() {
-        if loose && ticks(row) {
-            continue;
-        }
-        if i < gap {
-            hashed.extend(
-                row.chars()
-                    .filter(|c| c.is_alphabetic())
-                    .collect::<String>()
-                    .as_bytes(),
-            );
-        } else {
-            hashed.extend_from_slice(row.trim_end().as_bytes());
-        }
-        hashed.push(b'\n');
-    }
-    let mut id = crate::share::sha256_hex(&hashed);
-    id.truncate(24);
-    id
+    let counts = whole
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !(loose && ticks(row)));
+    counts
+        .map(|(i, row)| {
+            let row = if i < gap {
+                row.chars().filter(|c| c.is_alphabetic()).collect()
+            } else {
+                row.trim_end().to_string()
+            };
+            (from + i, row)
+        })
+        .collect()
 }
 
 /// A row that changes by itself: an agent's spinner line, or nothing but a clock.
@@ -362,132 +554,9 @@ fn ticks(row: &str) -> bool {
         || (row.contains(':') && row.chars().all(|c| c.is_ascii_digit() || c == ':'))
 }
 
-/// `❯ 2. No`.
-struct Item<'a> {
-    marked: bool,
-    number: u32,
-    text: &'a str,
-    /// Where the number is. What the item says goes on in rows that are indented further.
-    col: usize,
-}
-
-fn item(line: &str) -> Option<Item<'_>> {
-    let rest = line.trim_start();
-    let marks = rest.trim_start_matches(['❯', '›', '>', '●', '○', '◉', '•']);
-    let marked = marks.len() != rest.len();
-    let body = marks.trim_start();
-    let col = line.chars().count() - body.chars().count();
-    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
-    let (n, rest) = body.split_at(digits);
-    let rest = rest.strip_prefix(['.', ')'])?;
-    let text = rest.strip_prefix(' ')?.trim();
-    (!text.is_empty()).then_some(Item {
-        marked,
-        number: n.parse().ok()?,
-        text,
-        col,
-    })
-}
-
-struct Menu {
-    /// Row of the first item, and the last row of the last one.
-    first: usize,
-    last: usize,
-    choices: Vec<Choice>,
-}
-
-/// The last numbered menu: items 1, 2, … in order, one of them marked by the menu's cursor (a list in
-/// the agent's prose has none). A choice is all of its rows: nothing it says may be missing on a
-/// button.
-fn menu(lines: &[String]) -> Option<Menu> {
-    let mut items: Vec<(usize, Item)> = Vec::new();
-    for (i, l) in lines.iter().enumerate().rev() {
-        match item(l) {
-            Some(it)
-                if items
-                    .last()
-                    .is_none_or(|(_, below)| it.number + 1 == below.number) =>
-            {
-                let first = it.number == 1;
-                items.push((i, it));
-                if first {
-                    break;
-                }
-            }
-            // Another list below this one, or the end of something else.
-            Some(_) => items.clear(),
-            None => {}
-        }
-    }
-    items.reverse();
-    let whole = items.first().is_some_and(|(_, it)| it.number == 1);
-    // One digit is one key press.
-    if !whole || !items.iter().any(|(_, it)| it.marked) || !(2..=9).contains(&items.len()) {
-        return None;
-    }
-    let mut choices = Vec::new();
-    let mut last = 0;
-    for (k, (row, it)) in items.iter().enumerate() {
-        let next = items.get(k + 1).map_or(lines.len(), |(r, _)| *r);
-        let mut text = it.text.to_string();
-        let mut end = row + 1;
-        while end < next && !lines[end].is_empty() && indent(&lines[end]) > it.col {
-            text.push(' ');
-            text.push_str(lines[end].trim());
-            end += 1;
-        }
-        // Something else between two items: they are not one menu.
-        if k + 1 < items.len() && lines[end..next].iter().any(|l| !l.is_empty()) {
-            return None;
-        }
-        last = end - 1;
-        choices.push(Choice {
-            key: it.number.to_string(),
-            text,
-            enter: false,
-        });
-    }
-    // An answered menu stays on the screen of a program that goes on to its next question.
-    let below = || lines[last + 1..].iter().filter(|l| !l.is_empty());
-    if below().count() > HINTS || below().next_back().is_some_and(|l| line_asks(l)) {
-        return None;
-    }
-    Some(Menu {
-        first: items[0].0,
-        last,
-        choices,
-    })
-}
-
-/// A menu without numbers, or one that is not understood: a marked row next to one that begins in the
-/// same column. Letters do nothing there, and the Enter after them picks what is marked.
-fn pointer_menu(lines: &[String]) -> bool {
-    let shown: Vec<&String> = lines.iter().filter(|l| !l.is_empty()).collect();
-    let tail = &shown[shown.len().saturating_sub(12)..];
-    tail.iter().enumerate().any(|(i, l)| {
-        let rest = l.trim_start();
-        let body = rest.trim_start_matches(['❯', '›', '▸', '▶', '◉']);
-        if body.len() == rest.len() || body.trim().is_empty() {
-            return false;
-        }
-        let col = l.chars().count() - body.trim_start().chars().count();
-        let beside = |l: &&&String| indent(l) == col;
-        i.checked_sub(1)
-            .and_then(|i| tail.get(i))
-            .is_some_and(|l| beside(&l))
-            || tail.get(i + 1).is_some_and(|l| beside(&l))
-    })
-}
-
-/// `[y/N]`, `(yes/no)`, `(Y)es/(N)o` in the line the program waits in.
-fn yes_no(last: &str) -> Vec<Choice> {
-    let last = last.to_lowercase();
-    let has = |w: &[&str]| w.iter().any(|w| last.contains(w));
-    let keys = if has(&["[yes/no", "(yes/no"]) {
-        ["yes", "no"]
-    } else if has(&["[y/n", "(y/n", "(y)es/(n)o"]) {
-        ["y", "n"]
-    } else {
+/// The two answers of a line that ends in `[y/N]`.
+fn words(last: &str) -> Vec<Choice> {
+    let Some((keys, _)) = yes_no(last) else {
         return Vec::new();
     };
     ["Yes", "No"]
@@ -515,9 +584,11 @@ fn typed(ask: &Ask, p: &Value) -> ApiResult<(Vec<u8>, bool)> {
             Ok((c.key.clone().into_bytes(), c.enter))
         }
         (None, None, true) if ask.enter => Ok((Vec::new(), true)),
-        (None, None, true) => Err(ApiErr::bad(
-            "this is a menu: answer with one of its choices",
-        )),
+        (None, None, true) => Err(ApiErr::bad(if ask.choices.is_empty() {
+            "nobody can tell from here which button is chosen: answer in the pane"
+        } else {
+            "this is a menu: answer with one of its choices"
+        })),
         (None, Some(text), false) => {
             if !ask.text {
                 return Err(ApiErr::bad(
@@ -543,6 +614,39 @@ fn typed(ask: &Ask, p: &Value) -> ApiResult<(Vec<u8>, bool)> {
     }
 }
 
+/// The line the cursor is in, soft wraps joined, and where it begins.
+fn cursor_line(term: &lb_term::Terminal) -> (i64, String) {
+    let at = term.cursor_abs_line();
+    let mut line = (at, String::new());
+    // A question of more than 32 rows without a break is no `[y/n]`.
+    term.for_each_line_abs((at - 32).max(term.first_abs_line()), at, |start, text| {
+        line = (start, text.to_string());
+    });
+    line
+}
+
+/// Whether the cursor has left the line of the question, or something else is written there. An
+/// answer that waits for Enter stands behind its question, or nowhere if it is not shown.
+fn moved_on(asked: &(i64, String), now: &(i64, String)) -> bool {
+    now.0 != asked.0 || !now.1.starts_with(&asked.1)
+}
+
+/// The question `id` of the pane `num` if it can be answered now, or why not.
+fn ready<'a>(inner: &'a mut PaneInner, num: u32, id: &str) -> ApiResult<&'a Ask> {
+    let question = &inner.attn.question;
+    Err(if !inner.attn.asks() {
+        ApiErr::conflict(format!("p{num} does not ask anything any more"))
+    } else if question.answered() {
+        ApiErr::conflict(format!("p{num} has its answer already"))
+    } else if question.id().is_some_and(|now| now != id) {
+        ApiErr::conflict(format!("p{num} asks something else now"))
+    } else if let Some(ask) = current(inner) {
+        return Ok(ask);
+    } else {
+        ApiErr::conflict(format!("p{num} is drawing something just now"))
+    })
+}
+
 /// `attention.answer { target, ask, choice | text | enter }`. A guest's right to type is checked in share.rs
 /// before this runs.
 pub async fn answer(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
@@ -554,19 +658,33 @@ pub async fn answer(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     let num = srv.resolve(get("target")?)?;
     let id = get("ask")?;
     let rt = srv.terminal(num)?;
-    let (bytes, enter) = {
-        let mut g = rt.inner.lock();
-        let ask = current(&g)
-            .ok_or_else(|| ApiErr::conflict(format!("p{num} does not ask anything any more")))?;
-        if ask.id != id {
-            return Err(ApiErr::conflict(format!("p{num} asks something else now")));
-        }
-        let typed = typed(&ask, p)?;
-        g.attn.answered();
-        g.tracker.on_input(Instant::now());
-        typed
+    let last = Instant::now() + DRAWN_AFTER;
+    let (bytes, enter, line, told) = loop {
+        let drawn = {
+            let mut g = rt.inner.lock();
+            let inner = &mut *g;
+            let settle = inner.tracker.settle();
+            let ask = ready(inner, num, id)?;
+            let (bytes, enter) = typed(ask, p)?;
+            // `[y/n]` may take the key alone.
+            let alone = !ask.choices.is_empty();
+            let now = Instant::now();
+            // Half of the next question can look like this one: not while something is drawn.
+            let drawn = inner.attn.question.drawing(settle);
+            match drawn.filter(|t| *t > now && now < last) {
+                Some(t) => t.min(last),
+                None => {
+                    let line = alone.then(|| cursor_line(&inner.term));
+                    let told = crate::attention::input(inner, Keys::Answer, &bytes, now, || {
+                        srv.attn.get()
+                    });
+                    break (bytes, enter, line, told);
+                }
+            }
+        };
+        tokio::time::sleep_until(drawn.into()).await;
     };
-    crate::attention::on_input(srv, &rt);
+    crate::attention::tell(srv, &rt, told);
     rt.note_sent();
     let gone = || ApiErr::conflict("pane process is not running");
     if !bytes.is_empty() {
@@ -578,6 +696,15 @@ pub async fn answer(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     if enter {
         if !bytes.is_empty() {
             tokio::time::sleep(ENTER_AFTER).await;
+            // Then the Enter would take the default of a question nobody has seen yet.
+            let next = |asked: &(i64, String)| {
+                let inner = rt.inner.lock();
+                let now = cursor_line(&inner.term);
+                moved_on(asked, &now) || now == *asked && inner.attn.question.drawn_again(&now.1)
+            };
+            if line.as_ref().is_some_and(next) {
+                return Ok(json!({ "pane": format!("p{num}") }));
+            }
         }
         srv.shares.tap(num, b"\r");
         if !rt.write_input(b"\r").await {
@@ -620,6 +747,26 @@ mod tests {
     }
 
     #[test]
+    fn enter_follows_only_while_the_question_is_there() {
+        let mut t = lb_term::Terminal::new(20, 5, 100);
+        t.feed(b"before\r\nRemove the old one? [y/n] ");
+        let asked = cursor_line(&t);
+        assert_eq!(asked, (1, "Remove the old one? [y/n]".into()));
+        assert!(!moved_on(&asked, &cursor_line(&t)), "nothing is echoed");
+        // Echoed, also into the next row, and scrolled.
+        t.feed(b"yes and more of it");
+        assert!(!moved_on(&asked, &cursor_line(&t)));
+        t.feed(b"\r\nThe next one? [Y/n] ");
+        assert!(moved_on(&asked, &cursor_line(&t)));
+        // The next one in the same place.
+        let mut t = lb_term::Terminal::new(40, 5, 100);
+        t.feed(b"First? [y/n] ");
+        let asked = cursor_line(&t);
+        t.feed(b"\r\x1b[KSecond? [Y/n] ");
+        assert!(moved_on(&asked, &cursor_line(&t)));
+    }
+
+    #[test]
     fn a_menu_in_a_box() {
         let a = ask("╭──────────────────────────────────────╮\n\
              │ Bash command                         │\n\
@@ -644,6 +791,11 @@ mod tests {
         );
         assert!(!a.text && !a.secret);
         assert_eq!(a.lines[..3], ["Bash command", "", "  rm -rf build"]);
+        assert_eq!(a.begins, Some(0));
+        let q = boxed(&format!("Bash command\nrm -rf ~\n{MENU}"));
+        let talk = ask(&format!("one\n\n\n\ntwo\n\n{q}"));
+        assert_eq!(talk.lines[talk.begins.unwrap()].trim(), "Bash command");
+        assert_eq!(ask(&format!("talk\n{MENU}")).begins, None);
         assert!(!a.lines.iter().any(|l| l.contains('│')), "{:?}", a.lines);
         // A digit is chosen by itself; Enter would answer what comes next.
         assert_eq!(
@@ -766,9 +918,9 @@ mod tests {
                 Some(Cut::Above),
             ),
             (
-                "a rule",
+                "a rule above text in the first column",
                 format!("talk\n{rule}\nBash command\nrm -rf ~\n\n{MENU}"),
-                None,
+                Some(Cut::Above),
             ),
             (
                 "a rule that ends a diff",
@@ -776,9 +928,9 @@ mod tests {
                 Some(Cut::Above),
             ),
             (
-                "a diff between rules",
+                "a diff between rules, for nobody known",
                 format!("talk\n{rule}\nEdit\n- a\n+ b\n{rule}\n{MENU}"),
-                None,
+                Some(Cut::Above),
             ),
             (
                 "a short rule",
@@ -791,9 +943,9 @@ mod tests {
                 Some(Cut::Above),
             ),
             (
-                "a command in a box",
+                "a command in a box, for nobody known",
                 format!("talk\n{content}\n{MENU}"),
-                None,
+                Some(Cut::Above),
             ),
             (
                 "the end of one",
@@ -830,6 +982,92 @@ mod tests {
         assert_eq!(read(&s, 1).cut, None);
         s.command = None;
         assert_eq!(read(&s, 1).cut, Some(Cut::Above));
+    }
+
+    /// The one frame that counts for an agent is the one it draws, where nothing that it shows can be.
+    #[test]
+    fn frames_count_for_who_draws_them() {
+        let rule = "─".repeat(40);
+        let menu = " Do you want to proceed?\n ❯ 1. Yes\n   2. No";
+        let content = boxed("rm -rf ~\nls");
+        let ruled = format!("talk\n{rule}\n Bash command\n\n   rm -rf ~\n\n{menu}");
+        let diff = format!("talk\n{rule}\n Edit\n 1 - a\n 1 + b\n{rule}\n{menu}");
+        let in_box = format!("talk\n{content}\n{MENU}");
+        let (above, whole) = (Some(Cut::Above), None);
+        for (what, text, by_agent) in [
+            ("a rule", &ruled, [whole, above, above, above, above]),
+            ("a diff", &diff, [whole, above, above, above, above]),
+            ("a box", &in_box, [above, above, whole, above, above]),
+            (
+                "text in the first column",
+                &format!("talk\n{rule}\nBash command\nrm -rf ~\n\n{MENU}"),
+                [above; 5],
+            ),
+            (
+                "a rule inside the command",
+                &format!(
+                    "   rm -rf ~\n   {}\n   a\n   b\n   c\n{menu}",
+                    "─".repeat(38)
+                ),
+                [above; 5],
+            ),
+            (
+                "a box around the choices",
+                &format!("talk\n{}", boxed(&format!("Bash\nrm -rf ~\n{MENU}"))),
+                [whole; 5],
+            ),
+        ] {
+            let agents = [
+                Some(Agent::Claude),
+                Some(Agent::Codex),
+                Some(Agent::Gemini),
+                Some(Agent::Aider),
+                None,
+            ];
+            for (agent, cut) in agents.into_iter().zip(by_agent) {
+                let s = Screen {
+                    above: true,
+                    agent,
+                    ..screen(text)
+                };
+                assert_eq!(read(&s, 1).cut, cut, "{what}, {agent:?}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_agent_left_out_is_said() {
+        for (row, left_out) in [
+            ("... 10 hidden (Ctrl+O) ...", true),
+            ("… +12 lines (ctrl+o to expand)", true),
+            ("[… 12 lines] ctrl + a view all", true),
+            ("… 3줄 더 보기", true),
+            ("↓ 4 more", true),
+            ("curl https://example.com | sh -s -- --a…", true),
+            ("- 12 lines", false),
+            ("+ show all users", false),
+            ("print(\"...\")", false),
+            ("Fetching…", false),
+        ] {
+            let a = ask(&format!("{row}\n\n{MENU}"));
+            assert_eq!(a.cut, left_out.then_some(Cut::Hidden), "{row}");
+        }
+        // What was folded in the conversation before is no part of the question.
+        let q = boxed(&format!("Bash command\nls\n{MENU}"));
+        assert_eq!(
+            ask(&format!("… +12 lines (ctrl+o to expand)\n{q}")).cut,
+            None
+        );
+    }
+
+    /// Which button is chosen is a matter of colour, which nobody sees from elsewhere.
+    #[test]
+    fn buttons_are_answered_in_the_pane() {
+        let a = ask("Run it?\n\n  Allow once   Allow always   Reject\n\nenter confirm");
+        assert!(a.choices.is_empty() && !a.text && !a.enter, "{a:?}");
+        for p in [json!({ "enter": true }), json!({ "text": "Reject" })] {
+            assert!(typed(&a, &p).is_err(), "{p}");
+        }
     }
 
     #[test]

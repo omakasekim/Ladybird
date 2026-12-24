@@ -9,15 +9,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 OUT="${1:-$ROOT/target/man}"
 L="${2:-}"
+BUILT="${CARGO_TARGET_DIR:-$ROOT/target}"
 if [[ -z "$L" ]]; then
-  for c in "$ROOT/target/release/lb" "$ROOT/target/debug/lb"; do
-    # Skip a stale build that predates `lb __man`.
-    if [[ -x "$c" ]] && "$c" __man --help >/dev/null 2>&1; then L="$c"; break; fi
+  for c in "$BUILT/release/lb" "$BUILT/debug/lb" "$ROOT/target/release/lb" "$ROOT/target/debug/lb"; do
+    # Not one that is older than the sources: it would describe commands that have changed since.
+    [[ -x "$c" ]] || continue
+    newer=$(find "$ROOT/Cargo.toml" "$ROOT/crates" \( -name '*.rs' -o -name Cargo.toml \) -newer "$c" -print -quit)
+    if [[ -z "$newer" ]] && "$c" __man --help >/dev/null 2>&1; then L="$c"; break; fi
   done
 fi
 if [[ -z "$L" ]]; then
   CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" nice -n 15 cargo build --manifest-path "$ROOT/Cargo.toml" -q -p lb_cli --bin lb
-  L="$ROOT/target/debug/lb"
+  L="$BUILT/debug/lb"
 fi
 rm -rf "$OUT/man/man1" "$OUT/completions"
 mkdir -p "$OUT/man/man1" "$OUT/completions"

@@ -5,6 +5,9 @@
 //! lb_term uses), the grid and scrollback, damage tracking, and key/paste encoding.
 //! See docs/web.md.
 
+// The national character sets, shared the same way as the emoji tables below.
+#[path = "../../lb-term/src/charset.rs"]
+pub mod charset;
 pub mod emu;
 pub mod ext;
 pub mod gfx;
@@ -76,34 +79,55 @@ impl WebTerm {
                 gfx::Hit::Apc(at) => {
                     self.runs
                         .advance(&mut self.parser, &mut self.emu, &rest[..=at]);
-                    let apc = self.tap.take_apc();
+                    let apc = self.tap.take_text();
                     gfx::apc(&mut self.emu, &apc);
                     at
                 }
+                gfx::Hit::Sixel(at) | gfx::Hit::Iterm(at) | gfx::Hit::Hidden(at) => {
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[..=at]);
+                    match hit {
+                        gfx::Hit::Iterm(_) => {
+                            let osc = self.tap.take_text();
+                            gfx::iterm(&mut self.emu, &osc);
+                        }
+                        gfx::Hit::Hidden(_) => self.emu.ext.hidden = self.tap.hidden(),
+                        _ => {
+                            if let Some(s) = self.tap.take_sixel() {
+                                gfx::sixel_end(&mut self.emu, s);
+                            }
+                        }
+                    }
+                    at
+                }
+                // `vte` carries out what it has of the string.
+                gfx::Hit::Cancel(at) => {
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[..at]);
+                    self.emu.cancelled = true;
+                    self.runs
+                        .advance(&mut self.parser, &mut self.emu, &rest[at..=at]);
+                    self.emu.cancelled = false;
+                    at
+                }
                 // The function's own meaning first, then its final byte for the parser.
-                gfx::Hit::Csi(at) | gfx::Hit::Esc(at) | gfx::Hit::National(at) => {
+                gfx::Hit::Csi(at) | gfx::Hit::Esc(at) | gfx::Hit::Designate(at) => {
                     self.runs
                         .advance(&mut self.parser, &mut self.emu, &rest[..at]);
                     match hit {
                         gfx::Hit::Csi(_) => ext::csi(&mut self.emu, self.tap.head(), rest[at]),
                         gfx::Hit::Esc(_) => ext::esc(&mut self.emu, rest[at]),
-                        _ => {
-                            self.emu.ext.national = true;
-                            self.emu.ext.update();
-                        }
+                        _ => ext::designate(&mut self.emu, self.tap.head(), rest[at]),
                     }
                     self.runs
                         .advance(&mut self.parser, &mut self.emu, &rest[at..=at]);
-                    self.emu.ext.vpr = false;
-                    self.emu.ext.hpr = false;
-                    self.emu.ext.slrm = false;
+                    self.emu.ext.done();
                     at
                 }
             };
             rest = &rest[at + 1..];
         }
         self.runs.advance(&mut self.parser, &mut self.emu, rest);
-        self.emu.gfx.resync |= !bytes.is_empty() && self.emu.ext.lnm;
         if !self.emu.gfx.placements.is_empty() {
             let (first, alt) = (self.emu.first_abs_line(), self.emu.alt_active());
             self.emu.gfx.prune(first, alt);
@@ -144,14 +168,14 @@ impl WebTerm {
         self.emu.gfx.revision
     }
 
-    /// True once after a sequence only the server can resolve (sixel, iTerm2, kitty animation
-    /// or relative placements, and what [`ext`] names): re-attach the pane for a fresh snapshot.
+    /// True once after a sequence only the server can resolve (see [`gfx`] and [`ext::hidden`]):
+    /// re-attach the pane for a fresh snapshot.
     pub fn gfx_resync(&mut self) -> bool {
         std::mem::take(&mut self.emu.gfx.resync)
     }
 
     /// Images whose bytes have not been taken yet: 6 u32 each, id, generation, format (24,
-    /// 32, 100), width, height, compressed (zlib).
+    /// 32, 100 for PNG, 101 for JPEG), width, height, compressed (zlib).
     pub fn gfx_pending(&self) -> Vec<u32> {
         let mut v = Vec::new();
         for i in self.emu.gfx.images.values().filter(|i| i.data.is_some()) {
@@ -346,6 +370,11 @@ impl WebTerm {
     }
     pub fn history_len(&self) -> u32 {
         self.emu.history_len() as u32
+    }
+    /// The server has older lines that belong into this history: it left them out because the link
+    /// is slow. Attaching again gets them.
+    pub fn lacks_older(&self) -> bool {
+        self.emu.lacks_older()
     }
 
     /// Text of a viewport range (selection copy).

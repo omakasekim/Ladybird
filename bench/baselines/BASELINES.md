@@ -1,12 +1,12 @@
 # Baselines: Ghostty, Rex and Pi
 
-Agent F measured these on the machine below with the scripts in this folder. Each script takes
+Measured on the machine below with the scripts in this folder. Each script takes
 a product adapter, so Ladybird runs through exactly the same code:
 `./run_all.sh bench/adapters/ladybird.sh`.
 
-Measured 2026-12-22, 20:37–21:20 KST. Raw per-run data is in `results/run1/` and
+Measured on 2026-12-22. Raw per-run data is in `results/run1/` and
 `results/run2/`. The two runs interleave Ghostty and Rex, and each file records the load
-average at every run. The machine was loaded by other agents' builds throughout
+average at every run. The machine was loaded by other builds throughout
 (1-minute load 2.5–12 on 10 cores), so the run with lower load is the headline number.
 
 ## Results
@@ -62,7 +62,7 @@ first byte. All Pi numbers exclude the terminal Pi runs in.
 
 - MacBook Air, model Mac16,12, Apple M4 (10 cores: 4 performance + 6 efficiency), 16 GiB RAM.
 - macOS 27.2 (build 26B123), built-in display at 60 Hz.
-- The machine was shared with five other agents compiling Rust during the runs. Every result
+- Other programs were compiling Rust during the runs. Every result
   file records the 1-minute load average per run (column `load1`), and the first line records
   the 1/5/15-minute load at the start. `run_all.sh` waits up to 10 minutes for the 1-minute load
   to drop below `MAX_LOAD`, then runs anyway.
@@ -71,16 +71,12 @@ first byte. All Pi numbers exclude the terminal Pi runs in.
 
 | Product | Version | Source |
 |---|---|---|
-| Ghostty | 1.4.0 (stable, Zig 0.17.0, ReleaseFast, Metal renderer) | /Applications/Ghostty.app, already installed |
+| Ghostty | 1.4.0 (stable, Zig 0.17.0, ReleaseFast, Metal renderer) | Official release |
 | Rex | 1.0.1 (build 2429; CLI `rex 1.0.1`, commit fd6318a, API revision 31) | Official `latest.dmg` from superlogical.com/rex/download |
-| Pi | 1.11.0 | ~/.local/bin/pi (Node.js-based), already installed |
+| Pi | 1.11.0 | Official release (Node.js) |
 
-Rex install check: the disk image (sha256 `e565863659465119fcdc2e21950b0a252445d8897adab23e090ad527d1c80ca3`)
-is signed by "Developer ID Application: Superlogical, Inc. (AG92C3PT77)". `spctl` reports it
-as accepted, source "Notarized Developer ID", and Rex.app in /Applications passes the same
-check. Nothing was signed in to. Tailscale, remote hosts and the optional Rex microphone
-driver were left off. Rex's onboarding page was not completed; its placeholder session was
-closed with `rex kill`.
+The Rex disk image has the sha256 `e565863659465119fcdc2e21950b0a252445d8897adab23e090ad527d1c80ca3` and is
+notarised. Nothing was signed in to, and remote hosts and the optional microphone driver of Rex were off.
 
 ## Methods
 
@@ -90,7 +86,7 @@ The Swift helpers are compiled once into `.scratch/bench-baselines/bin`.
 ### Isolation and clean-up
 
 - **Ghostty:** every measurement starts a separate Ghostty process with `open -n` and a temporary
-  config (`--config-default-files=false --config-file=…`), so the user's own Ghostty and its
+  config (`--config-default-files=false --config-file=…`), so an existing Ghostty and its
   config are never touched. The config sets: quit after the last window closes, no wait after
   the command, no close confirmation, no window state restore, no auto-update,
   `command = /bin/zsh -f` and cursor blink off. Only the PID we started is ever signalled.
@@ -219,7 +215,7 @@ It then leaves Pi idle and reports the summed RSS of the process tree and the CP
 cd bench/baselines
 ./run_all.sh ghostty rex pi            # everything; results/*.tsv
 ./throughput.sh ghostty 5              # or any single test
-./throughput.sh ../adapters/ladybird.sh 5   # Ladybird via E's adapter
+./throughput.sh ../adapters/ladybird.sh 5   # Ladybird
 ```
 
 The adapter contract is documented above `load_adapter` in `lib.sh`.

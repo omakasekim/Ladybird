@@ -193,6 +193,11 @@ fn kitty_images_reach_javascript_as_bytes_and_placements() {
     // The cursor moved past the image: right by 3 columns, down rows - 1.
     assert_eq!(t.cursor()[..2], [1, 7]);
     assert!(!t.gfx_resync());
-    t.feed(b"\x1bPq#0~\x1b\\");
+    // A sixel image is decoded here (no clock in this target), a GIF is left to the server.
+    t.feed(b"\x1b[4;1H\x1bPq#0~\x1b\\");
+    assert!(!t.gfx_resync());
+    assert_eq!(t.gfx_pending()[2..], [32, 1, 6, 0]);
+    assert_eq!(t.cursor()[..2], [4, 0]);
+    t.feed(b"\x1b]1337;File=inline=1:R0lGODlhAQABAAAAADs=\x07");
     assert!(t.gfx_resync());
 }

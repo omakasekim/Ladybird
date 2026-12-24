@@ -1,7 +1,10 @@
 //! iTerm2 inline images (OSC 1337 File= / MultipartFile= / FilePart= / FileEnd).
 //! Spec: <https://iterm2.com/documentation-images.html>.
+//!
+//! The web client (`lb-web`) includes this file with `#[path]`: keep it free of everything else in
+//! this crate but the base64 decoder.
 
-use super::kitty;
+use super::b64 as from_base64;
 
 /// A size from `width=` / `height=`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -66,7 +69,7 @@ fn parse_args(args: &[u8], max_bytes: usize) -> Option<ItermFile> {
         let val = &part[eq + 1..];
         match key {
             b"name" => {
-                if let Some(decoded) = kitty::b64(val) {
+                if let Some(decoded) = from_base64(val) {
                     file.name = Some(String::from_utf8_lossy(&decoded).into_owned());
                 }
             }
@@ -130,9 +133,9 @@ fn decode_b64_capped(b64: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
             .copied()
             .filter(|b| !b.is_ascii_whitespace())
             .collect();
-        kitty::b64(&clean)?
+        from_base64(&clean)?
     } else {
-        kitty::b64(b64)?
+        from_base64(b64)?
     };
     if decoded.len() > max_bytes {
         return None;

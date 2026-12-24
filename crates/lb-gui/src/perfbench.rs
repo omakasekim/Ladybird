@@ -24,14 +24,16 @@ const SLICE: usize = 128 * 1024;
 const FEED_BUDGET: Duration = Duration::from_millis(8);
 const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
+/// `LB_CORPUS`, or `.scratch/perf/mixed100.txt` in the work tree:
+/// `python3 bench/baselines/gen_mixed.py .scratch/perf/mixed100.txt` writes it.
 pub(crate) fn corpus_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("LB_CORPUS") {
-        return PathBuf::from(p);
+    match std::env::var_os("LB_CORPUS") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.scratch/perf/mixed100.txt"
+        )),
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join("Documents/Ladybird/.scratch/perf/mixed100.txt")
 }
 
 pub(crate) fn percentile(sorted: &[f64], pct: usize) -> f64 {
@@ -277,7 +279,8 @@ fn startup_offscreen() {
 }
 
 /// Startup in the old order vs the new one, one cold measurement per process (run the test
-/// binary repeatedly; see docs/agents/footprint-v4.md). Never creates a window: the window is
+/// binary repeatedly; the first run after a build is slower, since Metal compiles the shaders
+/// then). Never creates a window: the window is
 /// simulated by a sleep of `LB_SIM_WINDOW_MS` (default 20) and the surface by an offscreen
 /// texture. `LB_STARTUP_MODE=old`: window, then fonts with every fallback file opened (what
 /// `Fonts::new` used to do), then synchronous GPU init. `new` (default): prewarm thread spawned
@@ -589,7 +592,7 @@ fn frame_allocs() {
 
 /// Physical memory of this process in MiB, as Activity Monitor counts it.
 #[cfg(target_os = "macos")]
-fn footprint_mib() -> f64 {
+pub(crate) fn footprint_mib() -> f64 {
     let out = std::process::Command::new("footprint")
         .args(["-f", "bytes", &std::process::id().to_string()])
         .output()
@@ -665,4 +668,37 @@ fn pane_memory() {
         while p.term.lock().compact_step(4096) {}
     }
     println!("memory.quiet_mib: {:.1}", footprint_mib());
+}
+
+/// GPU time of one overlay shadow at 2x: many frames with many of them, less the same frames without.
+#[test]
+#[ignore]
+fn shadow_cost() {
+    use crate::render::painter::UiPainter;
+    use crate::ui::{Painter, Rgba};
+    const FRAMES: u32 = 60;
+    const SHADOWS: u32 = 40;
+    let fonts = Fonts::new("Menlo", FONT_PX, None);
+    let mut r = Renderer::new_offscreen(WIDTH, HEIGHT, fonts).expect("new_offscreen");
+    let mut run = |n: u32| {
+        let mut b = Batch::default();
+        let mut p = UiPainter::new(&mut r.glyphs, &mut b.insts, SCALE);
+        for i in 0..n {
+            let at = Rect::new(60.0 + i as f32, 60.0, 600.0, 380.0);
+            p.shadow(at, 12.0, 24.0, Rgba([0.0, 0.0, 0.0, 0.01]));
+        }
+        drop(p);
+        let t = Instant::now();
+        for _ in 0..FRAMES {
+            b.mark_all();
+            r.render([1.0; 4], &mut [&mut b]);
+            r.wait_idle();
+        }
+        t.elapsed().as_secs_f64() * 1e6 / f64::from(FRAMES)
+    };
+    run(SHADOWS);
+    for _ in 0..5 {
+        let (none, all) = (run(0), run(SHADOWS));
+        println!("shadow_us: {:.1}", (all - none) / f64::from(SHADOWS));
+    }
 }

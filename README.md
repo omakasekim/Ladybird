@@ -338,16 +338,27 @@ every line ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#memory)).
 
 ## Quickstart
 
-macOS 13+ and a stable Rust toolchain:
+**Download.** The [latest release](https://github.com/omakasekim/Ladybird/releases/latest) has Ladybird.app for Macs with
+Apple silicon (macOS 13 or newer), and archives for Linux (x86_64 and arm64, glibc 2.28 or newer).
+
+- **Mac**: unpack the zip and move Ladybird to Applications. Apple has not notarised the app, so macOS refuses the first
+  start. Open *System Settings*, *Privacy & Security*, scroll to *Security* and choose *Open Anyway*. That is needed once.
+  Then `/Applications/Ladybird.app/Contents/MacOS/lb init` sets up the shell completion, a starter config and the command `lb`.
+- **Linux**: `tar xzf ladybird-*-linux.tar.gz && cd ladybird-*/ && ./install.sh` installs it into `~/.local`, without sudo.
+  Then `lb init`.
+
+**Or build it.** macOS 13 or newer, with the Xcode command line tools (`xcode-select --install`) and a current stable
+[Rust](https://rustup.rs):
 
 ```sh
-git clone git@github.com:omakasekim/Ladybird.git ladybird && cd ladybird
+git clone https://github.com/omakasekim/Ladybird.git ladybird && cd ladybird
 scripts/bundle-macos.sh                      # dist/Ladybird.app (release, ad-hoc signed)
 open dist/Ladybird.app
 dist/Ladybird.app/Contents/MacOS/lb init     # completion, starter config, theme, health check
 ```
 
-Linux (x86_64 or aarch64, glibc 2.28+), installed into `~/.local` without sudo:
+Linux (x86_64 or aarch64), with a C compiler, Python 3 and a current stable Rust. It is installed into `~/.local`
+without sudo. The archive runs on computers with the same glibc as the one it was built on, or a newer one:
 
 ```sh
 packaging/linux/make-tarball.sh              # dist/ladybird-<ver>-<arch>-linux.tar.gz
@@ -365,6 +376,9 @@ lb wait tests && lb capture tests
 lb theme import ~/Downloads/Night.itermcolors --apply   # also Ghostty, kitty, Alacritty
 man lb                                       # or lb <command> --help
 ```
+
+Coming from herdr? `lb import herdr` makes its workspaces here:
+[`docs/moving-from-herdr.md`](docs/moving-from-herdr.md).
 
 Other ways to install: `cargo build --release` and run `target/release/ladybird`, or
 `scripts/install.sh`, which links `lb` into `~/.local/bin`. A local Homebrew cask and formula are in
@@ -489,72 +503,22 @@ The server on its own, with no window attached, drains the same 100 MiB in 0.635
 `yes` in 5.6 s. Throughput in a visible pane and idle CPU with many panes are still behind
 Ghostty.
 
-These numbers were taken before two later changes: the emulator's plain-text fast path
-(2.2x faster parsing on the mixed corpus, 2.4-3.3x on ASCII; see `docs/agents/G-fastpath.md`)
-and the GUI's idle-timer fix. The end-to-end table above was not re-measured after them, so treat
-the throughput and idle rows as the last measured values; they have not been re-checked. Method, machine load, raw data and what was not measured:
-[`bench/RESULTS.md`](bench/RESULTS.md).
+The table is from 0.1.0 and has not been measured again as a whole. Method, machine load, raw data and
+what was not measured: [`bench/RESULTS.md`](bench/RESULTS.md). What changed since, each measured on its own:
 
-### 0.2.0 changes
+- **Parsing** (0.1): 2.2 times as fast as the build in the table on mixed output, 2.4 to 3.3 times on ASCII.
+- **Server** (0.2, 0.4): 50 panes need 11 threads instead of 206, and an idle server without panes does
+  not wake up at all.
+- **Typing while another pane floods** (0.3): the slowest 1 % of keys took 17 to 176 ms to a finished frame and take
+  1.3 to 5.2 ms, in three of five runs on a busy computer; about 20 ms in the other two.
+- **Memory of a full scrollback** (0.7), panes of 80x24 with 10,000 lines: 1 pane 26.5 → 5.2 MiB, 20 panes
+  410 → 36 MiB, 100 panes 2018 → 168 MiB
+  ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#memory)).
+- **Attaching** to a pane with 10,000 lines (0.9): 15 → 3.0 ms. Searching them: 10.4 → 1.3 ms.
+- **Safety** (0.3): in 540 rounds of `kill -9` all 219,049 acknowledged changes were kept.
 
-Measured for 0.2.0 (see [`docs/agents/perf-v2.md`](docs/agents/perf-v2.md)); the end-to-end
-table above was not re-run.
-
-- Server threads with 50 panes: 206 → 11.
-- 6 flooding panes: 16.3-17.2 → 13.4-13.9 s CPU.
-- Offscreen GUI paced feed: 164 MiB/s, so rendering is not the bottleneck.
-- Warm GPU init: 8-9 → 1.3-2.3 ms.
-
-### 0.3.0 changes
-
-Measured for 0.3.0 (see `docs/agents/*-v3.md`); the end-to-end table above was not re-run.
-
-- Key to frame with another pane flooding at 90 MB/s (offscreen, p99): 17.4-176 → 1.3-5.2 ms in
-  three of five runs, about 20 ms in the two runs that hit load spikes on a loaded machine.
-- Text against a linear-light reference (SSIM, 1x): 0.966 → 0.997-0.999.
-- Crash test: 540 kill -9 rounds, all 219,049 acknowledged changes kept.
-- History, 100k commands: most queries 0.2-2.7 ms, full scans 18-19 ms.
-
-### 0.4.0 changes
-
-Measured for 0.4.0 (see `docs/agents/*-v4.md`); the end-to-end table above was not re-run.
-
-- Per-pane flow control, key to frame with an unpaced flood in another pane (latency bench,
-  p99): 172-549 → 7.8-37 ms. With a real `ladybirdd` end to end there is no measurable change.
-- Idle server wakeups in 4 s: 2-4 → 0 with no panes, 5-6 → 1 with one pane.
-- `lb` binary: 7.0 → 6.2 MB (opt-level "s").
-- Cold scrollback (compressed history) was opt-in: it still slowed feeding by 17-30%. 0.7.0
-  replaces it.
-
-### 0.5.0 changes
-
-Measured for 0.5.0 (see `docs/agents/*-v5.md`); the end-to-end table above was not re-run.
-
-- Bidi on Latin text, full 120x40 screen build (offscreen, min of 3x300): 0.144 ms with bidi
-  off, 0.147 ms with it on. A screen of RTL and Arabic text takes 0.694 ms.
-- Web client: 112,627 B gzipped (was 75,071 B), with mouse, images and the PWA shell added.
-
-### 0.6.0 changes
-
-Measured for 0.6.0 (see `docs/agents/*-v6.md`); the end-to-end table above was not re-run.
-
-- Attention tracking on the feed path: 0.03 % of a parse turn at 64 KiB chunks, 0.17 % at
-  4 KiB (release, in-loop timing).
-- 42 golden-image scenes render and compare offscreen in about 4 s; the real-browser web
-  suite runs 90 checks in about 4 minutes.
-- Web client: 113,122 B gzipped (was 112,627 B).
-
-### 0.7.0 changes
-
-Measured for 0.7.0 (see `docs/agents/*-v7.md`); the end-to-end table above was not re-run.
-
-- Memory of `ladybirdd`, 80x24 panes with 10,000 lines each (physical footprint, median of 5): 1 pane
-  26.5 → 5.2 MiB, 20 panes 410 → 36 MiB, 100 panes 2018 → 168 MiB. RSS hardly moves, since macOS leaves
-  freed pages in it. Compression runs when a pane is quiet; feeding costs the same with it on and off
-  (2.27 and 2.24 ms/MB), and the first 8 MB after a pause cost 7 ms more. docs/ARCHITECTURE.md
-  "Memory".
-- The same 20 panes on Linux (Debian 13 container, aarch64, PSS, median of 5): 390 MiB without compression,
-  38 MiB with it. RSS falls with it there (394 → 42 MiB).
+A change that makes the terminal need more instructions or memory than the stored limits fails a check before a release
+([`docs/speed.md`](docs/speed.md)).
 
 ## Architecture
 

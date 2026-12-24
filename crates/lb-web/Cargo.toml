@@ -14,6 +14,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 vte = { version = "0.15", default-features = false, features = ["std", "ansi"] }
 unicode-width = "0.2"
+# lb_term's reading of iTerm2 images uses it (`vte` brings it anyway).
+memchr = "2"
 # Must match the wasm-bindgen CLI used by build.sh exactly.
 wasm-bindgen = "=0.2.129"
 # Snapshots come compressed; inflating here keeps their order with the output that follows.

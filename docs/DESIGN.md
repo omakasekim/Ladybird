@@ -36,7 +36,7 @@ The tokens live in `crates/lb-gui/src/chrome/style.rs`. All values are in logica
 | List rows | 36 (palette and picker), 28 / 40 (sidebar, one or two lines), 52 (activity) |
 | Radii | 6 (controls), 8 (find field), 12 (overlay panels) |
 | Hairline | 1 |
-| Overlay shadow blur | 24 |
+| Overlay shadow blur | 24, falling 6 below the panel; half as strong at the edge, gone after 36 |
 | Type sizes | 11 (hints, badges), 12 (tabs, secondary), 13 (body), 15 (titles, palette input) |
 | Weights | Regular for most text, Medium for the active tab, titles and unread items |
 | Status dot | 6 |
@@ -144,6 +144,9 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
 - **Palette** (`palette.open`) and **picker** (`session.picker`). These are one component: a field over a fuzzy-ranked list.
   - The palette lists every built-in and Lua action with its key binding, each key mode, and the
     other themes. What you use often comes first. The chosen row also shows the name that `lb.bind` takes.
+  - *Keyboard shortcuts* (typing "keys" finds it) leaves only the actions that have keys. Typing a chord, as in
+    init.lua (`cmd+d`) or as it is shown (`⌘D`), finds what it does.
+  - An agent's pane is found by the agent's name in English and Korean, whatever its title says.
   - Typing also finds sessions, tabs, panes, layouts, SSH hosts and servers, and every setting (by its
     label, its key in init.lua, or its English name). These are not in the list before you type, and
     the grey text says what they are.
@@ -168,6 +171,8 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   panel; delete asks, starting on *Cancel*.
 - **Notices.** One at a time at the bottom: *Closed … Undo* after a close, a config error, a short
   result, or a lost connection for as long as it lasts. A click hides a notice.
+  - A lost connection says what happened and what to do, in plain words. The technical reason is in
+    Settings, under Servers.
 - **Questions.** Title, one sentence, *Cancel* and one button that names what it does. When going
   ahead loses something, the keyboard starts on *Cancel* and the ring shows it.
 - **Empty window.** Without a pane the window offers what to do next, with keys. When the server is
@@ -177,6 +182,7 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
 - **Find field.** Floats at the top right of the focused pane. It shows the match count (`3/41`), *All* (the same text in all panes), toggles for `.*` (regex) and `Aa` (case), ↑/↓ and close.
   - Enter and ↑ go to the match above, Shift+Enter and ↓ to the one below: a search starts at the newest line.
   - It follows the focus: another pane is searched at once, and find opened again searches the text it still has.
+  - The count follows new output, at most ten times a second. The current match and the view stay where they are.
   - In a small pane ↑/↓ go first, then *All*, the toggles and the count. The text always has room.
 - **Find in all panes** (`search.all`, or `search.open` twice). A field over the matches of every pane of every connected
   server, the focused pane first, the newest match first, at most 50 a pane; the head of a pane has its name, its place and the
@@ -184,6 +190,15 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   named at the end of the list.
 - **Paste confirmation.** Shows the size, a three-line preview, and *Cancel* / *Paste*.
 - **Status bar** (setting `status_bar`). One line: the mode pill, then `server · ~/cwd · branch` and a dirty dot. A remote server has its round-trip time or its state after the name.
+
+## Alignment
+
+- Dots and agent marks at the start of a row stand in one column, their middle 6 px from the row's text edge.
+- A title and the smaller grey text after it share one baseline.
+- Tabs that do not fit show a good part of the next one, never a sliver. The news mark of a tab is where its
+  close button appears.
+- A list of whole rows fades only below the text of its last row.
+- Text that does not fit is cut with an ellipsis, or left out when half of it would mislead.
 
 ## Interaction
 
@@ -224,10 +239,20 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
 
 - Draw only when the core asks.
   - Animations request their next frame with `Intent::RedrawIn` (pulse about 10 fps, tooltip delay once). An idle window requests nothing.
+  - A window that nobody sees (covered, minimized, on another space) draws at most once a second, and at once when it is seen again.
+- New output is searched for the open find field without going through the scrollback again: only the lines that can have changed.
 - A pane that scrolls by pixels reuses its rows and moves them, and asks for frames only until it rests.
 - Text widths are measured once and cached (FNV-keyed, capped at 8192 entries, cleared when the scale changes).
 - Steady-state frames do no per-row heap allocation. Lists are rebuilt only when an overlay opens or the model's signature changes. Fuzzy ranking reruns only when the query changes.
 
 ## Screenshots
 
-`docs/screenshots/` holds real captures of the running app (`night-*`, `day-*`; the local hostname and socket path are painted out) and offline renders of surfaces that are awkward to trigger by script (`preview-*`, drawn by the same chrome code through a tiny-skia painter).
+`docs/screenshots/` is drawn by the real chrome and renderer without a window, at 2x, with invented content
+(`goldens/scenes/shots.rs`). The space at the left of the tab bar is where macOS puts the window buttons.
+Write them again after a visible change:
+
+```sh
+cargo test -p lb_gui screenshots -- --ignored
+```
+
+`docs/screenshots/linux/` holds captures of the app on Linux (docs/platforms.md).

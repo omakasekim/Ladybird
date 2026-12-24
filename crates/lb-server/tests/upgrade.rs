@@ -1,8 +1,10 @@
 //! Homes written by the real 0.5.0 and 0.6.0 servers, ended with `kill -9` (tests/fixtures/
 //! home-*): sessions, tabs, splits, labels, scrollback, history, settings, shares and layouts
 //! have to come through the upgrade. The prompt, user and folder in them are made up.
-//! `full-*` are homes of 0.6.0, 0.7.0 and 0.7.1 with everything those versions keep, written by
+//! `full-*` are homes of 0.6.0, 0.7.0, 0.7.1 and 0.9.0 with everything those versions keep, written by
 //! `fixtures/make_home.py`, which can also write one for the next version.
+//! With the real old programs in `LB_OLD_BINS` (see lb-cli/tests/two_versions.rs):
+//! `LB_OLD_BINS=DIR cargo test -p lb_server --test upgrade -- --ignored real_`.
 #![cfg(unix)]
 
 mod common;
@@ -10,6 +12,7 @@ mod common;
 use common::{Client, Home, Server};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 fn fixture(version: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -179,7 +182,7 @@ fn check_full(c: &mut Client, version: &str) {
 
 #[test]
 fn everything_an_older_version_kept_comes_through() {
-    for version in ["0.6.0", "0.7.0", "0.7.1"] {
+    for version in ["0.6.0", "0.7.0", "0.7.1", "0.9.0"] {
         let h = Home::new(&format!("full{}", version.replace('.', "")));
         let from = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -207,4 +210,99 @@ fn everything_an_older_version_kept_comes_through() {
             .collect();
         assert!(bad.is_empty(), "{version}: set aside as damaged: {bad:?}");
     }
+}
+
+/// Upgraded, back to the old one, and upgraded again, each time ended with `kill -9` or stopped: what
+/// was there stays, and so does what each of them added on the way.
+#[test]
+#[ignore = "needs LB_OLD_BINS"]
+fn real_old_and_new_servers_take_turns() {
+    let dir = PathBuf::from(std::env::var_os("LB_OLD_BINS").expect("LB_OLD_BINS=DIR"));
+    let new = PathBuf::from(env!("CARGO_BIN_EXE_ladybirdd"));
+    let mut tried = 0;
+    for version in ["0.7.1", "0.9.0"] {
+        let old = dir.join(version).join("ladybirdd");
+        if !old.exists() {
+            continue;
+        }
+        // Every order of the two ways to end the first three.
+        for ends in 0..8u32 {
+            let h = Home::new(&format!("turn{}x{ends}", version.replace('.', "")));
+            let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(format!("full-{version}"));
+            copy(&from, &h.dir);
+            let mut names = vec!["alpha".to_string(), "beta".to_string()];
+            for (turn, bin) in [&old, &new, &old, &new].into_iter().enumerate() {
+                let what = format!("{version}, ends {ends:03b}, turn {turn}");
+                let mut s = Server::start_bin(bin, &h, &[], &[]);
+                let mut c = s.client();
+                let is = c.call("server.info", json!({}))["version"].clone();
+                assert!(turn % 2 == 1 || is == version, "{what}: {is}");
+                check_full(&mut c, version);
+                let st = c.call("state.get", json!({}));
+                let have: Vec<&str> = st["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["name"].as_str().unwrap())
+                    .collect();
+                assert_eq!(have, names, "{what}");
+                for n in 0..turn {
+                    let l = c.call("layout.get", json!({ "name": format!("turn{n}") }));
+                    assert!(l.to_string().contains("tabs"), "{what}: {l}");
+                    let text = c.call(
+                        "pane.capture",
+                        json!({ "target": format!("said{n}"), "scrollback": true }),
+                    );
+                    let text = text["text"].as_str().unwrap();
+                    assert!(text.contains(&format!("MARK-{n}")), "{what}: {text}");
+                }
+                let shares = c.call("share.list", json!({}));
+                assert_eq!(
+                    shares["shares"].as_array().unwrap().len(),
+                    2 + turn,
+                    "{what}"
+                );
+
+                let name = format!("turn{turn}");
+                let made = c.call(
+                    "session.create",
+                    json!({
+                        "name": name,
+                        "command": ["/bin/sh", "-c", format!("echo MARK-{turn}; exec cat")],
+                    }),
+                );
+                let pane = made["pane"]["id"].as_str().unwrap().to_string();
+                c.call(
+                    "pane.label",
+                    json!({ "target": pane, "label": format!("said{turn}") }),
+                );
+                c.wait_text(&pane, &format!("MARK-{turn}"), 10);
+                c.call("layout.save", json!({ "name": name, "session": name }));
+                c.call("share.create", json!({ "read_only": true, "label": name }));
+                names.push(name);
+                if ends >> turn & 1 == 1 {
+                    // The text of a pane is written every few seconds.
+                    let kept = h.dir.join("scrollback").join(format!("{pane}.bin"));
+                    let t = Instant::now();
+                    while !kept.exists() {
+                        assert!(t.elapsed() < Duration::from_secs(60), "{what}: {kept:?}");
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    s.kill9();
+                } else {
+                    s.stop();
+                }
+            }
+            let bad: Vec<_> = std::fs::read_dir(&h.dir)
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                .filter(|n| n.contains(".bad"))
+                .collect();
+            assert!(bad.is_empty(), "{version}: set aside as damaged: {bad:?}");
+            tried += 1;
+        }
+    }
+    assert!(tried > 0, "no 0.7.1/ladybirdd or 0.9.0/ladybirdd there");
 }

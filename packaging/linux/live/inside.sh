@@ -118,7 +118,7 @@ sc_text() {
     stop_gui
 }
 
-# Bidi and Arabic joining (bidi agent; docs/bidi.md): implicit mode, explicit mode (CSI 8 l),
+# Bidi and Arabic joining (docs/bidi.md): implicit mode, explicit mode (CSI 8 l),
 # an RTL paragraph (SCP) with mirrored box drawing. The image has DejaVu only.
 sc_bidi() {
     start_gui || return 1

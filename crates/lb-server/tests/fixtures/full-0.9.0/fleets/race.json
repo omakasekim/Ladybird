@@ -1,0 +1,117 @@
+{
+  "id": "race",
+  "prompt": "add it",
+  "repo": "/private/tmp/lbfix/work/repo",
+  "base": "7d7c8cba6b16fa7d93d7d0f960733ccfc2f8fd4b",
+  "into": "main",
+  "root": "/private/tmp/lbfix/work/repo/.ladybird/worktrees",
+  "check": "test -f agent.txt",
+  "check_timeout_s": 1800.0,
+  "timeout_s": null,
+  "max_parallel": 2,
+  "session": null,
+  "parent": null,
+  "created_at": 1798093037,
+  "warnings": [],
+  "risky_config": false,
+  "picked": null,
+  "announced": true,
+  "attempts": [
+    {
+      "id": "claude-1",
+      "kind": "claude",
+      "options": "",
+      "command": [
+        "claude",
+        "add it"
+      ],
+      "resume": [
+        "claude",
+        "--continue"
+      ],
+      "agent": "claude",
+      "env": {},
+      "state": "done",
+      "reason": null,
+      "worktree": {
+        "name": "race-claude-1",
+        "path": "/private/tmp/lbfix/work/repo/.ladybird/worktrees/race-claude-1",
+        "branch": "lb/race-claude-1",
+        "repo": "/private/tmp/lbfix/work/repo",
+        "base": "7d7c8cba6b16fa7d93d7d0f960733ccfc2f8fd4b",
+        "label": "race.claude-1",
+        "fleet": "race/claude-1"
+      },
+      "pane": "p10",
+      "began": true,
+      "started_at": 1798093038,
+      "finished_at": 1798093038,
+      "ran_ms": 67,
+      "since_ms": null,
+      "time_unknown": false,
+      "followup": false,
+      "check": {
+        "state": "passed",
+        "exit_code": 0,
+        "reason": null,
+        "started_at": 1798093038,
+        "secs": 0.032032584,
+        "tail": [],
+        "pgid": null,
+        "tree": "a41dd61251843e65668970260d2a7a729561d74a14be16fdb5be4f41d718958e"
+      },
+      "head": "d90120aebaa0e9f65e9d6d3fb77eda98ae7447a2",
+      "merged": null,
+      "left": null,
+      "cleaned": false
+    },
+    {
+      "id": "claude-2",
+      "kind": "claude",
+      "options": "",
+      "command": [
+        "claude",
+        "add it"
+      ],
+      "resume": [
+        "claude",
+        "--continue"
+      ],
+      "agent": "claude",
+      "env": {},
+      "state": "done",
+      "reason": null,
+      "worktree": {
+        "name": "race-claude-2",
+        "path": "/private/tmp/lbfix/work/repo/.ladybird/worktrees/race-claude-2",
+        "branch": "lb/race-claude-2",
+        "repo": "/private/tmp/lbfix/work/repo",
+        "base": "7d7c8cba6b16fa7d93d7d0f960733ccfc2f8fd4b",
+        "label": "race.claude-2",
+        "fleet": "race/claude-2"
+      },
+      "pane": "p9",
+      "began": true,
+      "started_at": 1798093037,
+      "finished_at": 1798093038,
+      "ran_ms": 71,
+      "since_ms": null,
+      "time_unknown": false,
+      "followup": false,
+      "check": {
+        "state": "passed",
+        "exit_code": 0,
+        "reason": null,
+        "started_at": 1798093038,
+        "secs": 0.053871875,
+        "tail": [],
+        "pgid": null,
+        "tree": "a41dd61251843e65668970260d2a7a729561d74a14be16fdb5be4f41d718958e"
+      },
+      "head": "d90120aebaa0e9f65e9d6d3fb77eda98ae7447a2",
+      "merged": null,
+      "left": null,
+      "cleaned": false
+    }
+  ]
+}

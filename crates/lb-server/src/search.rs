@@ -27,10 +27,13 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let literal = p.get("literal").and_then(Value::as_bool).unwrap_or(false);
+    // macOS writes file names with accents and Korean syllables taken apart; pattern and text are
+    // both compared composed, as in the search of one pane.
+    let pattern = lb_term::compose::pattern(pattern, false);
     let src = if literal {
-        regex::escape(pattern)
+        regex::escape(&pattern)
     } else {
-        pattern.to_owned()
+        pattern.into_owned()
     };
     let re = regex::RegexBuilder::new(&src)
         .case_insensitive(!case)
@@ -107,9 +110,12 @@ pub fn scrollback(srv: &Server, p: &Value) -> ApiResult<Value> {
             }
             for (line, text) in &buf {
                 lines += 1;
-                if let Some(m) = re.find(text) {
-                    let col = text[..m.start()].chars().count();
-                    let (text, a, b) = clip_around(text, m.start(), m.end());
+                let (composed, origin) = lb_term::compose::text(text);
+                if let Some(m) = re.find(&composed) {
+                    // The answer has the line as the program wrote it.
+                    let (start, end) = (origin.of(m.start(), false), origin.of(m.end(), true));
+                    let col = text[..start].chars().count();
+                    let (text, a, b) = clip_around(text, start, end);
                     let hit = json!({
                         "pane": id,
                         "session": session,

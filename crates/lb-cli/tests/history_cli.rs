@@ -20,6 +20,12 @@ fn text(o: &std::process::Output) -> String {
     )
 }
 
+/// `lb history --json`, which ends with 1 while there is nothing to show.
+fn found(srv: &Server, args: &[&str]) -> Value {
+    let o = srv.lb(&[&["--json", "history"], args].concat());
+    serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&o)))
+}
+
 #[test]
 fn history_search_show_rerun_and_scrollback_search() {
     let srv = Server::start("hist-cli");
@@ -46,7 +52,7 @@ fn history_search_show_rerun_and_scrollback_search() {
         );
     }
     let entries = srv.until(15, "4 history entries", || {
-        let v = srv.json(&["history", "-n", "10"]);
+        let v = found(&srv, &["-n", "10"]);
         let e = v["entries"].as_array()?.clone();
         (e.len() >= 3 && e[0]["command"] == "echo marker-scroll-42").then_some(e)
     });
@@ -98,7 +104,7 @@ fn history_search_show_rerun_and_scrollback_search() {
     let new_pane = v["pane"]["id"].as_str().unwrap().to_string();
     assert_ne!(new_pane, id);
     srv.until(15, "re-run recorded", || {
-        let v = srv.json(&["history", "--pane", &new_pane]);
+        let v = found(&srv, &["--pane", &new_pane]);
         (v["entries"][0]["command"] == "echo cli-hist-one").then_some(())
     });
     let p = srv.pane(&new_pane);

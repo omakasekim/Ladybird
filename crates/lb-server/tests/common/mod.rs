@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use base64::Engine;
+use lb_common::testdir;
 use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -27,9 +28,8 @@ pub struct Home {
 
 impl Home {
     pub fn new(name: &str) -> Home {
-        // Short path: Unix socket paths are limited to ~104 bytes.
-        let dir = PathBuf::from(format!(
-            "/tmp/lbt-{}-{}-{}",
+        let dir = testdir::short_root().join(format!(
+            "lbt-{}-{}-{}",
             name,
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
@@ -42,13 +42,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        // A shell that is still on its way out may write its history in between.
-        for _ in 0..10 {
-            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        testdir::remove(&self.dir);
     }
 }
 
@@ -66,8 +60,18 @@ impl Server {
     }
     /// `None` removes a variable the test runner may have.
     pub fn start_env(home: &Home, extra: &[&str], env: &[(&str, Option<&str>)]) -> Server {
+        let bin = Path::new(env!("CARGO_BIN_EXE_ladybirdd"));
+        Self::start_bin(bin, home, extra, env)
+    }
+    /// The `ladybirdd` of another version.
+    pub fn start_bin(
+        bin: &Path,
+        home: &Home,
+        extra: &[&str],
+        env: &[(&str, Option<&str>)],
+    ) -> Server {
         let _ = std::fs::remove_file(home.dir.join("server.json"));
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ladybirdd"));
+        let mut cmd = Command::new(bin);
         cmd.args(["--home", home.dir.to_str().unwrap(), "--port", "0"])
             .args(extra)
             .env("HOME", home.dir.join("user"))

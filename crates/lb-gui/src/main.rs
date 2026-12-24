@@ -1,6 +1,6 @@
 //! `ladybird`: the native GUI.
-//! Core (agent C): app.rs, model.rs, ui.rs, render/, term/, layout/, net/, input/.
-//! Chrome (agent D): chrome/, theme/.
+//! Core: app.rs, model.rs, ui.rs, render/, term/, layout/, net/, input/.
+//! Chrome (tab bar, sidebar, palette, panels, settings): chrome/, theme/.
 mod a11y;
 mod app;
 mod chrome;
@@ -37,7 +37,24 @@ Environment:
   LB_TIMING          print startup phase timings (`timing: <phase> <ms>`) to stderr
 ";
 
+/// macOS reads `MallocSpaceEfficient` when a program starts: malloc then gives the pages of freed
+/// scrollback back, which it otherwise keeps for good. Info.plist sets it for the window. What the
+/// window starts (`ladybirdd`, an editor) must not inherit it.
+#[cfg(target_os = "macos")]
+fn forget_malloc_setting() {
+    const OURS: &str = "LADYBIRD_MALLOC_SET";
+    if std::env::var_os(OURS).is_some() {
+        // SAFETY: called first in `main`, with one thread: nothing reads the environment now.
+        unsafe {
+            std::env::remove_var(OURS);
+            std::env::remove_var("MallocSpaceEfficient");
+        }
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    forget_malloc_setting();
     timing::init();
     let mut args = std::env::args().skip(1);
     if let Some(a) = args.next() {

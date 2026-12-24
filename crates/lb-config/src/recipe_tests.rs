@@ -476,7 +476,8 @@ fn every_recipe_is_embedded_and_sets_up() {
             "theme-schedule",
             "scratchpad",
             "broadcast-input",
-            "project"
+            "project",
+            "herdr-keys"
         ]
     );
     // Without a server (Config::load) and with no files on disk besides init.lua.
@@ -493,6 +494,8 @@ fn every_recipe_is_embedded_and_sets_up() {
         "broadcast.start",
         "broadcast.send",
         "project.open",
+        "herdr.pane.next",
+        "herdr.prefix",
     ] {
         assert!(c.actions.iter().any(|x| x.name == a), "missing action {a}");
     }
@@ -1333,6 +1336,220 @@ fn broadcast_types_into_every_pane_with_an_indicator() {
         t.fake.typed(&p[2]).last().map(String::as_str),
         Some("\u{3}")
     );
+}
+
+// ---------- herdr-keys ----------
+
+/// The keys of `herdr --default-config` (0.9.5) that are bound there, by their names in it, and the
+/// action each one has here.
+const HERDR_KEYS: &[(&str, &str, &str)] = &[
+    ("help", "?", "palette.open"),
+    ("settings", "s", "settings.open"),
+    ("detach", "q", "app.quit"),
+    ("reload_config", "shift+r", "config.reload"),
+    ("open_notification_target", "o", "agents.next"),
+    ("workspace_picker", "w", "session.picker"),
+    ("goto", "g", "session.picker"),
+    ("new_workspace", "shift+n", "session.new"),
+    ("new_worktree", "shift+g", ""),
+    ("rename_workspace", "shift+w", "session.rename"),
+    ("close_workspace", "shift+d", "session.close"),
+    ("new_tab", "c", "tab.new"),
+    ("rename_tab", "shift+t", "tab.rename"),
+    ("previous_tab", "p", "tab.prev"),
+    ("next_tab", "n", "tab.next"),
+    ("switch_tab", "1", "tab.goto"),
+    ("switch_tab", "2", "tab.goto"),
+    ("switch_tab", "3", "tab.goto"),
+    ("switch_tab", "4", "tab.goto"),
+    ("switch_tab", "5", "tab.goto"),
+    ("switch_tab", "6", "tab.goto"),
+    ("switch_tab", "7", "tab.goto"),
+    ("switch_tab", "8", "tab.goto"),
+    ("switch_tab", "9", "tab.goto"),
+    ("close_tab", "shift+x", "tab.close"),
+    ("rename_pane", "shift+p", "herdr.pane.rename"),
+    ("edit_scrollback", "e", "copy_mode.open"),
+    ("focus_pane_left", "h", "pane.focus.left"),
+    ("focus_pane_down", "j", "pane.focus.down"),
+    ("focus_pane_up", "k", "pane.focus.up"),
+    ("focus_pane_right", "l", "pane.focus.right"),
+    ("cycle_pane_next", "tab", "herdr.pane.next"),
+    ("cycle_pane_previous", "shift+tab", "herdr.pane.prev"),
+    ("split_vertical", "v", "split.right"),
+    ("split_horizontal", "minus", "split.below"),
+    ("close_pane", "x", "pane.close"),
+    ("zoom", "z", "pane.zoom"),
+    ("resize_mode", "r", "mode.enter"),
+    ("toggle_sidebar", "b", "sidebar.toggle"),
+];
+
+/// What the configuration `init` binds behind `prefix`, by the second key.
+fn behind(name: &str, init: &str, prefix: &str, platform: Platform) -> Map<String, Value> {
+    let h = home(name, &[("init.lua", init)]);
+    let (_h, c, err) = Lua::spawn_for(&h, Arc::new(Fake::default()), platform);
+    assert_eq!(err, None, "{platform:?}");
+    assert_eq!(c.warnings, Vec::<String>::new(), "{platform:?}");
+    // It takes nothing from the default keys, and no key hides another one.
+    for d in default_keymap(platform) {
+        assert!(c.keymap.contains(&d), "{platform:?}: {} is lost", d.keys);
+    }
+    let clashes = check::binding_clashes(&c.keymap);
+    assert_eq!(clashes, Vec::<String>::new(), "{platform:?}");
+    let mut out = Map::new();
+    let start = format!("{prefix} ");
+    for b in &c.keymap {
+        let Some(second) = b.keys.strip_prefix(&start) else {
+            assert!(default_keymap(platform).contains(b), "{}", b.keys);
+            continue;
+        };
+        assert!(
+            is_builtin(&b.action) || c.actions.iter().any(|a| a.name == b.action),
+            "{}: there is no action {}",
+            b.keys,
+            b.action
+        );
+        let twice = out.insert(second.into(), json!({ "action": b.action, "args": b.args }));
+        assert_eq!(twice, None, "{} is bound twice", b.keys);
+    }
+    out
+}
+
+#[test]
+fn herdr_keys_are_those_of_herdr() {
+    for platform in [Platform::Mac, Platform::Other] {
+        let init = r#"require("recipes.herdr-keys").setup {}"#;
+        let mut got = behind(&format!("herdr-{platform:?}"), init, "ctrl+b", platform);
+        for (name, key, action) in HERDR_KEYS {
+            let key = match *key {
+                "?" => "shift+/",
+                "minus" => "-",
+                k => k,
+            };
+            let b = got.remove(key).unwrap_or(json!({ "action": "" }));
+            assert_eq!(b["action"], *action, "{name} ({key})");
+            match *action {
+                "tab.goto" => {
+                    let n: u64 = key.parse().unwrap_or_default();
+                    assert_eq!(b["args"], json!({ "index": n - 1 }), "{key}");
+                }
+                "mode.enter" => {
+                    assert_eq!(b["args"], json!({ "name": "resize" }));
+                    assert!(default_modes().iter().any(|(m, _)| m == "resize"));
+                }
+                _ => assert!(b["args"].is_null(), "{name}: {b}"),
+            }
+        }
+        // The first key once more sends it to the program. Nothing else is bound.
+        assert_eq!(
+            got.remove("ctrl+b").unwrap_or_default()["action"],
+            "herdr.prefix"
+        );
+        assert_eq!(got, Map::new());
+    }
+}
+
+#[test]
+fn herdr_keys_move_with_the_first_key() {
+    let all = |prefix: &str| {
+        let init = format!(r#"require("recipes.herdr-keys").setup {{ prefix = "{prefix}" }}"#);
+        let mut keys = behind("herdr-prefix", &init, prefix, Platform::Mac);
+        let own = keys.remove(prefix);
+        (keys, own)
+    };
+    let (by_b, own) = all("ctrl+b");
+    assert!(own.is_some());
+    assert_eq!(by_b.len(), HERDR_KEYS.len() - 1);
+    let (by_a, own) = all("ctrl+a");
+    assert!(own.is_some());
+    assert_eq!(by_a, by_b);
+    // There is no byte for this one, so it is not sent to the program.
+    let (by_f12, own) = all("f12");
+    assert_eq!(own, None);
+    assert_eq!(by_f12, by_b);
+
+    for bad in ["\"\"", "\"  \"", "false", "7"] {
+        let init = format!(r#"require("recipes.herdr-keys").setup {{ prefix = {bad} }}"#);
+        let h = home("herdr-bad", &[("init.lua", &init)]);
+        let (c, err) = Config::load(&h);
+        let err = err.unwrap_or_default();
+        assert!(err.contains("prefix must be a key"), "{bad}: {err}");
+        assert!(err.contains("init.lua:1"), "{bad}: {err}");
+        assert_eq!(c.keymap, default_keymap(Platform::current()), "{bad}");
+    }
+}
+
+#[test]
+fn herdr_keys_can_be_changed_after_the_line() {
+    let init = r#"
+        require("recipes.herdr-keys").setup {}
+        ladybird.unbind("ctrl+b q")
+        ladybird.bind("ctrl+b e", "search.all")
+    "#;
+    let got = behind("herdr-own", init, "ctrl+b", Platform::Mac);
+    assert_eq!(got.get("q"), None);
+    assert_eq!(got["e"]["action"], "search.all");
+}
+
+#[test]
+fn herdr_keys_cycle_through_the_panes_of_the_tab() {
+    let t = boot("herdr-cycle", r#"require("recipes.herdr-keys").setup {}"#);
+    let p = t.fake.seed(3, "/w");
+    let active = |t: &T| t.fake.tab_with(&p[0])["active_pane"].clone();
+    for (action, from, to) in [
+        ("herdr.pane.next", 0, 1),
+        ("herdr.pane.next", 2, 0),
+        ("herdr.pane.prev", 0, 2),
+        ("herdr.pane.prev", 2, 1),
+    ] {
+        assert_eq!(ok(t.act(action, json!({}), &p[from])), json!(p[to]));
+        assert_eq!(active(&t), json!(p[to]), "{action} from {from}");
+    }
+    // A tab with one pane has nowhere to go, and a pane that is gone is no error.
+    let alone = t.fake.with(|m| {
+        let id = m.new_pane(&json!({}));
+        let _ = m.push_tab("x", &id);
+        id
+    });
+    let before = t.fake.calls("pane.focus").len();
+    assert_eq!(ok(t.act("herdr.pane.next", json!({}), &alone)), Value::Null);
+    assert_eq!(ok(t.act("herdr.pane.next", json!({}), "p99")), Value::Null);
+    assert_eq!(t.fake.calls("pane.focus").len(), before);
+}
+
+#[test]
+fn herdr_keys_name_a_pane_and_send_the_first_key() {
+    let t = boot(
+        "herdr-name",
+        r#"require("recipes.herdr-keys").setup { prefix = "ctrl+a" }"#,
+    );
+    let p = t.fake.seed(2, "/w");
+    t.fake.input("로그");
+    assert_eq!(
+        ok(t.act("herdr.pane.rename", json!({}), &p[1])),
+        json!("로그")
+    );
+    assert_eq!(t.fake.pane(&p[1])["label"], "로그");
+    // The old name is shown. An empty answer takes it away, escape leaves it as it is.
+    assert_eq!(
+        ok(t.act("herdr.pane.rename", json!({}), &p[1])),
+        Value::Null
+    );
+    assert_eq!(t.fake.calls("ui.input")[1]["placeholder"], "로그");
+    assert_eq!(t.fake.pane(&p[1])["label"], "로그");
+    t.fake.input("");
+    ok(t.act("herdr.pane.rename", json!({}), &p[1]));
+    assert_eq!(
+        t.fake
+            .calls("pane.label")
+            .last()
+            .map(|c| c["label"].clone()),
+        Some(json!(""))
+    );
+
+    ok(t.act("herdr.prefix", json!({}), &p[0]));
+    assert_eq!(t.fake.typed(&p[0]), vec!["\u{1}"]);
+    assert!(t.fake.typed(&p[1]).is_empty());
 }
 
 // ---------- timers, reload, toml, sha256 ----------

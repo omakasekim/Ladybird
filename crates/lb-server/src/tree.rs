@@ -4,9 +4,10 @@
 //!   label. [`tree`] turns those into a forest per session.
 //! - [`export`] serialises one session (layout, commands, cwd, labels, lineage, scrollback) into a
 //!   self-contained JSON document; `lb session export` compresses it with zstd.
-//! - [`import`] rebuilds such a document as a new session. Imported files are untrusted: commands
-//!   only run when the caller asks (`run: true`), and scrollback goes through
-//!   [`sanitize_snapshot`] so it cannot answer queries, set the clipboard or a resume command.
+//! - [`import`] rebuilds such a document as a new session, or as further tabs of one that is there
+//!   (`into`). Imported files are untrusted: commands only run when the caller asks (`run: true`),
+//!   and scrollback goes through [`sanitize_snapshot`] so it cannot answer queries, set the clipboard
+//!   or a resume command.
 
 use crate::layout;
 use crate::server::{ApiErr, ApiResult, Model, NewPane, Server, lb_shell_join, now_s};
@@ -26,6 +27,8 @@ pub const SCROLLBACK_BUDGET: usize = 10 << 20;
 pub const PANE_SCROLLBACK_CAP: usize = 4 << 20;
 pub const MAX_IMPORT_PANES: usize = 256;
 pub const MAX_IMPORT_TABS: usize = 64;
+/// Below the text a pane was imported with; what the new program prints comes after it.
+pub const IMPORTED: &str = "── imported ──";
 
 // ---------------------------------------------------------------- lineage
 
@@ -442,7 +445,8 @@ struct Plan {
     prelude: Vec<u8>,
 }
 
-/// `session.import { doc, name?, run?: bool }` → `{ session, panes: { old_id: new_id } }`.
+/// `session.import { doc, name?, into?, run?: bool }` → `{ session, panes: { old_id: new_id } }`.
+/// With `into` the tabs are added to that session, and what is shown stays as it is.
 pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     let doc = p
         .get("doc")
@@ -481,8 +485,9 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
         return Err(ApiErr::bad(format!("more than {MAX_IMPORT_PANES} panes")));
     }
 
-    // Parse and check every layout before touching the model.
+    // Parse and check every layout and every scrollback before touching the model.
     let mut layouts: Vec<(String, Node, Option<String>, Option<String>)> = Vec::new();
+    let mut scrollbacks: HashMap<String, Vec<u8>> = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
     for t in dtabs {
@@ -498,6 +503,12 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
             if !used.insert(id.clone()) {
                 return Err(ApiErr::bad(format!("pane {id:?} appears twice")));
             }
+            if let Some(b) = dpanes[&id].get("scrollback_b64").and_then(Value::as_str) {
+                let raw = B64
+                    .decode(b)
+                    .map_err(|_| ApiErr::bad(format!("bad scrollback for {id}")))?;
+                scrollbacks.insert(id.clone(), raw);
+            }
             order.push(id);
         }
         let title = t.get("title").and_then(Value::as_str).map(|s| clip(s, 256));
@@ -512,8 +523,15 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
     let mut map: HashMap<String, String> = HashMap::new();
     let mut plans: Vec<Plan> = Vec::new();
     let mut resumes: Vec<(u32, Option<Vec<String>>, Option<Lineage>)> = Vec::new();
-    let sid = {
+    let sid = 'made: {
         let mut m = srv.model.lock();
+        let into = match p.get("into").and_then(Value::as_str) {
+            Some(s) => Some(
+                m.find_session(s)
+                    .ok_or_else(|| ApiErr::not_found("no such session"))?,
+            ),
+            None => None,
+        };
         let mut taken: HashSet<String> = m.panes.values().filter_map(|p| p.label.clone()).collect();
         for old in &order {
             let d = &dpanes[old];
@@ -566,14 +584,12 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
                 .and_then(|l| serde_json::from_value(l).ok());
             resumes.push((num, if to_run.is_some() { resume } else { None }, lineage));
             let mut prelude = Vec::new();
-            if let Some(b) = d.get("scrollback_b64").and_then(Value::as_str) {
-                let raw = B64
-                    .decode(b)
-                    .map_err(|_| ApiErr::bad(format!("bad scrollback for {old}")))?;
+            if let Some(raw) = scrollbacks.remove(old) {
                 prelude = sanitize_snapshot(trim_to(&raw, PANE_SCROLLBACK_CAP));
                 if !prelude.is_empty() {
                     prelude.extend_from_slice(crate::pty::sane::SANE);
-                    prelude.extend_from_slice(b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 imported \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n");
+                    prelude
+                        .extend_from_slice(format!("\r\n\x1b[2m{IMPORTED}\x1b[0m\r\n").as_bytes());
                 }
             }
             prelude.extend_from_slice(&hint);
@@ -602,7 +618,6 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
                 });
             }
         }
-        let sid = m.alloc_session();
         let mut tabs = Vec::new();
         for (title, node, ap, zoomed) in layouts {
             let node = remap(node, &map);
@@ -628,6 +643,13 @@ pub fn import(srv: &Arc<Server>, p: &Value) -> ApiResult<Value> {
             .and_then(|i| tabs.get(i as usize))
             .or(tabs.first())
             .map(|t| t.id.clone());
+        if let Some(i) = into {
+            let s = &mut m.sessions[i];
+            s.tabs.extend(tabs);
+            s.active_tab = s.active_tab.take().or(active_tab);
+            break 'made s.id.clone();
+        }
+        let sid = m.alloc_session();
         let name = p
             .get("name")
             .and_then(Value::as_str)

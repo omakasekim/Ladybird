@@ -1065,23 +1065,22 @@ impl App {
         match lb_term::search::Search::new(&pattern, Some(case)) {
             Ok(s) => {
                 // `block.search`: only that block's lines.
-                let mut s = match v.blocks.search_scope {
+                let s = match v.blocks.search_scope {
                     Some((a, b)) => s.within(a, b),
                     None => s,
                 };
+                let mut t = v.term.lock();
+                let mut s = SearchState::new(s, &t);
                 // First chunk now (the visible part), the rest incrementally.
-                let done = s.step(&v.term.lock(), 2000);
-                sv.total = s.count();
+                let done = s.search.step(&t, 2000);
+                sv.total = s.search.count();
                 sv.busy = !done;
                 sv.error = None;
-                let mut s = SearchState {
-                    search: s,
-                    current: None,
-                };
                 // The incremental path does the same when it finishes.
                 if done {
-                    s.start(&mut v.term.lock());
+                    s.finish(&mut t);
                 }
+                drop(t);
                 sv.current = s.current.map_or(0, |i| i + 1);
                 v.search = Some(s);
             }

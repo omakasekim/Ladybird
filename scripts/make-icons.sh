@@ -50,9 +50,9 @@ if ! command -v iconutil >/dev/null 2>&1; then
     exit 1
 fi
 
-export CARGO_TARGET_DIR="${REPO_ROOT}/.scratch/E-cli/icon-target"
+export CARGO_TARGET_DIR="${REPO_ROOT}/.scratch/icons/target"
 ICON_RENDER_BIN="${CARGO_TARGET_DIR}/release/icon-render"
-ICONSET_DIR="${REPO_ROOT}/.scratch/E-cli/Ladybird.iconset"
+ICONSET_DIR="${REPO_ROOT}/.scratch/icons/Ladybird.iconset"
 
 cargo build --release --manifest-path "${REPO_ROOT}/packaging/icon-render/Cargo.toml"
 

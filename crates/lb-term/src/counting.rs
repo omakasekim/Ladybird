@@ -41,6 +41,9 @@ pub(crate) struct Extra {
     /// Grapheme clustering (on by default): emoji ZWJ sequences, VS16, skin tones and flags
     /// form one cell cluster (see `grapheme.rs`).
     pub graphemes: bool,
+    /// A mark that can melt into the char before it was printed (`compose.rs`): a search has to
+    /// look for such cells.
+    pub marks: bool,
 }
 
 pub(crate) struct Counting<'a> {
@@ -185,6 +188,7 @@ impl Counting<'_> {
 impl Handler for Counting<'_> {
     #[inline(always)]
     fn input(&mut self, c: char) {
+        self.extra.marks |= crate::compose::may_join(c);
         if self.mode.xt.single_shift.is_some() {
             return crate::xterm::shifted_input(self, c);
         }

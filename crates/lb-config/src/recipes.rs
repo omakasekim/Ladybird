@@ -35,6 +35,7 @@ pub const RECIPES: &[(&str, &str)] = &[
     recipe!("scratchpad"),
     recipe!("broadcast-input"),
     recipe!("project"),
+    recipe!("herdr-keys"),
     recipe!("util"),
     recipe!("toml"),
 ];

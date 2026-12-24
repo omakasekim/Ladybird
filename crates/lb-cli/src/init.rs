@@ -269,14 +269,14 @@ fn man_dir_needed() -> Option<PathBuf> {
     if found { None } else { Some(man) }
 }
 
-struct Prompter<'a> {
-    yes: bool,
-    input: Box<dyn BufRead + 'a>,
-    out: Box<dyn Write + 'a>,
+pub(crate) struct Prompter<'a> {
+    pub(crate) yes: bool,
+    pub(crate) input: Box<dyn BufRead + 'a>,
+    pub(crate) out: Box<dyn Write + 'a>,
 }
 
 impl Prompter<'_> {
-    fn say(&mut self, s: &str) {
+    pub(crate) fn say(&mut self, s: &str) {
         let _ = writeln!(self.out, "{s}");
     }
 
@@ -294,7 +294,7 @@ impl Prompter<'_> {
         }
     }
 
-    fn confirm(&mut self, q: &str, default_yes: bool) -> bool {
+    pub(crate) fn confirm(&mut self, q: &str, default_yes: bool) -> bool {
         if self.yes {
             let _ = writeln!(self.out, "{q} yes (--yes)");
             return true;

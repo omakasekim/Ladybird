@@ -70,6 +70,10 @@ require("recipes.scratchpad").setup { key = M .. "space", height = 0.4 }
 require("recipes.broadcast-input").setup { key = M .. "i" }
 lb.bind(lb.platform == "macos" and "cmd+alt+c" or "ctrl+alt+c", "broadcast.send", { text = "\3", enter = false })
 
+-- Do your hands know herdr? Its keys (ctrl+b, then c, v, h j k l, ...) are the one recipe that binds
+-- keys by itself, so it is not switched on here (docs/moving-from-herdr.md).
+-- require("recipes.herdr-keys").setup {}
+
 -- Your own glue ------------------------------------------------------------------------------
 
 -- Restart agents with their own resume command after a reboot.

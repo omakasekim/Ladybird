@@ -17,6 +17,9 @@ pub enum Edit {
     Cancel,
 }
 
+/// Width of the caret in a text field.
+const CARET_W: f32 = 1.5;
+
 /// Single-line text field state. `caret` and `anchor` are byte offsets on char boundaries;
 /// the selection is the range between them.
 #[derive(Clone, Debug, Default)]
@@ -333,7 +336,9 @@ impl TextInput {
         p.push_clip(r);
         let composing = focused && !input.preedit.is_empty();
         if self.text.is_empty() && !composing {
-            p.text(r.x, ty, placeholder, size, Weight::Regular, t.text_faint);
+            // Clear of the caret.
+            let x = r.x + CARET_W + 1.0;
+            p.text(x, ty, placeholder, size, Weight::Regular, t.text_faint);
         } else if composing {
             // Draw text before the caret, the preedit (underlined), then the rest, so the
             // composition never overlaps committed text.
@@ -346,7 +351,7 @@ impl TextInput {
             let w = m.width(p, &input.preedit, size, Weight::Regular);
             p.text(x, ty, &input.preedit, size, Weight::Regular, t.text);
             p.rect(Rect::new(x, ty + lh - 1.0, w, 1.0), 0.0, t.text_muted);
-            p.rect(Rect::new((x + w).round(), ty, 1.5, lh), 0.0, t.accent);
+            p.rect(Rect::new((x + w).round(), ty, CARET_W, lh), 0.0, t.accent);
             if !tail.is_empty() {
                 p.text(x + w, ty, tail, size, Weight::Regular, t.text);
             }
@@ -365,14 +370,14 @@ impl TextInput {
         }
         if focused && !composing {
             p.rect(
-                Rect::new((ox + caret_x).round(), ty, 1.5, lh),
+                Rect::new((ox + caret_x).round(), ty, CARET_W, lh),
                 0.0,
                 t.accent,
             );
         }
         p.pop_clip();
         if focused {
-            m.caret = Some(Rect::new((ox + caret_x).round(), ty, 1.5, lh));
+            m.caret = Some(Rect::new((ox + caret_x).round(), ty, CARET_W, lh));
         }
         clicked
     }
@@ -592,6 +597,9 @@ pub fn toggle(p: &mut dyn Painter, input: &Input, r: Rect, on: bool, t: &Resolve
         t.selected
     };
     p.rect(r, r.h * 0.5, track);
+    if !on {
+        p.border(r, r.h * 0.5, HAIRLINE, t.text_faint);
+    }
     let k = r.h - 4.0;
     let kx = if on { r.x + r.w - k - 2.0 } else { r.x + 2.0 };
     p.rect(
@@ -651,16 +659,25 @@ pub fn focus_ring(p: &mut dyn Painter, r: Rect, radius: f32, t: &Resolved) {
 
 /// Fades the last 16 px of a scrolling area into the surface: there is more past this edge.
 pub fn edge_fade(p: &mut dyn Painter, view: Rect, bottom: bool, color: Rgba) {
-    const STEPS: usize = 8;
+    fade(p, view, bottom, color, 8);
+}
+
+/// The same for a list that shows whole rows of two lines: only as far as the space below a row's
+/// text, which stays readable.
+pub fn row_fade(p: &mut dyn Painter, view: Rect, bottom: bool, color: Rgba) {
+    fade(p, view, bottom, color, 3);
+}
+
+fn fade(p: &mut dyn Painter, view: Rect, bottom: bool, color: Rgba, steps: usize) {
     const STEP: f32 = 2.0;
-    for i in 0..STEPS {
+    for i in 0..steps {
         let off = i as f32 * STEP;
         let y = if bottom {
             view.bottom() - off - STEP
         } else {
             view.y + off
         };
-        let a = 1.0 - (i as f32 + 0.5) / STEPS as f32;
+        let a = 1.0 - (i as f32 + 0.5) / steps as f32;
         p.rect(
             Rect::new(view.x, y, view.w, STEP),
             0.0,

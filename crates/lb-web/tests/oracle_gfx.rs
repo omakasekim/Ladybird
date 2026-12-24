@@ -101,6 +101,11 @@ fn mouse_reports_match_lb_term_in_every_mode() {
         "\x1b[?1049h\x1b[?1007l",
         "\x1b[?1049h\x1b[?1000h",
         "\x1b[?1000h\x1b[?1006h\x1bc",
+        "\x1b[?1000h\x1b[?1006h\x1b[?1005h",
+        "\x1b[?1000h\x1b[?1005h\x1b[?1006h\x1b[?1005l",
+        "\x1b[?1003h\x1b[?1006h\x1b[?1003;1006s\x1b[?1003;1006l\x1b[?1003;1006r",
+        "\x1b[?1000;1016s\x1b[?1000h\x1b[?1016h\x1b[?1016r",
+        "\x1b[?1000h\x1b[?1h\x1b[!p",
     ] {
         mouse_case(setup);
     }
@@ -306,7 +311,7 @@ fn gfx_case_n(cols: u16, rows: u16, px: (u16, u16), s: &str, ctx: &str, expect: 
 }
 
 /// The frame each image shows: what lb-web hands the browser (decoded here as the browser
-/// would) against lb_term's pixels. PNGs are left to the browser and not compared.
+/// would) against lb_term's pixels. PNG and JPEG are left to the browser and not compared.
 fn same_pixels(t: &Terminal, w: &mut WebTerm, ctx: &str) {
     let p = w.gfx_pending();
     for c in p.chunks(6) {
@@ -315,7 +320,7 @@ fn same_pixels(t: &Terminal, w: &mut WebTerm, ctx: &str) {
         let Some(img) = t.graphics().image(id) else {
             continue; // evicted on one side only would show up as a placement mismatch
         };
-        if fmt == 100 {
+        if fmt >= 100 {
             continue;
         }
         let raw = if z {
@@ -596,39 +601,198 @@ fn bad_kitty_commands_change_nothing_on_either_side() {
     }
 }
 
+/// An iTerm2 image; `keys` go before the data.
+fn iterm(keys: &str, file: &[u8]) -> String {
+    format!("\x1b]1337;File=inline=1;{keys}:{}\x07", b64(file))
+}
+
+const JPEG: &[u8] = include_bytes!("fixtures/two-halves.jpg");
+
+/// The JPEG with an orientation: a quarter turn.
+fn turned_jpeg() -> Vec<u8> {
+    let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut v = JPEG[..2].to_vec();
+    v.extend_from_slice(&[0xff, 0xe1]);
+    v.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+    v.extend_from_slice(exif);
+    v.extend_from_slice(&JPEG[2..]);
+    v
+}
+
 #[test]
-fn sixel_and_iterm_ask_for_a_snapshot_and_the_snapshot_draws_them() {
-    // A 6-pixel-high red sixel, and an iTerm2 inline PNG.
-    let sixel = "\x1bPq#0;2;100;0;0#0~~~~~~\x1b\\";
-    let iterm = format!(
-        "\x1b]1337;File=inline=1;width=3;height=2:{}\x07",
-        b64(&png(8, 8))
-    );
-    for (ctx, s) in [("sixel", sixel.to_owned()), ("iterm", iterm)] {
+fn sixel_images_are_drawn_here() {
+    let red = "\x1bPq#0;2;100;0;0#0~~~~~~\x1b\\";
+    let mut tall = String::from("\x1bP0;1;0q\"1;1;16;90#1;2;0;90;0#1");
+    tall.push_str(&"!16~-".repeat(15));
+    tall.push_str("\x1b\\");
+    let hls = "\x1bP;0q#2;1;120;50;100!7N$#3@@-#200??~\r\n~\x1b\\";
+    // The parser ends a DCS at a C1 ST too, even inside a char.
+    let c1 = b"\x1bPq#1~~\x9c";
+    let refused = [
+        "\x1bP$q~~\x1b\\",
+        "\x1bP1$1q~~\x1b\\",
+        "\x1bP?q~~\x1b\\",
+        "\x1bPq\"1;1;20000;5~\x1b\\",
+        "\x1bPq\x1b\\",
+        "\x1bPq???\x1b\\",
+        "\x1bPq~~\x18",
+        "\x1bPq~~",
+    ];
+    for (cols, rows, px) in [(30, 8, (10, 20)), (12, 4, (8, 16)), (40, 12, (9, 18))] {
+        for s in [red, &tall, hls] {
+            let ctx = format!("sixel {s:?} on {cols}x{rows}");
+            let one = format!("pre {s}post\r\n");
+            gfx_case(cols, rows, px, &one, &ctx);
+            // At the bottom it scrolls, in a scroll region too; twice, then text over it.
+            let more = format!("{}{s}{s}\x1b[2;3r\x1b[3;2H{s}x\x1b[r", "l\r\n".repeat(9));
+            gfx_case(cols, rows, px, &more, &ctx);
+            // DECSDM, the alternate screen, LNM, RIS.
+            let modes = format!("ab{s}\x1b[?80hcd{s}ef\x1b[?80s\x1b[?80l{s}\x1b[?80r{s}gh");
+            gfx_case(cols, rows, px, &modes, &ctx);
+            let alt = format!("\x1b[20h{s}\x1b[?1049h\x1b[2;2H{s}in\n{s}");
+            gfx_case(cols, rows, px, &alt, &ctx);
+            gfx_case(cols, rows, px, &format!("{alt}\x1b[?1049lout"), &ctx);
+            gfx_case(cols, rows, px, &format!("\x1b[?80h{s}\x1bc{s}x"), &ctx);
+            // With a kitty image under it.
+            let mixed = format!("{}\x1b[H{s}", kitty("a=T,f=100,i=4", &png(9, 9)));
+            gfx_case(cols, rows, px, &mixed, &ctx);
+        }
+        for s in refused {
+            gfx_case_n(cols, rows, px, &format!("ab{s}"), s, Some(0));
+        }
+    }
+    let mut t = Terminal::new(20, 5, 10);
+    let mut w = WebTerm::new(20, 5, 10);
+    for part in [&b"ab"[..], c1, b"cd"] {
+        t.feed(part);
+        w.feed(part);
+    }
+    assert_eq!(lb_placements(&t).len(), 1);
+    same(&mut t, &mut w, "C1 ST");
+}
+
+#[test]
+fn iterm_images_are_drawn_here() {
+    let p = png(25, 40);
+    let turned = turned_jpeg();
+    let mut parts = String::from("\x1b]1337;MultipartFile=inline=1;width=5\x07");
+    for part in b64(&p).as_bytes().chunks(200) {
+        let part = std::str::from_utf8(part).unwrap();
+        parts.push_str(&format!("\x1b]1337;FilePart={part}\x1b\\"));
+    }
+    parts.push_str("\x1b]1337;FileEnd\x07");
+    let cases = [
+        iterm("size=1", &p),
+        iterm("width=3;height=2", &p),
+        iterm("width=3;height=2;preserveAspectRatio=0", &p),
+        iterm("width=50%", &p),
+        iterm("height=30px;name=YS5wbmc=", &p),
+        iterm("width=auto;height=1", JPEG),
+        iterm("", &turned),
+        parts,
+    ];
+    for s in &cases {
+        let ctx = &s[..s.len().min(70)];
+        for (cols, rows) in [(30, 8), (9, 4)] {
+            let one = format!("pre {s}post\r\n");
+            gfx_case_n(cols, rows, (10, 20), &one, ctx, None);
+            let more = format!("{}\x1b[4;5H{s}{s}x", "l\r\n".repeat(9));
+            gfx_case(cols, rows, (10, 20), &more, ctx);
+        }
+    }
+    // Refused by both: a download, no image, no data, no colon.
+    for s in [
+        format!("\x1b]1337;File=name=YQ==:{}\x07", b64(&p)),
+        iterm("", b"no image"),
+        iterm("size=999999999999", &p),
+        "\x1b]1337;File=inline=1\x07".to_owned(),
+        "\x1b]1337;FileEnd\x07".to_owned(),
+        "\x1b]1337;SetMark\x07".to_owned(),
+        iterm("", &p).replace('\x07', "\x18"),
+    ] {
+        gfx_case_n(
+            30,
+            8,
+            (10, 20),
+            &format!("ab{s}cd"),
+            &s[..30.min(s.len())],
+            Some(0),
+        );
+    }
+}
+
+/// The browser would turn a JPEG by its EXIF data and lb_term does not: it is sent without.
+#[test]
+fn a_jpeg_goes_to_the_browser_without_its_orientation() {
+    for file in [JPEG.to_vec(), turned_jpeg()] {
+        let mut w = WebTerm::new(20, 5, 10);
+        w.feed(iterm("", &file).as_bytes());
+        let p = w.gfx_pending();
+        assert_eq!(p[2..], [101, 32, 16, 0]);
+        assert!(w.gfx_take(p[0]) == JPEG);
+    }
+}
+
+/// What the client leaves to the server, and the snapshot that then shows it.
+#[test]
+fn images_only_the_server_reads_ask_for_a_snapshot() {
+    // A GIF of one red pixel, and a sixel image of 3000 x 3600 pixels.
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let huge = format!("\x1bPq#1!3000~{}\x1b\\", "-!3000~".repeat(599));
+    for (ctx, s) in [("gif", iterm("", gif)), ("sixel", huge)] {
         let bytes = format!("pre {s}post\r\n");
-        let mut t = Terminal::new(30, 8, 100);
+        let mut t = Terminal::new(30, 8, 1000);
         t.set_replies(false);
         t.set_cell_pixels(10, 20);
         t.feed(bytes.as_bytes());
-        let mut w = WebTerm::new(30, 8, 100);
+        let mut w = WebTerm::new(30, 8, 1000);
         w.set_cell_px(10, 20);
         w.feed(bytes.as_bytes());
         assert!(w.gfx_resync(), "{ctx}: resync requested");
         assert!(!w.gfx_resync(), "{ctx}: once");
-        assert!(!lb_placements(&t).is_empty(), "{ctx}: lb_term shows it");
+        assert_eq!(
+            t.graphics().placements().len(),
+            1,
+            "{ctx}: lb_term shows it"
+        );
         // The re-attach: lb_term's snapshot into a fresh grid.
-        let snap = t.snapshot();
-        let mut w2 = WebTerm::new(30, 8, 100);
+        let mut w2 = WebTerm::new(30, 8, 1000);
         w2.set_cell_px(10, 20);
-        w2.feed(&snap);
+        w2.feed(&t.snapshot());
         same(&mut t, &mut w2, ctx);
-        let pending = w2.gfx_pending();
-        assert_eq!(pending.len(), 6, "{ctx}: one image to decode");
-        let id = pending[0];
-        let data = w2.gfx_take(id);
-        assert!(!data.is_empty());
-        assert!(w2.gfx_pending().is_empty(), "{ctx}: taken once");
+        assert_eq!(w2.gfx_pending().len(), 6, "{ctx}: one image to decode");
     }
+}
+
+/// A few bytes of sixel can ask for no end of work: it stops, and the server decides.
+#[test]
+fn hostile_sixel_images_do_not_stop_the_client() {
+    let mut s = String::from("\x1bPq\"1;1;4000;6#1");
+    s.push_str(&"!4000~$".repeat(100_000));
+    s.push_str("\x1b\\ok");
+    let mut w = WebTerm::new(30, 8, 100);
+    let t0 = std::time::Instant::now();
+    w.feed(s.as_bytes());
+    assert!(w.gfx_resync());
+    assert_eq!(w.emu().row_text(0), "ok");
+    assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+}
+
+/// An image that comes after a snapshot is above the ones in it.
+#[test]
+fn a_new_image_is_above_those_of_a_snapshot() {
+    let red = "\x1b[H\x1bPq#0;2;100;0;0#0~~~~~~\x1b\\";
+    let mut t = Terminal::new(20, 5, 10);
+    t.set_replies(false);
+    // The first ones are gone by then.
+    t.feed(format!("{red}{red}\x1b[2J{red}").as_bytes());
+    let mut w = WebTerm::new(20, 5, 10);
+    w.feed(&t.snapshot());
+    let before = web_placements(&w)[0].0;
+    t.feed(red.as_bytes());
+    w.feed(red.as_bytes());
+    assert_eq!(web_placements(&w), lb_placements(&t));
+    assert_eq!(web_placements(&w)[0].0, before, "drawn first");
 }
 
 #[test]

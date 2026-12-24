@@ -32,12 +32,12 @@ The scenes are in `goldens/scenes.rs`:
 | `copymode`, `hints` | copy mode with a visual selection, quick-select labels |
 | `attention`, `agents` | attention badges in the sidebar and on background tabs, the agents overview |
 | `fleet`, `fleet-ko` | the fleet panel: finished, failed and running attempts, buttons (`fleet-ko` light only) |
-| `ui-fleet-files*`, `ui-fleet-leave`, `ui-fleet-left` | picking single files, also with files the server did not list; the question after a conflict; a merge that waits |
+| `ui-fleet-files*`, `ui-fleet-leave`, `ui-fleet-left`, `ui-fleet-none`, `ui-fleet-narrow` | picking single files, also with files the server did not list; the question after a conflict; a merge that waits; no fleet; a small window |
 | `review-remote*` | the review of a fleet on another server, and its question before merging |
 | `ssh`, `ssh-changed` | SSH prompt overlay: unknown host key (dark), masked passphrase (light), changed host key |
 | `narrow-*` | a 440x300 window: overflowing tabs, the AI and review overlays squeezed |
 | `*-ko` | Korean UI strings |
-| `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, picker, history, settings pages, layouts, questions, notices, empty window, first run; each in one theme and one language |
+| `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, keyboard shortcuts, picker, history, settings pages, layouts, questions, notices, empty window, first run; each in one theme and one language |
 | `ui-find-all*`, `ui-search-*` | find in all panes: matches, matches of an older server, none; the find field in a small pane |
 | `ui-contrast` | `increase_contrast` with the sidebar and a list open |
 
@@ -67,15 +67,24 @@ Look at them before regenerating: a golden should change only when the change is
 - A scene fails when more than 0.2 % of its pixels differ (`MAX_DIFF_FRACTION`).
 - It also fails when more than 8 pixels differ within one 16x16 square (`MAX_TILE_DIFF`, squares every
   8 px), because a small control is lost in the share of the whole window. The smallest ones, a
-  one-digit badge or an icon, are 19 pixels or more. `a_missing_control_is_noticed` leaves out each
-  rectangle, border, text and icon of the `chrome` scene in turn and expects the comparison to fail.
-- And it fails when the average colour of an 8x8 square is more than one level off (`MEAN_TOL`). Those
-  averages are stored exactly, one pixel per square, in `means/` next to the goldens. The rules above
-  cannot see a faint fill (the active tab's background is five levels from the bar's), a hairline or a
-  dot. A one pixel border five levels from what is behind it still goes unnoticed.
-  `LB_GOLDENS=update` writes both files.
-- Stored goldens are quantized to 17 levels per channel (error at most 8, `QUANT_ERR`) and saved
-  as indexed PNGs when they have at most 256 colours, so the goldens and their averages take about 2 MB in all.
+  one-digit badge or an icon, are 19 pixels or more.
+- And it fails when the average colour of 8 pixels next to each other in a row or a column is more than one level off
+  (`STRIP`, `STRIP_TOL`). The rules above cannot see a faint fill (the active tab's background is five levels from the
+  bar's), a one pixel border close to its background, or text that moved by a pixel.
+- Goldens are stored exactly as rendered, about 4 MB in all.
+
+`a_fault_in_any_control_is_noticed` takes the rectangles, borders, texts and icons of the `chrome` scene one at a time, leaves
+them out, moves them by a pixel, makes them six levels brighter or a quarter paler, and expects the comparison to fail.
+What 0.9.0 (averages of 8x8 squares) and this comparison notice, of the faults that change any pixel by more than two levels:
+
+| Fault, in `chrome` and `chrome@2x`, dark | 0.9.0 | now |
+|---|---|---|
+| missing | 84 of 84 | 84 of 84 |
+| one pixel lower | 27 of 30 | 30 of 30 |
+| one pixel to the right | 27 of 28 | 28 of 28 |
+| six levels brighter | 24 of 29 | 29 of 29 |
+| six levels darker | 26 of 30 | 30 of 30 |
+| a quarter paler | 25 of 28 | 28 of 28 |
 
 `rendering_is_deterministic` renders the same scene twice and requires identical pixels.
 

@@ -1,4 +1,4 @@
-//! Run shaping for complex scripts across cells (bidi agent; docs/bidi.md).
+//! Run shaping for complex scripts across cells (docs/bidi.md).
 //!
 //! The grid keeps one character per cell (wcwidth), but Arabic letters must join their
 //! neighbours, Devanagari forms conjuncts and moves pre-base vowel signs, and Thai stacks marks.

@@ -15,6 +15,8 @@ use vte::ansi::{
     TabulationClearMode,
 };
 
+use crate::charset::National;
+
 /// Cell flags (also the wire format of [`crate::WebTerm::row`]).
 pub mod flags {
     pub const BOLD: u16 = 1;
@@ -66,6 +68,8 @@ pub mod modes {
     pub const ALTERNATE_SCROLL: u32 = 1 << 14;
     /// SGR-pixel mouse reports (DEC 1016), as lb-term/src/xterm.rs.
     pub const SGR_PIXELS: u32 = 1 << 15;
+    /// UTF-8 mouse coordinates (DEC 1005). Only kept in mind: 1005 and 1006 turn each other off.
+    pub const UTF8_MOUSE: u32 = 1 << 16;
     pub const MOUSE_ANY: u32 = MOUSE_CLICK | MOUSE_DRAG | MOUSE_MOTION;
     pub const DEFAULT: u32 = LINE_WRAP | SHOW_CURSOR | ALTERNATE_SCROLL;
 }
@@ -133,6 +137,16 @@ impl Line {
         }
         self.extra.clear();
         self.wrapped = false;
+    }
+    /// After cells moved right: a [`flags::STRAY_WRAP`] that is in the last column again is
+    /// alacritty's WRAPLINE.
+    fn wrap_moved_back(&mut self) {
+        if let Some(last) = self.cells.last_mut()
+            && last.flags & flags::STRAY_WRAP != 0
+        {
+            last.flags &= !flags::STRAY_WRAP;
+            self.wrapped = true;
+        }
     }
     fn is_blank(&self) -> bool {
         self.cells.iter().all(Cell::is_empty)
@@ -290,7 +304,9 @@ pub struct Emu {
     top: usize,
     bottom: usize,
     tabs: Vec<bool>,
+    /// The set in GL (0..4 for G0..G3), and what DECSC saved of it, per screen.
     active_charset: usize,
+    saved_gl: [usize; 2],
     pub mode: u32,
     pub title: String,
     title_stack: Vec<String>,
@@ -307,6 +323,11 @@ pub struct Emu {
     saved_origin: [bool; 2],
     /// Alternate screen entered with 47/1047: the primary's saved cursor from before.
     alt_saved: Option<Cursor>,
+    /// The alternate screen as `CSI ? 47 l` left it, for 47 or 1047 to come back to (lb_term
+    /// `xterm::State::alt_kept`). `None`: it is blank.
+    alt_kept: Option<Vec<Line>>,
+    /// Rows that wrapped at the right margin (empty: none).
+    margin_wrapped: Vec<bool>,
     /// Inside an insert-mode print (see `input`).
     irm_busy: bool,
     /// Lines dropped off the top of history (absolute line numbers for image placements).
@@ -317,7 +338,12 @@ pub struct Emu {
     pub ext: crate::ext::Ext,
     /// Inside a synchronized update (DEC 2026): the client holds the drawing back.
     pub sync: bool,
+    /// The OSC string the parser is about to end was cancelled (CAN, SUB): it does nothing.
+    pub(crate) cancelled: bool,
 }
+
+/// Titles kept by `CSI 22 t` (lb_term `ModeState::MAX_TITLES`).
+const MAX_TITLES: usize = 64;
 
 impl Emu {
     pub fn new(cols: usize, rows: usize, max_history: usize) -> Emu {
@@ -335,6 +361,7 @@ impl Emu {
             bottom: rows,
             tabs: Self::default_tabs(cols),
             active_charset: 0,
+            saved_gl: [0; 2],
             mode: modes::DEFAULT,
             title: String::new(),
             title_stack: Vec::new(),
@@ -347,11 +374,14 @@ impl Emu {
             bells: 0,
             saved_origin: [false; 2],
             alt_saved: None,
+            alt_kept: None,
+            margin_wrapped: Vec::new(),
             irm_busy: false,
             evicted: 0,
             gfx: crate::gfx::Gfx::default(),
             ext: crate::ext::Ext::default(),
             sync: false,
+            cancelled: false,
         }
     }
 
@@ -371,6 +401,10 @@ impl Emu {
         } else {
             self.history.len()
         }
+    }
+    /// Older lines were left out of the snapshot, and there is a place for them.
+    pub fn lacks_older(&self) -> bool {
+        self.ext.hidden & crate::ext::hidden::OLDER != 0 && self.history.len() < self.max_history
     }
     pub fn display_offset(&self) -> usize {
         self.display_offset
@@ -426,11 +460,19 @@ impl Emu {
     /// The cursor after a kitty placement: `rows - 1` line feeds, then `cols` right of `col`.
     pub fn move_after_image(&mut self, col: u16, cols: u16, rows: u16) {
         for _ in 1..rows.max(1) {
-            Handler::linefeed(self);
+            self.index();
         }
         let last = self.cols.saturating_sub(1);
         let c = (usize::from(col) + usize::from(cols)).min(last);
         Handler::goto_col(self, c);
+    }
+
+    /// The cursor after a sixel image: on the line below it, in the column it started in.
+    pub(crate) fn move_below_image(&mut self, col: u16, rows: u16) {
+        for _ in 0..rows {
+            self.index();
+        }
+        Handler::goto_col(self, usize::from(col));
     }
 
     fn scr(&self) -> &Screen {
@@ -638,6 +680,9 @@ impl Emu {
         self.bottom = rows;
         self.tabs = Self::default_tabs(cols);
         self.set_margins(None);
+        if self.alt_kept.take().is_some() {
+            self.ext.hidden |= crate::ext::hidden::KEPT;
+        }
         self.dirty = vec![true; rows];
         self.display_offset = self.display_offset.min(self.history_len());
         self.drawn_cursor = None;
@@ -728,7 +773,7 @@ impl Emu {
         let row = self.scr().cursor.row;
         self.line_mut(row).wrapped = true;
         if row + 1 >= self.bottom {
-            self.linefeed();
+            self.index();
         } else {
             self.cur().row += 1;
         }
@@ -898,7 +943,8 @@ impl Emu {
     }
 
     fn swap_alt(&mut self) {
-        self.gfx.resync |= self.ext.was_shifted;
+        self.ext.needs(&mut self.gfx, crate::ext::hidden::SWAP);
+        self.margin_wrapped = Vec::new();
         if !self.alt_active {
             self.alt.cursor = self.primary.cursor;
             self.primary.saved = self.primary.cursor;
@@ -912,11 +958,143 @@ impl Emu {
         self.display_offset = 0;
         self.damage_all();
     }
+
+    /// IND: a line feed whatever LNM says.
+    fn index(&mut self) {
+        if self.ext.margins.is_some() {
+            return self.margin_index();
+        }
+        let row = self.scr().cursor.row;
+        let next = row + 1;
+        if next == self.bottom {
+            self.scroll_up_from(self.top, 1);
+        } else if next < self.rows {
+            self.cur().row += 1;
+        }
+    }
+
+    /// `c` through the national set in GL.
+    fn translate(&self, c: char) -> char {
+        if self.ext.translate {
+            self.ext.national(self.active_charset).map(c)
+        } else {
+            c
+        }
+    }
+
+    /// SCS with a national set.
+    pub(crate) fn designate(&mut self, slot: usize, set: National) {
+        self.cur().charsets[slot] = StandardCharset::Ascii;
+        self.ext.sets[slot] = set;
+        self.ext.update();
+    }
+
+    /// LS2 and LS3.
+    pub(crate) fn locking_shift(&mut self, slot: usize) {
+        self.active_charset = slot;
+    }
+
+    /// DECSTR (lb_term `xterm::soft_reset`).
+    pub(crate) fn soft_reset(&mut self) {
+        self.mode |= modes::SHOW_CURSOR | modes::LINE_WRAP;
+        self.mode &= !(modes::INSERT | modes::ORIGIN | modes::APP_CURSOR | modes::APP_KEYPAD);
+        (self.top, self.bottom) = (0, self.rows);
+        self.ext.soft_reset();
+        self.set_margins(None);
+        let i = usize::from(self.alt_active);
+        self.active_charset = 0;
+        self.saved_gl = [0; 2];
+        self.saved_origin[i] = false;
+        self.ext.saved_sets[i] = Default::default();
+        let s = self.scr_mut();
+        s.cursor.charsets = Default::default();
+        s.cursor.pen = Cursor::default().pen;
+        s.saved = Cursor::default();
+        self.damage_row(self.scr().cursor.row);
+    }
+
+    /// A private mode by its number, and whether it is on. `None` for the ones XTSAVE does not
+    /// know, and for those that mean nothing here.
+    fn private_mode(&self, mode: u16) -> Option<(PrivateMode, bool)> {
+        use NamedPrivateMode as P;
+        let (name, bit) = match mode {
+            1 => (P::CursorKeys, modes::APP_CURSOR),
+            6 => (P::Origin, modes::ORIGIN),
+            7 => (P::LineWrap, modes::LINE_WRAP),
+            25 => (P::ShowCursor, modes::SHOW_CURSOR),
+            1000 => (P::ReportMouseClicks, modes::MOUSE_CLICK),
+            1002 => (P::ReportCellMouseMotion, modes::MOUSE_DRAG),
+            1003 => (P::ReportAllMouseMotion, modes::MOUSE_MOTION),
+            1004 => (P::ReportFocusInOut, modes::FOCUS),
+            1005 => (P::Utf8Mouse, modes::UTF8_MOUSE),
+            1006 => (P::SgrMouse, modes::SGR_MOUSE),
+            1007 => (P::AlternateScroll, modes::ALTERNATE_SCROLL),
+            1049 => (P::SwapScreenAndSetRestoreCursor, modes::ALT_SCREEN),
+            2004 => (P::BracketedPaste, modes::BRACKETED_PASTE),
+            _ => {
+                let on = match mode {
+                    42 => self.ext.nrc,
+                    45 => self.ext.rev_wrap,
+                    47 | 1047 => self.alt_active,
+                    69 => self.ext.lrmm,
+                    80 => self.gfx.sixel_display,
+                    1016 => self.has(modes::SGR_PIXELS),
+                    1045 => self.ext.rev_wrap_ext,
+                    _ => return None,
+                };
+                return Some((PrivateMode::Unknown(mode), on));
+            }
+        };
+        Some((PrivateMode::Named(name), self.has(bit)))
+    }
+
+    /// XTSAVE of one mode. For 1048 that is DECSC, as in xterm.
+    pub(crate) fn save_mode(&mut self, mode: u16) {
+        if mode == 1048 {
+            self.save_cursor_position();
+        } else if let Some((_, on)) = self.private_mode(mode) {
+            let saved = &mut self.ext.saved_modes;
+            match saved.iter_mut().find(|(m, _)| *m == mode) {
+                Some(s) => s.1 = on,
+                None => saved.push((mode, on)),
+            }
+        }
+    }
+
+    /// XTRESTORE of one mode. One that was never saved, or has the saved value, is left alone;
+    /// DECOM and DECLRMM come back without moving the cursor.
+    pub(crate) fn restore_mode(&mut self, mode: u16) {
+        if mode == 1048 {
+            return self.restore_cursor_position();
+        }
+        let Some((name, now)) = self.private_mode(mode) else {
+            return;
+        };
+        let Some(&(_, on)) = self.ext.saved_modes.iter().find(|(m, _)| *m == mode) else {
+            return self.ext.needs(&mut self.gfx, crate::ext::hidden::MODES);
+        };
+        if now == on {
+            return;
+        }
+        let at = matches!(mode, 6 | 69).then(|| self.scr().cursor);
+        if on {
+            self.set_private_mode(name);
+        } else {
+            self.unset_private_mode(name);
+        }
+        if let Some(at) = at {
+            let c = self.cur();
+            (c.row, c.col, c.needs_wrap) = (at.row, at.col, at.needs_wrap);
+            self.fix_pending_wrap();
+        }
+    }
 }
 
 impl Handler for Emu {
     fn set_title(&mut self, t: Option<String>) {
-        self.title = t.unwrap_or_default();
+        if !self.cancelled {
+            self.title = t.unwrap_or_default();
+        }
     }
 
     fn set_cursor_style(&mut self, s: Option<CursorStyle>) {
@@ -925,47 +1103,30 @@ impl Handler for Emu {
     }
 
     fn set_cursor_shape(&mut self, shape: CursorShape) {
-        self.cursor_shape = shape_code(shape);
+        if !self.cancelled {
+            self.cursor_shape = shape_code(shape);
+        }
     }
 
     fn input(&mut self, c: char) {
-        if self.ext.special {
-            if self.ext.translates(c) {
-                self.gfx.resync = true;
-            }
-            if self.ext.margins.is_some() {
-                return self.margin_input(c);
-            }
+        if !self.ext.special {
+            return self.input_as_is(c);
         }
-        if self.has(modes::INSERT) && !self.irm_busy {
-            // lb_term `xterm::insert_input`: print, then repair wide chars the shift split.
-            if !self.scr().cursor.needs_wrap {
-                self.split_at(self.scr().cursor.col);
-            }
-            self.irm_busy = true;
-            self.input(c);
-            self.irm_busy = false;
-            self.repair_wide();
-            return;
+        // SS2 and SS3: this char only.
+        let shift = self.ext.single_shift.take();
+        let gl = self.active_charset;
+        if let Some(slot) = shift {
+            self.active_charset = slot;
+            self.ext.update();
         }
-        // ASCII never joins a cluster (`emoji::join_rule`).
-        if matches!(c, ' '..='~') {
-            return self.print(c, 1);
+        let c = self.translate(c);
+        if self.ext.margins.is_some() {
+            self.margin_input(c);
+        } else {
+            self.input_as_is(c);
         }
-        // Nor do these, and their width needs no table.
-        if let Some(width) = common_width(c) {
-            if !self.print_common(c, width) {
-                self.print(c, width);
-            }
-            return;
-        }
-        if self.join(c, None) {
-            return;
-        }
-        match c.width() {
-            None => {}
-            Some(0) => self.zero_width(c),
-            Some(width) => self.print(c, width),
+        if shift.is_some() {
+            self.active_charset = gl;
         }
     }
 
@@ -1032,6 +1193,7 @@ impl Handler for Emu {
         for c in &mut line.cells[col..col + count] {
             *c = Cell::blank(bg);
         }
+        line.wrap_moved_back();
         self.damage_row(cur.row);
         self.repair_wide();
     }
@@ -1130,28 +1292,17 @@ impl Handler for Emu {
         c.needs_wrap = false;
     }
 
+    /// LF, VT and FF, which LNM makes return to the first column, and IND, which it does not
+    /// touch: `vte` calls this for both.
     fn linefeed(&mut self) {
-        if self.ext.margins.is_some() {
-            return self.margin_index();
-        }
-        let row = self.scr().cursor.row;
-        let next = row + 1;
-        if next == self.bottom {
-            self.scroll_up_from(self.top, 1);
-        } else if next < self.rows {
-            self.cur().row += 1;
+        self.index();
+        if self.has(modes::LNM) && !self.ext.ind {
+            self.carriage_return();
         }
     }
 
     fn bell(&mut self) {
         self.bells = self.bells.wrapping_add(1);
-    }
-
-    fn newline(&mut self) {
-        self.linefeed();
-        if self.has(modes::LNM) {
-            self.carriage_return();
-        }
     }
 
     fn set_horizontal_tabstop(&mut self) {
@@ -1281,12 +1432,14 @@ impl Handler for Emu {
         }
         let i = usize::from(self.alt_active);
         self.saved_origin[i] = self.has(modes::ORIGIN);
+        self.saved_gl[i] = self.active_charset;
+        self.ext.saved_sets[i] = self.ext.sets;
         let s = self.scr_mut();
         s.saved = s.cursor;
     }
 
     fn restore_cursor_position(&mut self) {
-        self.gfx.resync |= self.ext.was_shifted;
+        self.ext.needs(&mut self.gfx, crate::ext::hidden::SAVED);
         // xterm: DECRC restores DECOM too (setting it homes the cursor), then the cursor.
         let want = self.saved_origin[usize::from(self.alt_active)];
         self.set_origin(want);
@@ -1296,6 +1449,10 @@ impl Handler for Emu {
         let c = self.cur();
         c.row = c.row.min(rows - 1);
         c.col = c.col.min(cols - 1);
+        let i = usize::from(self.alt_active);
+        self.active_charset = self.saved_gl[i];
+        self.ext.sets = self.ext.saved_sets[i];
+        self.ext.update();
         self.fix_pending_wrap();
     }
 
@@ -1308,6 +1465,9 @@ impl Handler for Emu {
         self.cur().needs_wrap = false;
         let c = self.scr().cursor;
         let col = c.col.min(self.cols - 1);
+        if !matches!(mode, LineClearMode::Left) {
+            self.forget_wrapped(c.row..c.row + 1);
+        }
         match mode {
             LineClearMode::Right => self.split_at(c.col),
             LineClearMode::Left => self.split_at(c.col + 1),
@@ -1324,6 +1484,9 @@ impl Handler for Emu {
     }
 
     fn set_color(&mut self, index: usize, color: Rgb) {
+        if self.cancelled {
+            return;
+        }
         if let Some(slot) = self.palette.get_mut(index) {
             *slot =
                 Some((u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b));
@@ -1333,6 +1496,9 @@ impl Handler for Emu {
     }
 
     fn reset_color(&mut self, index: usize) {
+        if self.cancelled {
+            return;
+        }
         if let Some(slot) = self.palette.get_mut(index) {
             *slot = None;
             self.palette_gen = self.palette_gen.wrapping_add(1);
@@ -1352,6 +1518,12 @@ impl Handler for Emu {
             return self.erase_display(mode);
         }
         let c = self.scr().cursor;
+        match mode {
+            ClearMode::Above => self.forget_wrapped(0..c.row),
+            ClearMode::Below => self.forget_wrapped(c.row..self.rows),
+            ClearMode::All => self.forget_wrapped(0..self.rows),
+            ClearMode::Saved => {}
+        }
         match mode {
             ClearMode::Above => self.split_at(c.col + 1),
             ClearMode::Below => self.split_at(c.col),
@@ -1399,6 +1571,7 @@ impl Handler for Emu {
                     self.evicted += self.history.len() as u64;
                     self.history.clear();
                     self.display_offset = 0;
+                    self.ext.hidden &= !crate::ext::hidden::OLDER;
                 }
             }
         }
@@ -1483,10 +1656,7 @@ impl Handler for Emu {
     fn set_mode(&mut self, mode: Mode) {
         match mode {
             Mode::Named(NamedMode::Insert) => self.mode |= modes::INSERT,
-            Mode::Named(NamedMode::LineFeedNewLine) => {
-                self.mode |= modes::LNM;
-                self.ext.lnm = true;
-            }
+            Mode::Named(NamedMode::LineFeedNewLine) => self.mode |= modes::LNM,
             _ => {}
         }
     }
@@ -1494,10 +1664,7 @@ impl Handler for Emu {
     fn unset_mode(&mut self, mode: Mode) {
         match mode {
             Mode::Named(NamedMode::Insert) => self.mode &= !modes::INSERT,
-            Mode::Named(NamedMode::LineFeedNewLine) => {
-                self.mode &= !modes::LNM;
-                self.ext.lnm = false;
-            }
+            Mode::Named(NamedMode::LineFeedNewLine) => self.mode &= !modes::LNM,
             _ => {}
         }
     }
@@ -1527,7 +1694,8 @@ impl Handler for Emu {
             }
             P::ReportFocusInOut => self.mode |= modes::FOCUS,
             P::BracketedPaste => self.mode |= modes::BRACKETED_PASTE,
-            P::SgrMouse => self.mode |= modes::SGR_MOUSE,
+            P::SgrMouse => self.mode = (self.mode & !modes::UTF8_MOUSE) | modes::SGR_MOUSE,
+            P::Utf8Mouse => self.mode = (self.mode & !modes::SGR_MOUSE) | modes::UTF8_MOUSE,
             P::AlternateScroll => self.mode |= modes::ALTERNATE_SCROLL,
             P::LineWrap => self.mode |= modes::LINE_WRAP,
             P::Origin => {
@@ -1560,6 +1728,7 @@ impl Handler for Emu {
             P::ReportFocusInOut => self.mode &= !modes::FOCUS,
             P::BracketedPaste => self.mode &= !modes::BRACKETED_PASTE,
             P::SgrMouse => self.mode &= !modes::SGR_MOUSE,
+            P::Utf8Mouse => self.mode &= !modes::UTF8_MOUSE,
             P::AlternateScroll => self.mode &= !modes::ALTERNATE_SCROLL,
             P::LineWrap => {
                 // DECAWM reset also drops a pending wrap (DEC STD 070).
@@ -1599,22 +1768,28 @@ impl Handler for Emu {
     }
 
     fn configure_charset(&mut self, index: CharsetIndex, charset: StandardCharset) {
+        self.designate(index as usize, National::None);
         self.cur().charsets[index as usize] = charset;
     }
 
     fn set_active_charset(&mut self, index: CharsetIndex) {
-        self.ext.shifted = false;
-        self.ext.update();
         self.active_charset = index as usize;
     }
 
     fn push_title(&mut self) {
-        if self.title_stack.len() < 4096 {
-            self.title_stack.push(self.title.clone());
+        if self.ext.icon_title {
+            return;
         }
+        if self.title_stack.len() >= MAX_TITLES {
+            self.title_stack.remove(0);
+        }
+        self.title_stack.push(self.title.clone());
     }
 
     fn pop_title(&mut self) {
+        if self.ext.icon_title {
+            return;
+        }
         if let Some(t) = self.title_stack.pop() {
             self.title = t;
         }
@@ -1622,6 +1797,40 @@ impl Handler for Emu {
 }
 
 impl Emu {
+    /// Print a char that needs no translation, with no margins set.
+    fn input_as_is(&mut self, c: char) {
+        if self.has(modes::INSERT) && !self.irm_busy {
+            // lb_term `xterm::insert_input`: print, then repair wide chars the shift split.
+            if !self.scr().cursor.needs_wrap {
+                self.split_at(self.scr().cursor.col);
+            }
+            self.irm_busy = true;
+            self.input_as_is(c);
+            self.irm_busy = false;
+            self.repair_wide();
+            return;
+        }
+        // ASCII never joins a cluster (`emoji::join_rule`).
+        if matches!(c, ' '..='~') {
+            return self.print(c, 1);
+        }
+        // Nor do these, and their width needs no table.
+        if let Some(width) = common_width(c) {
+            if !self.print_common(c, width) {
+                self.print(c, width);
+            }
+            return;
+        }
+        if self.join(c, None) {
+            return;
+        }
+        match c.width() {
+            None => {}
+            Some(0) => self.zero_width(c),
+            Some(width) => self.print(c, width),
+        }
+    }
+
     /// A zero-width char goes to the cell before the cursor.
     fn zero_width(&mut self, c: char) {
         let cur = self.scr().cursor;
@@ -1651,6 +1860,7 @@ impl Emu {
                     line.cells.swap(i + width, i);
                 }
                 line.wrapped = false; // the WRAPLINE cell ends under the cursor
+                line.wrap_moved_back();
             }
         }
         if width == 1 {
@@ -1805,9 +2015,14 @@ impl Emu {
     /// lb_term `xterm::private_mode`: 47/1047/1048, DECCOLM ignored, 1049 with DECOM.
     fn xterm_private_mode(&mut self, mode: PrivateMode, on: bool) -> bool {
         match mode {
-            // Whether a national set applies now is the server's business.
             PrivateMode::Unknown(42) => {
-                self.gfx.resync |= self.ext.national;
+                self.ext.nrc = on;
+                self.ext.update();
+                true
+            }
+            // DECSDM: sixels at the top left of the screen, which do not move the cursor.
+            PrivateMode::Unknown(80) => {
+                self.gfx.sixel_display = on;
                 true
             }
             PrivateMode::Unknown(45) => {
@@ -1835,7 +2050,15 @@ impl Emu {
                 }
                 true
             }
-            PrivateMode::Unknown(47 | 1047) => {
+            PrivateMode::Unknown(n @ (47 | 1047)) => {
+                // 1047 clears the alternate screen when it leaves it, 47 does not.
+                if !on && n == 47 && self.alt_active {
+                    let blank = self.alt.lines.iter().all(Line::is_blank);
+                    self.alt_kept = (!blank).then(|| std::mem::take(&mut self.alt.lines));
+                    if !blank {
+                        self.alt.lines = vec![Line::new(self.cols, 0); self.rows];
+                    }
+                }
                 self.alt_no_save(on);
                 true
             }
@@ -1843,7 +2066,8 @@ impl Emu {
             // One extended-coordinates mode at a time, as in xterm (lb-term/src/xterm.rs).
             PrivateMode::Unknown(1016) => {
                 if on {
-                    self.mode = (self.mode & !modes::SGR_MOUSE) | modes::SGR_PIXELS;
+                    self.mode &= !(modes::SGR_MOUSE | modes::UTF8_MOUSE);
+                    self.mode |= modes::SGR_PIXELS;
                 } else {
                     self.mode &= !modes::SGR_PIXELS;
                 }
@@ -1858,7 +2082,10 @@ impl Emu {
             PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) => {
                 if on && !self.alt_active {
                     self.saved_origin[0] = self.has(modes::ORIGIN);
+                    self.ext.saved_sets[0] = self.ext.sets;
                     self.alt_saved = None;
+                    self.alt_kept = None;
+                    self.ext.hidden &= !crate::ext::hidden::KEPT;
                 } else if !on && self.alt_active {
                     if self.alt_saved.is_some() {
                         self.alt_no_save(false);
@@ -1871,6 +2098,8 @@ impl Emu {
                     let c = self.cur();
                     c.row = p.row;
                     c.col = p.col;
+                    self.ext.sets = self.ext.saved_sets[0];
+                    self.ext.update();
                     self.fix_pending_wrap();
                     return true;
                 }
@@ -1887,6 +2116,11 @@ impl Emu {
             self.swap_alt();
             self.alt_saved = Some(saved);
             self.saved_origin[1] = false;
+            self.ext.saved_sets[1] = Default::default();
+            self.ext.needs(&mut self.gfx, crate::ext::hidden::KEPT);
+            if let Some(kept) = self.alt_kept.take() {
+                self.alt.lines = kept;
+            }
         } else if !on && self.alt_active {
             let cursor = self.alt.cursor;
             self.swap_alt();
@@ -2044,7 +2278,7 @@ impl Emu {
         };
         cluster.flags = (cluster.flags & !flags::LEADING_SPACER) | flags::WIDE;
         self.damage_row(row);
-        self.linefeed();
+        self.index();
         let nrow = self.scr().cursor.row;
         {
             let line = self.line_mut(nrow);

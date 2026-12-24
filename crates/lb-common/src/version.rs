@@ -7,11 +7,11 @@ pub fn major_minor(v: &str) -> Option<(u32, u32)> {
 }
 
 /// Whether `a` can have things in its files and its protocol that `b` does not know: a later
-/// 0.X. The last number only counts fixes. False when one is no version.
+/// first or second number. The last one only counts small changes. False when one is no version.
 ///
 /// ```
 /// use lb_common::version::newer;
-/// assert!(newer("0.10.0", "0.9.3"));
+/// assert!(newer("0.10.0", "0.9.3") && newer("1.0.0", "0.9.3"));
 /// assert!(!newer("0.9.3", "0.9.0") && !newer("dev", "0.9.0"));
 /// ```
 pub fn newer(a: &str, b: &str) -> bool {

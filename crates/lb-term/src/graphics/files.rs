@@ -1445,21 +1445,25 @@ mod tests {
 
     #[test]
     fn non_image_and_raw_format_outside_temp_refused() {
-        // Use the crate's own Cargo.toml (read-only, non-hidden, outside temp dirs) to hit
-        // Rule 5 directly rather than Rule 4 (hidden `.scratch`).
-        let cargo_toml = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        // A file that every system has, so that Rule 5 refuses it wherever the repository is: below
+        // a hidden folder Rule 4 would, and in a temp dir nobody.
+        let program = Path::new(if cfg!(windows) {
+            r"C:\Windows\System32\cmd.exe"
+        } else {
+            "/usr/bin/env"
+        });
         let rules = FileRules::default();
         assert_eq!(
-            check_path(&cargo_toml, b'f', &rules),
+            check_path(program, b'f', &rules),
             Err("file outside temp dir is not a PNG, JPEG, or GIF")
         );
 
-        let cmd_txt = format!(
+        let cmd_program = format!(
             "\x1b_Ga=T,f=100,t=f;{}\x1b\\",
-            b64_std(cargo_toml.to_str().unwrap().as_bytes())
+            b64_std(program.to_str().unwrap().as_bytes())
         );
         let mut rw = FileRewriter::new(rules.clone());
-        assert_eq!(&*rw.rewrite(cmd_txt.as_bytes()), cmd_txt.as_bytes());
+        assert_eq!(&*rw.rewrite(cmd_program.as_bytes()), cmd_program.as_bytes());
 
         // Raw formats (f=24/32) are refused outside temp dirs even for a real PNG file.
         let dir = TestDir::outside_temp("lb-nonimg");

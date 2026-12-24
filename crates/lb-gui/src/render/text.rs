@@ -387,7 +387,7 @@ const FALLBACK_FILES: &[&str] = &[
     "/System/Library/Fonts/Apple Color Emoji.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-    // Arabic, Hebrew, Devanagari and Thai with their shaping tables (bidi agent): Arial
+    // Arabic, Hebrew, Devanagari and Thai with their shaping tables: Arial
     // Unicode covers the letters but not the joining and conjunct forms.
     "/System/Library/Fonts/SFArabic.ttf",
     "/System/Library/Fonts/GeezaPro.ttc",
@@ -1008,6 +1008,18 @@ impl Fonts {
         grid: &Grid,
     ) -> Option<Raster> {
         let cells = cells.max(1);
+        // Decomposed Hangul comes out of the shaper as jamo beside each other, squeezed into the
+        // cell. Where one char says the same and a font has it, that one is drawn.
+        let whole: String = std::iter::once(base)
+            .chain(zerowidth.iter().copied())
+            .collect();
+        let composed = lb_term::compose::text(&whole).0;
+        let mut chars = composed.chars();
+        if let (false, Some(c), None) = (zerowidth.is_empty(), chars.next(), chars.next())
+            && let Some((face, glyph)) = self.resolve(c, style)
+        {
+            return self.raster_cell(face, glyph, style, cells, grid);
+        }
         let (face, _) = self.resolve_cluster_face(base, zerowidth, style)?;
         let (_, synth_b, synth_i) = self.mono[style_index(style)];
         let is_mono_face = self.mono.iter().any(|m| m.0 == face);
@@ -2322,6 +2334,38 @@ mod tests {
             fam.data, man.data,
             "family ZWJ raster should differ from base '👨' raster"
         );
+    }
+
+    /// macOS writes file names decomposed: they look the same as typed text.
+    #[test]
+    fn decomposed_text_looks_like_composed_text() {
+        let mut fonts = Fonts::new("Menlo", 28.0, None);
+        let grid = fonts.grid();
+        let cases = [
+            ('한', '\u{1112}', "\u{1161}\u{11ab}", 2),
+            ('글', '\u{1100}', "\u{1173}\u{11af}", 2),
+            ('가', '\u{1100}', "\u{1161}", 2),
+            ('뷁', '\u{1107}', "\u{1170}\u{11b0}", 2),
+            ('が', 'か', "\u{3099}", 2),
+            ('é', 'e', "\u{301}", 1),
+            ('Å', 'A', "\u{30a}", 1),
+        ];
+        let mut wrong = Vec::new();
+        for (whole, base, marks, cells) in cases {
+            let Some((face, glyph)) = fonts.resolve(whole, REGULAR) else {
+                eprintln!("SKIP {whole}: no font has it");
+                continue;
+            };
+            let want = fonts.raster_cell(face, glyph, REGULAR, cells, &grid);
+            let marks: Vec<char> = marks.chars().collect();
+            let got = fonts.raster_cluster(base, &marks, REGULAR, cells, &grid);
+            let of = |r: &Option<Raster>| r.as_ref().map(|r| (r.left, r.top, r.w, r.h));
+            if of(&want) != of(&got) || want.map(|r| r.data) != got.as_ref().map(|r| r.data.clone())
+            {
+                wrong.push(format!("{whole}: {:?}", of(&got)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

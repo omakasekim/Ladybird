@@ -334,16 +334,18 @@ impl AiPanel {
         }
         if v.suggested.is_some() {
             let xs_lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
-            cx.m.draw_fit(
-                cx.p,
-                rest.x,
-                rest.center_v(xs_lh),
-                i18n::t(K::AiPasteHint),
-                FONT_XS,
-                Weight::Regular,
-                cx.t.text_muted,
-                rest.w,
-            );
+            let hint = i18n::t(K::AiPasteHint);
+            // Whole or not at all: half of it says the opposite.
+            if cx.m.width(cx.p, hint, FONT_XS, Weight::Regular) <= rest.w {
+                cx.p.text(
+                    rest.x,
+                    rest.center_v(xs_lh),
+                    hint,
+                    FONT_XS,
+                    Weight::Regular,
+                    cx.t.text_muted,
+                );
+            }
         }
     }
 }

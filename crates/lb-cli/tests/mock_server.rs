@@ -1,6 +1,7 @@
 //! Runs the real `lb` binary against a mock server on a Unix socket (J/B framing), checking
 //! the requests it sends and how it prints responses. The real-server tests live in tests/e2e.
 
+use lb_common::testdir;
 use lb_proto::frame::{FRAME_BINARY, FRAME_JSON, decode_frame, encode_frame};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -19,7 +20,7 @@ struct Mock {
 
 impl Drop for Mock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
+        testdir::remove(&self.home);
     }
 }
 
@@ -128,8 +129,7 @@ fn start() -> Mock {
 
 /// A mock whose `server.info` has these fields on top.
 fn start_with(info: Value) -> Mock {
-    // Short path: Unix socket paths are limited to ~104 bytes on macOS.
-    let home = std::env::temp_dir().join(format!("lbm{}-{}", std::process::id(), rand_suffix()));
+    let home = testdir::short_root().join(format!("lbm{}-{}", std::process::id(), rand_suffix()));
     std::fs::create_dir_all(&home).unwrap();
     let listener = UnixListener::bind(home.join("ladybird.sock")).unwrap();
     let log: Log = Default::default();

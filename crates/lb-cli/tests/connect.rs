@@ -1,6 +1,7 @@
 //! Integration tests for `lb connect`, `lb disconnect`, `lb servers`, `lb known`,
 //! `--server NAME|URL`, and clear-text token policy.
 
+use lb_common::testdir;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
         let id = N.fetch_add(1, Ordering::Relaxed);
-        // Short path under /tmp so Unix sockets stay well under macOS's 104-byte limit.
-        let p = PathBuf::from(format!("/tmp/lbr-{tag}-{}-{id}", std::process::id()));
+        let p = testdir::short_root().join(format!("lbr-{tag}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -28,7 +28,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        testdir::remove(&self.0);
     }
 }
 

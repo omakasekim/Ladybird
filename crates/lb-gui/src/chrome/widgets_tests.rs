@@ -246,3 +246,47 @@ fn preedit_drawn_at_caret_not_committed() {
     assert_eq!(t.text, "ab");
     assert_eq!(carets(&p, &th), 1);
 }
+
+/// The caret of an empty field does not cut the first letter of its hint.
+#[test]
+fn the_hint_is_clear_of_the_caret() {
+    let (mut p, mut m) = (Recorder::default(), Measurer::default());
+    let t = Resolved::from_theme(&crate::theme::presets::day());
+    let r = Rect::new(10.0, 10.0, 200.0, 32.0);
+    let i = Input::default();
+    TextInput::default().draw(&mut p, &mut m, &i, r, &t, "Search", true, 13.0);
+    let caret = m.caret.unwrap();
+    assert_eq!(caret.x, r.x);
+    assert!(p.text_pos("Search").unwrap().0 > caret.right());
+}
+
+/// The fade of a list with whole rows ends below the text of its last row.
+#[test]
+fn a_row_of_two_lines_stays_readable_at_the_edge() {
+    let mut p = Recorder::default();
+    let view = Rect::new(0.0, 0.0, 300.0, 100.0);
+    row_fade(&mut p, view, true, Rgba([1.0; 4]));
+    let top = p.ops.iter().filter_map(|o| match o {
+        Op::Rect(r, ..) => Some(r.y),
+        _ => None,
+    });
+    assert_eq!(top.fold(f32::MAX, f32::min), 94.0);
+}
+
+/// Off, the switch is as faint as its row: it has an outline.
+#[test]
+fn a_switch_that_is_off_has_an_outline() {
+    let t = Resolved::from_theme(&crate::theme::presets::day());
+    for on in [false, true] {
+        let mut p = Recorder::default();
+        toggle(
+            &mut p,
+            &Input::default(),
+            Rect::new(0.0, 0.0, 28.0, 16.0),
+            on,
+            &t,
+        );
+        let outline = p.ops.iter().any(|o| matches!(o, Op::Border(..)));
+        assert_eq!(outline, !on);
+    }
+}

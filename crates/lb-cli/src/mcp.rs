@@ -503,7 +503,8 @@ const TOOLS: &[Tool] = &[
         name: "pending_prompts",
         title: "Pending agent prompts",
         read_only: true,
-        description: "Agents waiting on the user (permission prompts) with the prompt text. \
+        description: "Agents waiting on the user (permission prompts) with the prompt text. When \
+            `missing` is set, part of the question is not there: capture the pane before you answer. \
             Answer one with send (e.g. text \"1\").",
         props: || json!({}),
         required: &[],
@@ -975,19 +976,14 @@ fn call_tool(ctx: &Ctx, name: &str, a: &Value) -> Result<Value> {
             if let Some(e) = a.get("exit").and_then(Value::as_i64) {
                 p["exit"] = json!(e);
             }
+            let mut conn = ctx.connect()?;
             if let Some(w) = a.get("since").and_then(Value::as_str) {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
+                let now = crate::history::clock_there(&mut conn)?;
                 p["since"] = json!(crate::history::parse_when(w, now)?);
             }
-            let res = crate::text::clean_value(&ctx.connect()?.call("history.search", p)?);
+            let res = crate::text::clean_value(&conn.call("history.search", p)?);
             let entries = res["entries"].as_array().cloned().unwrap_or_default();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
+            let now = crate::history::clock_of(&res);
             let mut text = String::new();
             for e in &entries {
                 text.push_str(&format!(

@@ -468,6 +468,25 @@ fn three_tabs_have_no_fade_and_no_scroll() {
     assert!(fade_rects(&p, h.t.chrome_bg, strip.right() - FADE_W, strip.right()).is_empty());
 }
 
+/// Tabs that do not fit show that there are more by a good part of the next one, not a sliver.
+#[test]
+fn the_tab_that_is_cut_can_be_read() {
+    for n in [2, 3, 5, 30] {
+        for avail in (150..1200).step_by(7).map(|a| a as f32) {
+            let w = tab_w(avail, n);
+            assert!((TAB_MIN_W..=TAB_MAX_W).contains(&w));
+            if n as f32 * (w + GAP) - GAP <= avail || avail < TAB_MIN_W * 1.4 + GAP {
+                continue;
+            }
+            let shown = avail % (w + GAP);
+            assert!(
+                shown > 40.0 && shown < w * 0.75,
+                "{n} tabs in {avail}: {shown} of {w}"
+            );
+        }
+    }
+}
+
 #[test]
 fn wheel_scroll_shifts_visible_tabs_on_grid_and_click_focuses_right_tab() {
     let st = many_tabs_state(30, 0);
@@ -494,22 +513,23 @@ fn wheel_scroll_shifts_visible_tabs_on_grid_and_click_focuses_right_tab() {
     assert_eq!(h.bar.scroll, 1000.0);
     assert_eq!(h.bar.scroll % GRID, 0.0);
     assert!(!p1.has_text("tab-00"));
-    assert!(p1.has_text("tab-12"));
-
-    // Click a visible tab after scrolling -> emits Focus for tab 12.
-    let r12 = h.bar.rects[12];
-    assert!(r12.x >= strip.x && r12.right() <= strip.right());
-    let (_, out) = h.frame(&st, &press((r12.x + 20.0, r12.y + 14.0)));
+    // Click a tab that is whole after scrolling -> emits Focus for it.
+    let inside = |r: &Rect| r.x >= strip.x && r.right() <= strip.right();
+    let i = h.bar.rects.iter().rposition(inside).unwrap();
+    assert!(i > 8 && p1.has_text(&format!("tab-{i:02}")));
+    let r = h.bar.rects[i];
+    let id = format!("t{i}");
+    let (_, out) = h.frame(&st, &press((r.x + 20.0, r.y + 14.0)));
     assert!(
         out.iter()
-            .any(|i| matches!(i, Intent::Focus(f) if f.tab == "t12")),
+            .any(|i| matches!(i, Intent::Focus(f) if f.tab == id)),
         "{out:?}"
     );
     h.frame(
         &st,
         &Input {
             released: true,
-            ..at((r12.x + 20.0, r12.y + 14.0))
+            ..at((r.x + 20.0, r.y + 14.0))
         },
     );
 

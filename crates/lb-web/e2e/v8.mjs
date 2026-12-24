@@ -10,7 +10,7 @@ import { startProxy } from './proxy.mjs';
 const NAME = 'mac.tail1234.ts.net', EVIL = 'evil.example';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
+export async function v8({ ok, bin, tmp, env, out, work, chrome, freePort, extra, only }) {
   const home = tmp('lbp-');
   const penv = { ...env, LADYBIRD_HOME: home };
   const lb = (...a) => execFileSync(bin('lb'), a, { env: penv, encoding: 'utf8' }).trim();
@@ -24,10 +24,13 @@ export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
     return s;
   };
   let server = await start(), proxy, browser;
-  const section = async (name, fn) => { try { await fn(); } catch (e) { ok(`${name} section ran`, false, String(e.stack || e)); } };
+  const section = async (name, fn) => {
+    if (only && !only.includes(name)) return;
+    try { await fn(); } catch (e) { ok(`${name} section ran`, false, String(e.stack || e)); }
+  };
   try {
     proxy = await startProxy(home, port, [NAME, EVIL]);
-    browser = await launch({ executablePath: chrome, userDataDir: join(out, 'chrome8'), port: await freePort(),
+    browser = await launch({ executablePath: chrome, userDataDir: join(work, 'chrome8'), port: await freePort(),
       args: [`--host-resolver-rules=MAP ${NAME}:443 127.0.0.1:${proxy.port}, MAP ${EVIL}:443 127.0.0.1:${proxy.port}`,
         `--proxy-bypass-list=${NAME};${EVIL}`] });
     extra.push(browser.proc);
@@ -59,6 +62,38 @@ export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
     const text = (pg) => pg.evaluate(() => window.__lb.text() || '');
     const token = () => JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token;
     const direct = () => `http://127.0.0.1:${port}/app/#token=${token()}`;
+
+    // 100 KB/s and a program that prints without end: ctrl+c has to get through, and be seen.
+    const flood = async (pg, name, label, command) => {
+      shell(label);
+      await sleep(300);
+      await pick(pg, label);
+      proxy.rate = 100_000;
+      await pg.focus('#ime');
+      await pg.keyboard.type(command);
+      await pg.keyboard.press('Enter');
+      await sleep(4000);
+      await pg.keyboard.down('Control'); await pg.keyboard.press('c'); await pg.keyboard.up('Control');
+      const t0 = Date.now();
+      await pg.keyboard.type('echo stopped-$((1+1))');
+      await pg.keyboard.press('Enter');
+      const slow = await until(async () => (await text(pg)).includes('stopped-2'), 40000);
+      ok(name, slow !== null && slow < 12000, `${slow === null ? 'never' : Date.now() - t0} ms at 100 KB/s`);
+    };
+    const YES = 'yes "$(seq 1 40 | tr \'\\n\' \' \')"';
+    if (only) lb('share', 'host', 'add', NAME);
+    // Only when it is asked for: that check $LB_E2E_TIMES times, as one that passes says little.
+    if (only?.includes('flood')) await section('flood', async () => {
+      const pg = await page(`https://${NAME}/app/#token=${token()}`);
+      const times = Number(process.env.LB_E2E_TIMES || 10);
+      for (let k = 1; k <= times; k++) {
+        await flood(pg, `slow link: the screen follows ctrl+c out of a flood, ${k} of ${times}`, `flood${k}`, YES);
+        proxy.rate = 0;
+        lb('close', `flood${k}`);
+        await sleep(500);
+      }
+      await pg.close();
+    });
 
     // ---- behind a reverse proxy ------------------------------------------------------------
     await section('proxy', async () => {
@@ -153,21 +188,20 @@ export async function v8({ ok, bin, tmp, env, out, chrome, freePort, extra }) {
       const ms2 = await until(() => pg.evaluate(() => window.__lb.ready()), 15000);
       ok('sleep: a connection attempt that hangs is not waited for', ms2 !== null && ms2 < 5000, `${ms2} ms`);
 
-      // 100 KB/s and a program that prints without end: ctrl+c has to get through, and be seen.
-      shell('flood');
-      await sleep(300);
-      await pick(pg, 'flood');
-      proxy.rate = 100_000;
-      await pg.focus('#ime');
-      await pg.keyboard.type('yes "$(seq 1 40 | tr \'\\n\' \' \')"');
-      await pg.keyboard.press('Enter');
-      await sleep(4000);
-      await pg.keyboard.down('Control'); await pg.keyboard.press('c'); await pg.keyboard.up('Control');
-      const t0 = Date.now();
-      await pg.keyboard.type('echo stopped-$((1+1))');
-      await pg.keyboard.press('Enter');
-      const slow = await until(async () => (await text(pg)).includes('stopped-2'), 40000);
-      ok('slow link: the screen follows ctrl+c out of a flood', slow !== null && slow < 12000, `${slow === null ? 'never' : Date.now() - t0} ms at 100 KB/s`);
+      await flood(pg, 'slow link: the screen follows ctrl+c out of a flood', 'flood', YES);
+      await flood(pg, 'slow link: the same for text that compresses badly', 'letters',
+        'LC_ALL=C tr -dc a-zA-Z0-9 < /dev/urandom | fold -w 60');
+      // That history was cut short. The rest of it comes when somebody scrolls up to where it ends.
+      const offset = () => pg.evaluate(() => window.__lb.offset());
+      const up = async (px) => { await pg.mouse.wheel({ deltaY: -px }); await sleep(100); };
+      const middle = await pg.box('canvas');
+      await pg.mouse.move(middle.x, middle.y);
+      await up(1e6);
+      const had = await offset(), oldest = (await text(pg)).split('\n')[0];
+      const more = await until(async () => { await up(60); return (await offset()) > had; }, 10000);
+      const above = (await text(pg)).split('\n').indexOf(oldest);
+      ok('slow link: scrolled up to the end of a cut history, older lines come above it', had > 0 && had < 5000 && more !== null && above > 0,
+        `${had} lines, more after ${more} ms, the oldest one is in row ${above} now`);
       proxy.rate = 0;
 
       // The page itself does not wait for a link that hangs: the cached app comes up.

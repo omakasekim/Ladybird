@@ -99,8 +99,12 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
   (docs/attention.md, "Answering"). The card has the whole screen of the pane, the question in view and
   the rest above it. When the question may begin above the screen, a warning at the buttons says so and
   leads to the pane. An empty answer is not sent; **Press Enter** is a button of its own. An answer goes to the question you saw or nowhere: if the pane has
-  moved on, the page says so. Taps within half a second of a change in the list are ignored, because
-  they were meant for what was there before. With a view-only link the list has no buttons.
+  moved on, the page says so. Taps within half a second of a change in the list are not sent, because
+  they were meant for what was there before; the page says that too. A card stays, with what you have typed, the
+  cursor and the focus, as long as its pane asks the same: other text on that screen, another size of the pane,
+  other panes that come and go, or the same question asked once more leave it alone. When the pane asks something
+  else, the card goes and what you typed with it. Nothing is ever sent without a tap or Enter. With a view-only
+  link the list has no buttons.
 - **Agent fleets** (owner only), in the ⋯ menu: every fleet with its attempts, their state, check, time
   and what was chosen or merged. It only shows; choosing and merging stay in the desktop app and `lb fleet`.
 - **Mouse.** Programs that turn on mouse reporting (htop, vim with `mouse=a`, tmux) get clicks,
@@ -160,8 +164,11 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
     WebSockets is named. Anything else, a proxy's 502 too, means "not there yet": the client keeps
     trying and keeps the token.
 - **Slow links.** Snapshots come compressed (raw deflate). A pane has at most 128 KiB of output on
-  the way, so after ctrl+c the screen does not have to show megabytes first. When the page itself
-  does not load within 4 s, the cached app starts.
+  the way, and on a slow link about what that takes in a second (v1.0): when a program prints faster, the
+  page gets the screen as it is now twice a second instead of all that was printed, and shows the prompt
+  about a second after ctrl+c at 100 KB/s. Such a snapshot, and the first one of a pane, may leave out old
+  lines; they come when you scroll up to them. When the page itself does not load within 4 s, the
+  cached app starts.
 - **Screen readers.** The canvas is hidden from them. Instead every pane is a region with its
   screen as text, and new output is announced politely, without the echo of what you type; long
   output is summed up. Turn that off in the ⋯ menu. Tabs and chips say their state, and messages
@@ -262,13 +269,18 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   - The oracle test (below) keeps the two from drifting: change lb_term's grid and it fails
     with a minimal reproducer. The kitty keyboard stack (`CSI = u`, `>u`, `<u`) changes how
     keys are encoded, not the grid, and the browser sends legacy xterm keys (see Limits).
-- **What it leaves to the server** (`src/ext.rs`). lb_term has functions the browser does not
-  mirror: national character sets, saved modes, soft reset (DECSTR), LNM, SS2/SS3 and LS2/LS3,
-  reverse wraparound at a left margin, and the colour specs vte reads differently. Left and right
-  margins, protected cells, rectangles and inserted or deleted columns are drawn here since v0.9
-  (`src/emu/margins.rs`, `src/emu/rect.rs`). The client finds them in the stream and,
-  when one could change the picture, re-attaches for a snapshot, at most every 0.6 s. A mode that
-  is on without effect costs nothing.
+- **What `vte` leaves out** (`src/ext.rs`) is drawn here too: margins, protected cells, rectangles (v0.9), and since v1.0
+  national character sets, SS2/SS3 and LS2/LS3, saved modes (XTSAVE/XTRESTORE), soft reset (DECSTR), LNM and reverse
+  wraparound between margins. A string cancelled with CAN or SUB is not carried out.
+- **What it still leaves to the server.** The client finds these in the stream and re-attaches for a snapshot, at most
+  every 0.6 s:
+  - Colours as `rgbi:` or with a length or sign that `vte` and lb_term read differently (`#12345`). No program is known to
+    send them, and a second colour parser would only be there for that.
+  - State that a snapshot cannot say, when a program makes use of it: modes and character sets saved before the client
+    came, rows that wrapped at a margin, the kept alternate screen of `CSI ? 47 l`, the other screen's cursor.
+    The snapshot names what it left out (`OSC 7711 ; has=<letters>`, written in lb-term `exact.rs`; other terminals ignore it).
+    `h` stands for lines older than the ones it has: `WebTerm::lacks_older` is true until the history is full.
+  - The images named below.
 - **Images** (`src/gfx.rs`). The WASM grid runs the kitty graphics protocol itself, mirrored
   from `lb-term/src/graphics/{mod,kitty}.rs`: transmit, place, delete (every `d=` kind),
   placement ids, image numbers, chunking, `C=1`, the cursor after a placement, scrolling into
@@ -287,10 +299,14 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
     how lb_term's snapshot sends every frame, are kept in WASM, and `a=a,c=` switches between
     them. Any other frame edit (partial, blended, `r=` edits, `a=c` composition), or a frame
     that comes after the root frame's bytes already went to the browser, asks for a snapshot.
-  - Sixel and iTerm2 images are not decoded in the browser. The tap flags them (and the kitty
-    frame edits above and zlib'd PNG), and the client re-attaches the pane at most every 0.6 s. lb_term's snapshot carries every
-    image as a kitty transmission (PNG, or the server's decoded RGBA zlib'd) with `C=1`
-    placements at their rows. So the server decodes, and the browser only ever sees kitty.
+  - Sixel images are decoded in WASM by lb_term's own decoder (`lb-term/src/graphics/sixel.rs`, included by path).
+    lb_term stops by the clock; there is none here, so an image over 8 million pixels, or one that repeats
+    itself for more than 2^28, is left to the server.
+  - iTerm2 images (`File=` and `MultipartFile=`): PNG and JPEG files go to JavaScript as they are, a JPEG without its EXIF and
+    colour profile, because a browser would turn and recolour it and lb_term does not. GIF, animated PNG and
+    unusual JPEGs (CMYK, 12 bit) go through a snapshot: their frames, or how they are read, are the server's.
+  - Also through a snapshot: the kitty frame edits above and zlib'd PNG. It carries every image as a kitty transmission
+    (PNG, or the server's decoded RGBA zlib'd) with `C=1` placements at their rows.
   - The caps are lb_term's (10,000 px a side, 64 MiB decoded per image, 160 MiB per pane,
     1,000 images, 4,096 placements, 96 MiB transmitted, 64 MiB per APC). Decoded bitmaps are
     shared across panes by content hash and capped at 96 MiB on touch devices and 256 MiB
@@ -309,7 +325,8 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   --target web`, and gzips everything into `crates/lb-web/dist/*.gz`. `ladybirdd` embeds that
   output with `include_bytes!` (`lb-server/src/web.rs`, cargo feature `web`, on by default).
   - Responses go out gzipped, and are inflated for the rare client that refuses gzip.
-  - After changing `crates/lb-web`, re-run `build.sh` and commit `dist/`.
+  - After changing `crates/lb-web`, re-run `build.sh` and commit `dist/`. `dist/SOURCES` lists what it was made of, and
+    `build.sh --check` (a part of `scripts/gate.sh`) says whether that is still so. It builds nothing.
   - Needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.129, the version
     pinned in `Cargo.toml`.
 
@@ -320,15 +337,15 @@ Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for 
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 277,459 B | 92,891 B |
-| lb_web.js (wasm-bindgen glue) | 22,758 B | 5,271 B |
-| app.js | 101,883 B | 34,362 B |
+| lb_web_bg.wasm | 312,169 B | 106,573 B |
+| lb_web.js (wasm-bindgen glue) | 23,032 B | 5,334 B |
+| app.js | 107,993 B | 36,265 B |
 | app.css + index.html | 20,073 B | 5,447 B |
 | sw.js + manifest.json + icon.svg | 3,857 B | 1,868 B |
 | icon-192.png + icon-512.png | 7,389 B | 6,196 B |
-| **total** | 433,419 B | **146,035 B** |
+| **total** | 474,513 B | **161,683 B** |
 
-That is 57 % of the budget (v0.8: 136,296 B). wasm-opt was not available, so it was not run; `build.sh` runs it when it is
+That is 63 % of the budget (v0.9: 146,035 B). wasm-opt was not available, so it was not run; `build.sh` runs it when it is
 installed. `build.sh` remaps the checkout and home directory out of the wasm's panic strings
 (no `/Users/…` path ships).
 
@@ -348,6 +365,8 @@ cargo test -p lb_server --lib web::                   # web.rs unit tests
 # Real-browser end-to-end against a private ladybirdd (headless Chrome, no window, muted):
 scripts/web-e2e.sh                 # builds ladybirdd + lb first; --skip-build to reuse them
 LB_E2E_ONLY=v6 scripts/web-e2e.sh  # only the v0.6 checks
+LB_E2E_ONLY=v9:answer,stays scripts/web-e2e.sh  # only these two sections of the v0.9 ones
+LB_E2E_ONLY=v8:flood LB_E2E_TIMES=10 scripts/web-e2e.sh  # ctrl+c out of a flood on a slow link, ten times
 
 # Browserless smoke test: the real client on jsdom in Node against a private ladybirdd.
 JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <repo>
@@ -355,8 +374,8 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
 
 - `tests/oracle.rs` feeds the same bytes to lb_term and to lb-web's grid and compares every
   viewport cell (character, colours, flags), the cursor and all of history. A second fuzz test mixes
-  in what `ext.rs` names: after every sequence the client shows what lb_term shows, or it asks for a
-  snapshot that does. It also replays
+  in what `ext.rs` names, with a client that comes from a snapshot now and then: after every sequence it
+  shows what lb_term shows, or it asks for a snapshot that does. It also replays
   lb_term's `snapshot()` (what `pane.attach` sends) into a fresh grid. Its fuzz test runs 300
   random cases by default. Its token set includes every sequence the xterm fixes touch;
   200,000 cases passed. v0.5 adds kitty placements (cursor moves, scrolling, deletes) and
@@ -368,8 +387,8 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   RGBA, chunked, placement ids, numbers, every delete, ED 2/3, alternate screen, RIS, the
   right edge, history and eviction, relative placements and their chains, animation frames),
   directly and through a snapshot. Each image's shown frame is decoded as the browser would
-  (zlib, RGB) and compared with lb_term's pixels. Sixel and iTerm2 output
-  asks for a resync, and the snapshot then shows what lb_term shows.
+  (zlib, RGB) and compared with lb_term's pixels. Sixel and iTerm2 images too; for a GIF the client
+  asks for a snapshot, and that shows what lb_term shows.
 - `e2e/smoke.mjs` needs no browser: it runs the served `app.js`, glue and wasm on jsdom in
   Node (one child process per page), with a recording canvas stub, against a private
   `ladybirdd`. 39 checks: attach, mouse (SGR drag, wheel, shift stays local, SGR-pixels any
@@ -384,15 +403,16 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   install).
   - The browser is `$LB_E2E_CHROME`, else Google Chrome, Chromium or `chrome-headless-shell`.
     With none (or no Node 22) the script prints `SKIP` and exits 0.
-  - Chrome always runs `--headless=new --mute-audio` with a throwaway profile in
-    `.scratch/webe2e/out/chrome`, and every non-loopback request goes to a dead proxy, so a run
-    opens no window and sends nothing off the machine.
+  - Chrome always runs `--headless=new --mute-audio` with a throwaway profile, and every
+    non-loopback request goes to a dead proxy, so a run opens no window and sends nothing off the
+    machine.
   - A watchdog (8 min), a 20 s limit on every DevTools call and signal handlers kill Chrome and
     every `ladybirdd` the run started, whatever happens.
-  - Screenshots land in `.scratch/webe2e/out/*.png` (controller, viewer and owner pages, splits,
-    colours, images, iTerm2, scrollback, IME, a resized guest, and phones in portrait, small and
-    landscape).
-  - 211 checks; a full run takes about 5 minutes. It checks:
+  - Screenshots land in `$LB_E2E_OUT`, default `.scratch/webe2e/out` (controller, viewer and owner
+    pages, splits, colours, images, iTerm2, scrollback, IME, a resized guest, and phones in
+    portrait, small and landscape). Homes, profiles and Chrome's temporary files are deleted at the
+    end, also when the run is stopped.
+  - 234 checks; a full run takes about 3 minutes. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;
   - viewer read-only, tabs and splits, owner Fit plus re-attach;
@@ -416,11 +436,13 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
     log and no cookies; a page on another site refused with the right token, under its own name too;
     502 keeps the remembered link; blocked WebSockets; a removed name and a revoked link; a
     connection that silently died, a connection attempt that hangs, ctrl+c out of a flood at
-    100 KB/s, a reload on a dead link; the accessibility tree, announcements, focus and Escape;
+    100 KB/s, of text that compresses badly too, and older lines on scrolling up after it; a reload on a
+    dead link; the accessibility tree, announcements, focus and Escape;
     Korean; word, line and link clicks; and on a 360x740 touch screen: scrolling without the
     keyboard, press and hold, the selection bar, the second key row, Paste and repeating arrows.
   - v0.9 (`e2e/v9.mjs`, `LB_E2E_ONLY=v9`): answering on a 390x760 touch screen (menu, `[y/N]`, a line, a
-    password, a tap that comes too late, an answer that comes too late); questions of 30 rows, of 460 columns, in a
+    password, a tap that comes too late, an answer that comes too late); a card that keeps its text, cursor and
+    focus while its question stands or is asked again, and is dropped with the next one; questions of 30 rows, of 460 columns, in a
     box and beginning above the screen; no empty answer, and Enter by its name; a viewer that has no buttons and is
     refused when it sends an answer anyway; the fleets of the owner; margins, rectangles and protected
     cells drawn without a new attach and equal to `lb capture`; the client under `/ladybird`, through a
@@ -433,13 +455,11 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   drawn; the cells show as blanks. Animations do not play: the browser shows the current frame
   as of the last frame command or snapshot (lb_term's own clock advancing frames sends no
   bytes).
-- Sixel and iTerm2 images appear after a re-attach (about 0.2 to 0.6 s), and until then the
+- Images that go through a snapshot (above) appear about 0.2 to 0.6 s late, and until then the
   cursor is where it was before the image. The same holds for a kitty image when the desktop
   app changed the cell size after this client attached.
 - Focus reports (DEC 1004) are not sent: several clients share a pane.
-- Output that uses what `ext.rs` still leaves to the server (national character sets above all) is right
-  only after the snapshot, 0.2 to 0.6 s later.
-  A national character set that only a saved cursor holds is not known after a re-attach.
+- Output that uses what is still left to the server is right only after the snapshot, 0.2 to 0.6 s later.
 - A question that an agent asks in words no pattern knows is not in the list of waiting panes
   (docs/attention.md).
 - Checked in headless Chrome, with Chrome's touch emulation and accessibility tree. Not checked: Safari

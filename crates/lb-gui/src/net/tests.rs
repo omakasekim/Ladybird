@@ -24,7 +24,7 @@ fn start() -> (Net, Arc<AtomicUsize>) {
 fn short_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("lbn")
-        .tempdir_in("/tmp")
+        .tempdir_in(lb_common::testdir::short_root())
         .unwrap()
 }
 

@@ -15,6 +15,7 @@ pub mod underline;
 
 use std::time::{Duration, Instant};
 
+use lb_term::alacritty_terminal::grid::Dimensions;
 use lb_term::palette::Palette;
 use lb_term::search::Search;
 use lb_term::{CellFlags, CursorShape, Damage, SelectionRect, Terminal};
@@ -74,9 +75,103 @@ fn one_line_up(t: &mut Terminal, f: impl FnOnce(&mut Terminal)) {
 pub struct SearchState {
     pub search: Search,
     pub current: Option<usize>,
+    /// The pane printed something since the search began.
+    stale: bool,
+    /// What the lines were like when it began (None: they were all replaced).
+    seen: Option<Seen>,
+    /// It searches what is new; the current match stays where it is (its place, if there is one).
+    renewing: Option<Option<(i64, usize)>>,
+    renewed: Instant,
 }
 
+/// What tells whether the lines above the screen are still those that were searched.
+#[derive(Clone, Copy, PartialEq)]
+struct Seen {
+    cols: u16,
+    alt: bool,
+    clears: u64,
+    /// The first line of the screen. Those above do not change any more.
+    screen: i64,
+}
+
+impl Seen {
+    fn of(t: &Terminal) -> Seen {
+        Seen {
+            cols: t.cols(),
+            alt: t.mode().contains(lb_term::TermMode::ALT_SCREEN),
+            clears: t.times_cleared(),
+            screen: t.hot_first_line() + Dimensions::history_size(t.term().grid()) as i64,
+        }
+    }
+}
+
+/// New output is searched at most this often.
+const RENEW_EVERY: Duration = Duration::from_millis(100);
+
 impl SearchState {
+    /// A search that is about to begin on `t`.
+    pub fn new(search: Search, t: &Terminal) -> SearchState {
+        SearchState {
+            search,
+            current: None,
+            stale: false,
+            seen: Some(Seen::of(t)),
+            renewing: None,
+            renewed: Instant::now(),
+        }
+    }
+
+    /// The pane printed something, or (`all`) got new lines altogether.
+    pub fn touch(&mut self, all: bool) {
+        self.stale = true;
+        if all {
+            self.seen = None;
+        }
+    }
+
+    /// When the finished search has to go on because of new output.
+    pub fn due(&self) -> Option<Instant> {
+        (self.stale && self.search.is_done()).then(|| self.renewed + RENEW_EVERY)
+    }
+
+    /// Goes on with what is new.
+    pub fn renew(&mut self, t: &Terminal, now: Instant) {
+        let current = self.current.take();
+        let at = current
+            .and_then(|i| self.search.matches().get(i))
+            .map(|m| m.start);
+        let is = Seen::of(t);
+        let same = |s: &Seen| {
+            is.screen >= s.screen
+                && Seen {
+                    screen: is.screen,
+                    ..*s
+                } == is
+        };
+        let from = self.seen.filter(same).map(|s| s.screen);
+        self.search.refresh(t, from);
+        self.renewing = Some(at);
+        self.seen = Some(is);
+        self.stale = false;
+        self.renewed = now;
+    }
+
+    /// The search is through. A new one shows its newest match; one that only went on leaves the view
+    /// alone, and its current match stays the current one.
+    pub fn finish(&mut self, t: &mut Terminal) {
+        let Some(at) = self.renewing.take() else {
+            return self.start(t);
+        };
+        self.current = at.and_then(|at| {
+            let after = self.search.matches().partition_point(|m| m.start <= at);
+            (self.search.count() > 0).then(|| after.saturating_sub(1))
+        });
+    }
+
+    pub fn renewing(&self) -> bool {
+        self.renewing.is_some()
+    }
+
     /// The newest match down to the bottom of the view becomes the current one, and is shown.
     pub fn start(&mut self, t: &mut Terminal) {
         let below = t.viewport_to_abs(usize::from(t.rows()));
@@ -328,6 +423,9 @@ impl PaneView {
             return false;
         }
         self.term.lock().resize(cols, rows);
+        if let Some(s) = &mut self.search {
+            s.touch(false);
+        }
         self.all_dirty = true;
         true
     }
@@ -938,7 +1036,7 @@ impl PaneView {
         self.lig_chars = chars;
     }
 
-    /// Terminal images (kitty graphics, sixel, iTerm2; graphics agent). Call after
+    /// Terminal images (kitty graphics, sixel, iTerm2; docs/graphics.md). Call after
     /// [`build`](Self::build): appends to the per-frame overlay part of the batch. Images with
     /// z >= 0 are drawn over the text. Images with z < 0 are drawn first and the rows they
     /// cover are drawn again on top, so text (and non-default cell backgrounds) stay above them.

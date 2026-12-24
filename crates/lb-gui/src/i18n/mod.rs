@@ -181,7 +181,7 @@ keys! {
     Quit, PasteRefused, PasteRefusedBody,
     // Empty window and connection state (chrome/empty.rs, chrome/toast.rs).
     EmNoSessions, EmStarting, EmNoServer, EmRetrying, EmOpenLog, EmWelcome, EmTipPalette,
-    EmTipSplit, EmTipSessions, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnRetry, RetryIn,
+    EmTipSplit, EmTipSessions, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnLostLocalDo, ConnLostDo, ConnLostCert, RetryIn,
     UpTitle, UpProgress, UpDone, UpFailed, ServerOffline, HistoryUnavailable, AgoSuffix,
     ExitCode,
     // Palette: more actions and where a row comes from.
@@ -199,6 +199,8 @@ keys! {
     EmNoLog,
     // Palette: a remote server row.
     PalServer,
+    // Palette: the row that lists the keys.
+    PalKeys,
     // Fleets (chrome/fleet.rs).
     ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned, FlPick, FlPickTitle, FlPickHint, FlPicked, FlUnlisted, FlPickAll, FlPickNone, FlBack, FlTake, FlAlso, FlAlsoMany, FlHas, FlTakeAskOne, FlTakeAsk, FlTookOne, FlTook, FlLeaveAsk, FlLeaveBody, FlLeaveYes, FlLeft, FlLeftTitle, FlOnMachine,
 }
@@ -286,18 +288,30 @@ fn particle(word: &str, rest: &str) -> Option<(usize, &'static str)> {
     Some((pair.len(), form))
 }
 
-/// `k` with `{0}`, `{1}`... replaced by `args`, appended to `out`.
+/// `k` with `{0}`, `{1}`... replaced by `args`, appended to `out`. "[one|many]" after a placeholder
+/// says which words go with its count.
 pub fn fmt_into(out: &mut String, k: K, args: &[&str]) {
     let s = t(k);
     let b = s.as_bytes();
     let mut i = 0;
     let mut start = 0;
+    let mut one = false;
     while i < b.len() {
-        if b[i] == b'{' && i + 2 < b.len() && b[i + 1].is_ascii_digit() && b[i + 2] == b'}' {
+        if b[i] == b'['
+            && let Some((a, rest)) = s[i + 1..].split_once('|')
+            && let Some((z, _)) = rest.split_once(']')
+        {
+            // "[file is|files are]" after a count.
+            out.push_str(&s[start..i]);
+            out.push_str(if one { a } else { z });
+            i += a.len() + z.len() + 3;
+            start = i;
+        } else if b[i] == b'{' && i + 2 < b.len() && b[i + 1].is_ascii_digit() && b[i + 2] == b'}' {
             out.push_str(&s[start..i]);
             i += 3;
             if let Some(a) = args.get(usize::from(b[i - 2] - b'0')) {
                 out.push_str(a);
+                one = *a == "1";
                 if let Some((pair, p)) = particle(a, &s[i..]) {
                     out.push_str(p);
                     i += pair;

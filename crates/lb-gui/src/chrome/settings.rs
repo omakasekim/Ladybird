@@ -26,9 +26,7 @@ use rows::{Row, Section, fmt_num, unit};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-#[cfg(test)]
-pub(crate) use servers::pin_mismatch;
-pub(crate) use servers::{Field, Snap as ServersSnap};
+pub(crate) use servers::{Field, Snap as ServersSnap, pin_mismatch};
 
 const PANEL_W: f32 = 720.0;
 const PANEL_H: f32 = 520.0;

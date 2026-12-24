@@ -8,15 +8,21 @@
 //! (`createImageBitmap`, `DecompressionStream`). What this module needs for exact cell maths is
 //! the image size: `s`/`v` for raw pixels, the IHDR chunk for PNG.
 //!
-//! Sixel (DCS `q`) and iTerm2 (OSC 1337 `File=`) are not decoded either: a sequence of either
-//! kind sets [`Gfx::resync`], and the client re-attaches the pane. lb_term's snapshot carries
-//! every image as a kitty transmission plus `C=1` placements at their rows, so the server
-//! sends the decoded pixels and positions, and this module only ever needs kitty. The same goes
-//! for kitty features not mirrored here (animation, relative placements, zlib'd PNG).
+//! An iTerm2 image (OSC 1337 `File=`) goes to the browser the same way when it is a PNG or a JPEG.
+//! A sixel image (DCS `q`) is decoded here, with lb_term's decoder: no browser can. GIFs, sixel
+//! images past [`Work`] and the kitty features not mirrored here (frame edits, zlib'd PNG) set
+//! [`Gfx::resync`], and the client re-attaches the pane. lb_term's snapshot carries every image as a
+//! kitty transmission plus `C=1` placements at their rows.
 
 use std::collections::HashMap;
 
 use crate::emu::Emu;
+
+// lb_term's sixel decoder and its reading of iTerm2's sequences.
+#[path = "../../lb-term/src/graphics/iterm.rs"]
+mod iterm;
+#[path = "../../lb-term/src/graphics/sixel.rs"]
+mod sixel;
 
 /// lb_term's defaults (`graphics::Limits`), so an image refused there is refused here too.
 pub const MAX_DIM: u32 = 10_000;
@@ -30,6 +36,8 @@ pub const MAX_APC: usize = 64 << 20;
 
 /// Pixel formats handed to JavaScript.
 pub const FMT_PNG: u32 = 100;
+/// Not a kitty format.
+pub const FMT_JPEG: u32 = 101;
 pub const FMT_RGB: u32 = 24;
 pub const FMT_RGBA: u32 = 32;
 
@@ -124,6 +132,13 @@ struct Chunk {
     overflow: bool,
 }
 
+/// An iTerm2 image sent in parts.
+struct Multipart {
+    file: iterm::ItermFile,
+    b64: Vec<u8>,
+    overflow: bool,
+}
+
 pub struct Gfx {
     pub images: HashMap<u32, Img>,
     pub placements: Vec<Placement>,
@@ -132,12 +147,15 @@ pub struct Gfx {
     generation: u64,
     next_auto_id: u32,
     chunk: Option<Chunk>,
+    multipart: Option<Multipart>,
+    /// DECSDM (`CSI ? 80 h`): sixels are drawn at the top left of the screen.
+    pub sixel_display: bool,
     /// Pixel size of one of the server terminal's cells (images are measured in those). The
     /// client sets it from `pane.attach`; lb_term's default is 8x16.
     pub cell_px: (u16, u16),
     /// Bumped on every image or placement change.
     pub revision: u32,
-    /// Something only the server can resolve (sixel, iTerm2, an unmirrored kitty feature) went
+    /// Something only the server can resolve (see above, and `ext::hidden`) went
     /// by: the client should re-attach for a fresh snapshot.
     pub resync: bool,
 }
@@ -152,6 +170,8 @@ impl Default for Gfx {
             generation: 0,
             next_auto_id: 1 << 31,
             chunk: None,
+            multipart: None,
+            sixel_display: false,
             cell_px: (8, 16),
             revision: 0,
             resync: false,
@@ -464,6 +484,12 @@ fn parse(data: &[u8]) -> (Cmd, &[u8]) {
 
 /// Base64 as lb_term's decoder takes it: standard alphabet, whitespace skipped, padding
 /// optional, trailing bits allowed. Decodes in place (the output is never longer).
+fn b64(data: &[u8]) -> Option<Vec<u8>> {
+    let mut v = data.to_vec();
+    b64_in_place(&mut v).then_some(v)
+}
+
+/// [`b64`] in the same buffer.
 fn b64_in_place(buf: &mut Vec<u8>) -> bool {
     fn val(b: u8) -> Option<u32> {
         Some(match b {
@@ -589,6 +615,11 @@ fn run(e: &mut Emu, mut c: Cmd, payload: Vec<u8>) {
                 return;
             };
             let id = if c.id != 0 { c.id } else { e.gfx.alloc_id() };
+            // Ids given out from now on are above those in a snapshot: of two images in one place the
+            // one with the higher id is on top.
+            if id >= e.gfx.next_auto_id {
+                e.gfx.next_auto_id = id.wrapping_add(1).max(1 << 31);
+            }
             img.id = id;
             if !e.gfx.store(img) {
                 return;
@@ -1003,7 +1034,287 @@ fn delete(e: &mut Emu, c: &Cmd) {
     }
 }
 
-// ---- the tap: graphics strings found in the byte stream -----------------------------------
+// ---- sixel and iTerm2 ---------------------------------------------------------------------
+
+/// Bounds of a sixel image decoded here. There is no clock to stop a hostile one by, and its pixels
+/// go through WASM memory, which never shrinks. Past these the server's snapshot has the image.
+struct Work {
+    /// Pixels that repeats may still fill.
+    left: u64,
+}
+
+impl Work {
+    const FILL: u64 = 1 << 28;
+    const PIXELS: u64 = 8 << 20;
+}
+
+impl sixel::Guard for Work {
+    fn late(&mut self) -> bool {
+        self.left == 0
+    }
+    fn may_fill(&mut self, pixels: u64) -> bool {
+        self.left = self.left.saturating_sub(pixels);
+        self.left != 0
+    }
+    fn may_grow(&mut self, pixels: u64) -> bool {
+        if pixels > Self::PIXELS {
+            self.left = 0;
+        }
+        self.left != 0
+    }
+}
+
+/// A sixel image being read.
+pub struct Sixel {
+    dec: sixel::SixelDecoder<Work>,
+}
+
+impl Sixel {
+    /// `head`: the parameters of the DCS. lb_term's `dcs_hook`.
+    fn new(head: &[u8]) -> Sixel {
+        let mut params = [0u16; 2];
+        for (p, text) in params.iter_mut().zip(head.split(|b| *b == b';')) {
+            *p = text
+                .iter()
+                .take_while(|b| **b != b':')
+                .filter(|b| b.is_ascii_digit())
+                .fold(0, |n: u16, b| {
+                    n.saturating_mul(10).saturating_add(u16::from(b - b'0'))
+                });
+        }
+        let work = Work { left: Work::FILL };
+        Sixel {
+            dec: sixel::SixelDecoder::new(&params, [0, 0, 0, 255], MAX_DIM, MAX_DIM, work),
+        }
+    }
+
+    /// The parser hands over neither DEL nor what is not ASCII.
+    fn feed(&mut self, bytes: &[u8]) {
+        for run in bytes.split(|b| *b >= 0x7f) {
+            self.dec.feed(run);
+        }
+    }
+}
+
+/// An image without a kitty id.
+fn stored(e: &mut Emu, format: u32, size: (u32, u32), data: Vec<u8>) -> Option<u32> {
+    let id = e.gfx.alloc_id();
+    let encoded = if format == FMT_PNG || format == FMT_JPEG {
+        data.len()
+    } else {
+        0
+    };
+    e.gfx
+        .store(Img {
+            id,
+            number: 0,
+            width: size.0,
+            height: size.1,
+            format,
+            compressed: false,
+            data: Some(data),
+            frames: Vec::new(),
+            current: 0,
+            lost: false,
+            generation: 0,
+            bytes: size.0 as usize * size.1 as usize * 4 + encoded,
+            last_used: 0,
+            seq: 0,
+        })
+        .then_some(id)
+}
+
+fn whole_image(
+    image_id: u32,
+    (line, col, alt): (i64, u16, bool),
+    (cols, rows): (u16, u16),
+) -> Placement {
+    Placement {
+        image_id,
+        id: 0,
+        line,
+        col,
+        alt,
+        cols,
+        rows,
+        src: [0; 4],
+        offset: (0, 0),
+        z: 0,
+        virtual_: false,
+        parent: None,
+        rel: (0, 0),
+    }
+}
+
+/// The end of a sixel image (lb_term `dcs_unhook`).
+pub fn sixel_end(e: &mut Emu, s: Sixel) {
+    if s.dec.gave_up() {
+        e.gfx.resync = true;
+        return;
+    }
+    let Some(img) = s.dec.finish() else {
+        return;
+    };
+    if img.rgba.len() > MAX_IMAGE_BYTES {
+        return;
+    }
+    let display = e.gfx.sixel_display;
+    let at = if display {
+        // DECSDM: at the top left of the screen.
+        (e.screen_top(), 0, e.alt_active())
+    } else {
+        e.cursor_anchor()
+    };
+    let size = (img.width, img.height);
+    let cells = cells_for(e.gfx.cell_px, size.0, size.1, (0, 0));
+    let Some(id) = stored(e, FMT_RGBA, size, img.rgba) else {
+        return;
+    };
+    e.gfx.add_placement(whole_image(id, at, cells));
+    if !display {
+        e.move_below_image(at.1, cells.1);
+    }
+}
+
+/// A complete OSC 1337 of images, from its `1337;` on (lb_term `osc_1337`).
+pub fn iterm(e: &mut Emu, osc: &[u8]) {
+    let params: Vec<&[u8]> = osc.split(|b| *b == b';').skip(1).collect();
+    match iterm::parse(&params, MAX_PAYLOAD_BYTES) {
+        Some(iterm::Osc1337::File(f)) => iterm_show(e, &f),
+        Some(iterm::Osc1337::MultipartStart(file)) => {
+            e.gfx.multipart = Some(Multipart {
+                file,
+                b64: Vec::new(),
+                overflow: false,
+            });
+        }
+        Some(iterm::Osc1337::FilePart(part)) => {
+            if let Some(m) = e.gfx.multipart.as_mut() {
+                if m.b64.len() + part.len() > MAX_PAYLOAD_BYTES {
+                    m.overflow = true;
+                    m.b64 = Vec::new();
+                } else if !m.overflow {
+                    m.b64.extend_from_slice(&part);
+                }
+            }
+        }
+        Some(iterm::Osc1337::FileEnd) => {
+            if let Some(mut m) = e.gfx.multipart.take()
+                && !m.overflow
+                && b64_in_place(&mut m.b64)
+            {
+                m.file.data = m.b64;
+                iterm_show(e, &m.file);
+            }
+        }
+        Some(iterm::Osc1337::Other) | None => {}
+    }
+}
+
+/// PNG and JPEG go to the browser as they are; for a GIF the server has the frames.
+fn iterm_show(e: &mut Emu, f: &iterm::ItermFile) {
+    if !f.inline {
+        return;
+    }
+    let (format, size, data) = if f.data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        match png_size(&f.data) {
+            // An animated PNG may show a frame of another size.
+            Some(size) if !is_apng(&f.data) => (FMT_PNG, size, f.data.clone()),
+            Some(_) => {
+                e.gfx.resync = true;
+                return;
+            }
+            None => return,
+        }
+    } else if f.data.starts_with(&[0xff, 0xd8, 0xff]) {
+        match plain_jpeg(&f.data) {
+            Some((size, data)) => (FMT_JPEG, size, data),
+            None => {
+                e.gfx.resync = true;
+                return;
+            }
+        }
+    } else {
+        e.gfx.resync = f.data.starts_with(b"GIF8");
+        return;
+    };
+    let px = e.gfx.cell_px;
+    let (cols, rows) = (e.cols() as u16, e.rows() as u16);
+    let cells = iterm::cell_extent(f, size.0, size.1, px, cols, rows);
+    let at = e.cursor_anchor();
+    let Some(id) = stored(e, format, size, data) else {
+        return;
+    };
+    e.gfx.add_placement(whole_image(id, at, cells));
+    e.move_after_image(at.1, cells.0, cells.1);
+}
+
+/// Is there an `acTL` chunk before the pixels?
+fn is_apng(d: &[u8]) -> bool {
+    let mut at = 8;
+    while let Some(head) = d.get(at..at + 8) {
+        match &head[4..] {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => {}
+        }
+        let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        at = at.saturating_add(len).saturating_add(12);
+    }
+    false
+}
+
+/// The size of a JPEG, and the file without what a browser goes by and lb_term does not: the
+/// orientation (EXIF) and the colour profile. `None`: let the server have a look, which refuses some
+/// kinds and sizes.
+fn plain_jpeg(d: &[u8]) -> Option<((u32, u32), Vec<u8>)> {
+    let mut out = Vec::with_capacity(d.len());
+    out.extend_from_slice(d.get(..2)?);
+    let mut at = 2;
+    let mut size = None;
+    loop {
+        if *d.get(at)? != 0xff {
+            return None;
+        }
+        let marker = *d.get(at + 1)?;
+        if marker == 0xff {
+            at += 1; // fill byte
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([*d.get(at + 2)?, *d.get(at + 3)?]));
+        let segment = d.get(at..at + 2 + len)?;
+        match marker {
+            // SOF0 to SOF2: baseline, extended and progressive, Huffman coded, 8 bits.
+            0xc0..=0xc2 => {
+                let s = segment.get(4..10)?;
+                let h = u32::from(u16::from_be_bytes([s[1], s[2]]));
+                let w = u32::from(u16::from_be_bytes([s[3], s[4]]));
+                let fits = (1..=MAX_DIM).contains(&w)
+                    && (1..=MAX_DIM).contains(&h)
+                    && w as usize * h as usize * 4 <= MAX_IMAGE_BYTES;
+                if s[0] != 8 || !matches!(s[5], 1 | 3) || !fits {
+                    return None;
+                }
+                size = Some((w, h));
+            }
+            // Other frames, and markers that cannot be here.
+            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcf | 0x00..=0x01 | 0xd0..=0xd9 => return None,
+            _ => {}
+        }
+        // APP1 to APP13 and APP15: EXIF, ICC and the like. JFIF (0) and Adobe (14) say how the
+        // colours are coded.
+        if !matches!(marker, 0xe1..=0xed | 0xef) {
+            out.extend_from_slice(segment);
+        }
+        at += 2 + len;
+        if marker == 0xda {
+            out.extend_from_slice(d.get(at..)?);
+            return Some((size?, out));
+        }
+    }
+}
+
+// ---- the tap: what `vte` leaves to us, found in the byte stream ----------------------------
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum TapState {
@@ -1011,7 +1322,7 @@ enum TapState {
     Ground,
     Esc,
     Apc,
-    /// SOS / PM: ignored up to the next ESC.
+    /// SOS, PM and a DCS that is no function: ignored up to the next ESC.
     Str,
     /// DCS header (params and intermediates) until its final byte.
     DcsHead,
@@ -1026,18 +1337,30 @@ enum TapState {
 /// Where [`Tap::scan`] stopped, as an index into its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
-    /// The byte that ends an APC string (the ESC); see [`Tap::take_apc`].
+    /// The byte that ends an APC string (the ESC); see [`Tap::take_text`].
     Apc(usize),
     /// The final byte of a CSI for `ext::csi`; what came before it is [`Tap::head`].
     Csi(usize),
     /// The final byte of an escape for `ext::esc`.
     Esc(usize),
-    /// The final byte of an SCS with a national set.
-    National(usize),
+    /// The final byte of an SCS for `ext::designate`; what came before it is [`Tap::head`].
+    Designate(usize),
+    /// The byte that ends a sixel image; see [`Tap::take_sixel`].
+    Sixel(usize),
+    /// The byte that ends an OSC 1337 with an image or a part of one ([`Tap::take_text`]).
+    Iterm(usize),
+    /// The byte that ends an OSC 7711 `has=` ([`Tap::head`]).
+    Hidden(usize),
+    /// The CAN or SUB that cancels an OSC: `vte` would carry it out.
+    Cancel(usize),
 }
 
 /// Longest CSI kept; the functions looked for are shorter.
 const MAX_CSI: usize = 128;
+/// Longest OSC looked at for colours. The server knows what a longer one does.
+const MAX_OSC: usize = 64 << 10;
+/// Start of what a snapshot could not say (lb-term/src/exact.rs `HIDDEN`).
+const HIDDEN: &[u8] = b"7711;has=";
 
 /// Follows `vte`'s view of string boundaries closely enough to find APC strings (kitty), DCS
 /// `q` (sixel) and OSC 1337 (iTerm2) in the stream; the bytes still all go to `vte`, which
@@ -1045,15 +1368,36 @@ const MAX_CSI: usize = 128;
 #[derive(Default)]
 pub struct Tap {
     state: TapState,
-    apc: Vec<u8>,
-    apc_overflow: bool,
+    /// An APC string, or an OSC 1337 with an image.
+    text: Vec<u8>,
+    overflow: bool,
     head: Vec<u8>,
+    /// The OSC is one of images and goes to `text`.
+    image: bool,
+    sixel: Option<Sixel>,
 }
 
 impl Tap {
+    fn keep(&mut self, bytes: &[u8]) {
+        if self.overflow {
+            return;
+        }
+        if self.text.len() + bytes.len() > MAX_APC {
+            self.overflow = true;
+            self.text = Vec::new();
+        } else {
+            self.text.extend_from_slice(bytes);
+        }
+    }
+
+    fn start_text(&mut self) {
+        self.text.clear();
+        self.overflow = false;
+    }
+
     /// Scan `bytes` up to the next thing the caller has to run itself, once the parser has
-    /// caught up to it. Call again with the rest. `resync` is set for sixel and iTerm2
-    /// sequences, and for colours vte reads differently from lb_term.
+    /// caught up to it. Call again with the rest. `resync` is set for images too big for here and
+    /// for colours vte reads differently from lb_term.
     pub fn scan(&mut self, bytes: &[u8], resync: &mut bool) -> Option<Hit> {
         let mut i = 0;
         while i < bytes.len() {
@@ -1067,8 +1411,7 @@ impl Tap {
                 TapState::Esc => match b {
                     b'_' => {
                         self.state = TapState::Apc;
-                        self.apc.clear();
-                        self.apc_overflow = false;
+                        self.start_text();
                     }
                     b'X' | b'^' => self.state = TapState::Str,
                     b'P' => {
@@ -1078,6 +1421,7 @@ impl Tap {
                     b']' => {
                         self.state = TapState::Osc;
                         self.head.clear();
+                        self.image = false;
                     }
                     b'[' => {
                         self.state = TapState::Csi;
@@ -1086,8 +1430,9 @@ impl Tap {
                     b'('..=b'+' => {
                         self.state = TapState::Scs;
                         self.head.clear();
+                        self.head.push(b);
                     }
-                    b'6' | b'9' | b'N' | b'O' | b'V' | b'W' | b'n' | b'o' => {
+                    b'6' | b'9' | b'D' | b'N' | b'O' | b'V' | b'W' | b'n' | b'o' => {
                         self.state = TapState::Ground;
                         return Some(Hit::Esc(i));
                     }
@@ -1134,11 +1479,16 @@ impl Tap {
                 TapState::Scs => match b {
                     0x1b => self.state = TapState::Esc,
                     0x18 | 0x1a => self.state = TapState::Ground,
-                    0x20..=0x2f => self.head.push(b),
+                    0x20..=0x2f => {
+                        // One after the slot counts (`ext::designate`).
+                        if self.head.len() < 4 {
+                            self.head.push(b);
+                        }
+                    }
                     0x30..=0x7e => {
                         self.state = TapState::Ground;
-                        if !self.head.is_empty() || !matches!(b, b'B' | b'0') {
-                            return Some(Hit::National(i));
+                        if self.head.len() > 1 || !matches!(b, b'B' | b'0') {
+                            return Some(Hit::Designate(i));
                         }
                     }
                     _ => {}
@@ -1146,30 +1496,19 @@ impl Tap {
                 TapState::Apc => {
                     let rest = &bytes[i..];
                     let end = rest.iter().position(|&b| matches!(b, 0x1b | 0x18 | 0x1a));
-                    let take = end.unwrap_or(rest.len());
-                    if !self.apc_overflow {
-                        if self.apc.len() + take > MAX_APC {
-                            self.apc_overflow = true;
-                            self.apc = Vec::new();
-                        } else {
-                            self.apc.extend_from_slice(&rest[..take]);
+                    self.keep(&rest[..end.unwrap_or(rest.len())]);
+                    i += end?;
+                    if bytes[i] == 0x1b {
+                        self.state = TapState::Esc;
+                        if !self.overflow {
+                            return Some(Hit::Apc(i));
                         }
-                    }
-                    let k = end?;
-                    let at = i + k;
-                    let term = bytes[at];
-                    self.state = if term == 0x1b {
-                        TapState::Esc
                     } else {
-                        TapState::Ground
-                    };
-                    if term == 0x1b && !self.apc_overflow {
-                        return Some(Hit::Apc(at));
+                        self.state = TapState::Ground;
                     }
-                    self.apc.clear();
-                    i = at;
+                    self.text.clear();
                 }
-                TapState::Str | TapState::DcsBody => match b {
+                TapState::Str => match b {
                     0x1b => self.state = TapState::Esc,
                     0x18 | 0x1a => self.state = TapState::Ground,
                     _ => {}
@@ -1177,61 +1516,140 @@ impl Tap {
                 TapState::DcsHead => match b {
                     0x1b => self.state = TapState::Esc,
                     0x18 | 0x1a => self.state = TapState::Ground,
+                    0x20..=0x3f => {
+                        if self.head.len() < MAX_CSI {
+                            self.head.push(b);
+                        }
+                    }
                     0x40..=0x7e => {
-                        // Sixel: `DCS P1;P2;P3 q` with no intermediates.
-                        if b == b'q'
-                            && self
-                                .head
-                                .iter()
-                                .all(|c| c.is_ascii_digit() || *c == b';' || *c == b':')
-                        {
-                            *resync = true;
-                        }
-                        self.state = TapState::DcsBody;
-                    }
-                    _ => {
-                        if self.head.len() < 64 {
-                            self.head.push(b);
-                        }
-                    }
-                },
-                TapState::Osc => match b {
-                    0x07 | 0x18 | 0x1a | 0x1b => {
-                        *resync |= colour_differs(&self.head);
-                        self.state = if b == 0x1b {
-                            TapState::Esc
+                        self.state = if is_function(&self.head) {
+                            TapState::DcsBody
                         } else {
-                            TapState::Ground
+                            TapState::Str
                         };
-                    }
-                    _ => {
-                        if self.head.len() < 64 {
-                            self.head.push(b);
-                            // `1337;F…` (File=, FilePart=, FileEnd) and `1337;MultipartFile=`.
-                            if self.head.len() == 6
-                                && self.head.starts_with(b"1337;")
-                                && matches!(self.head[5], b'F' | b'M')
-                            {
-                                *resync = true;
+                        // Sixel: `DCS P1;P2;P3 q` with no intermediates.
+                        if b == b'q' && self.head.iter().all(|c| matches!(c, b'0'..=b';')) {
+                            // The parser drops a function with too many numbers.
+                            let numbers = self.head.iter().filter(|c| **c >= b':').count() + 1;
+                            if numbers <= crate::ext::MAX_PARAMS {
+                                self.sixel = Some(Sixel::new(&self.head));
                             }
                         }
                     }
+                    _ => {}
                 },
+                TapState::DcsBody => {
+                    let rest = &bytes[i..];
+                    let end = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x1b | 0x18 | 0x1a | 0x9c));
+                    if let Some(s) = &mut self.sixel {
+                        s.feed(&rest[..end.unwrap_or(rest.len())]);
+                    }
+                    i += end?;
+                    self.state = if bytes[i] == 0x1b {
+                        TapState::Esc
+                    } else {
+                        TapState::Ground
+                    };
+                    if matches!(bytes[i], 0x18 | 0x1a) {
+                        // Cut off: nothing of it is shown.
+                        self.sixel = None;
+                    } else if self.sixel.is_some() {
+                        return Some(Hit::Sixel(i));
+                    }
+                }
+                TapState::Osc => {
+                    let rest = &bytes[i..];
+                    let end = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x18 | 0x1a | 0x1b));
+                    let part = &rest[..end.unwrap_or(rest.len())];
+                    if self.image {
+                        // Control characters are not part of the string.
+                        for run in part.split(|b| *b < 0x20) {
+                            self.keep(run);
+                        }
+                    } else {
+                        let room = MAX_OSC.saturating_sub(self.head.len());
+                        let text = part.iter().copied().filter(|b| *b >= 0x20);
+                        self.head.extend(text.take(room));
+                        // `1337;F…` (File=, FilePart=, FileEnd) and `1337;MultipartFile=`.
+                        if self.head.len() >= 6
+                            && self.head.starts_with(b"1337;")
+                            && matches!(self.head[5], b'F' | b'M')
+                        {
+                            self.image = true;
+                            self.start_text();
+                            // All of this piece: `head` may have had no room for it.
+                            let had = self.head.len()
+                                - part.iter().filter(|b| **b >= 0x20).count().min(room);
+                            let before = self.head[..had].to_vec();
+                            self.keep(&before);
+                            for run in part.split(|b| *b < 0x20) {
+                                self.keep(run);
+                            }
+                            self.head.clear();
+                        }
+                    }
+                    i += end?;
+                    self.state = if bytes[i] == 0x1b {
+                        TapState::Esc
+                    } else {
+                        TapState::Ground
+                    };
+                    if matches!(bytes[i], 0x18 | 0x1a) {
+                        self.text.clear();
+                        return Some(Hit::Cancel(i));
+                    }
+                    if self.image {
+                        if self.overflow {
+                            *resync = true;
+                        } else {
+                            return Some(Hit::Iterm(i));
+                        }
+                    } else if self.head.starts_with(HIDDEN) {
+                        return Some(Hit::Hidden(i));
+                    } else {
+                        *resync |= colour_differs(&self.head);
+                    }
+                }
             }
             i += 1;
         }
         None
     }
 
-    /// The CSI that `scan` just reported, without its introducer and final byte.
+    /// The CSI or the like that `scan` just reported, without its introducer and final byte.
     pub fn head(&self) -> &[u8] {
         &self.head
     }
 
-    /// The APC string that `scan` just reported.
-    pub fn take_apc(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.apc)
+    /// What the server's terminal has and the snapshot does not ([`Hit::Hidden`]).
+    pub fn hidden(&self) -> u8 {
+        crate::ext::hidden::bits(self.head.strip_prefix(HIDDEN).unwrap_or(&[]))
     }
+
+    /// The APC string or the OSC that `scan` just reported.
+    pub fn take_text(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.text)
+    }
+
+    /// The sixel image that `scan` just reported.
+    pub fn take_sixel(&mut self) -> Option<Sixel> {
+        self.sixel.take()
+    }
+}
+
+/// Does a DCS with this head go through (`vte`'s DcsEntry to DcsIntermediate)? A private marker is
+/// only right at its start, and nothing but the final byte comes after an intermediate.
+fn is_function(head: &[u8]) -> bool {
+    let rest = match head {
+        [b'<'..=b'?', rest @ ..] => rest,
+        _ => head,
+    };
+    let numbers = rest.iter().take_while(|b| matches!(b, b'0'..=b';')).count();
+    rest[numbers..].iter().all(|b| matches!(b, 0x20..=0x2f))
 }
 
 /// Does an OSC 4/10/11/12 set a colour that lb_term reads differently from vte: `rgbi:`, or `#`
@@ -1277,16 +1695,30 @@ mod tests {
         assert_eq!(t.scan(b"hi\x1b_Ga=t;AA", &mut rs), None);
         let at = t.scan(b"AA\x1b\\x", &mut rs).unwrap();
         assert_eq!(at, Hit::Apc(2));
-        assert_eq!(t.take_apc(), b"Ga=t;AAAA");
+        assert_eq!(t.take_text(), b"Ga=t;AAAA");
         // The rest after the ESC continues in Esc state.
         assert_eq!(t.scan(b"\\x", &mut rs), None);
         assert!(!rs);
-        assert_eq!(t.scan(b"\x1bP0;1q#0~-\x1b\\", &mut rs), None);
-        assert!(rs);
-        let mut rs = false;
-        t.scan(b"\x1b]1337;File=inline=1:AAAA\x07", &mut rs);
-        assert!(rs);
-        let mut rs = false;
+        assert_eq!(t.scan(b"\x1bP0;1q#0~-", &mut rs), None);
+        assert_eq!(t.scan(b"~\x1b\\", &mut rs), Some(Hit::Sixel(1)));
+        assert!(t.take_sixel().is_some());
+        assert_eq!(t.scan(b"\\\x1b]13", &mut rs), None);
+        assert_eq!(t.scan(b"37;File=inl", &mut rs), None);
+        assert_eq!(t.scan(b"ine=1:AA\nAA\x07", &mut rs), Some(Hit::Iterm(11)));
+        assert_eq!(t.take_text(), b"1337;File=inline=1:AAAA");
+        // Nothing of a string that is cut off.
+        assert_eq!(t.scan(b"\x1bPq~~\x18", &mut rs), None);
+        assert!(t.take_sixel().is_none());
+        assert_eq!(t.scan(b"\x1b]0;ti\x1a", &mut rs), Some(Hit::Cancel(6)));
+        assert_eq!(
+            t.scan(b"\x1b]7711;has=mk\x1b", &mut rs),
+            Some(Hit::Hidden(13))
+        );
+        assert_eq!(
+            t.hidden(),
+            crate::ext::hidden::MODES | crate::ext::hidden::KEPT
+        );
+        assert!(!rs);
         t.scan(b"\x1b]0;title\x07\x1bP$qm\x1b\\\x1b[1;2H\x1b(B", &mut rs);
         assert!(!rs);
         // CAN aborts an APC.

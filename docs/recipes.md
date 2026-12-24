@@ -14,8 +14,8 @@ Every recipe is compiled into the binary, so `require("recipes.<name>")` works w
 on disk. To fork one, copy `examples/recipes/<name>.lua` to `~/.ladybird/recipes/<name>.lua`:
 a file there wins over the built-in copy. `ladybird.recipes` lists the built-in names.
 
-`examples/init.lua` is an annotated config that turns them all on, with keys that leave the
-default keymap alone on macOS and Linux.
+`examples/init.lua` is an annotated config that turns them on (all but `herdr-keys`), with keys that
+leave the default keymap alone on macOS and Linux.
 
 | Recipe | Actions (palette) | What it does |
 |---|---|---|
@@ -29,8 +29,11 @@ default keymap alone on macOS and Linux.
 | `theme-schedule` | (none) | Switches between a day theme and a night theme by the clock. |
 | `scratchpad` | `scratchpad.toggle` | Toggles a dropdown scratch shell. |
 | `broadcast-input` | `broadcast.start`, `broadcast.send` | Types the same input into every pane of a tab. |
+| `herdr-keys` | `herdr.pane.next`, `herdr.pane.prev`, `herdr.pane.rename`, `herdr.prefix` | The keys of herdr: `ctrl+b`, then a second key. |
 
-No recipe binds a key unless you pass `key` (or `prefix`), so they never take a default binding.
+No recipe binds a key unless you pass `key` (or `prefix`), so they never take a default binding. The
+exception is `herdr-keys`, which is nothing but keys. They all start with `ctrl+b`, which no default
+binding uses.
 Each `setup` returns the module, and its functions can also be called from `lb do`.
 
 ## agent-grid
@@ -211,6 +214,34 @@ ladybird.bind("cmd+alt+c", "broadcast.send", { text = "\3", enter = false })  --
 `broadcast.start` renames the tab to `BROADCAST · <title>` and opens a prompt that says how many
 panes it reaches. Each line you enter is typed, with Enter, into every pane of the tab. An empty
 line or escape ends the mode and restores the title. `broadcast.send {text, enter?}` sends once.
+
+## herdr-keys
+
+```lua
+require("recipes.herdr-keys").setup {}                      -- ctrl+b first, as in herdr
+require("recipes.herdr-keys").setup { prefix = "ctrl+a" }   -- another first key for all of them
+```
+
+Press the first key, let go, then press the second one. The first key twice sends it to the program in
+the pane (only `ctrl` with a letter can be sent). The keys are those of `herdr --default-config`:
+
+| Second key | What it does here |
+|---|---|
+| `c`, `n`, `p`, `1` to `9` | New tab, next, previous, tab 1 to 9 |
+| `shift+t`, `shift+x` | Rename the tab, close it |
+| `v`, `-` | Split to the right, split below |
+| `h` `j` `k` `l`, `tab`, `shift+tab` | Focus the pane in that direction, the next, the previous one |
+| `z`, `x`, `shift+p` | Zoom the pane, close it, name it |
+| `r` | Resize with `h` `j` `k` `l` or the arrows, `escape` ends it |
+| `e` | Copy mode |
+| `w`, `g` | Go to a session, tab or pane |
+| `shift+n`, `shift+w`, `shift+d` | New session, rename it, close it |
+| `o` | The next agent that waits for you |
+| `b`, `s`, `?`, `shift+r` | Sidebar, settings, all actions with their keys, reload the config |
+| `q` | Quit; the sessions keep running |
+
+`ladybird.unbind("ctrl+b q")` after the line takes one of them away, and `ladybird.bind` changes it.
+More about moving: [moving-from-herdr.md](moving-from-herdr.md).
 
 ## Timers and reload
 
