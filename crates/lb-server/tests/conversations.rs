@@ -13,10 +13,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 struct World {
+    /// The first to go: it writes into `home` as long as it runs.
+    srv: Option<Server>,
     home: Home,
     its: StandIns,
     shell: &'static str,
-    srv: Option<Server>,
 }
 
 /// A line of the stand-ins' diary: pane, `open` / `asks` / `copy`, conversation.

@@ -258,6 +258,7 @@ if sys.platform.startswith("linux"):
         MAY_SKIP.pattern + r"|^SKIP: no goldens for linux "
         r"|^SKIP: /System/Library/Fonts/\S+ not installed$"
         r"|^skipping \w+: (Menlo|Menlo or Apple SD Gothic Neo|required fonts) missing$"
+        r"|^skipping korean_in_the_window_has_the_three_weights: no such font here$"
         r"|^SKIP \w+: (Trattatello\.ttf|SFNSMono\.ttf) not found$"
         r"|^SKIP \w+: no SF Mono or Menlo file$"
         r"|^SKIP: this openssl cannot encrypt with single DES$"
