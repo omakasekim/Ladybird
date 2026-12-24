@@ -8,7 +8,7 @@ use crate::{Ctx, SplitArg, insert_opt, local_cwd, overview, pane_line, send_byte
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -673,23 +673,62 @@ struct PaneInfo {
     agent: String,
     title: String,
     cwd: String,
+    state: String,
 }
 
-fn update_cache(cache: &mut HashMap<String, PaneInfo>, state: &Value) {
-    let Some(map) = state.get("panes").and_then(Value::as_object) else {
-        return;
-    };
-    cache.clear();
-    for (id, p) in map {
-        cache.insert(
-            id.clone(),
-            PaneInfo {
-                label: str_of(p, "label").to_string(),
-                agent: str_of(p, "agent").to_string(),
-                title: str_of(p, "title").to_string(),
-                cwd: str_of(p, "cwd").to_string(),
-            },
-        );
+impl PaneInfo {
+    fn of(pane: &Value) -> PaneInfo {
+        PaneInfo {
+            label: str_of(pane, "label").to_string(),
+            agent: str_of(pane, "agent").to_string(),
+            title: str_of(pane, "title").to_string(),
+            cwd: str_of(pane, "cwd").to_string(),
+            state: pane_status_fields(pane).0.to_string(),
+        }
+    }
+}
+
+/// The panes for `watch`, and which changes it has kept back.
+#[derive(Default)]
+struct Watched {
+    panes: HashMap<String, PaneInfo>,
+    /// The last change of each pane that had no agent then. One that is typed into a shell is known a moment
+    /// after its command has started.
+    early: HashMap<String, Value>,
+}
+
+impl Watched {
+    /// The whole state is there again. Returns the changes that turned out to be an agent's.
+    fn on_state(&mut self, state: &Value) -> Vec<Value> {
+        let Some(panes) = state.get("panes").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let info = |(id, p): (&String, &Value)| (id.clone(), PaneInfo::of(p));
+        self.panes = panes.iter().map(info).collect();
+        let panes = &self.panes;
+        self.early.retain(|id, _| panes.contains_key(id));
+        let known = |id: &String, change: &mut Value| {
+            let state = pane_status_fields(change).0;
+            let p = panes.get(id);
+            p.is_some_and(|p| !p.agent.is_empty() && p.state == state)
+        };
+        self.early.extract_if(known).map(|(_, c)| c).collect()
+    }
+
+    /// A pane has changed its state. `now`: the pane as the server has it, which may be later. Returns it with
+    /// the agent whose change this is.
+    fn on_change(&mut self, id: &str, now: Option<&Value>, change: &Value) -> PaneInfo {
+        let mut info = now.map(PaneInfo::of).unwrap_or_default();
+        let had = self.panes.insert(id.to_string(), info.clone());
+        self.early.remove(id);
+        if info.agent.is_empty() {
+            // It has ended with this change, or there was none.
+            info.agent = had.map(|p| p.agent).unwrap_or_default();
+        }
+        if info.agent.is_empty() {
+            self.early.insert(id.to_string(), change.clone());
+        }
+        info
     }
 }
 
@@ -842,26 +881,38 @@ fn watch(
         return Ok(0);
     }
     let mut sub = ctx.connect()?;
-    sub.call("events.subscribe", json!({ "kinds": ["pane.status"] }))?;
+    sub.call(
+        "events.subscribe",
+        json!({ "kinds": ["pane.status", "state.changed"] }),
+    )?;
     let mut info_conn = ctx.connect()?;
-    let mut cache: HashMap<String, PaneInfo> = HashMap::new();
+    let mut watched = Watched::default();
     if let Ok(st) = info_conn.call("state.get", json!({})) {
-        update_cache(&mut cache, &st);
+        watched.on_state(&st);
     }
 
     let hooks = HookRunner::new();
     let mut printed = 0u64;
+    let mut next = VecDeque::new();
 
-    while let Some(msg) = sub.recv()? {
-        let Incoming::Json(v) = msg else {
+    loop {
+        let Some((data, late)) = next.pop_front() else {
+            let Some(msg) = sub.recv()? else { break };
+            let Incoming::Json(mut v) = msg else {
+                continue;
+            };
+            let data = v.get_mut("data").map(Value::take).unwrap_or_default();
+            match v.get("event").and_then(Value::as_str) {
+                Some("pane.status") => next.push_back((data, false)),
+                Some("state.changed") => {
+                    let changes = watched.on_state(&data);
+                    next.extend(changes.into_iter().map(|c| (c, true)));
+                }
+                _ => {}
+            }
             continue;
         };
-        if v.get("event").and_then(Value::as_str) != Some("pane.status") {
-            continue;
-        }
-        let Some(data) = v.get("data") else {
-            continue;
-        };
+        let data = &data;
         let pane_id = str_of(data, "pane");
         if pane_id.is_empty() {
             continue;
@@ -877,13 +928,18 @@ fn watch(
         if state == previous {
             continue;
         }
-        // Asked every time: a shell becomes an agent's pane when one is started in it, a pane gets
-        // another label, and what was true at the first event may not have been all of it.
-        if let Ok(st) = info_conn.call("state.get", json!({})) {
-            update_cache(&mut cache, &st);
-        }
-        let info = cache.get(pane_id).cloned().unwrap_or_default();
-        if !all && info.agent.is_empty() {
+        let info = if late {
+            watched.panes.get(pane_id).cloned().unwrap_or_default()
+        } else {
+            // Asked every time: a pane gets another label, and what was true at the first event may not have
+            // been all of it.
+            let st = info_conn.call("state.get", json!({})).unwrap_or_default();
+            let now = st.get("panes").and_then(|p| p.get(pane_id));
+            watched.on_change(pane_id, now, data)
+        };
+        // With --all every change is told at once.
+        let tell = if all { !late } else { !info.agent.is_empty() };
+        if !tell {
             continue;
         }
         let reason = data

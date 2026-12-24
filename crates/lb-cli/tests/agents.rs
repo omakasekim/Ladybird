@@ -7,6 +7,7 @@ mod common;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::{Server, path_str};
+use lb_common::standins::{self, StandIns};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -619,6 +620,60 @@ fn watch_follows_a_shell_that_becomes_an_agent() {
     seen(&format!("{id} working claude"));
     srv.call("pane.label", json!({ "target": id, "label": "late" }));
     seen(&format!("{id} waiting claude late"));
+}
+
+/// One that only answers, typed as the user does it: its start and its end are told, and nothing of the commands
+/// before and after it.
+#[test]
+fn watch_tells_all_of_an_agent_in_a_shell() {
+    let mut srv = Server::prepare("wtyped");
+    let its = StandIns::new(&srv.user).unwrap();
+    srv.spawn_with(&[("PATH", standins::PATH)]);
+    let r = srv.call("session.create", json!({}));
+    let id = r["pane"]["id"].as_str().unwrap();
+    let types = |line: &str| {
+        let data = format!("{line}\r");
+        srv.call("pane.input", json!({ "target": id, "data": data }));
+    };
+    let shows = |what: &str| {
+        srv.until(20, what, || {
+            let r = srv.call("pane.capture", json!({ "target": id }));
+            r["text"].as_str().unwrap().contains(what).then_some(())
+        });
+    };
+    types("command -v claude");
+    shows(its.path("claude").to_str().unwrap());
+    let (_watch, said) = watcher(&srv, &[]);
+    types("sleep 0.2; echo $((6 * 7))");
+    shows("42");
+    types("claude -p 'What is new?'; sleep 0.2");
+    shows("the answer of claude");
+    types("sleep 0.2; echo $((7 * 8))");
+    shows("56");
+    srv.until(20, "the prompt", || {
+        (srv.pane(id)["attention"]["need"] == "prompt").then_some(())
+    });
+    // One more change of another pane, and whatever is not there by then does not come any more.
+    let gemini = srv.script("gemini", "#!/bin/bash\nexec sleep 600\n");
+    let last = srv.call(
+        "run",
+        json!({ "command": [path_str(&gemini)], "label": "last" }),
+    );
+    let last = json!({ "target": last["pane"]["id"], "state": "waiting" });
+    srv.call("status.set", last);
+    let told = srv.until(20, "the last change", || {
+        let text = std::fs::read_to_string(&said).unwrap();
+        text.contains(" last ").then_some(text)
+    });
+    let of_shell = told
+        .lines()
+        .filter_map(|l| l.split_once(&format!(" {id} ")));
+    let of_shell: Vec<&str> = of_shell.map(|(_, what)| what).collect();
+    assert_eq!(
+        of_shell,
+        ["claude done -> working", "claude working -> done"],
+        "{told}"
+    );
 }
 
 #[test]
