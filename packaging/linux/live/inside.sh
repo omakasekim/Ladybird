@@ -312,8 +312,8 @@ sc_ime() {
     sleep 0.5
 }
 
-# The server dies and the disk fills up under a running window (docs/platforms.md "Full disk and
-# crashes"). /small is a 6 MiB tmpfs (run.sh), so no real disk is touched.
+# The server dies and the disk fills up under a running window. /small is a 6 MiB tmpfs (run.sh), so no real disk
+# is touched.
 panes() { lb ls 2>/dev/null | grep -o '\bp[0-9]\+\b' | sort -u | wc -l | tr -d ' '; }
 wait_for() { # wait_for SECONDS CMD...
     local t=$1; shift
@@ -528,7 +528,8 @@ wayland() (
 def nodes(n):
     yield n
     for c in n["nodes"] + n["floating_nodes"]: yield from nodes(c)
-w=[n for n in nodes(json.load(sys.stdin)) if n.get("app_id")=="dev.ladybird.Ladybird"]
+us="dev.ladybird.Ladybird"
+w=[n for n in nodes(json.load(sys.stdin)) if us in (n.get("app_id"), n.get("window_properties",{}).get("class"))]
 sys.exit(not (w and eval(sys.argv[1], {"w": w[0]})))' "$1"
     }
     size_is() { # size_is EXPR: over the columns and rows of the pane, `c` and `r`
@@ -537,24 +538,31 @@ p=json.load(sys.stdin)["panes"]["p1"]
 sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
     }
     says() { wait_for 10 sh -c "lb capture p1 | grep -q '$1'"; }
-    start() { # start [ENV=VAL ...]
+    start() { # start LOG [ENV=VAL ...]
         H=$(mktemp -d /tmp/lbhome.XXXX); export LADYBIRD_HOME=$H
         echo 'ladybird.set { notifications = true }' >"$H/init.lua"
-        env LADYBIRD_TRACE=1 "$@" ladybird >"$out/$scenario-ladybird.log" 2>&1 &
+        env LADYBIRD_TRACE=1 "${@:2}" ladybird >"$out/$1" 2>&1 &
         GUI_PID=$!
         wait_for 30 window_is 'w["rect"]["width"] == 1280' && wait_for 10 lb ls && sleep 1.5
     }
 
-    start WGPU_BACKEND=gl; check window_gl test $? = 0
-    check adapter_gl grep -q 'gpu.adapter Gl' "$out/$scenario-ladybird.log"
-    line 'echo hello from gl'
-    check typing_gl says '^hello from gl'
+    # OpenGL by itself, as without a Vulkan driver: it goes on under X11, and says what is missing where there is none.
+    swaymsg -q exec 'echo $DISPLAY >/tmp/x11'
+    wait_for 10 test -s /tmp/x11
+    start wayland-gl.log WGPU_BACKEND=gl DISPLAY="$(cat /tmp/x11)"; check window_gl test $? = 0
+    check adapter_gl grep -q 'gpu.adapter Gl' "$out/wayland-gl.log"
+    check under_x11 window_is 'w["shell"] == "xwayland"'
+    line 'echo hello from gl ${LADYBIRD_X11-by itself}'
+    check typing_gl says '^hello from gl by itself'
     shot gl
-    check no_panic_gl sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    check no_panic_gl sh -c "! grep -qi panick $out/wayland-gl.log"
     stop_gui
+    WGPU_BACKEND=gl LADYBIRD_NO_SPAWN=1 LADYBIRD_HOME=$(mktemp -d /tmp/lbhome.XXXX) timeout 60 ladybird 2>"$out/wayland-nothing.log"
+    check nothing_to_draw_with test $? = 1
+    check says_what_is_missing grep -q mesa-vulkan-drivers "$out/wayland-nothing.log"
 
-    start; check window test $? = 0
-    check adapter_vulkan grep -q 'gpu.adapter Vulkan' "$out/$scenario-ladybird.log"
+    start wayland-ladybird.log; check window test $? = 0
+    check adapter_vulkan grep -q 'gpu.adapter Vulkan' "$out/wayland-ladybird.log"
     check fills_the_screen window_is 'w["rect"]["height"] == 800 and w["focused"]'
     line 'echo hello from wayland'
     check typing says '^hello from wayland'
@@ -604,7 +612,7 @@ sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
     lb notify 'Build finished' 'All 12 tests passed'
     check urgent wait_for 5 window_is 'w["urgent"]'
     swaymsg -q workspace 1
-    check no_panic sh -c "! grep -qi panick $out/$scenario-ladybird.log"
+    check no_panic sh -c "! grep -qi panick $out/wayland-ladybird.log"
     stop_gui
     swaymsg -q exit
     exit $fail
