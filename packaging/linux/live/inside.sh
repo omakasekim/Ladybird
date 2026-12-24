@@ -22,6 +22,7 @@ check() { # check NAME CMD...: record a pass/fail line in /out/results.txt
     if "$@"; then echo "PASS $scenario $name" | tee -a "$out/results.txt"
     else echo "FAIL $scenario $name" | tee -a "$out/results.txt"; fail=1; fi
 }
+touch "$out/results.txt" || { echo "cannot write to $out" >&2; exit 1; }
 
 # ---- display, session bus, accessibility bus ---------------------------------------------
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -dpi 96 >/tmp/xvfb.log 2>&1 &
@@ -54,7 +55,11 @@ start_gui() { # start_gui [ENV=VAL ...]: fresh LADYBIRD_HOME, wait for the windo
     env "$@" ladybird >"$out/$scenario-ladybird.log" 2>&1 &
     GUI_PID=$!
     W=$(timeout 30 xdotool search --sync --onlyvisible --class dev.ladybird.Ladybird | head -1)
-    if [ -z "$W" ]; then log "no visible window"; return 1; fi
+    if [ -z "$W" ]; then
+        check window_appears false
+        tail -n 20 "$out/$scenario-ladybird.log"
+        return 1
+    fi
     xdotool windowmove "$W" 0 0 windowsize "$W" 1280 800 windowfocus --sync "$W" 2>/dev/null
     for _ in $(seq 100); do lb ls >/dev/null 2>&1 && break; sleep 0.1; done
     sleep 1.5
@@ -383,7 +388,11 @@ a=[a for f in json.load(sys.stdin)["fleets"] for a in f["attempts"] if a["id"]==
 sys.exit(not eval(sys.argv[2]))' "$1" "$2"
 }
 sc_fleet() {
-    command -v git >/dev/null || { log 'no git in the image: fleet not tested'; return 0; }
+    if ! command -v git >/dev/null; then
+        log 'the image has no git: run.sh fleet --rebuild-image'
+        check git_in_image false
+        return 1
+    fi
     local repo=/tmp/fleet-repo kinds
     export JOBS=/tmp/fleet-jobs
     rm -rf "$repo" "$JOBS"; mkdir -p "$repo" "$JOBS"

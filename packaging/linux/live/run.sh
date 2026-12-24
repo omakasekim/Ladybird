@@ -49,6 +49,7 @@ done
 
 out="$repo/.scratch/linux-live/$scenario"
 rm -rf "$out" && mkdir -p "$out"
+chmod 777 "$out"    # the user in the container has a number of its own
 stage="$repo/.scratch/linux-live/bin"
 rm -rf "$stage" && mkdir -p "$stage"
 cp "$bin/ladybird" "$bin/ladybirdd" "$bin/lb" "$stage/"

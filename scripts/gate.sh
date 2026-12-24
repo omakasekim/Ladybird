@@ -5,6 +5,8 @@
 #   scripts/gate.sh --packages          also build Ladybird.app and both Linux archives, and try each
 #   scripts/gate.sh --only fmt,stubs    only these parts
 #   scripts/gate.sh --skip browser      all but these; the summary names what was left out
+#   scripts/gate.sh --keep-going        after a failed test the other test programs run too, to see all
+#                                       failures at once
 #   scripts/gate.sh --since TAG         `stubs` looks at the changes since TAG (default: the last tag)
 #   scripts/gate.sh --out DIR           where the packages go (default: .scratch/gate/dist)
 #
@@ -54,13 +56,14 @@ cannot() {
 # ---- what to do
 
 ALL="fmt stubs names notices client clippy release tests limits browser packages"
-only="" skip="" since="" packages=0 out="$LOGS/dist"
+only="" skip="" since="" packages=0 out="$LOGS/dist" keep_going=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --only | --skip | --since | --out) [ -n "${2:-}" ] || cannot "$1 needs a value" ;;
     esac
     case "$1" in
         --packages) packages=1; shift ;;
+        --keep-going) keep_going=--no-fail-fast; shift ;;
         --only) only=${2//,/ }; shift 2 ;;
         --skip) skip=${2//,/ }; shift 2 ;;
         --since) since=$2; shift 2 ;;
@@ -359,7 +362,7 @@ run_tests() {
     linux_fonts
     # A folder of their own (with a short name: there are sockets in it), to see what they leave behind.
     CARGO_BUILD_JOBS=$(share $((JOBS - 1)) limits) TMPDIR="$WORK/t" LB_TEST_TMP="$WORK/t" \
-        guarded cargo test --workspace -- --show-output && rc=0 || rc=$?
+        guarded cargo test --workspace $keep_going -- --show-output && rc=0 || rc=$?
     python3 -I scripts/gate-scan.py tests "$LOGS/tests.log" "$rc" >"$WORK/tests.found" && rc=0 || rc=1
     cat "$WORK/tests.found"
     left=$(cd "$WORK/t" && find . -mindepth 1 -maxdepth 1 | sed 's#^\./##')
@@ -393,7 +396,10 @@ run_browser() {
         say "$(first '^error')"
         return 1
     fi
+    rm -rf "$LOGS/browser"
     LB_E2E_OUT="$WORK/screenshots" scripts/web-e2e.sh --skip-build && rc=0 || rc=$?
+    # The pictures of a run that failed stay beside its log.
+    [ "$rc" = 0 ] || mv "$WORK/screenshots" "$LOGS/browser"
     said=$(LC_ALL=C grep -aE '^[0-9]+/[0-9]+ passed$' "$LOGS/browser.log" | tail -1)
     if [ "$rc" != 0 ]; then
         say "$(first '^(FAIL|web e2e:)' || echo "the suite ended with $rc")${said:+ ($said)}"

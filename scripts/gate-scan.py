@@ -138,8 +138,8 @@ def names():
     found = {}
 
     def add(kind, name, whole):
-        # A short or everyday name would be found in ordinary words.
-        if name and len(name) >= 4 and name.lower() not in {"user", "root", "admin", "localhost", "demo"}:
+        # A short or everyday name would be found in ordinary words. GitHub's computers have the user "runner".
+        if name and len(name) >= 4 and name.lower() not in {"user", "root", "admin", "localhost", "demo", "runner"}:
             pattern = re.escape(name.encode())
             if whole:
                 pattern = rb"(?<![A-Za-z0-9])" + pattern + rb"(?![A-Za-z0-9])"
@@ -252,6 +252,18 @@ MAY_SKIP = re.compile(
     r"|^SKIP ligature_runs_for_installed_ligature_font: none of "
     r"|\bcreates forwarded agent sockets in the account's real ~/\.ssh/agent$"
 )
+# Linux has no golden images of its own, not the fonts of a Mac, and no openssl that writes single DES.
+if sys.platform.startswith("linux"):
+    MAY_SKIP = re.compile(
+        MAY_SKIP.pattern + r"|^SKIP: no goldens for linux "
+        r"|^SKIP: /System/Library/Fonts/\S+ not installed$"
+        r"|^skipping \w+: (Menlo|Menlo or Apple SD Gothic Neo|required fonts) missing$"
+        r"|^SKIP \w+: (Trattatello\.ttf|SFNSMono\.ttf) not found$"
+        r"|^SKIP \w+: no SF Mono or Menlo file$"
+        r"|^SKIP: this openssl cannot encrypt with single DES$"
+    )
+# The golden images are of one version of macOS; on another they are compared less strictly.
+LOOSE = re.compile(r"^goldens of macOS \S+ on macOS \S+: compared loosely$", re.M)
 # This one has to be among the tests of the window.
 WINDOW = {"lb_gui src/main.rs", "ladybird src/main.rs"}
 PICTURES = "goldens::scenes::goldens_match"
@@ -315,6 +327,8 @@ def tests(log, code):
         return 1
     names = ", ".join(l.split(" ", 1)[0].rsplit("::", 1)[-1] for l in allowed)
     left_out = f"; {len(allowed)} of them did nothing: {names}" if allowed else ""
+    if m := LOOSE.search("\n".join(text)):
+        left_out += f"; {m[0]}"
     print(f"{passed} passed, 0 failed, {ignored} ignored, in {len(programs)} programs{left_out}")
     return 0
 

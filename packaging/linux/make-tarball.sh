@@ -10,7 +10,8 @@
 # or a newer one. Otherwise (macOS, another processor) it cross-links with `cargo zigbuild` if
 # installed, else with `zig cc` wrappers; glibc floor 2.28 (Debian 10, RHEL 8, Ubuntu 20.04).
 # The GUI links no system libraries: Wayland, X11, Vulkan and EGL are loaded at run time.
-# Env: OUT_DIR (default <repo>/dist), GLIBC (default 2.28), CARGO_BUILD_JOBS (default 4),
+# Env: OUT_DIR (default <repo>/dist), GLIBC (the newest version the programs may need; default 2.28 for a
+# cross build, else that of this computer), CARGO_BUILD_JOBS (default 4),
 # CARGO_TARGET_DIR (zig path default: <repo>/target/xc), HOST_LB (an lb of these sources that runs here;
 # the man pages of a cross build come from it. Default: one that scripts/gen-man.sh finds or builds).
 set -euo pipefail
@@ -95,6 +96,10 @@ done
 floor=$({ LC_ALL=C grep -aoh 'GLIBC_[0-9][0-9.]*' "$root"/bin/* || true; } | sed 's/GLIBC_//' |
     sort -t. -k1,1n -k2,2n | tail -1)
 [ -n "$floor" ] || { echo "the programs name no glibc version: not built for $target?" >&2; exit 1; }
+if [ -n "${GLIBC:-}" ] && [ "$(printf '%s\n' "$GLIBC" "$floor" | sort -t. -k1,1n -k2,2n | tail -1)" != "$GLIBC" ]; then
+    echo "the programs need glibc $floor, and GLIBC allows $GLIBC" >&2
+    exit 1
+fi
 # Man pages and shell completions. They are the same on every platform, so when the target lb
 # cannot run here (a cross build) gen-man.sh uses a host build of lb instead.
 gen="$tmp/gen"
