@@ -3,6 +3,157 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## Unreleased
+
+### Updating while programs run
+- **`lb server restart` puts a new server in the place of the running one, and nothing in the panes ends** (macOS and Linux). After an
+  update of Ladybird the server went on as the old version until everything in it had been stopped. Now the installed one takes over while
+  the programs run on: agents in the middle of a turn, editors, builds, shells. They keep their process ids, their terminals and their exit codes. Windows
+  on this computer, `lb attach`, `lb wait`, plans, fleets and MCP keep their connection and notice nothing; not a line of output is lost
+  or comes twice, nor does a key.
+- **It is tried before anything is at stake.** The new program first builds all your panes from a copy of the state, in a process
+  of its own, while the running server works on. If it crashes, hangs or is older, nothing changes. If it fails later, in the tenth of a second
+  in which the panes stand still, the old version starts again and goes on, and all programs with it. A full or a very slow disk is
+  no obstacle: everything goes over in memory, and what could not be saved is saved once there is room.
+- What cannot go over: browsers and windows on other computers lose their connection and are back by themselves after about a second;
+  forwarded ports close; `init.lua` is read again. On Windows, and with a running server from before this version,
+  `lb server restart` says that it is not possible, and what is: `lb kill-server`, then any `lb` command.
+- `lb server restart --program FILE` takes another `ladybirdd`, `lb --server NAME server restart` updates a server on another computer.
+- The window and `lb doctor` no longer send you to `lb kill-server` when the server is older and can be replaced.
+- docs/sessions.md, "Updating while programs run"; how it works and which ways were rejected: docs/ARCHITECTURE.md.
+
+### Agents
+- **After a restart every agent is back in its own conversation.** Two Claude Code or two Codex panes in one folder both went on
+  with the newest conversation of the folder, and wrote into the same one. Now each goes on with its own, told apart by the title
+  that Claude Code shows. Where it is not known which one a pane had, the agent shows its list and the pane waits for you, with the
+  reason *which conversation?*. No conversation is opened twice ([`docs/sessions.md`](docs/sessions.md)).
+- They come back with the program and the options they were started with, such as `--mcp-config`, `--add-dir` or `--sandbox`;
+  before, it was a bare `claude --continue`.
+- Fixed: an agent to which nothing had been said yet left a dead pane after a restart. It starts a new conversation.
+- Fixed: forking or restarting a pane, `lb layout load` and `lb session import --run` could open a conversation that another pane was
+  working in. Codex is forked too now (`codex fork`), and so is an agent that was started by hand in a shell.
+- **An agent that you typed into a shell is back after a restart too, in its own conversation.** Until now only the shell came back.
+  At the first prompt of the shell Ladybird types the agent again, in the folder it ran in, with the options that you, an alias or a
+  function gave it and the variables in front of it (`CLAUDE_CONFIG_DIR=~/work claude`). You see the line, and it is in the history of the
+  shell like any other. When you type something yourself first, that comes first and the agent stays away.
+- What looks like a key is not kept (`OPENAI_API_KEY=sk-… codex`), nor is a value that only the shell knew (`NAME=$OTHER claude`). Then the
+  pane shows the line for you to type, and says what is missing. The same without shell integration
+  ([`docs/sessions.md`](docs/sessions.md), "Agents and their conversations").
+- It is not typed again when it had ended, was put aside with ctrl+z, or gives only one answer (`claude -p`, `codex exec`).
+  A shutdown of the computer that ends the agent a moment before the server does not count as its end.
+- A fork of an agent in a shell has the variables that were in front of it, so it copies the conversation of the same account.
+- This version has to have seen the agent start: when the update itself restarts the server, the shells come back empty once more.
+- **A question in a pane that is too low for it is told from the next one.** Its first rows go off the top there, and the rest is the
+  same for every command, so an answer could reach a command that nobody had seen. What went off the top is compared now, to the
+  letter. If nobody can know, it counts as another question.
+- Many programs leave out the rows for which they have no room, and do not say so. While that is so, the question is not offered: the
+  browser page and `lb agent` say that the pane is too low, and an answer is refused. Make the pane higher, or answer there
+  ([`docs/attention.md`](docs/attention.md)).
+- Fixed: an answer could reach the next question when the agent had printed that already and a busy computer had not looked at it
+  yet. The key waits for everything that is printed now, and is not sent when the question has changed.
+- **"Needs you" means one thing everywhere.** The number at the bell and on the Dock icon, the sidebar, the activity list, the
+  overview and *Go to waiting agent* (⇧⌘J) now follow one rule: a pane asks you something, or something failed where you were not
+  looking. A command that fails in the pane you are in is no longer news, and a failure counts until you have looked at it once.
+- The overview of the agents begins with those that wait for you, and shows what each one asks. Without an agent it says how to start one.
+- **Nothing flashes.** A tab has a dot for work after half a second, not for every `ls`, and titles do not move when a dot comes or goes.
+- With `confirm_close_running`, closing a tab or a session asks first whenever a pane in it is still working. A failed pane beside it
+  used to hide that.
+- Fixed: with fish 4 a command that was put aside with ctrl+z still counted as finished. fish 4 writes marks of its own for
+  commands, and they say 0 of one that was only stopped. (Other shells and fish 3 have been right since 1.1.0.)
+
+### Window
+- **Everything can be read, in every theme.** The small text of the window has at least the contrast that WCAG AA asks for, also on a
+  chosen row and on a tinted badge, whatever the theme's own quiet colours are. The terminal's colours stay as the theme has them.
+- **One accent, for few things**: the caret, what is selected in a field, the number of what needs you, the one main button of a
+  dialog and the labels of quick select. Switches, progress, focus rings, marks and the signs of key modes are neutral, and red is
+  left for what is wrong.
+- **Lists open at one place.** The palette, the picker, the history, the agents, layouts, fleets and *Find in all panes* begin at the
+  same height, so nothing jumps when one gives way to another. Buttons have one height too, and so has a list with nothing in it.
+- **The review asks as everything else does.** *Discard* starts on *Cancel*: Enter alone used to throw the work away. The chosen
+  worktree is always in the row of worktrees, which says how many more there are, and a key shows its effect at once.
+- Korean text in the window has its regular, medium and bold weight, where all of it used to be regular.
+- The reasons why a pane waits or has failed, and the errors of the local AI, are in the window's language.
+- The button below an answer of the local AI is called *Paste command*, which is what it does.
+- Folders are written as `~/code/ladybird` everywhere, and the history finds a command by its folder either way; uncommitted changes
+  are `main*`. A failed command in the history shows its exit code first, where a narrow window used to cut it off.
+- Where a pane is, is said in the same words in the sidebar, the palette, the activity list and *Find in all panes*: folder, tab,
+  session, server. A word that they share stands there once.
+- Durations are written the same way everywhere: `2.4s`, `3m 05s`, `1h 02m`.
+- A lost connection says why, and nothing that is out of date a second later.
+- Fixed: `theme = "nord"` is the theme *Nord*. The check of the config accepted it, and the window kept its default without a word.
+- Fixed: a sentence no longer ends with one word on a line of its own; the hint under an empty list of fleets showed its command as
+  ordinary text; an error of the local AI had an empty box below it; the text of rows, buttons and the sign beside it stood up to
+  9 pixels apart in several lists.
+- The screenshots in the documentation show the window as it looks now.
+
+### Keys and Korean
+- **Key sequences work whatever input source is selected.** With Korean switched on, `ctrl+b c` does what it says, and so do chords
+  with ctrl, alt and cmd, and the single letters of copy mode, labels, key modes, the review and runbooks: the letter printed on the
+  key counts. Other scripts (Cyrillic, Greek, Hebrew) gain the same.
+- **No syllable is lost, and none comes twice.** The key that ends a syllable (space, Enter, an arrow, ctrl+b) acts at once and once.
+  Before, it acted when it was let go, and was lost when the next key was quicker. A syllable is typed where it is shown, also when
+  the focus moves on meanwhile.
+- Under X11 as well, where the window library cannot switch an input method off for a moment: it stays on, and what it composes
+  with letters that were commands is taken apart again. This is made for Hangul.
+- The search of copy mode takes Hangul.
+- Symbols can be bound as they are typed: `ctrl+b %`, `ctrl+b "`. They were refused.
+- Fixed: `ctrl+b %`, `ctrl+b ctrl+b` and every other sequence with a modifier in its second chord did nothing in the window, because
+  shift or ctrl itself counted as the second key.
+- Fixed: on a Mac alt+b sent `ESC ∫` instead of `ESC b`, and alt+e, i, n and u sent nothing.
+- Fixed: a name lost its last syllable when Enter ended both.
+- Fixed: with something open over copy mode, such as the palette, keys still went to copy mode.
+- Fixed: on Linux a window without a server on its own computer had the shortcuts of a Mac, so none of them did anything.
+- Fixed: a key that is bound to a Lua function (`ladybird.bind("cmd+e", function(ctx) ... end)`) runs it. It did nothing, in every
+  version so far: the server knew only the actions of the palette by name. The one trace of it was "no action lua.bind.1".
+
+### Text and browser
+- **Korean text survives a change of width.** When a pane got narrower while a line with Hangul (or any other wide characters) was
+  being typed, the cursor ended up in the middle of the last syllable, or further left with every syllable that had moved to the next
+  row, and what was typed next went over the text. The cursor now stays behind the character it was behind.
+- Fixed: when a line of Korean text that goes over two rows was written again, as a shell does while you edit a command, a blank turned
+  up inside it: in what you copied, and on the screen as soon as the pane got wider.
+- Fixed: `lb` shortened a folder whose name only begins like that of the home folder: with `/home/ann`, `/home/ann2` was shown as `~2`.
+- Fixed: a picture sent with the kitty graphics protocol was now and then not shown, the larger the more often. It was lost
+  when a read from the program ended right behind the two characters that announce a piece of it.
+
+### Slow connections
+- **A pane on another computer starts with its screen**, which is a few KB. The window used to wait for the whole scrollback of
+  every pane it showed. The lines above the screen follow when the connection is quiet, and at once when you scroll up, search,
+  use copy mode or copy the output of a long command. At 100 KB a second, with two panes of 10,000 lines side by side, the first
+  one is there after 0.4 s instead of 7.9 s.
+- **What you have seen stays.** A tab that was shown before is there at once, where it used to take 12.8 s in the same example.
+- **After a broken connection only the lines that are new are sent**, even if the server was restarted meanwhile. The panes stay
+  readable until then, and if you are reading further up, the text stays where it is. In the example: 0.3 s and 15 KB instead of 9
+  s and 870 KB.
+- **Ctrl+C is quick in the window too.** When a program prints faster than the connection takes, the window skips ahead. The
+  prompt is there after 0.7 to 0.8 s instead of 3.4 to 5.5 s.
+- This needs the new version on both computers. An older one at the other end sends whole scrollbacks as before.
+- Fixed: a pane with more scrollback than fits a message (16 MiB, some 160,000 lines of a build) broke the connection of every
+  window and `lb attach` that wanted to show it, again and again. It starts with its newest lines now. Any other answer that is
+  too large, such as that of `lb capture --scrollback`, is an error that says so.
+- Fixed: with a server on another computer connected, the list of themes could be that computer's.
+- **`lb ssh` and `lb --server NAME attach` begin with the screen**, and behind it comes as much of the history as the connection takes in
+  about half a second. They used to print the whole scrollback first.
+- **They come back by themselves and get only what is new.** `lb ssh` printed the whole scrollback again after each break, and
+  `lb --server NAME attach` ended with it. It now tries again for up to ten minutes too (not with a server connected with
+  `--openssh`). The pane stays on the screen meanwhile, the last line says what is going on, and ctrl+c ends the waiting. A program
+  that ended in the meantime shows its last words, and `lb` ends with its exit code.
+- **`lb attach` inside an `ssh`** does the same for a terminal that is far away. An `ssh` holds up to megabytes on the way, and the prompt
+  after ctrl+c came behind all of them. Now `lb` asks the terminal how far it is, and sends about a second ahead.
+- docs/ssh.md, "Slow connections".
+
+### Reliability
+- Fixed: a program that was ended by a signal always had the exit code 129, whichever signal it was. It is 128 and the number of the signal
+  now, as in a shell: 137 after `kill -9`, 143 after `kill`.
+- Fixed: on macOS a program that the server started in its first moments could be killed at once, by the system's own libraries.
+- The server no longer waits for the command history when it starts. `history.db` is opened beside everything else, and commands that
+  end before that are in it as well.
+
+### Checked and made by GitHub
+- A security problem can be reported without GitHub's private form too: .github/SECURITY.md says how.
+- Every night GitHub looks whether Ladybird still type-checks for Windows and FreeBSD; `scripts/check-systems.sh` does it anywhere
+  (needs rustup and zig). It no longer did for either of them, and does again.
+
 ## 1.1.0 (2026-12-25)
 
 ### Agents
