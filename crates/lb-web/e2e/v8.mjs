@@ -334,6 +334,8 @@ export async function v8({ ok, bin, tmp, env, out, work, chrome, freePort, extra
       const [x, y] = at(g, Math.min(row, 10), 4);
       await touch('touchStart', [[x, y]]);
       for (let i = 1; i <= 8; i++) await touch('touchMove', [[x, y + i * 12]]);
+      // The finger rests before it leaves. After a flick, Chrome on Linux keeps the next tap for itself, on any page.
+      await sleep(150);
       await touch('touchEnd', []);
       await sleep(200);
       ok('phone: scrolling does not bring up the keyboard', await pg.evaluate(() => window.__lb.offset() > 0 && document.activeElement.id !== 'ime'), String(await pg.evaluate(() => window.__lb.offset())));

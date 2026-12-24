@@ -109,7 +109,8 @@ fn ask_and_explain_end_to_end() {
         b["blocks"]
             .as_array()?
             .iter()
-            .any(|x| x["exit_code"] == 1)
+            // 1 from the `ls` of a Mac, 2 from GNU's.
+            .any(|x| x["exit_code"].as_i64().is_some_and(|c| c != 0))
             .then_some(())
     });
     srv.call(

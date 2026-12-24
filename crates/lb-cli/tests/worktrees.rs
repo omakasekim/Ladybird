@@ -358,15 +358,20 @@ fn pr_needs_gh_and_never_force_pushes() {
     wait_status(&srv, res["pane"]["id"].as_str().unwrap(), "done");
     commit_file(&srv, &wt, "pr.txt", "pr\n");
 
-    // No gh on PATH: a clear error with the manual command; nothing pushed.
+    // No gh on PATH: a clear error with the manual command; nothing pushed. Linux has gh in /usr/bin,
+    // beside git, so this folder has git alone.
     let nogh = srv.user.join("nogh");
     std::fs::create_dir_all(&nogh).unwrap();
-    let path_nogh = format!("{}:/usr/bin:/bin", nogh.display());
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    std::os::unix::fs::symlink(real, nogh.join("git")).unwrap();
     let out = lb_in(
         &srv,
         &repo,
         &["agent", "finish", "pr1", "--pr"],
-        &[("PATH", &path_nogh)],
+        &[("PATH", path_str(&nogh))],
     );
     assert!(!out.status.success());
     assert!(

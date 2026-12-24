@@ -146,7 +146,9 @@ fn korean_previews() {
 }
 
 /// The same in Korean: key names, product names and the language list.
-const NAMES: &[&str] = &["Emacs", "Enter", "Esc", "English", "URL", "UUID"];
+const NAMES: &[&str] = &[
+    "Alt", "Ctrl", "Emacs", "Enter", "Esc", "English", "Shift", "Super", "URL", "UUID",
+];
 
 /// What the test scenes put in on purpose (names, commands, code): the words of the string
 /// literals in the files that build them.

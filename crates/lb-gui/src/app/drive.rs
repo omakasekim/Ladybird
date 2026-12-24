@@ -180,7 +180,17 @@ impl Drive {
             }
             if t.elapsed() > PATIENCE {
                 self.shot("timeout");
-                panic!("waited for {what}; on screen:\n{}", self.screen());
+                let came = if ok(&self.app) {
+                    " (it came, but the window draws on and on)"
+                } else {
+                    ""
+                };
+                panic!(
+                    "waited for {what}{came}; {} requests without an answer, {:?}; on screen:\n{}",
+                    self.app.calls.len(),
+                    self.app.state.focus,
+                    self.screen()
+                );
             }
             std::thread::sleep(Duration::from_millis(4));
         }
@@ -203,10 +213,12 @@ impl Drive {
         }
     }
 
-    /// Presses and releases a chord as written in a keymap ("cmd+shift+d", "enter", "a").
+    /// Presses and releases a chord as written in a keymap ("cmd+shift+d", "enter", "a"). The tests
+    /// name the Mac's keys; on another system it is the key that does the same there.
     pub fn key(&mut self, chord: &str) {
+        let chord = key_on(lb_config::Platform::current(), chord);
         let mut m = ModifiersState::empty();
-        let mut rest = chord;
+        let mut rest = chord.as_str();
         for (name, bit) in [
             ("cmd+", ModifiersState::SUPER),
             ("ctrl+", ModifiersState::CONTROL),
@@ -417,6 +429,25 @@ pub(crate) fn pane_text(a: &App) -> String {
     let v = a.focused_key().and_then(|k| a.panes.get(&k));
     v.map(|v| v.term.lock().text(true, None))
         .unwrap_or_default()
+}
+
+/// What a key of the Mac is on `system`: the default key of the same action. One that belongs to no
+/// action stays what it is.
+fn key_on(system: lb_config::Platform, chord: &str) -> String {
+    use lb_config::{Platform, default_keymap};
+    if system == Platform::Mac {
+        return chord.to_owned();
+    }
+    let mac = default_keymap(Platform::Mac);
+    let Some(mac) = mac.iter().find(|b| b.keys == chord) else {
+        return chord.to_owned();
+    };
+    let there = default_keymap(system);
+    let same = there
+        .iter()
+        .find(|b| (&b.action, &b.args) == (&mac.action, &mac.args));
+    let same = same.unwrap_or_else(|| panic!("{chord}: {} has no key there", mac.action));
+    same.keys.clone()
 }
 
 fn shifted(c: char) -> char {

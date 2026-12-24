@@ -29,9 +29,17 @@ fn memory(srv: &Server) -> f64 {
     info.ri_phys_footprint as f64 / 1048576.0
 }
 
+/// Without the pages of the program file, which a debug build has many of.
 #[cfg(not(target_os = "macos"))]
 fn memory(srv: &Server) -> f64 {
-    srv.rss_kb() as f64 / 1024.0
+    let status = std::fs::read_to_string(format!("/proc/{}/status", srv.pid())).unwrap();
+    let kb: f64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("RssAnon:"))
+        .and_then(|l| l.trim().strip_suffix("kB"))
+        .and_then(|n| n.trim().parse().ok())
+        .expect("RssAnon");
+    kb / 1024.0
 }
 
 struct Seen {

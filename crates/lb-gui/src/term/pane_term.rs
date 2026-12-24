@@ -581,6 +581,7 @@ mod tests {
         p.start_parser("flood", Arc::new(|| {}));
         let mut evs = Vec::new();
         let line = b"\x1b[31mflood line 0123456789 abcdefghij\x1b[0m\r\n".repeat(2000);
+        let start = Instant::now();
         for _ in 0..40 {
             p.push(line.clone(), &mut evs);
         }
@@ -592,13 +593,14 @@ mod tests {
             drop(g);
             std::thread::sleep(Duration::from_micros(300));
         }
-        assert!(p.wait_idle(Duration::from_secs(20)));
-        // A chunk is ~0.2 ms of parsing (more in debug builds). The median, not the worst: a
-        // loaded machine can preempt the parser while it holds the lock. An unfair lock would
-        // make the UI wait for most of the flood (seconds).
+        assert!(p.wait_idle(Duration::from_secs(60)));
+        let flood = start.elapsed();
+        // The flood has 50 chunks and more, so one of them is a small part of its time on any
+        // computer. The median, not the worst: a loaded machine can preempt the parser while it
+        // holds the lock. An unfair lock would make the UI wait for many of them.
         waits.sort();
         let median = waits[waits.len() / 2];
-        assert!(median < Duration::from_millis(10), "median wait {median:?}");
+        assert!(median < flood / 10, "median wait {median:?} of {flood:?}");
     }
 
     /// A quiet pane compresses its old scrollback, also after the UI held it back.

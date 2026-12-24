@@ -84,6 +84,19 @@ impl Drive {
 }
 
 #[test]
+fn the_keys_of_another_system() {
+    use lb_config::Platform::{Mac, Other};
+    assert_eq!(key_on(Other, "cmd+d"), "ctrl+shift+d");
+    assert_eq!(key_on(Other, "cmd+shift+enter"), "ctrl+alt+shift+enter");
+    assert_eq!(key_on(Other, "cmd+1"), "alt+1");
+    // Those of a text field, and what goes to the program.
+    assert_eq!(key_on(Other, "cmd+a"), "cmd+a");
+    assert_eq!(key_on(Other, "ctrl+c"), "ctrl+c");
+    // Two keys do the same: it is the one that was named.
+    assert_eq!(key_on(Mac, "cmd+shift+p"), "cmd+shift+p");
+}
+
+#[test]
 fn find_in_the_pane() {
     let Some(mut d) = Drive::new("find", SIZE, EN) else {
         return;
@@ -337,7 +350,14 @@ fn panes_and_tabs() {
     d.until("the folder in the split", here);
     // Moved: they trade places, the focus stays on the pane.
     assert!(d.pos(&p1).0 < d.pos(&p2).0);
-    d.key("cmd+alt+shift+left");
+    if cfg!(target_os = "macos") {
+        d.key("cmd+alt+shift+left");
+    } else {
+        // It has no key of its own there.
+        d.key("cmd+p");
+        d.typed("move pane left");
+        d.key("enter");
+    }
     let (a, b) = (p1.clone(), p2.clone());
     d.until("the move", move |app| {
         let ps = &app.layout.panes;

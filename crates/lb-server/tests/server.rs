@@ -163,7 +163,9 @@ fn binary_output_frames() {
     );
     let mut out = Vec::new();
     while !String::from_utf8_lossy(&out).contains("json-25") {
-        if let Frame::Json(v) = j.read_frame()
+        // It can come before the answer to the input.
+        let f = j.backlog.pop_front().unwrap_or_else(|| j.read_frame());
+        if let Frame::Json(v) = f
             && v["event"] == "pane.output"
         {
             out.extend(unb64(v["data"]["data_b64"].as_str().unwrap()));

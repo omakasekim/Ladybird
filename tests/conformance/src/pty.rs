@@ -63,20 +63,21 @@ impl PtyLoop {
     pub fn spawn(cols: u16, rows: u16) -> io::Result<PtyLoop> {
         let mut m: libc::c_int = -1;
         let mut s: libc::c_int = -1;
-        let mut ws = libc::winsize {
+        let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: cols * 8,
             ws_ypixel: rows * 16,
         };
-        // SAFETY: out-pointers are valid; name and termios may be null.
+        // SAFETY: out-pointers are valid; name and termios may be null. openpty only reads the size,
+        // which it takes as `*mut` on macOS and as `*const` on Linux.
         cvt(unsafe {
             libc::openpty(
                 &mut m,
                 &mut s,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                std::ptr::from_ref(&ws).cast_mut(),
             )
         })?;
         // SAFETY: openpty returned two fresh descriptors we now own.

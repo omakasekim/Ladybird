@@ -689,7 +689,8 @@ const LOOKING: &[&[&str]] = &[
     &["wait", "job", "--timeout", "0.1"],
 ];
 
-fn look(home: &Path) -> Vec<Output> {
+/// `user` is the home folder `~` stands for in the answers.
+fn look(home: &Path, user: &Path) -> Vec<Output> {
     LOOKING
         .iter()
         .map(|args| {
@@ -697,7 +698,7 @@ fn look(home: &Path) -> Vec<Output> {
             c.arg("--home")
                 .arg(home)
                 .args(*args)
-                .env("HOME", home.join("user"))
+                .env("HOME", user)
                 .env("LADYBIRD_NO_AUTOSTART", "1")
                 .env("NO_COLOR", "1")
                 .env_remove("LADYBIRD_PANE")
@@ -733,7 +734,8 @@ fn what_a_later_server_adds_changes_nothing() {
         let t = String::from_utf8_lossy(&o.stdout).to_string();
         t.chars().filter(|c| !c.is_ascii_digit()).collect()
     };
-    for ((args, a), b) in LOOKING.iter().zip(look(&s.home)).zip(look(&home.0)) {
+    let (direct, later) = (look(&s.home, &s.user), look(&home.0, &s.user));
+    for ((args, a), b) in LOOKING.iter().zip(direct).zip(later) {
         assert_eq!(a.status.code(), b.status.code(), "{args:?} {b:?}");
         assert_eq!(still(&a), still(&b), "{args:?}");
     }
@@ -746,7 +748,7 @@ fn damaged_answers_end_in_an_error_or_an_answer() {
     let mut wrong = Vec::new();
     for seed in 1..=rounds {
         let home = proxy(&s.home, Way::Damaged(seed));
-        for (args, out) in LOOKING.iter().zip(look(&home.0)) {
+        for (args, out) in LOOKING.iter().zip(look(&home.0, &s.user)) {
             let err = String::from_utf8_lossy(&out.stderr);
             if out.status.code().is_none() || err.contains("panicked") {
                 wrong.push(format!("seed {seed}: {args:?}: {out:?}"));

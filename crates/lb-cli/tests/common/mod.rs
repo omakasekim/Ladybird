@@ -66,6 +66,8 @@ impl Server {
         let _ = std::fs::remove_dir_all(&home);
         let user = home.join("user");
         std::fs::create_dir_all(user.join("bin")).unwrap();
+        // Without a startup file, zsh on Debian and Ubuntu asks a new user for settings before any prompt.
+        std::fs::write(user.join(".zshrc"), "").unwrap();
         Server {
             child: None,
             home,

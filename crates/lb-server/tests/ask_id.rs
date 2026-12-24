@@ -512,6 +512,20 @@ impl Desk {
         );
     }
 
+    /// Waits until the pane shows `last` below `first`.
+    fn shows(&mut self, first: &str, last: &str) {
+        let t = Instant::now();
+        loop {
+            let p = json!({ "target": self.pane });
+            let s = self.c.call("pane.capture", p)["text"].to_string();
+            if s.split_once(first).is_some_and(|(_, s)| s.contains(last)) {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "no {first}: {s}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn wrote(&self, lines: usize) -> Vec<String> {
         let t = Instant::now();
         loop {
@@ -618,8 +632,10 @@ fn a_key_before_the_first_look_uses_the_question_up() {
         let mut d = Desk::new(name, &script);
         for i in 1..=STEPS {
             d.wrote(2 * i - 1);
-            d.types("1");
+            // Whoever types there sees it through the server. On Linux it can still be on its way to it.
             let step = format!("make step{i}");
+            d.shows(&step, "2. No");
+            d.types("1");
             let mut lists = 0;
             loop {
                 // What the program has written by now is older than the list.
