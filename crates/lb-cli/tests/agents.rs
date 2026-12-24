@@ -646,8 +646,11 @@ fn watch_tells_all_of_an_agent_in_a_shell() {
     let (_watch, said) = watcher(&srv, &[]);
     types("sleep 0.2; echo $((6 * 7))");
     shows("42");
-    types("claude -p 'What is new?'; sleep 0.2");
+    types("claude -p 'What is new?'");
     shows("the answer of claude");
+    // Here it is gone before the line is at its end.
+    types("claude -p 'And now?'; echo $((8 * 9)); sleep 0.2");
+    shows("72");
     types("sleep 0.2; echo $((7 * 8))");
     shows("56");
     srv.until(20, "the prompt", || {
@@ -671,7 +674,12 @@ fn watch_tells_all_of_an_agent_in_a_shell() {
     let of_shell: Vec<&str> = of_shell.map(|(_, what)| what).collect();
     assert_eq!(
         of_shell,
-        ["claude done -> working", "claude working -> done"],
+        [
+            "claude done -> working",
+            "claude working -> done",
+            "claude done -> working",
+            "claude working -> done"
+        ],
         "{told}"
     );
 }

@@ -695,6 +695,9 @@ struct Watched {
     /// The last change of each pane that had no agent then. One that is typed into a shell is known a moment
     /// after its command has started.
     early: HashMap<String, Value>,
+    /// The agent of each pane that has lost it while it was at work: `claude -p ...; make`, or the server has
+    /// looked between the end of the agent and that of its command. The end of the command is told as its own.
+    ended: HashMap<String, String>,
 }
 
 impl Watched {
@@ -704,8 +707,13 @@ impl Watched {
             return Vec::new();
         };
         let info = |(id, p): (&String, &Value)| (id.clone(), PaneInfo::of(p));
-        self.panes = panes.iter().map(info).collect();
+        let before = std::mem::replace(&mut self.panes, panes.iter().map(info).collect());
+        let at_work = |(_, p): &(String, PaneInfo)| !p.agent.is_empty() && p.state == "working";
+        let agents = before.into_iter().filter(at_work);
+        self.ended.extend(agents.map(|(id, p)| (id, p.agent)));
         let panes = &self.panes;
+        self.ended
+            .retain(|id, _| panes.get(id).is_some_and(|p| p.agent.is_empty()));
         self.early.retain(|id, _| panes.contains_key(id));
         let known = |id: &String, change: &mut Value| {
             let state = pane_status_fields(change).0;
@@ -721,9 +729,11 @@ impl Watched {
         let mut info = now.map(PaneInfo::of).unwrap_or_default();
         let had = self.panes.insert(id.to_string(), info.clone());
         self.early.remove(id);
+        let ended = self.ended.remove(id);
         if info.agent.is_empty() {
-            // It has ended with this change, or there was none.
-            info.agent = had.map(|p| p.agent).unwrap_or_default();
+            // It has ended with this change or before it, or there was none.
+            let had = had.map(|p| p.agent).filter(|a| !a.is_empty());
+            info.agent = had.or(ended).unwrap_or_default();
         }
         if info.agent.is_empty() {
             self.early.insert(id.to_string(), change.clone());
@@ -1426,6 +1436,51 @@ mod tests {
         };
         assert_eq!(prompt.as_deref(), Some("-v fails"));
         assert_eq!(args, ["--model", "opus"]);
+    }
+
+    /// The server may see that a typed agent is gone before or after it tells the end of its command.
+    #[test]
+    fn watch_gives_the_end_of_a_command_to_the_agent_that_ended_in_it() {
+        let pane = |agent: Option<&str>, state: &str| json!({ "agent": agent, "status": { "state": state } });
+        let all = |p: &Value| json!({ "panes": { "p1": p } });
+        let change = |from: &str, to: &str| json!({ "pane": "p1", "status": { "state": to }, "previous": { "state": from } });
+        let begins = |w: &mut Watched| {
+            let info = w.on_change(
+                "p1",
+                Some(&pane(None, "working")),
+                &change("done", "working"),
+            );
+            assert_eq!(info.agent, "", "nothing is known of an agent yet");
+        };
+        let ends =
+            |w: &mut Watched, now: &Value| w.on_change("p1", Some(now), &change("working", "done"));
+
+        let mut w = Watched::default();
+        for gone_first in [true, false, true] {
+            begins(&mut w);
+            assert_eq!(w.on_state(&all(&pane(Some("claude"), "working"))).len(), 1);
+            if gone_first {
+                assert!(w.on_state(&all(&pane(None, "working"))).is_empty());
+                assert!(w.on_state(&all(&pane(None, "working"))).is_empty());
+                assert_eq!(ends(&mut w, &pane(None, "done")).agent, "claude");
+            } else {
+                assert_eq!(ends(&mut w, &pane(Some("claude"), "done")).agent, "claude");
+            }
+            assert!(w.on_state(&all(&pane(None, "done"))).is_empty());
+            // The next command is nobody's.
+            begins(&mut w);
+            assert_eq!(ends(&mut w, &pane(None, "done")).agent, "");
+        }
+
+        // Another one that begins in the same line has an end of its own.
+        w.on_state(&all(&pane(Some("claude"), "working")));
+        w.on_state(&all(&pane(None, "working")));
+        w.on_state(&all(&pane(Some("codex"), "working")));
+        assert_eq!(ends(&mut w, &pane(None, "done")).agent, "codex");
+        // One whose pane is closed has none.
+        w.on_state(&all(&pane(Some("claude"), "working")));
+        w.on_state(&json!({ "panes": {} }));
+        assert!(w.ended.is_empty());
     }
 
     #[test]
