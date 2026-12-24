@@ -3,13 +3,13 @@
 class LadybirdCli < Formula
   desc "CLI and server of the Ladybird terminal multiplexer for coding agents"
   homepage "https://github.com/omakasekim/Ladybird"
-  version "1.1.0"
+  version "2.0.0"
   license :cannot_represent
 
   on_macos do
     on_arm do
       url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/Ladybird-#{version}-macos-arm64.zip"
-      sha256 "e02de54470701fcb674bb655a1139591d8fb098f4192a373f7b97f247bd2323a" # macos-arm64
+      sha256 "903bcc62668d0db63ead74714c98081d9d090b82d3a1a6aed364e67f927f4578" # macos-arm64
     end
     depends_on arch: :arm64
   end
@@ -17,11 +17,11 @@ class LadybirdCli < Formula
   on_linux do
     on_arm do
       url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/ladybird-#{version}-aarch64-linux.tar.gz"
-      sha256 "6184db22d2caf0b4dbe074d6a13643f9fd0e50223955f6b5c8a223672a755f08" # aarch64-linux
+      sha256 "723685d20a61407bf2184bb02832e618cbee265831f33c46f8fee55a8afdf19d" # aarch64-linux
     end
     on_intel do
       url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/ladybird-#{version}-x86_64-linux.tar.gz"
-      sha256 "0c475f24bc8a47494eba3a13622dc9c10c84c6d1d8612664d9bafa8b21ec3f91" # x86_64-linux
+      sha256 "5dd927a2a1982c8f6c821a28781b5a37bbfa71020ec1c3110a9b58baa93906de" # x86_64-linux
     end
   end
 
