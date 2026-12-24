@@ -2,7 +2,8 @@
 # here and on a developer's computer:
 #
 #   scripts/gate.sh --only fmt,stubs,names,notices,client
-#   scripts/gate.sh --only clippy,tests --keep-going
+#   scripts/gate.sh --only clippy
+#   scripts/gate.sh --only tests --keep-going
 #   scripts/gate.sh --only browser
 #
 # Not here: `limits` counts instructions, which a virtual machine does not allow, and `packages` is the
@@ -54,7 +55,10 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           tests: "true"
-      - run: scripts/gate.sh --only clippy,tests --keep-going
+      - run: scripts/gate.sh --only clippy
+      # Also after a warning: both answers at once.
+      - run: scripts/gate.sh --only tests --keep-going
+        if: ${{ !cancelled() }}
       - name: Keep the logs of a failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
