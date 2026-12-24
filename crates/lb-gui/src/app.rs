@@ -131,8 +131,10 @@ pub(crate) enum Pending {
     FindAll(u64),
     /// The focus went here and the server has not said so yet: see [`App::keep_focus`].
     Focus(Focus),
-    /// A tab or session made by its action: the new pane gets the focus.
-    Opened,
+    /// A tab or session made by its action: the new pane gets the focus, unless that went somewhere
+    /// else meanwhile (it was [`App::moves`] when this was asked for). The answer waits until the
+    /// change is on disk, so what it is about is seen and used before.
+    Opened(u64),
     /// `presence.set`: the result carries our connection id.
     Presence,
     /// `ai.context` for "Explain last failure" request N (app/ai.rs).
@@ -153,10 +155,14 @@ pub(crate) enum Pending {
     Reload,
     /// `config.set` of this key: a refusal is shown at its row in Settings.
     ConfigSet(String),
-    /// A close that can be undone (app/close.rs); what was closed.
-    Close(String),
-    /// `close.undo`.
-    Undo,
+    /// A close that can be undone (app/close.rs): what was closed, and whether to bring it back as
+    /// soon as the server has answered.
+    Close {
+        name: String,
+        undo: bool,
+    },
+    /// `close.undo`: what came back gets the focus, as with `Opened`.
+    Undo(u64),
     /// Something asked for by name whose refusal must be said (a rename).
     Told,
     /// `layout.list`, `layout.get` of a name, and what the picker asked for (app/layouts.rs).
@@ -212,6 +218,8 @@ pub struct App {
     pub(crate) calls: HashMap<u64, Pending>,
     pub(crate) keys: Engine,
     pub(crate) mods: ModifiersState,
+    /// How often the focus was moved in this window.
+    pub(crate) moves: u64,
     /// Physical px.
     pub(crate) mouse: (f32, f32),
     pub(crate) ui_in: ui::Input,
@@ -448,6 +456,7 @@ impl App {
             ui_in: ui::Input::default(),
             core_batch: Batch::default(),
             chrome_batch: Batch::default(),
+            moves: 0,
             over_batch: Batch::default(),
             layout: Layout::default(),
             layout_tab: None,

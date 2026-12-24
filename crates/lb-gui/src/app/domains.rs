@@ -540,7 +540,10 @@ impl App {
                 pane: pane.clone(),
             };
             self.domains.focus_new = None;
+            let moves = self.moves;
             self.intent(crate::model::Intent::Focus(f));
+            // Nobody went there: of two new tabs, the second still gets the focus.
+            self.moves = moves;
         }
     }
 

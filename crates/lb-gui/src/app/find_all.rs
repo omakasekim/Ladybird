@@ -284,7 +284,7 @@ impl App {
     pub(crate) fn open_new(&mut self, server: Option<String>, method: &str, params: Value) {
         let server = server.unwrap_or_else(|| LOCAL.to_string());
         let id = self.net.call(&server, method, params);
-        self.calls.insert(id, Pending::Opened);
+        self.calls.insert(id, Pending::Opened(self.moves));
     }
 }
 

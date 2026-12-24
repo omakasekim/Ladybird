@@ -185,14 +185,14 @@ impl App {
             Pending::FleetCompare => self.fleet_not_compared(msg),
             Pending::Fleet(_) => self.fleet_problem(msg),
             Pending::LayoutOp(op) => self.layout_failed(Some(&op), &e.message),
-            Pending::Undo if e.code == lb_proto::ErrorCode::NotFound => {
+            Pending::Undo(_) if e.code == lb_proto::ErrorCode::NotFound => {
                 self.notice(i18n::t(K::UndoGone).into());
             }
-            Pending::Close(_)
-            | Pending::Undo
+            Pending::Close { .. }
+            | Pending::Undo(_)
             | Pending::Reload
             | Pending::Told
-            | Pending::Opened => {
+            | Pending::Opened(_) => {
                 self.notice(msg);
             }
             other => return Some(other),
@@ -390,8 +390,9 @@ impl App {
         self.redraw();
     }
 
-    fn response(&mut self, server: &str, pending: Pending, v: Value) {
+    pub(crate) fn response(&mut self, server: &str, pending: Pending, v: Value) {
         match pending {
+            Pending::Opened(moves) | Pending::Undo(moves) if moves != self.moves => {}
             Pending::State => {
                 let parsed = serde_json::from_value::<StateSnapshot>(v);
                 if let Err(e) = &parsed {
@@ -495,7 +496,7 @@ impl App {
                 }
             }
             Pending::FindAll(asked) => self.find_all_answer(server, asked, Ok(v)),
-            Pending::Opened => self.domain_ran(server, &v),
+            Pending::Opened(_) => self.domain_ran(server, &v),
             Pending::Presence => {
                 if let Some(conn) = v.get("conn").and_then(|c| c.as_u64()) {
                     self.state
@@ -513,8 +514,8 @@ impl App {
             Pending::FleetCompare => self.fleet_compared(server, &v),
             Pending::Review(id) => self.review_answered(server, id, v),
             Pending::Fleet(r) => self.fleet_done(r, &v),
-            Pending::Close(name) => self.closed(server, &name, &v),
-            Pending::Undo => self.reopened(server, &v),
+            Pending::Close { name, undo } => self.closed(server, &name, undo, &v),
+            Pending::Undo(_) => self.reopened(server, &v),
             Pending::Layouts => self.layouts_listed(server, &v),
             Pending::LayoutSpec(name) => self.layout_spec(server, &name, &v),
             Pending::LayoutOp(op) => self.layout_done(server, &op, &v),

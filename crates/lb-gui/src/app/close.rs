@@ -137,12 +137,22 @@ impl App {
             c.params["undo_s"] = json!(keep);
         }
         let id = self.net.call(&c.server, c.method, c.params);
-        self.calls.insert(id, Pending::Close(c.name));
+        let (name, undo) = (c.name, false);
+        self.calls.insert(id, Pending::Close { name, undo });
     }
 
-    /// The server closed something and said whether it can bring it back.
-    pub(crate) fn closed(&mut self, server: &str, name: &str, v: &Value) {
-        let Some(id) = text(v, "undo") else { return };
+    /// The server closed something and said whether it can bring it back. `undo`: that was asked for
+    /// meanwhile.
+    pub(crate) fn closed(&mut self, server: &str, name: &str, undo: bool, v: &Value) {
+        let Some(id) = text(v, "undo") else {
+            if undo {
+                self.notice(i18n::t(K::UndoGone).into());
+            }
+            return;
+        };
+        if undo {
+            return self.bring_back(server, &id);
+        }
         let secs = v.get("undo_s").and_then(Value::as_f64).unwrap_or(8.0);
         let now = Instant::now();
         self.undo.retain(|u| u.until > now);
@@ -162,20 +172,29 @@ impl App {
         self.redraw();
     }
 
-    /// `close.undo`: brings back the last thing closed here.
+    /// `close.undo`: brings back the last thing closed here. If the server has not answered that close
+    /// yet, on a slow connection, it comes back with the answer.
     pub(crate) fn undo_close(&mut self) {
+        let closing = self.calls.iter_mut().filter_map(|(id, p)| match p {
+            Pending::Close { undo, .. } if !*undo => Some((*id, undo)),
+            _ => None,
+        });
+        if let Some((_, undo)) = closing.max_by_key(|(id, _)| *id) {
+            *undo = true;
+            return;
+        }
         let now = Instant::now();
         self.undo.retain(|u| u.until > now);
         match self.undo.pop() {
-            Some(u) => {
-                let id = self
-                    .net
-                    .call(&u.server, "close.undo", json!({ "undo": u.id }));
-                self.calls.insert(id, Pending::Undo);
-                self.chrome.toast.hide();
-            }
+            Some(u) => self.bring_back(&u.server, &u.id),
             None => self.notice(i18n::t(K::UndoGone).into()),
         }
+    }
+
+    fn bring_back(&mut self, server: &str, id: &str) {
+        let id = self.net.call(server, "close.undo", json!({ "undo": id }));
+        self.calls.insert(id, Pending::Undo(self.moves));
+        self.chrome.toast.hide();
     }
 
     /// `close.undo` answered: go to what came back.

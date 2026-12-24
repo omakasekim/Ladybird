@@ -513,6 +513,33 @@ fn the_first_frame_has_the_right_colours() {
     }
 }
 
+/// Two closes undone before the server has answered the first of them, as on a slow connection.
+#[test]
+fn closes_are_undone_before_their_answers() {
+    let Some(mut d) = Drive::new("undo", SIZE, EN) else {
+        return;
+    };
+    let second = d.new_tab();
+    let third = d.new_tab();
+    // No turn of the event loop in between: no answer can have come.
+    for (action, args) in [
+        ("tab.close", json!({ "tab": second.tab })),
+        ("tab.close", json!({ "tab": third.tab })),
+        ("close.undo", Value::Null),
+        ("close.undo", Value::Null),
+    ] {
+        d.app.run_action(action, args);
+    }
+    d.until("both tabs again", move |a| {
+        let under_way = |p: &Pending| matches!(p, Pending::Close { .. } | Pending::Undo(_));
+        let panes = &a.state.servers[LOCAL].panes;
+        !a.calls.values().any(under_way)
+            && panes.contains_key(&second.pane)
+            && panes.contains_key(&third.pane)
+    });
+    assert_eq!(d.complaints(), [""; 0]);
+}
+
 #[test]
 fn an_agent_waits() {
     let Some(mut d) = Drive::new("agent", SIZE, EN) else {
@@ -651,6 +678,37 @@ fn an_old_state_does_not_take_the_focus_back() {
     assert_eq!(d.focus(), right);
 }
 
+/// A new tab is there before the server answers, which waits for the disk: who went on meanwhile
+/// stays there. The same with a tab that was brought back.
+#[test]
+fn a_late_answer_does_not_take_the_focus_back() {
+    let Some(mut d) = Drive::new("late", SIZE, EN) else {
+        return;
+    };
+    let first = d.focus();
+    let asked = d.app.moves;
+    let tab = d.new_tab();
+    d.until("the answer", |a| {
+        !a.calls.values().any(|p| matches!(p, Pending::Opened(_)))
+    });
+    d.key("cmd+1");
+    assert_eq!(d.focus(), first);
+    let opened = || json!({ "pane": { "id": tab.pane } });
+    let back = || json!({ "session": tab.session, "tab": tab.tab, "pane": tab.pane });
+    d.app.response(LOCAL, Pending::Opened(asked), opened());
+    d.app.response(LOCAL, Pending::Undo(asked), back());
+    assert_eq!(d.focus(), first);
+    // Nobody went anywhere: it gets the focus, and the next one after it too.
+    let asked = d.app.moves;
+    d.app.response(LOCAL, Pending::Opened(asked), opened());
+    assert_eq!(d.focus(), tab);
+    let opened = json!({ "pane": { "id": first.pane } });
+    d.app.response(LOCAL, Pending::Opened(asked), opened);
+    assert_eq!(d.focus(), first);
+    d.app.response(LOCAL, Pending::Undo(asked), back());
+    assert_eq!(d.focus(), tab);
+}
+
 /// Two panes in a small window: everything that is drawn has room.
 #[test]
 fn a_small_window() {
@@ -698,7 +756,7 @@ fn a_window_at_rest() {
     let call = |d: &mut Drive, method: &str, params: Value| {
         let was = d.app.state.servers[LOCAL].panes.len();
         let id = d.app.net.call(LOCAL, method, params);
-        d.app.calls.insert(id, Pending::Opened);
+        d.app.calls.insert(id, Pending::Opened(d.app.moves));
         d.until(method, |a| a.state.servers[LOCAL].panes.len() == was + 1);
     };
     let ids = |d: &Drive| -> Vec<String> {

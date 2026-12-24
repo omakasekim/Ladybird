@@ -708,6 +708,7 @@ impl App {
                 }
             }
             Intent::Focus(f) => {
+                self.moves += 1;
                 let changed_tab = self
                     .state
                     .focus
