@@ -1848,7 +1848,8 @@ impl Emu {
     /// Print a char of width 1 or 2 at the cursor, over the whole width of the screen.
     fn print(&mut self, c: char, width: usize) {
         let cols = self.cols;
-        if self.scr().cursor.needs_wrap {
+        let pending = self.scr().cursor.needs_wrap;
+        if pending {
             self.wrapline();
         }
         if self.has(modes::INSERT) {
@@ -1866,10 +1867,13 @@ impl Emu {
         if width == 1 {
             self.write_at_cursor(c, 0);
         } else {
+            let mut left = None;
             if self.scr().cursor.col + 1 >= cols {
                 if self.has(modes::LINE_WRAP) {
+                    let row = self.scr().cursor.row;
                     self.write_at_cursor(' ', flags::LEADING_SPACER);
                     self.wrapline();
+                    left = (!pending && self.scr().cursor.row == row + 1).then_some(row);
                 } else {
                     self.cur().needs_wrap = true;
                     return;
@@ -1878,6 +1882,10 @@ impl Emu {
             self.write_at_cursor(c, flags::WIDE);
             self.cur().col += 1;
             self.write_at_cursor(' ', flags::SPACER);
+            // lb_term's `keep_spacer`: going over another wide character has taken the mark away.
+            if let Some(row) = left {
+                self.line_mut(row).cells[cols - 1].flags |= flags::LEADING_SPACER;
+            }
         }
         let cur = self.cur();
         if cur.col + 1 < cols {
