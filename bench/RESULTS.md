@@ -60,9 +60,40 @@ The table has not been measured again as a whole. What changed after 0.1.0, each
 - **Memory of a full scrollback** (0.7), panes of 80x24 with 10,000 lines: 1 pane 26.5 → 5.2 MiB, 20 panes
   410 → 36 MiB, 100 panes 2018 → 168 MiB ([docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#memory)).
 - **Attaching** to a pane with 10,000 lines (0.9): 15 → 3.0 ms. Searching them: 10.4 → 1.3 ms.
+- **A window whose server is behind a slow connection** (2.0), 100 KB/s: its first pane is there after 0.41 s instead of 7.9 s
+  ([below](#slow-connections)).
 
 A change that makes the terminal need more instructions or memory than the stored limits fails a check before a release
 ([docs/speed.md](../docs/speed.md)).
+
+## Slow connections
+
+How long the window waits when its server is on another computer. The connection in between lets 50 or 100 KB through in a
+second, and an answer takes at least 150 ms. Medians of three runs each, the two in turns: 1.0.0 → 1.0.0 with the change that
+came with 2.0.0. [docs/speed.md](../docs/speed.md#slow-connections) has the command.
+
+Two panes side by side have 10,000 lines of a build log each, and a third one is in another tab. The window is the real one without
+a screen, in a build without optimisation.
+
+| Seconds until | 50 KB/s | 100 KB/s |
+|---|---|---|
+| the first pane is there | 16 → 0.48 | 7.9 → 0.41 |
+| both panes are there | 26 → 0.53 | 13 → 0.43 |
+| another tab is there, for the first time | 15 → 0.26 | 7.9 → 0.22 |
+| the first tab is back | 25 → 0.01 | 13 → 0.02 |
+| the prompt, after ctrl+c out of `yes` | 9.3 → 0.55 | 3.4 → 0.78 |
+| the prompt, after ctrl+c out of random letters | 8.5 → 1.6 | 5.5 → 0.66 |
+| the panes are current after a broken connection | 18 → 0.36 | 9.0 → 0.31 |
+
+`yes` prints one line without end, which compresses well; random letters hardly do.
+
+| KB sent, all in all, | 50 KB/s | 100 KB/s |
+|---|---|---|
+| to open the window | 1,274 → 26 | 1,276 → 26 |
+| after the broken connection | 869 → 7.2 | 870 → 15 |
+
+While the runs at 50 KB/s went on, other programs were being compiled; at 100 KB/s none were. `lb attach` and `lb ssh` were
+not compared with the version before.
 
 ## Ladybird-only measurements (`bench/server.sh`, no GUI)
 
