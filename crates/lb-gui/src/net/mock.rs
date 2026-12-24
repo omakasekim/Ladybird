@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON};
@@ -186,9 +186,18 @@ impl Mock {
         })
     }
 
-    fn send(&self, o: Out) {
-        if let Some(tx) = self.current.lock().unwrap().as_ref() {
-            let _ = tx.send(o);
+    /// To the client that came last. It may say that it is connected before it is accepted here.
+    fn send(&self, mut o: Out) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(tx) = self.current.lock().unwrap().as_ref() {
+                match tx.send(o) {
+                    Ok(()) => return,
+                    Err(e) => o = e.0,
+                }
+            }
+            assert!(Instant::now() < deadline, "nobody is connected");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
