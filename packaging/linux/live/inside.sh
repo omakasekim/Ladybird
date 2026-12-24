@@ -152,8 +152,9 @@ sc_images() {
     line 'clear; python3 /live/fixtures/anim.py /tmp/anim.gif; echo; echo anim done'
     sleep 1
     local reds=0 blues=0 greens=0 mag=0 cyan=0
-    for i in 1 2 3 4 5 6; do
-        SETTLE=0.27 shot "anim-$i"
+    # At uneven intervals: at even ones an animation can look as if it stood still.
+    for i in $(seq 1 16); do
+        SETTLE=0.$((i * 7 % 10)) shot "anim-$i"
         local f
         f=$(printf '%s/%s-%02d-%s.png' "$out" "$scenario" "$n" "anim-$i")
         r=$(frac "$f" '#ff0000'); b=$(frac "$f" '#0000ff'); g=$(frac "$f" '#00ff00')
@@ -164,6 +165,7 @@ sc_images() {
         awk "BEGIN{exit !($g > 0.0005)}" && greens=$((greens + 1))
         awk "BEGIN{exit !($m > 0.001)}" && mag=$((mag + 1))
         awk "BEGIN{exit !($c > 0.001)}" && cyan=$((cyan + 1))
+        [ "$i" -ge 4 ] && [ $((reds * blues * mag * cyan)) -gt 0 ] && break
     done
     check kitty_animates sh -c "[ $reds -gt 0 ] && [ $blues -gt 0 ]"
     check relative_child_drawn sh -c "[ $greens -gt 0 ]"
@@ -402,20 +404,27 @@ sc_fleet() {
     check done_2 wait_for 20 attempt_is claude-2 'a["state"]=="done" and a["check"]["state"]=="passed"'
     focus; fleet_panel
     shot panel
-    # Clean up, Merge, Review: Tab twice is Merge.
+    # Tab goes through the buttons: Clean up, Pick files, Merge, Go to pane, Review.
     key Tab Tab Return
+    shot pick-files
+    key Escape; sleep 0.3
+    shot panel-again
+    key Tab Return
     shot merge-question
     key Return
     check merged wait_for 10 attempt_is claude-1 'a["merged"] and not a["merged"]["files"]'
     check main_has_it grep -qx three "$repo/list.txt"
     sleep 0.5
     shot merged
-    key Down Tab Tab Return; sleep 0.5
+    key Down Tab Tab Tab Return; sleep 0.5
     shot commit-question
     key Return; sleep 1.5
     shot conflict
+    # It offers to start the merge all the same. That question starts on Cancel too.
+    key Return; sleep 0.5
+    shot conflict-said
     check conflict_left_main_alone sh -c "[ -z \"\$(git -C $repo status --porcelain -uno)\" ] && ! grep -q drei $repo/list.txt"
-    # The running one: Clean up, Stop. The question starts on Cancel.
+    # The running one: Clean up, Stop, Review, Go to pane. The question starts on Cancel.
     key Down Tab Tab Return; sleep 0.5
     shot stop-question
     key Return; sleep 0.5
