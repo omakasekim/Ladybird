@@ -4,6 +4,7 @@
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
@@ -155,6 +156,18 @@ impl Counting<'_> {
             }
     }
 
+    /// A wide character that does not fit into row `line` leaves a marked blank at its end. alacritty takes
+    /// the mark away again when the character then goes over another wide one, as in every line that a
+    /// shell writes anew, and the blank becomes a part of the text: in a copy, and when the width changes.
+    #[inline]
+    fn keep_spacer(&mut self, line: Line) {
+        let g = self.term.grid_mut();
+        if g.cursor.point.line == line + 1 {
+            let last = g.last_column();
+            g[line][last].flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
+        }
+    }
+
     #[inline]
     pub(crate) fn sync_history(&mut self) {
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -212,10 +225,10 @@ impl Handler for Counting<'_> {
         }
         // A char in the last column of the last row may wrap and scroll a full scrollback, and so
         // does one with a wrap pending elsewhere (a wider screen moves the cursor to column 0).
-        let may_wrap = {
-            let g = self.term.grid();
-            g.cursor.input_needs_wrap || g.cursor.point.column.0 + 1 >= g.columns()
-        };
+        let g = self.term.grid();
+        let at = g.cursor.point;
+        let pending = g.cursor.input_needs_wrap;
+        let may_wrap = pending || at.column.0 + 1 >= g.columns();
         let full = may_wrap && self.at_full_bottom();
         if self.extra.graphemes {
             // Widening a cluster in the last column wraps it to the next line.
@@ -236,6 +249,9 @@ impl Handler for Counting<'_> {
             self.warm_next_recycled_row();
         } else {
             self.term.input(c);
+            if may_wrap && !pending {
+                self.keep_spacer(at.line);
+            }
         }
     }
 

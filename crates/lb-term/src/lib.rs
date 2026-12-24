@@ -37,6 +37,7 @@ pub mod palette;
 pub mod process;
 pub mod question;
 mod rect;
+mod reflow;
 pub mod search;
 mod snapshot;
 pub mod status;
@@ -954,8 +955,11 @@ impl Terminal {
                 let pushed = (cur + 1).saturating_sub(size.rows);
                 self.extra.evicted += (hist + pushed).saturating_sub(self.extra.limit) as u64;
             }
+            let cursor = (size.cols != old_cols)
+                .then(|| compact::on_primary(&mut self.term, |t| reflow::mark(t.grid_mut())));
             self.term.resize(size);
-            if size.cols != old_cols {
+            if let Some(mark) = cursor {
+                compact::on_primary(&mut self.term, |t| reflow::unmark(t.grid_mut(), mark));
                 compact::mark_written(&mut self.term);
                 self.rewrapped = true;
             }
