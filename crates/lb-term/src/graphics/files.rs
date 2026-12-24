@@ -1009,9 +1009,9 @@ fn read_posix_shm(
         return Err("invalid shared memory name");
     }
     let cname = CString::new(name).map_err(|_| "invalid shared memory name")?;
-    // SAFETY: `cname` is a valid NUL-terminated string that outlives the call; O_RDONLY without
-    // O_CREAT takes no mode argument.
-    let raw = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY) };
+    // SAFETY: `cname` is a valid NUL-terminated string that outlives the call. Without O_CREAT the mode
+    // is not looked at (FreeBSD's declaration wants one, macOS takes it or leaves it).
+    let raw = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
     if raw < 0 {
         return Err("cannot open shared memory object");
     }

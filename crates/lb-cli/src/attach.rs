@@ -74,7 +74,7 @@ pub(crate) fn is_tty() -> bool {
 }
 
 #[cfg(windows)]
-fn is_tty() -> bool {
+pub(crate) fn is_tty() -> bool {
     crate::windows::is_tty()
 }
 

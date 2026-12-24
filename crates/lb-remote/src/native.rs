@@ -1094,7 +1094,11 @@ async fn try_keys(
     };
     let mut from_agent: Vec<PublicKey> = Vec::new();
     if let Some(sock) = agent_socket(&opts.agent) {
-        match AgentClient::connect_uds(&sock).await {
+        #[cfg(unix)]
+        let found = AgentClient::connect_uds(&sock).await;
+        #[cfg(windows)]
+        let found = AgentClient::connect_named_pipe(&sock).await;
+        match found {
             Ok(mut agent) => {
                 let mut keys: Vec<PublicKey> = agent
                     .request_identities()
