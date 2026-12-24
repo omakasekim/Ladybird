@@ -256,7 +256,10 @@ fn overlay_washes_targets_and_draws_matching_labels() {
         .ops
         .iter()
         .filter_map(|o| match o {
-            Op::Rect(r, rad, _) if *rad == 2.0 => Some(*r),
+            Op::Rect(r, rad, c) if *rad == 2.0 => {
+                assert_eq!(c.0[..3], th.fg.0[..3], "no alarm");
+                Some(*r)
+            }
             _ => None,
         })
         .collect();

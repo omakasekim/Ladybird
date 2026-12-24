@@ -419,7 +419,7 @@ pub fn assign(found: &[Found]) -> Vec<String> {
         .collect()
 }
 
-/// Paints one pane's targets: a faint accent wash over each target's cells (row by row) and
+/// Paints one pane's targets: a faint wash over each target's cells (row by row) and
 /// its label pill at the first cell. Labels not matching `typed` are skipped. `origin` is the
 /// pane's cell-grid origin and `cell` the cell size, logical px.
 pub fn draw(
@@ -431,7 +431,7 @@ pub fn draw(
     typed: &str,
     t: &Resolved,
 ) {
-    let wash = crate::theme::with_alpha(t.accent, 0.18);
+    let wash = crate::theme::with_alpha(t.fg, 0.12);
     for (f, label) in items {
         if label.is_empty() || !label.starts_with(typed) {
             continue;

@@ -422,7 +422,7 @@ throughput, input latency, startup, idle CPU and memory; and a clean, quiet look
   servers, grouped *needs you / working / done*), session picker, command palette, activity list and
   settings are toggled overlays. Everything else lives in the palette.
 - Desktop integration: native notifications when a pane in a background tab starts waiting or fails;
-  dock badge with the count of panes waiting on you; drag-and-drop files (uploads via `fs.upload` to remote
+  dock badge with the count of panes that need you (docs/attention.md); drag-and-drop files (uploads via `fs.upload` to remote
   servers, local servers just paste the quoted path); clipboard sync between servers.
 - Shared state: `model.rs` (`AppState`, `Intent`) — see the file.
 

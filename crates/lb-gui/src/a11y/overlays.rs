@@ -217,7 +217,7 @@ pub(super) fn sidebar(out: &mut Out, st: &AppState) -> Node {
                 let id = id_of(&["side", &sv.id, &s.id, &t.id]);
                 let title = data::tab_title(t, sv);
                 let mut n = item(3, id, title, here, data::focus_tab(sv, s, t));
-                n.set_description(i18n::status(data::tab_status(t, sv)));
+                n.set_description(i18n::status(data::tab_state(t, sv)));
                 nodes.push((id, n));
                 if data::pane_count(&t.layout) < 2 {
                     continue;
@@ -227,7 +227,7 @@ pub(super) fn sidebar(out: &mut Out, st: &AppState) -> Node {
                     let here = focus.is_some_and(|f| f.server == sv.id && f.pane == p.id);
                     let id = id_of(&["side", &sv.id, "pane", &p.id]);
                     let mut n = item(4, id, data::pane_name(p), here, data::focus_pane(sv, pane));
-                    n.set_description(i18n::status(p.status.state));
+                    n.set_description(data::state_word(p));
                     nodes.push((id, n));
                 });
             }

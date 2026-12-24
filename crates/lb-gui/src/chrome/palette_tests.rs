@@ -173,16 +173,18 @@ fn a_theme_is_kept() {
     assert!(saved(&out, "theme"), "{out:?}");
 
     // Following the system, it replaces the theme of the current appearance.
-    let mut p = P::new();
-    let now = p.st.theme.name.clone();
-    if let Some(c) = &mut p.st.config {
-        c.settings = json!({
-            "follow_system_appearance": true, "theme_light": now, "theme_dark": "x",
-        });
+    let shown = P::new().st.theme.name;
+    for now in [shown.clone(), shown.to_lowercase()] {
+        let mut p = P::new();
+        if let Some(c) = &mut p.st.config {
+            c.settings = json!({
+                "follow_system_appearance": true, "theme_light": now, "theme_dark": "x",
+            });
+        }
+        p.find("theme day");
+        let out = p.enter();
+        assert!(saved(&out, "theme_light"), "{now}: {out:?}");
     }
-    p.find("theme day");
-    let out = p.enter();
-    assert!(saved(&out, "theme_light"), "{out:?}");
 }
 
 /// `palette.keys`, from the menu bar or a key: every action that has a key, and nothing else.

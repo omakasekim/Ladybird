@@ -229,10 +229,15 @@ fn keyboard_navigation() {
     let (v, _) = view(0);
     let mut c = chrome_with(v);
     let st = state();
-    frame(&mut c, &st, Input::default());
-    assert_eq!(c.review.file, 0);
-    frame(&mut c, &st, typed("j"));
-    assert_eq!(c.review.file, 1);
+    let other = |p: &Recorder| {
+        let name = "docs/old.md → docs/new.md";
+        p.texts().iter().filter(|t| **t == name).count()
+    };
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert_eq!((c.review.file, other(&p)), (0, 1), "in the list");
+    // The frame that gets the key shows what it did: the name stands above the diff as well.
+    let (p, _) = frame(&mut c, &st, typed("j"));
+    assert_eq!((c.review.file, other(&p)), (1, 2));
     frame(&mut c, &st, typed("jj"));
     assert_eq!(c.review.file, 3);
     frame(&mut c, &st, typed("j"));
@@ -379,11 +384,9 @@ fn approve_button_click_only_opens_the_dialog() {
     assert!(finishes(&calls).is_empty());
     // A dirty worktree: the dialog says so and the merge commits first.
     let (p, _) = frame(&mut c, &st, Input::default());
-    assert!(
-        p.has_text("3 uncommitted files are committed first."),
-        "{:?}",
-        p.texts()
-    );
+    let said = p.texts().join(" ");
+    let commit = "3 uncommitted files are committed first.";
+    assert!(said.contains(commit), "{said}");
     // Clicking the dialog's own Approve button confirms.
     let (x, y) = p
         .ops
@@ -411,12 +414,56 @@ fn discard_needs_confirmation_and_forces_only_then() {
     assert_eq!(c.review.mode, Mode::Confirm(Confirm::Discard));
     let (p, _) = frame(&mut c, &st, Input::default());
     assert!(p.has_text("Discard fix-a-label?"), "{:?}", p.texts());
+    // What is thrown away does not come back: Enter alone goes back.
+    frame(&mut c, &st, key(Key::Enter));
+    assert_eq!(c.review.mode, Mode::Browse);
+    frame(&mut c, &st, typed("d"));
+    // The key that opened the question is no answer to it, and neither is a click elsewhere.
+    frame(&mut c, &st, Input::default());
+    let aside = Input {
+        mouse: (20.0, 60.0),
+        clicked: true,
+        ..Default::default()
+    };
+    frame(&mut c, &st, aside);
+    assert_eq!(c.review.mode, Mode::Browse);
     assert!(finishes(&calls).is_empty());
+    // Tab goes to the other button; `y` says yes wherever the keyboard is.
+    let discard = ["--json", "agent", "finish", "fix-a", "--discard", "--force"];
+    frame(&mut c, &st, typed("d"));
+    frame(&mut c, &st, key(Key::Tab));
+    frame(&mut c, &st, key(Key::Enter));
+    assert_eq!(finishes(&calls), [discard]);
+    c.review.poll();
+    frame(&mut c, &st, typed("d"));
     frame(&mut c, &st, typed("y"));
-    assert_eq!(
-        finishes(&calls),
-        [["--json", "agent", "finish", "fix-a", "--discard", "--force"]]
-    );
+    assert_eq!(finishes(&calls), [discard, discard]);
+}
+
+/// More worktrees than fit: the chosen one is there, and how many are not.
+#[test]
+fn the_chosen_worktree_is_always_in_the_row() {
+    let (mut v, _) = view(0);
+    v.worktrees = (0..14).map(|i| wt(&format!("importer-{i}"), 0)).collect();
+    let mut c = chrome_with(v);
+    let st = state();
+    for at in [0, 5, 13] {
+        c.review.wt = at;
+        let (p, _) = frame(&mut c, &st, Input::default());
+        let strip = |t: &&str| t.starts_with("importer-") && t.ends_with("-label");
+        let chosen = format!("importer-{at}-label");
+        // Its name stands in the header as well.
+        let texts = p.texts();
+        assert_eq!(texts.iter().filter(|t| **t == chosen).count(), 2, "{at}");
+        let shown = texts.into_iter().filter(strip).count() - 1;
+        assert!((2..14).contains(&shown), "{shown}");
+        assert!(p.has_text(&format!("+{}", 14 - shown)), "{:?}", p.texts());
+    }
+    // A name wider than the window is cut.
+    c.review.worktrees[0].label = Some("name ".repeat(100));
+    c.review.wt = 0;
+    let (p, _) = frame(&mut c, &st, Input::default());
+    assert!(p.has_text("+13"), "{:?}", p.texts());
 }
 
 #[test]

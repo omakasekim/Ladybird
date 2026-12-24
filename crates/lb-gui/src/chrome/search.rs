@@ -9,6 +9,7 @@ use crate::i18n::{self, K};
 use crate::model::{Intent, SearchView};
 use crate::theme::Resolved;
 use crate::ui::{Icon, Input, Key, Painter, Rect, Rgba, Weight};
+use lb_proto::model::StatusState;
 use std::io::{Cursor, Write};
 
 const MAX_W: f32 = 360.0;
@@ -89,7 +90,7 @@ impl SearchField {
 
         let mut count_buf = [0u8; 48];
         let (count_str, count_color) = if sv.error.is_some() {
-            (i18n::t(K::InvalidRegex), cx.t.failed)
+            (i18n::t(K::InvalidRegex), cx.t.ink(StatusState::Failed))
         } else if sv.busy {
             ("…", cx.t.text_muted)
         } else if sv.total > 0 {
@@ -586,7 +587,7 @@ mod tests {
         );
         assert!(rec.has_text("…"));
 
-        // "Invalid regex" in t.failed on error.
+        // "Invalid regex" in the colour of a failure.
         let t = Resolved::default();
         let sv_err = SearchView {
             error: Some("unclosed group".into()),
@@ -604,7 +605,7 @@ mod tests {
         );
         assert!(rec.ops.iter().any(|o| matches!(
             o,
-            Op::Text(_, _, s, FONT_XS, _, c) if s == "Invalid regex" && *c == t.failed
+            Op::Text(_, _, s, FONT_XS, _, c) if s == "Invalid regex" && *c == t.ink(StatusState::Failed)
         )));
     }
 

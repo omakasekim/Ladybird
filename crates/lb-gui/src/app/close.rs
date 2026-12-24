@@ -7,13 +7,13 @@
 
 use std::time::{Duration, Instant};
 
-use lb_proto::model::StatusState;
+use lb_proto::model::{StatusState, Tab};
 use serde_json::{Value, json};
 
 use super::{App, Pending};
 use crate::chrome::data;
 use crate::i18n::{self, K};
-use crate::model::{Confirm, Focus, ServerId};
+use crate::model::{AppState, Confirm, Focus, ServerId};
 
 /// What happens when the open question is answered with yes.
 pub(crate) enum Then {
@@ -46,11 +46,78 @@ fn busy(s: StatusState) -> bool {
     matches!(s, StatusState::Working | StatusState::Waiting)
 }
 
+/// The request for a close, and whether something in it is still working.
+fn closing(st: &AppState, name: &str, args: &Value) -> Option<(Close, bool)> {
+    let focus = st.focus.as_ref();
+    let server = text(args, "server").or_else(|| focus.map(|f| f.server.clone()))?;
+    let sv = st.servers.get(&server)?;
+    let tab_busy = |t: &Tab| {
+        let mut any = false;
+        data::for_each_pane(&t.layout, &mut |id| {
+            any |= sv.panes.get(id).is_some_and(|p| busy(p.status.state));
+        });
+        any
+    };
+    let (method, params, name, working, ask) = match name {
+        "pane.close" => {
+            let id = text(args, "pane").or_else(|| focus.map(|f| f.pane.clone()))?;
+            let p = sv.panes.get(&id)?;
+            let name = data::pane_name(p).to_owned();
+            (
+                "pane.close",
+                json!({ "target": id }),
+                name,
+                busy(p.status.state),
+                K::ClosePaneAsk,
+            )
+        }
+        "tab.close" => {
+            let id = text(args, "tab").or_else(|| focus.map(|f| f.tab.clone()))?;
+            let t = sv
+                .sessions
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .find(|t| t.id == id)?;
+            let name = data::tab_title(t, sv).to_owned();
+            (
+                "tab.close",
+                json!({ "tab": id }),
+                name,
+                tab_busy(t),
+                K::CloseTabAsk,
+            )
+        }
+        _ => {
+            let id = text(args, "session").or_else(|| focus.map(|f| f.session.clone()))?;
+            let s = sv.sessions.iter().find(|s| s.id == id)?;
+            let working = s.tabs.iter().any(tab_busy);
+            let name = s.name.clone();
+            (
+                "session.kill",
+                json!({ "session": id }),
+                name,
+                working,
+                K::CloseSessionAsk,
+            )
+        }
+    };
+    Some((
+        Close {
+            server,
+            method,
+            params,
+            name,
+            ask,
+        },
+        working,
+    ))
+}
+
 impl App {
     /// `pane.close`, `tab.close`, `session.close`: the focused one, or the one in `args`
     /// (`server` and `pane` / `tab` / `session`).
     pub(crate) fn close_action(&mut self, name: &str, args: &Value) {
-        let Some((c, working)) = self.closing(name, args) else {
+        let Some((c, working)) = closing(&self.state, name, args) else {
             return;
         };
         if working && self.setting_on("confirm_close_running", false) {
@@ -65,67 +132,6 @@ impl App {
             self.close_now(c);
         }
         self.redraw();
-    }
-
-    /// The request for a close, and whether something in it is still working.
-    fn closing(&self, name: &str, args: &Value) -> Option<(Close, bool)> {
-        let focus = self.state.focus.as_ref();
-        let server = text(args, "server").or_else(|| focus.map(|f| f.server.clone()))?;
-        let sv = self.state.servers.get(&server)?;
-        let tab_busy = |t: &lb_proto::model::Tab| busy(data::tab_status(t, sv));
-        let (method, params, name, working, ask) = match name {
-            "pane.close" => {
-                let id = text(args, "pane").or_else(|| focus.map(|f| f.pane.clone()))?;
-                let p = sv.panes.get(&id)?;
-                let name = data::pane_name(p).to_owned();
-                (
-                    "pane.close",
-                    json!({ "target": id }),
-                    name,
-                    busy(p.status.state),
-                    K::ClosePaneAsk,
-                )
-            }
-            "tab.close" => {
-                let id = text(args, "tab").or_else(|| focus.map(|f| f.tab.clone()))?;
-                let t = sv
-                    .sessions
-                    .iter()
-                    .flat_map(|s| &s.tabs)
-                    .find(|t| t.id == id)?;
-                let name = data::tab_title(t, sv).to_owned();
-                (
-                    "tab.close",
-                    json!({ "tab": id }),
-                    name,
-                    tab_busy(t),
-                    K::CloseTabAsk,
-                )
-            }
-            _ => {
-                let id = text(args, "session").or_else(|| focus.map(|f| f.session.clone()))?;
-                let s = sv.sessions.iter().find(|s| s.id == id)?;
-                let working = s.tabs.iter().any(tab_busy);
-                let name = s.name.clone();
-                (
-                    "session.kill",
-                    json!({ "session": id }),
-                    name,
-                    working,
-                    K::CloseSessionAsk,
-                )
-            }
-        };
-        Some((
-            Close {
-                server,
-                method,
-                params,
-                name,
-                ask,
-            },
-            working,
-        ))
     }
 
     fn close_now(&mut self, mut c: Close) {
@@ -250,5 +256,54 @@ impl App {
         });
         self.confirm_then = Some(Then::Quit);
         self.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chrome::testing::{fixture, pane};
+
+    /// What is asked before a close, and whether anything in it still works.
+    fn close(st: &AppState, name: &str, args: Value) -> (K, bool) {
+        let (c, working) = closing(st, name, &args).expect("there is something to close");
+        (c.ask, working)
+    }
+
+    #[test]
+    fn a_failed_pane_does_not_hide_one_that_works() {
+        let mut st = fixture();
+        let sv = st.servers.get_mut("local").unwrap();
+        sv.panes
+            .insert("p2".into(), pane("p2", "make", StatusState::Working, None));
+        sv.panes
+            .insert("p1".into(), pane("p1", "make", StatusState::Failed, None));
+        let tab = json!({ "server": "local", "tab": "t1" });
+        assert_eq!(close(&st, "tab.close", tab), (K::CloseTabAsk, true));
+        let session = json!({ "server": "local", "session": "s1" });
+        assert_eq!(
+            close(&st, "session.close", session),
+            (K::CloseSessionAsk, true)
+        );
+        let failed = json!({ "server": "local", "pane": "p1" });
+        assert_eq!(close(&st, "pane.close", failed), (K::ClosePaneAsk, false));
+        let ended = json!({ "server": "local", "tab": "t3" });
+        assert_eq!(close(&st, "tab.close", ended), (K::CloseTabAsk, false));
+    }
+
+    #[test]
+    fn a_question_is_work() {
+        let mut st = fixture();
+        let sv = st.servers.get_mut("local").unwrap();
+        sv.panes
+            .insert("p2".into(), pane("p2", "zsh", StatusState::Idle, None));
+        let tab = json!({ "server": "local", "tab": "t1" });
+        assert_eq!(close(&st, "tab.close", tab), (K::CloseTabAsk, true));
+        // A shell at rest closes without a word.
+        let rest = json!({ "server": "local", "session": "s2" });
+        assert_eq!(
+            close(&st, "session.close", rest),
+            (K::CloseSessionAsk, false)
+        );
     }
 }

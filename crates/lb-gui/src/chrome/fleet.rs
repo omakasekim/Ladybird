@@ -9,6 +9,7 @@
 mod files;
 
 use super::agents::pill;
+use super::rich;
 use super::style::*;
 use super::tip::Hint;
 use super::widgets::{self, ButtonKind, ListState, hit};
@@ -27,12 +28,10 @@ pub const ACTION: &str = "fleet.open";
 /// What the panel's buttons ask the app for (app/fleet.rs).
 pub const DO: &str = "fleet.do";
 
-const W: f32 = 720.0;
 const HEADER_H: f32 = 64.0;
 const ROW: f32 = 52.0;
 const MAX_ROWS: usize = 9;
 const PAD: f32 = 16.0;
-const BTN_H: f32 = 32.0;
 const LINE: f32 = 16.0;
 
 // ------------------------------------------------------------------ data
@@ -175,17 +174,17 @@ impl Attempt {
         }
     }
 
-    /// The check's result, in words and colour.
-    fn verdict(&self, t: &Resolved) -> Option<(&'static str, Rgba)> {
-        let (k, c) = match self.check.as_ref()?.state.as_str() {
-            "passed" => (K::FlCheckPassed, t.done),
-            "failed" | "error" => (K::FlCheckFailed, t.failed),
-            "timed_out" => (K::FlCheckTimedOut, t.failed),
-            "stopped" | "interrupted" => (K::FlCheckStopped, t.text_muted),
+    /// The check's result, in words and as the state whose colours it has.
+    fn verdict(&self) -> Option<(&'static str, StatusState)> {
+        let (k, s) = match self.check.as_ref()?.state.as_str() {
+            "passed" => (K::FlCheckPassed, StatusState::Done),
+            "failed" | "error" => (K::FlCheckFailed, StatusState::Failed),
+            "timed_out" => (K::FlCheckTimedOut, StatusState::Failed),
+            "stopped" | "interrupted" => (K::FlCheckStopped, StatusState::Idle),
             // The state says that it is being checked.
             _ => return None,
         };
-        Some((i18n::t(k), c))
+        Some((i18n::t(k), s))
     }
 
     /// The line under the name: what came of it, what it did, what went wrong.
@@ -199,7 +198,7 @@ impl Attempt {
             });
         }
         if let Some(r) = self.reason.as_deref().filter(|r| !r.is_empty()) {
-            parts.push(clean_text(r));
+            parts.push(clean_text(&i18n::reason(r)));
         }
         // Nothing to compare yet: what it is waiting for.
         match self.state.as_str() {
@@ -256,13 +255,13 @@ impl Fleet {
 
     fn label(&self, a: &Attempt, now: u64) -> String {
         let mut s = format!("{}, {}", a.id, a.word());
-        if let Some((v, _)) = a.verdict(&Resolved::default()) {
+        if let Some((v, _)) = a.verdict() {
             s.push_str(", ");
             s.push_str(v);
         }
         if let Some(e) = self.elapsed(a, now) {
             s.push_str(", ");
-            s.push_str(&clock(e));
+            s.push_str(&i18n::duration(e));
         }
         let d = a.detail();
         if !d.is_empty() {
@@ -287,15 +286,6 @@ impl Fleet {
             list = i18n::f(K::FlMore, &[&list, &more.to_string()]);
         }
         Some(i18n::f(K::FlShared, &[&list]))
-    }
-}
-
-/// `45s`, `12m 05s`, `2h 10m`.
-fn clock(s: u64) -> String {
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
-        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
     }
 }
 
@@ -617,12 +607,13 @@ impl FleetView {
                 }
             }
         }
-        let win = cx.window;
         let st = cx.state;
-        let w = W.min(win.w - 48.0).max(200.0).round();
-        let top = (win.y + (win.h * 0.12).clamp(44.0, 100.0)).round();
-        let room = win.bottom() - top - 12.0;
-        let x = (win.x + (win.w - w) * 0.5).round();
+        let Rect {
+            x,
+            y: top,
+            w,
+            h: room,
+        } = list_place(cx.window, WIDE_W);
         let mut keys = true;
         if let Some(p) = &mut self.files {
             let end = p.draw(cx, Rect::new(x, top, w, room), &mut self.panel);
@@ -654,7 +645,7 @@ impl FleetView {
         let none = self.shown(st).is_none();
         let head = if none { 40.0 } else { HEADER_H };
         let body = if none && foot.height <= 12.0 {
-            48.0
+            EMPTY_H
         } else if n == 0 {
             72.0
         } else {
@@ -677,16 +668,8 @@ impl FleetView {
         match self.shown(st) {
             Some(f) => self.draw_rows(cx, f, area.inset(0.0, 4.0), rows),
             None => {
-                cx.m.draw_fit(
-                    cx.p,
-                    area.x + PAD,
-                    area.y + 16.0,
-                    i18n::t(K::FlNone),
-                    FONT,
-                    Weight::Regular,
-                    t.text_muted,
-                    area.w - 2.0 * PAD,
-                );
+                let line = area.take_top(EMPTY_H).0.inset(PAD, 0.0);
+                rich::note(cx, line, i18n::t(K::FlNone));
             }
         }
         if below > 0.0 {
@@ -860,7 +843,7 @@ impl FleetView {
             let mut right = r.right() - 8.0;
             if let Some(e) = f.elapsed(a, cx.state.now) {
                 ticks |= a.state == "running";
-                let s = clock(e);
+                let s = i18n::duration(e);
                 right -= cx.m.width(cx.p, &s, FONT_XS, Weight::Regular);
                 cx.p.text(
                     right.round(),
@@ -872,7 +855,7 @@ impl FleetView {
                 );
                 right -= 8.0;
             }
-            if let Some((s, c)) = a.verdict(t) {
+            if let Some((s, c)) = a.verdict() {
                 let w = pill(cx, right, y + lh * 0.5, s, c, 160.0);
                 right -= if w > 0.0 { w + 8.0 } else { 0.0 };
             }
@@ -941,7 +924,7 @@ impl FleetView {
         let Some(f) = self.shown(st) else {
             return Snap {
                 title: i18n::t(K::ActFleet).into(),
-                status: i18n::t(K::FlNone).into(),
+                status: rich::split_code(i18n::t(K::FlNone)).0,
                 panel: self.panel,
                 ..Default::default()
             };
@@ -1045,7 +1028,11 @@ impl Foot {
                 &self.text[*a..*b],
                 FONT_SM,
                 Weight::Regular,
-                if self.problem { t.failed } else { t.text_muted },
+                if self.problem {
+                    t.ink(StatusState::Failed)
+                } else {
+                    t.text_muted
+                },
                 r.w - 2.0 * PAD,
             );
             y += LINE;

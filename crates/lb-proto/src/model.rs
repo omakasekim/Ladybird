@@ -72,6 +72,10 @@ pub enum StatusSource {
 /// screen. Nobody told it to go on yet.
 pub const RESTORED: &str = "resumed after a restart";
 
+/// Reason of a `waiting`: the agent was started again and shows its conversations, because which one
+/// belongs in this pane is not known (docs/sessions.md, "Agents and their conversations").
+pub const WHICH: &str = "which conversation?";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Status {
     pub state: StatusState,

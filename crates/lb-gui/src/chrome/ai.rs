@@ -6,7 +6,7 @@
 //! - The answer is untrusted text: it arrives cleaned of control characters (lb_ai::clean) and
 //!   is drawn as plain wrapped lines. The only markup read is code: `inline` spans and fenced
 //!   blocks are set in the terminal font (rich.rs).
-//! - "Copy suggested command" pastes one line into the focused pane and never runs it: no CR or
+//! - "Paste command" puts one line into the focused pane and never runs it: no CR or
 //!   LF, no control characters ([`paste_text`]).
 //! - Esc closes the overlay and cancels the request.
 
@@ -18,6 +18,7 @@ use super::widgets::{self, ButtonKind};
 use crate::i18n::{self, K};
 use crate::model::{AiView, AppState, Intent, sanitize_command};
 use crate::ui::{Key, Painter, Rect, Weight};
+use lb_proto::model::StatusState;
 
 /// The action name (lb-config `BUILTIN_ACTIONS`, palette-only).
 pub const ACTION: &str = "ai.explain";
@@ -32,7 +33,6 @@ const GAP: f32 = 8.0;
 const BOX_PAD: f32 = 12.0;
 const MIN_LINES: usize = 3;
 const MAX_LINES: usize = 16;
-const BTN_H: f32 = 32.0;
 const BTN_MIN_W: f32 = 88.0;
 const BTN_TEXT_PAD: f32 = 16.0;
 /// Tabs in the answer are drawn as this many spaces.
@@ -45,7 +45,7 @@ pub fn enabled(st: &AppState) -> bool {
         .is_some_and(|c| lb_ai::AiConfig::from_settings(&c.settings).enabled)
 }
 
-/// What "Copy suggested command" types: one line, no CR/LF, no control characters, no bidi
+/// What "Paste command" types: one line, no CR/LF, no control characters, no bidi
 /// overrides, tabs as spaces (a tab would trigger shell completion). Never ends in a newline,
 /// so pasting can never run it.
 pub fn paste_text(cmd: &str) -> String {
@@ -218,7 +218,11 @@ impl AiPanel {
         } else {
             body.inset(BOX_PAD, BOX_PAD)
         };
-        let content_h = self.lines.len() as f32 * lh;
+        let content_h = if bare {
+            0.0
+        } else {
+            self.lines.len() as f32 * lh
+        };
         let max_scroll = (content_h - text_r.h).max(0.0);
         let mut delta = 0.0;
         if body.contains(cx.input.mouse) && cx.input.scroll != 0.0 {
@@ -289,7 +293,7 @@ impl AiPanel {
                 &one_line(e),
                 FONT_SM,
                 Weight::Regular,
-                cx.t.failed,
+                cx.t.ink(StatusState::Failed),
                 inner.w,
             );
             cy += sm_h;
@@ -312,7 +316,7 @@ impl AiPanel {
         }
         cy += GAP * 2.0;
 
-        // Buttons, right-aligned: [Close] [Copy suggested command].
+        // Buttons, right-aligned: [Close] [Paste command].
         let row = Rect::new(inner.x, cy, inner.w, BTN_H);
         let bw = |cx: &mut Ctx, label: &str| {
             ceil_grid(cx.m.width(cx.p, label, FONT, Weight::Medium) + BTN_TEXT_PAD * 2.0)
@@ -320,7 +324,7 @@ impl AiPanel {
         };
         let mut rest = row;
         if let Some(s) = &v.suggested {
-            let label = i18n::t(K::AiCopyCommand);
+            let label = i18n::t(K::AiPasteCommand);
             let (r, rr) = rest.take_right(bw(cx, label));
             rest = rr.take_right(GAP).1;
             if widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Primary, cx.t) {
@@ -333,12 +337,7 @@ impl AiPanel {
         let label = i18n::t(K::AiClose);
         let (r, rr) = rest.take_right(bw(cx, label));
         rest = rr.take_right(GAP).1;
-        let kind = if v.suggested.is_some() {
-            ButtonKind::Secondary
-        } else {
-            ButtonKind::Primary
-        };
-        if widgets::button(cx.p, cx.m, cx.input, r, label, kind, cx.t) {
+        if widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Secondary, cx.t) {
             cx.out.push(Intent::AiClose);
         }
         if v.suggested.is_some() {

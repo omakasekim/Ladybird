@@ -3,7 +3,7 @@
 
 use super::style::*;
 use super::text::Measurer;
-use crate::theme::{Resolved, mix, with_alpha};
+use crate::theme::{Resolved, luminance, mix, with_alpha};
 use crate::ui::{Icon, Input, Key, Painter, Rect, Rgba, Weight};
 
 // ---------------------------------------------------------------------------------------------
@@ -496,6 +496,22 @@ pub fn state_fill(t: &Resolved, h: Hit) -> Option<Rgba> {
     }
 }
 
+/// The accent under words, with the pointer on it or not. It moves away from the words, so that they
+/// read in every state.
+pub fn accent_fill(t: &Resolved, h: Hit) -> Rgba {
+    let away = if luminance(t.accent_text) > 0.5 {
+        Rgba([0.0, 0.0, 0.0, 1.0])
+    } else {
+        Rgba([1.0, 1.0, 1.0, 1.0])
+    };
+    let by = match (h.pressed, h.hover) {
+        (true, _) => 0.2,
+        (_, true) => 0.1,
+        _ => 0.0,
+    };
+    mix(t.accent_fill, away, by)
+}
+
 pub fn button(
     p: &mut dyn Painter,
     m: &mut Measurer,
@@ -508,14 +524,7 @@ pub fn button(
     let h = hit(input, r);
     match kind {
         ButtonKind::Primary => {
-            let fill = if h.pressed {
-                mix(t.accent, t.text, 0.15)
-            } else if h.hover {
-                mix(t.accent, t.accent_text, 0.08)
-            } else {
-                t.accent
-            };
-            p.rect(r, RADIUS_SM, fill);
+            p.rect(r, RADIUS_SM, accent_fill(t, h));
         }
         ButtonKind::Secondary => {
             p.rect(r, RADIUS_SM, t.surface2);
@@ -589,12 +598,12 @@ pub fn icon_button_sized(
 /// Switch (e.g. 28x16). Returns true when clicked (the caller flips the value).
 pub fn toggle(p: &mut dyn Painter, input: &Input, r: Rect, on: bool, t: &Resolved) -> bool {
     let h = hit(input, r);
-    let track = if on {
-        t.accent
-    } else if h.hover {
-        t.pressed
-    } else {
-        t.selected
+    // On is the colour of the text, as in a ticked box: a red switch would look like a warning.
+    let track = match (on, h.hover) {
+        (true, false) => t.text,
+        (true, true) => mix(t.text, t.surface, 0.15),
+        (false, true) => t.pressed,
+        (false, false) => t.selected,
     };
     p.rect(r, r.h * 0.5, track);
     if !on {
@@ -605,7 +614,7 @@ pub fn toggle(p: &mut dyn Painter, input: &Input, r: Rect, on: bool, t: &Resolve
     p.rect(
         Rect::new(kx, r.y + 2.0, k, k),
         k * 0.5,
-        if on { t.accent_text } else { t.text_muted },
+        if on { t.surface } else { t.text_muted },
     );
     h.clicked
 }

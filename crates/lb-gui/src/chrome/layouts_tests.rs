@@ -1,5 +1,5 @@
 use super::*;
-use crate::chrome::testing::{Recorder, fixture, layouts, overlay_frame};
+use crate::chrome::testing::{Op, Recorder, fixture, layouts, overlay_frame};
 
 fn state() -> AppState {
     let mut st = fixture();
@@ -82,6 +82,14 @@ fn says_what_opening_runs() {
     assert!(r.has_text("api") && r.has_text("docs") && r.has_text("work"));
     assert!(r.has_text("2 tabs · 4 panes · saved 2h ago"));
     assert!(r.has_text("runs 2 commands"), "{:?}", r.texts());
+    // Names and details start under the sign of the search field.
+    let sign = r.ops.iter().find_map(|o| match o {
+        Op::Icon(r, Icon::Search, _) => Some(r.x),
+        _ => None,
+    });
+    let left = |s: &str| r.text_pos(s).map(|at| at.0);
+    assert_eq!(left("api"), sign);
+    assert_eq!(left("2 tabs · 4 panes · saved 2h ago"), sign);
     // The drawing names what runs where.
     assert!(r.has_text("nvim ."), "{:?}", r.texts());
     assert_eq!(b.key(Key::Enter), [load("api", None)]);

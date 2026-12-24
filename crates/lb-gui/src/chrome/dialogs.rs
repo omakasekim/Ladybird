@@ -18,9 +18,9 @@ const BODY_PREVIEW_GAP: f32 = 16.0;
 const PREVIEW_PAD: f32 = 12.0;
 const PREVIEW_MAX_LINES: usize = 3;
 const PREVIEW_BTN_GAP: f32 = 20.0;
-const BTN_H: f32 = 32.0;
 const BTN_W: f32 = 88.0;
 const BTN_GAP: f32 = 8.0;
+const LINE_H: f32 = 20.0;
 
 /// Formats a byte count using 1024-based units and one decimal place for KB/MB.
 /// Appends to `out` without clearing it.
@@ -173,56 +173,114 @@ impl Buttons {
     }
 }
 
-/// A yes/no question (`AppState::confirm`).
-pub fn confirm(cx: &mut Ctx, c: &Confirm, b: &mut Buttons) {
-    let mut answer = b.keys(cx);
-    let w = DIALOG_MAX_W.min(cx.window.w - WIN_MARGIN_X).max(0.0);
-    let inner_w = (w - PAD * 2.0).max(0.0);
-    let title =
-        cx.m.wrap(cx.p, &c.title, FONT_LG, Weight::Medium, inner_w, 2);
-    let body = cx.m.wrap(cx.p, &c.body, FONT, Weight::Regular, inner_w, 4);
-    let h = PAD
-        + title.len() as f32 * 20.0
-        + TITLE_BODY_GAP
-        + body.len() as f32 * 20.0
-        + PREVIEW_BTN_GAP
-        + BTN_H
-        + PAD;
-    let x = cx.window.x + (cx.window.w - w) * 0.5;
-    let top = MIN_TOP.min((cx.window.h - h).max(0.0) * 0.5);
-    let y = cx.window.y + ((cx.window.h - h) / 3.0).max(top);
+/// How wide the content of a dialog in `area` is.
+pub fn inner_w(area: Rect) -> f32 {
+    let w = DIALOG_MAX_W.min(area.w - WIN_MARGIN_X);
+    (w - PAD * 2.0).max(0.0)
+}
+
+/// The panel of a dialog over `area` whose content is `h` high: the panel, and the place inside.
+pub fn panel(cx: &mut Ctx, area: Rect, h: f32) -> (Rect, Rect) {
+    let (w, h) = (inner_w(area) + PAD * 2.0, h + PAD * 2.0);
+    let x = area.x + (area.w - w) * 0.5;
+    let top = MIN_TOP.min((area.h - h).max(0.0) * 0.5);
+    let y = area.y + ((area.h - h) / 3.0).max(top);
     let panel = Rect::new(x, y, w, h).snap();
     widgets::panel(cx.p, panel, cx.t);
-    let inner = panel.inset(PAD, PAD);
+    (panel, panel.inset(PAD, PAD))
+}
+
+/// A yes/no question (`AppState::confirm`).
+pub fn confirm(cx: &mut Ctx, c: &Confirm, b: &mut Buttons) {
+    if let Some(yes) = ask(cx, cx.window, c, b) {
+        cx.out.push(Intent::Confirm(yes));
+    }
+}
+
+/// Asks before a large paste, with its first lines.
+pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm, b: &mut Buttons) {
+    let mut size = String::with_capacity(16);
+    human_size(pc.bytes, &mut size);
+    let c = Confirm {
+        title: i18n::f(K::PasteTitle, &[&size]),
+        body: i18n::t(K::PasteBody).to_owned(),
+        yes: i18n::t(K::Paste).to_owned(),
+        danger: false,
+    };
+    if let Some(yes) = question(cx, cx.window, &c, Some(&pc.preview), b) {
+        cx.out.push(Intent::PasteConfirm(yes));
+    }
+}
+
+/// Asks `c` over `area`: the answer, once there is one.
+pub fn ask(cx: &mut Ctx, area: Rect, c: &Confirm, b: &mut Buttons) -> Option<bool> {
+    question(cx, area, c, None, b)
+}
+
+fn question(
+    cx: &mut Ctx,
+    area: Rect,
+    c: &Confirm,
+    quote: Option<&str>,
+    b: &mut Buttons,
+) -> Option<bool> {
+    let mut answer = b.keys(cx);
+    let w = inner_w(area);
+    let title = cx.m.wrap(cx.p, &c.title, FONT_LG, Weight::Medium, w, 2);
+    let body = cx.m.wrap(cx.p, &c.body, FONT, Weight::Regular, w, 4);
+    let quote_lh = cx.m.line_h(cx.p, FONT_SM, Weight::Mono);
+    let quote_step = ceil_grid(quote_lh);
+    let (lines, n) = wrap_lines(
+        cx.p,
+        cx.m,
+        quote.unwrap_or_default(),
+        FONT_SM,
+        Weight::Mono,
+        w - PREVIEW_PAD * 2.0,
+    );
+    let quote_h = PREVIEW_PAD * 2.0 + n.max(1) as f32 * quote_step;
+    let mut h = (title.len() + body.len()) as f32 * LINE_H + TITLE_BODY_GAP;
+    if quote.is_some() {
+        h += BODY_PREVIEW_GAP + quote_h;
+    }
+    let (panel, inner) = self::panel(cx, area, h + PREVIEW_BTN_GAP + BTN_H);
+    let t = cx.t;
     let mut y = inner.y;
-    for (a, e) in title {
-        let s = &c.title[a..e];
-        cx.m.draw_fit(
-            cx.p,
-            inner.x,
-            y,
-            s,
+    for (lines, text, size, weight, color, gap) in [
+        (
+            &title,
+            &c.title,
             FONT_LG,
             Weight::Medium,
-            cx.t.text,
-            inner_w,
-        );
-        y += 20.0;
-    }
-    y += TITLE_BODY_GAP;
-    for (a, e) in body {
-        let s = &c.body[a..e];
-        cx.m.draw_fit(
-            cx.p,
-            inner.x,
-            y,
-            s,
+            t.text,
+            TITLE_BODY_GAP,
+        ),
+        (
+            &body,
+            &c.body,
             FONT,
             Weight::Regular,
-            cx.t.text_muted,
-            inner_w,
-        );
-        y += 20.0;
+            t.text_muted,
+            BODY_PREVIEW_GAP,
+        ),
+    ] {
+        for (a, e) in lines {
+            cx.m.draw_fit(cx.p, inner.x, y, &text[*a..*e], size, weight, color, w);
+            y += LINE_H;
+        }
+        y += gap;
+    }
+    if quote.is_some() {
+        let r = Rect::new(inner.x, y, inner.w, quote_h);
+        cx.p.rect(r, RADIUS_SM, t.surface2);
+        cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
+        let r = r.inset(PREVIEW_PAD, PREVIEW_PAD);
+        cx.p.push_clip(r);
+        for (i, line) in lines[..n].iter().enumerate() {
+            let y = r.y + i as f32 * quote_step + ((quote_step - quote_lh) * 0.5).round();
+            cx.m.draw_fit(cx.p, r.x, y, line, FONT_SM, Weight::Mono, t.text_muted, r.w);
+        }
+        cx.p.pop_clip();
     }
     let row = Rect::new(inner.x, inner.bottom() - BTN_H, inner.w, BTN_H);
     let clicked = b.draw(cx, row, &c.yes);
@@ -232,135 +290,7 @@ pub fn confirm(cx: &mut Ctx, c: &Confirm, b: &mut Buttons) {
     if answer.is_none() && cx.input.clicked && !panel.contains(cx.input.mouse) {
         answer = Some(false);
     }
-    if let Some(yes) = answer {
-        cx.out.push(Intent::Confirm(yes));
-    }
-}
-
-/// Centred confirmation modal for large pastes.
-/// Caller draws the scrim and routes full input/keys to `cx`.
-pub fn paste_confirm(cx: &mut Ctx, pc: &PasteConfirm, b: &mut Buttons) {
-    let mut decision = b.keys(cx);
-
-    let w = DIALOG_MAX_W.min(cx.window.w - WIN_MARGIN_X).max(0.0);
-    let inner_w = (w - PAD * 2.0).max(0.0);
-    let preview_text_w = (inner_w - PREVIEW_PAD * 2.0).max(0.0);
-
-    let title_lh = cx.m.line_h(cx.p, FONT_LG, Weight::Medium);
-    let body_lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
-    let title_h = ceil_grid(title_lh);
-    let body_h = ceil_grid(body_lh);
-    let preview_line_h = ceil_grid(body_lh);
-
-    let (lines, line_count) = wrap_lines(
-        cx.p,
-        cx.m,
-        &pc.preview,
-        FONT_SM,
-        Weight::Mono,
-        preview_text_w,
-    );
-    let preview_h = PREVIEW_PAD * 2.0 + (line_count.max(1) as f32) * preview_line_h;
-
-    let h = PAD
-        + title_h
-        + TITLE_BODY_GAP
-        + body_h
-        + BODY_PREVIEW_GAP
-        + preview_h
-        + PREVIEW_BTN_GAP
-        + BTN_H
-        + PAD;
-    let x = cx.window.x + (cx.window.w - w) * 0.5;
-    let y = cx.window.y + ((cx.window.h - h) / 3.0).max(MIN_TOP);
-    let panel_rect = Rect::new(x, y, w, h).snap();
-
-    widgets::panel(cx.p, panel_rect, cx.t);
-
-    let inner = panel_rect.inset(PAD, PAD);
-    let mut cy = inner.y;
-
-    // Title: "Paste 12.4 MB?"
-    let mut size = String::with_capacity(16);
-    human_size(pc.bytes, &mut size);
-    let mut title = String::with_capacity(32);
-    i18n::fmt_into(&mut title, K::PasteTitle, &[&size]);
-    let title_y = cy + ((title_h - title_lh) * 0.5).round();
-    cx.m.draw_fit(
-        cx.p,
-        inner.x,
-        title_y,
-        &title,
-        FONT_LG,
-        Weight::Medium,
-        cx.t.text,
-        inner.w,
-    );
-    cy += title_h + TITLE_BODY_GAP;
-
-    // Body line.
-    let body_y = cy + ((body_h - body_lh) * 0.5).round();
-    cx.m.draw_fit(
-        cx.p,
-        inner.x,
-        body_y,
-        i18n::t(K::PasteBody),
-        FONT_SM,
-        Weight::Regular,
-        cx.t.text_muted,
-        inner.w,
-    );
-    cy += body_h + BODY_PREVIEW_GAP;
-
-    // Preview box.
-    let preview_rect = Rect::new(inner.x, cy, inner.w, preview_h);
-    cx.p.rect(preview_rect, RADIUS_SM, cx.t.surface2);
-    cx.p.border(preview_rect, RADIUS_SM, HAIRLINE, cx.t.hairline);
-
-    let preview_inner = preview_rect.inset(PREVIEW_PAD, PREVIEW_PAD);
-    cx.p.push_clip(preview_inner);
-    let mut ly = preview_inner.y;
-    for (i, line) in lines[..line_count].iter().enumerate() {
-        let ty = ly + ((preview_line_h - body_lh) * 0.5).round();
-        if i + 1 == PREVIEW_MAX_LINES {
-            cx.m.draw_fit(
-                cx.p,
-                preview_inner.x,
-                ty,
-                line,
-                FONT_SM,
-                Weight::Mono,
-                cx.t.text_muted,
-                preview_inner.w,
-            );
-        } else {
-            cx.p.text(
-                preview_inner.x,
-                ty,
-                line,
-                FONT_SM,
-                Weight::Mono,
-                cx.t.text_muted,
-            );
-        }
-        ly += preview_line_h;
-    }
-    cx.p.pop_clip();
-    cy += preview_h + PREVIEW_BTN_GAP;
-
-    // Right-aligned button row: "Cancel" then "Paste".
-    let row = Rect::new(inner.x, cy, inner.w, BTN_H);
-    let clicked = b.draw(cx, row, i18n::t(K::Paste));
-    if decision.is_none() {
-        decision = clicked;
-    }
-    if decision.is_none() && cx.input.clicked && !panel_rect.contains(cx.input.mouse) {
-        decision = Some(false);
-    }
-
-    if let Some(accepted) = decision {
-        cx.out.push(Intent::PasteConfirm(accepted));
-    }
+    answer
 }
 
 #[cfg(test)]

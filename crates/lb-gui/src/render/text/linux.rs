@@ -40,6 +40,28 @@ pub(super) const UI_FONT: &[&str] = &[
     "/usr/local/share/fonts/dejavu/DejaVuSans.ttf",
 ];
 
+/// Wide letters in UI text, with their face for Korean: regular, medium, bold.
+pub(super) const UI_WIDE: &[[(&str, u32); 3]] = &[
+    [
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc", 1),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 1),
+    ],
+    [
+        (
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            1,
+        ),
+        ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Medium.ttc", 1),
+        ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc", 1),
+    ],
+    [
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 1),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc", 1),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 1),
+    ],
+];
+
 /// Monospace families by path: (family, [regular, bold, italic, bold italic]).
 pub(super) const MONO_SETS: &[(&str, [&str; 4])] = &[
     (

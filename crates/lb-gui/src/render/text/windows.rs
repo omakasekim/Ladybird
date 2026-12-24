@@ -11,6 +11,12 @@ pub(super) const FALLBACK_FILES: &[&str] = &[
 
 pub(super) const UI_FONT: &[&str] = &[r"C:\Windows\Fonts\segoeui.ttf"];
 
+pub(super) const UI_WIDE: &[[(&str, u32); 3]] = &[[
+    (r"C:\Windows\Fonts\malgun.ttf", 0),
+    (r"C:\Windows\Fonts\malgun.ttf", 0),
+    (r"C:\Windows\Fonts\malgunbd.ttf", 0),
+]];
+
 pub(super) const MONO_SETS: &[(&str, [&str; 4])] = &[(
     "Consolas",
     [

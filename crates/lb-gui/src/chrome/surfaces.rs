@@ -3,13 +3,14 @@
 
 use super::Chrome;
 use super::fleet::{Ask as FleetAsk, Btn as FleetBtn};
-use super::testing::{fixture, fleets, layouts};
+use super::testing::{Recorder, fixture, fleets, layouts};
 use crate::i18n::{self, K};
 use crate::model::{
     AiView, AppState, Confirm, Conn, ContextPick, FindGroup, FindHit, HistoryRow, PasteConfirm,
     SearchView, UiRequest,
 };
-use crate::ui::{Input, Key};
+use crate::ui::{Input, Key, Rect};
+use lb_proto::model::StatusState;
 use serde_json::json;
 
 pub struct Surface {
@@ -22,6 +23,19 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Its last frame in a window of this size.
+    pub fn record(&self, w: f32, h: f32) -> Recorder {
+        let mut c = Chrome::default();
+        (self.prepare)(&mut c);
+        let l = c.layout(Rect::new(0.0, 0.0, w, h), &self.state);
+        let mut p = Recorder::default();
+        for i in &self.frames {
+            p.clear();
+            let _ = c.draw(&mut p, i, &self.state, &l);
+        }
+        p
+    }
+
     fn with(mut self, prepare: fn(&mut Chrome)) -> Surface {
         self.prepare = prepare;
         self
@@ -191,7 +205,7 @@ pub fn all() -> Vec<Surface> {
         let row = |id, cmd: &str, exit, start_s: i64| HistoryRow {
             id,
             command: cmd.into(),
-            cwd: Some("/repo".into()),
+            cwd: Some("/Users/me/code/ladybird".into()),
             exit,
             start: start_s * 1000,
             ..Default::default()
@@ -217,6 +231,16 @@ pub fn all() -> Vec<Surface> {
         surface("sidebar", |st| {
             st.sidebar_open = true;
             st.status_bar = true;
+        }),
+        surface("mode", |st| st.mode = Some("resize".into())),
+        surface("mode-status", |st| {
+            st.mode = Some("resize".into());
+            st.status_bar = true;
+        }),
+        surface("sidebar-one", |st| {
+            st.sidebar_open = true;
+            st.status_bar = true;
+            st.servers.retain(|id, _| id == "local");
         }),
         surface("palette", |st| st.overlays.palette = true),
         surface("palette-search", |st| {
@@ -272,6 +296,11 @@ pub fn all() -> Vec<Surface> {
         }),
         surface("activity", |st| st.overlays.activity = true),
         surface("activity-empty", |st| {
+            // Nobody waits either: what needs the user is listed too.
+            for p in st.servers.values_mut().flat_map(|sv| sv.panes.values_mut()) {
+                p.status.state = StatusState::Idle;
+                p.attention = Default::default();
+            }
             st.activity.clear();
             st.overlays.activity = true;
         }),
@@ -393,7 +422,7 @@ pub fn all() -> Vec<Surface> {
                 generation: 1,
                 pane: Some(("local".into(), "p1".into())),
                 command: Some("cargo test".into()),
-                error: Some(i18n::t(K::AiNoFailure).into()),
+                error: Some(i18n::f(K::AiConnect, &["connection refused"])),
                 ..Default::default()
             });
         }),

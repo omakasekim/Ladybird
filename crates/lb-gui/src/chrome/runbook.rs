@@ -24,8 +24,8 @@ use super::style::*;
 use super::widgets;
 use crate::i18n::{self, K};
 use crate::model::Intent;
-use crate::theme::{contrast, mix};
-use crate::ui::{Icon, Key, Rect, Rgba, Weight};
+use crate::ui::{Icon, Key, Rect, Weight};
+use lb_proto::model::StatusState;
 
 /// Panel width (logical px).
 pub const RUNBOOK_W: f32 = 288.0;
@@ -133,17 +133,6 @@ pub fn status_text(r: &Row) -> String {
             s
         }
     }
-}
-
-/// `c` mixed toward `text` until it reads on `bg` (WCAG AA, 4.5:1).
-pub fn readable(c: Rgba, bg: Rgba, text: Rgba) -> Rgba {
-    let mut out = c;
-    let mut t = 0.0;
-    while contrast(out, bg) < crate::theme::contrast::MIN_TEXT && t < 1.0 {
-        t += 0.1;
-        out = mix(c, text, t);
-    }
-    out
 }
 
 /// A label no pane of `existing` has: `runbook-runner`, `runbook-runner-2`, ... (the CLI's
@@ -552,7 +541,7 @@ impl RunbookPanel {
             v.last_running = running;
         }
         v.top = v.top.min(len.saturating_sub(visible));
-        let failed_c = readable(t.failed, t.sidebar, t.text);
+        let failed_c = t.ink(StatusState::Failed);
         let rl = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
         // Step numbers right-aligned in one column, so the names line up ("1." is narrower
         // than "2." in the UI font).
@@ -576,7 +565,7 @@ impl RunbookPanel {
             }
             let (fg, mark_c) = match r.state {
                 StepState::Failed => (failed_c, failed_c),
-                StepState::Running => (t.text, t.accent),
+                StepState::Running => (t.text, t.text),
                 StepState::Ok => (t.text, t.done),
                 StepState::Pending => (t.text, t.text_faint),
                 StepState::Skipped => (t.text_muted, t.text_faint),

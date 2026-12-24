@@ -5,10 +5,11 @@ use lb_proto::model::{Pane, Status, StatusState};
 use lb_proto::{ConfigResult, StateSnapshot, Theme};
 use lb_term::TermEvent;
 use serde_json::{Value, json};
+use std::time::Instant;
 
 use super::{App, PaneKey, Pending};
 use crate::i18n::{self, K};
-use crate::model::{ActivityItem, Conn};
+use crate::model::{ActivityItem, Conn, SETTLE};
 use crate::net::NetEvent;
 use crate::term::PaneView;
 
@@ -34,6 +35,11 @@ impl App {
                         eprintln!("lb-trace   error {:?} {}", e.code, e.message);
                     }
                 }
+                NetEvent::Disconnected {
+                    server,
+                    reason,
+                    retry_in_ms,
+                } => eprintln!("lb-trace net {server} lost, again in {retry_in_ms} ms: {reason}"),
                 other => eprintln!("lb-trace net {:?}", other),
             }
         }
@@ -71,11 +77,7 @@ impl App {
                 self.fleets_connected(&server);
                 self.redraw();
             }
-            NetEvent::Disconnected {
-                server,
-                reason,
-                retry_in_ms,
-            } => {
+            NetEvent::Disconnected { server, reason, .. } => {
                 if let Some(sv) = self.state.servers.get_mut(&server) {
                     if sv.conn == Conn::Online {
                         self.state.activity.insert(
@@ -85,10 +87,7 @@ impl App {
                                 server: server.clone(),
                                 pane: None,
                                 title: i18n::f(K::Disconnected, &[&sv.name]),
-                                body: i18n::f(
-                                    K::RetryIn,
-                                    &[&reason, &retry_in_ms.div_ceil(1000).to_string()],
-                                ),
+                                body: reason.clone(),
                                 status: None,
                                 read: false,
                                 progress: None,
@@ -587,11 +586,13 @@ impl App {
     pub(crate) fn apply_state(&mut self, server: &str, s: StateSnapshot) {
         if let Some(sv) = self.state.servers.get_mut(server) {
             sv.sessions = s.sessions;
-            sv.panes = s.panes;
+            let now = Instant::now();
+            if sv.set_panes(s.panes, now) {
+                self.redraw_by(now + SETTLE);
+            }
         }
         self.keep_focus(server);
         self.fix_focus();
-        self.update_badge();
         self.after_attention();
         self.layout_tab = None;
         self.redraw();
@@ -679,12 +680,9 @@ impl App {
 
     /// A theme by name: the server's, else a built-in one.
     pub(crate) fn find_theme(&self, name: &str) -> Option<Theme> {
-        self.state
-            .themes
-            .iter()
-            .find(|t| t.name == name)
-            .cloned()
-            .or_else(|| crate::theme::builtin().into_iter().find(|t| t.name == name))
+        use crate::theme::{builtin, by_name};
+        let known = by_name(&self.state.themes, name).cloned();
+        known.or_else(|| by_name(&builtin(), name).cloned())
     }
 
     pub(crate) fn set_theme(&mut self, t: Theme) {
@@ -727,13 +725,30 @@ impl App {
                     .and_then(|s| serde_json::from_value(s).ok());
                 if let Some(st) = status {
                     let mut title = pane.clone();
-                    if let Some(sv) = self.state.servers.get_mut(server)
-                        && let Some(p) = sv.panes.get_mut(&pane)
-                    {
-                        p.status = st.clone();
-                        title = p.label.clone().unwrap_or_else(|| p.title.clone());
+                    let mut due = false;
+                    let now = Instant::now();
+                    if let Some(sv) = self.state.servers.get_mut(server) {
+                        due = sv.set_status(&pane, st.clone(), now);
+                        if let Some(p) = sv.panes.get(&pane) {
+                            title = p.label.clone().unwrap_or_else(|| p.title.clone());
+                        }
                     }
-                    if matches!(st.state, StatusState::Waiting | StatusState::Failed) {
+                    if due {
+                        self.redraw_by(now + SETTLE);
+                    }
+                    // Whoever types a command sees that it fails.
+                    let looking = self.focused_window
+                        && self
+                            .state
+                            .focus
+                            .as_ref()
+                            .is_some_and(|f| f.server == server && f.pane == pane);
+                    let tell = match st.state {
+                        StatusState::Waiting => true,
+                        StatusState::Failed => !looking,
+                        _ => false,
+                    };
+                    if tell {
                         let visible = self
                             .state
                             .focus
@@ -748,7 +763,8 @@ impl App {
                             },
                             &[&title],
                         );
-                        let body = st.reason.clone().unwrap_or_default();
+                        let body = st.reason.as_deref().map(i18n::reason);
+                        let body = body.unwrap_or_default().into_owned();
                         self.state.activity.insert(
                             0,
                             ActivityItem {
@@ -922,14 +938,9 @@ impl App {
         }
     }
 
+    /// The Dock shows the same number as the badge in the window.
     pub(crate) fn update_badge(&mut self) {
-        let n = self
-            .state
-            .servers
-            .values()
-            .flat_map(|s| s.panes.values())
-            .filter(|p| p.status.state == StatusState::Waiting)
-            .count();
+        let n = crate::chrome::data::needs_you_count(&self.state);
         if n != self.badge {
             self.badge = n;
             #[cfg(target_os = "macos")]

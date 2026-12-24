@@ -1326,7 +1326,7 @@ pub fn draw(
     }
     p.shadow(r, h / 2.0, 6.0, t.shadow);
     p.rect(r, h / 2.0, t.surface);
-    p.border(r, h / 2.0, 1.0, t.accent);
+    p.border(r, h / 2.0, 1.0, t.hairline);
     p.text(
         r.x + 8.0,
         r.y + 3.0,

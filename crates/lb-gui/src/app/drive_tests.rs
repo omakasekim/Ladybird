@@ -5,6 +5,7 @@ use super::*;
 use crate::chrome::data;
 use crate::chrome::style::RectExt;
 use crate::i18n::{self, K};
+use lb_proto::model::StatusState;
 
 const EN: &str = "ladybird.set { locale = 'en' }\n";
 const KO: &str = "ladybird.set { locale = 'ko' }\n";
@@ -281,7 +282,8 @@ fn find_in_all_panes() {
     d.typed("noisy marker 29");
     d.all_found(&[(&p1, 11)]);
     d.shot("all-one");
-    d.click(550.0, 190.0);
+    // The second line of the only pane in the list.
+    d.click(550.0, 207.0);
     let there = p1.clone();
     d.until("the clicked pane", move |a| {
         a.focused_key().is_some_and(|k| k.1 == there) && a.state.search.is_some()
@@ -506,7 +508,7 @@ fn the_first_frame_has_the_right_colours() {
     assert_eq!(next(d.app.home.clone(), Some(true)), "Nord");
     assert_eq!(next(d.app.home.clone(), Some(false)), "Solarized Light");
     // One for always.
-    std::fs::write(&init, format!("{EN}ladybird.set {{ theme = 'Dracula' }}\n")).unwrap();
+    std::fs::write(&init, format!("{EN}ladybird.set {{ theme = 'dracula' }}\n")).unwrap();
     d.until("the one theme", |a| a.state.theme.name == "Dracula");
     for dark in [Some(true), Some(false), None] {
         assert_eq!(next(d.app.home.clone(), dark), "Dracula");
@@ -560,7 +562,7 @@ fn an_agent_waits() {
     });
     let id = p.clone();
     d.until("the badge", move |a| {
-        crate::chrome::sidebar::next_waiting(&a.state).is_some_and(|f| f.pane == id)
+        crate::chrome::sidebar::next_needing(&a.state).is_some_and(|f| f.pane == id)
     });
     d.shot("agent-waits");
     // One key goes there, and the answer goes in.
@@ -815,4 +817,86 @@ fn a_window_at_rest() {
     at_rest(&mut d, "a program runs");
     d.app.on_window_event(WindowEvent::Occluded(true));
     at_rest(&mut d, "a program runs, hidden");
+}
+
+#[test]
+fn what_is_typed_into_the_window_is_followed_by_one_frame() {
+    let Some(mut d) = Drive::new("lb-drive-next", (700, 420), "") else {
+        return;
+    };
+    d.key("cmd+p");
+    d.until("the palette", |a| a.state.overlays.palette);
+    d.app.frame();
+    assert!(!d.app.needs_redraw, "a list at rest draws nothing");
+    // A surface can change after it was drawn, by a key or a click that it handles last.
+    d.app.ui_in.text.push('x');
+    d.app.frame();
+    assert!(d.app.needs_redraw, "the next frame shows what the key did");
+    d.app.frame();
+    assert!(!d.app.needs_redraw, "and it was the last one");
+}
+
+/// A command that fails in front of somebody has said so itself. One that fails where nobody looks is
+/// news until somebody has looked.
+#[test]
+fn a_failure_is_news_once() {
+    let Some(mut d) = Drive::new("fail", SIZE, EN) else {
+        return;
+    };
+    /// How many panes need the user, and the signs of the tabs.
+    fn signs(a: &App) -> (usize, Vec<StatusState>) {
+        let sv = &a.state.servers[LOCAL];
+        let tabs = sv.sessions.iter().flat_map(|s| &s.tabs);
+        let signs = tabs.map(|t| data::tab_state(t, sv)).collect();
+        (data::needs_you_count(&a.state), signs)
+    }
+    use StatusState::{Failed, Idle, Working};
+    d.key("cmd+b");
+    let first = d.focus();
+    // In view: no sign of anything, not even for the moment that it takes.
+    for (cmd, code) in [("false", 1), ("(exit 42)", 42), ("grep word nowhere", 2)] {
+        d.typed(cmd);
+        let (id, exit) = (first.pane.clone(), format!("exit {code}"));
+        let start = Instant::now();
+        d.typed("\n");
+        d.until(cmd, move |a| {
+            let now = signs(a);
+            // Only a machine that stands still for so long shows it as work.
+            let slow = start.elapsed() >= crate::model::SETTLE;
+            let quiet = now == (0, vec![Idle]) || slow && now == (0, vec![Working]);
+            assert!(quiet, "{cmd}: {now:?}");
+            a.state.servers[LOCAL].panes[&id].status.reason.as_deref() == Some(exit.as_str())
+        });
+        d.rest(50);
+        assert_eq!(signs(&d.app), (0, vec![Idle]), "{cmd}");
+        assert!(d.app.state.activity.is_empty(), "{cmd}");
+    }
+    // Neither is a command that you stop yourself.
+    d.typed("sleep 30\n");
+    d.until("the sleep", |a| signs(a) == (0, vec![Working]));
+    d.key("ctrl+c");
+    d.until("the prompt", |a| {
+        let p = &a.state.servers[LOCAL].panes[&first.pane];
+        p.status.reason.as_deref() == Some("exit 130")
+    });
+    d.rest(50);
+    assert_eq!(signs(&d.app), (0, vec![Idle]));
+    assert!(d.app.state.activity.is_empty());
+    d.shot("fail-1-in-view");
+    // It fails when this file is there, however long the way to the other tab takes.
+    let gate = d.app.home.join("user/fail");
+    let second = d.new_tab();
+    d.typed("until test -e ~/fail; do sleep 0.05; done; false\n");
+    d.key("cmd+1");
+    d.until("the work", |a| signs(a) == (0, vec![Idle, Working]));
+    std::fs::write(gate, "").unwrap();
+    d.until("the failure", |a| signs(a) == (1, vec![Idle, Failed]));
+    d.shot("fail-2-elsewhere");
+    d.key("cmd+j");
+    d.shot("fail-3-activity");
+    // Enter goes there, and with that it is over.
+    d.key("enter");
+    d.until("the other tab", |a| signs(a) == (0, vec![Idle, Idle]));
+    assert_eq!(d.focus(), second);
+    d.shot("fail-4-seen");
 }

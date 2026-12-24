@@ -83,7 +83,7 @@ pub fn draw(p: &mut dyn Painter, t: &Resolved, pane: Rect, pane_id: &str, pr: &P
         let w = (tw + 8.0).max(BADGE_H).round();
         let r = Rect::new(right - w, y, w, BADGE_H);
         p.rect(r, BADGE_H / 2.0, t.surface2);
-        let edge = if *can_type { t.accent } else { t.hairline };
+        let edge = if *can_type { t.text_muted } else { t.hairline };
         p.border(r, BADGE_H / 2.0, 1.0, edge);
         p.text(
             r.x + (w - tw) / 2.0,
@@ -201,12 +201,12 @@ mod tests {
         // Text sits inside the badge.
         let (tx, ty) = rec.text_pos("BS").expect("text");
         assert!(tx >= r.x && tx < r.right() && ty >= r.y && ty < r.bottom());
-        // Controllers get the accent border.
+        // Who can type gets the stronger border.
         let t = theme();
         assert!(
             rec.ops
                 .iter()
-                .any(|o| matches!(o, Op::Border(_, _, _, c) if *c == t.accent))
+                .any(|o| matches!(o, Op::Border(_, _, _, c) if *c == t.text_muted))
         );
     }
 
@@ -229,7 +229,7 @@ mod tests {
         assert!(
             !rec.ops
                 .iter()
-                .any(|o| matches!(o, Op::Border(_, _, _, c) if *c == t.accent))
+                .any(|o| matches!(o, Op::Border(_, _, _, c) if *c == t.text_muted))
         );
     }
 

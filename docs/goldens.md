@@ -37,7 +37,7 @@ The scenes are in `goldens/scenes.rs`:
 | `ssh`, `ssh-changed` | SSH prompt overlay: unknown host key (dark), masked passphrase (light), changed host key |
 | `narrow-*` | a 440x300 window: overflowing tabs, the AI and review overlays squeezed |
 | `*-ko` | Korean UI strings |
-| `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, keyboard shortcuts, picker, history, settings pages, layouts, questions, notices, tips, empty window, first run; each in one theme and one language |
+| `ui-*` | surfaces of `chrome/surfaces.rs`: palette while typing, keyboard shortcuts, picker, history, sidebar, activity, settings pages, layouts, questions, notices, an error of the local AI, tips, the sign of a key mode, empty window, first run; each in one theme and one language |
 | `ui-find-all*`, `ui-search-*` | find in all panes: matches, matches of an older server, none; the find field in a small pane |
 | `ui-contrast` | `increase_contrast` with the sidebar and a list open |
 

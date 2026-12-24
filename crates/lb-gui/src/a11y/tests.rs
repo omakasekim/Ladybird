@@ -620,7 +620,7 @@ fn paste_and_activity_overlays() {
     let mut b = Builder::default();
     let tree = Tree::new(b.update(&snap(&st, vec![]), Instant::now()), true);
     let rows: Vec<NodeRef> = by_id(&tree, OVERLAY).children().collect();
-    assert_eq!(rows[0].label().as_deref(), Some("claude is waiting"));
+    assert_eq!(rows[0].label().as_deref(), Some("claude needs you"));
     let id = rows[0].locate().0;
     let req = ActionRequest {
         action: Action::Click,
@@ -714,9 +714,9 @@ fn command_blocks_are_groups_with_status_and_a_jump_action() {
     assert_eq!(
         rows,
         [
-            ("ls".to_string(), "exit 0 · 2.4 s".to_string()),
-            ("false".to_string(), "exit 1 · 0.1 s".to_string()),
-            ("sleep 9".to_string(), "running · 12 s".to_string()),
+            ("ls".to_string(), "exit 0 · 2.4s".to_string()),
+            ("false".to_string(), "exit 1 · 0.1s".to_string()),
+            ("sleep 9".to_string(), "running · 12s".to_string()),
         ]
     );
     let second = group.children().nth(1).unwrap();

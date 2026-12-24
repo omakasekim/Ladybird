@@ -273,6 +273,144 @@ fn a_row_of_two_lines_stays_readable_at_the_edge() {
     assert_eq!(top.fold(f32::MAX, f32::min), 94.0);
 }
 
+/// One accent: the caret, what is selected in a field, the number of what needs the user, and the
+/// one button that goes on. A switch, a bar or a link in it would look like a warning.
+#[test]
+fn the_accent_stays_rare() {
+    for mut s in crate::chrome::surfaces::all() {
+        // A colour nothing else has (in many themes failures are as red as the accent), and too
+        // light for white words, so that lines and fills can be told apart.
+        s.state.theme.ui.accent = "#0e8b9b".into();
+        let t = Resolved::from_theme(&s.state.theme);
+        assert_ne!(t.accent, t.accent_fill);
+        let p = s.record(960.0, 620.0);
+        let mut buttons = Vec::new();
+        for o in &p.ops {
+            let (r, c) = match o {
+                Op::Rect(r, _, c) => (*r, *c),
+                Op::Border(r, _, _, c) | Op::Shadow(r, _, _, c) | Op::Icon(r, _, c) => (*r, *c),
+                Op::Text(x, y, _, size, _, c) => (Rect::new(*x, *y, 0.0, *size), *c),
+                Op::PushClip(_) | Op::PopClip => continue,
+            };
+            if c == t.accent {
+                assert_eq!(r.w, CARET_W, "{}: {o:?}", s.name);
+            } else if c == t.accent_fill && r.y >= 36.0 {
+                buttons.push(r);
+            }
+        }
+        assert!(buttons.len() <= 1, "{}: {buttons:?}", s.name);
+    }
+}
+
+/// Whatever list opens after another, its top stays where it was, and there are two widths.
+#[test]
+fn lists_open_at_one_place() {
+    const LISTS: &[&str] = &[
+        "palette", "picker", "history", "context", "agents", "layouts", "fleet", "find-all",
+    ];
+    for (w, h, top) in [
+        (1200.0, 900.0, 100.0),
+        (960.0, 620.0, 74.0),
+        (440.0, 300.0, 44.0),
+    ] {
+        let mut seen = 0;
+        for s in crate::chrome::surfaces::all() {
+            let is_list = LISTS.iter().any(|l| s.name.starts_with(l));
+            if !is_list || s.name == "fleet-leave" {
+                continue;
+            }
+            let p = s.record(w, h);
+            let panel = p.ops.iter().find_map(|o| match o {
+                Op::Shadow(r, rad, _, _) if *rad == RADIUS_LG => Some(*r),
+                _ => None,
+            });
+            let r = panel.unwrap_or_else(|| panic!("{}: no panel", s.name));
+            assert_eq!(r.y, top, "{} at {w}x{h}", s.name);
+            let wide = [600.0, 720.0].map(|max: f32| max.min(w - 48.0));
+            assert!(wide.contains(&r.w), "{} at {w}x{h}: {r:?}", s.name);
+            assert!(r.y + r.h <= h, "{} at {w}x{h}: {r:?}", s.name);
+            seen += 1;
+        }
+        assert!(seen > 20, "{seen}");
+    }
+}
+
+/// A list without rows is one sentence high, whichever it is, and the sentence starts where the
+/// rows and the title do.
+#[test]
+fn an_empty_list_is_one_sentence_high() {
+    const EMPTY: &[&str] = &[
+        "palette-none",
+        "history-empty",
+        "history-loading",
+        "activity-empty",
+        "agents-empty",
+        "fleet-none",
+        "layouts-empty",
+        "find-all-new",
+        "find-all-none",
+        "find-all-error",
+    ];
+    let mut seen = 0;
+    for s in crate::chrome::surfaces::all() {
+        if !EMPTY.contains(&s.name) {
+            continue;
+        }
+        seen += 1;
+        let p = s.record(960.0, 620.0);
+        let panel = p.ops.iter().enumerate().find_map(|(i, o)| match o {
+            Op::Shadow(r, rad, _, _) if *rad == RADIUS_LG => Some((i, *r)),
+            _ => None,
+        });
+        let (at, panel) = panel.unwrap_or_else(|| panic!("{}: no panel", s.name));
+        let ops = &p.ops[at..];
+        // Between the line under the header and the next one, or the end of the panel.
+        let lines: Vec<f32> = ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Rect(r, _, _) if r.h == HAIRLINE && r.w == panel.w => Some(r.y),
+                _ => None,
+            })
+            .collect();
+        let top = lines[0] + HAIRLINE;
+        let end = lines.get(1).copied().unwrap_or(panel.y + panel.h);
+        assert_eq!(end - top, EMPTY_H, "{}", s.name);
+        let said = ops.iter().find_map(|o| match o {
+            Op::Text(x, y, ..) if *y > top && *y < end => Some((*x, *y)),
+            _ => None,
+        });
+        let (x, y) = said.unwrap_or_else(|| panic!("{}: no sentence", s.name));
+        assert_eq!(x, panel.x + 16.0, "{}", s.name);
+        let middle = y + FONT * 1.3 / 2.0;
+        assert!(
+            (middle - (top + end) / 2.0).abs() <= 1.0,
+            "{}: {middle} in {top}..{end}",
+            s.name
+        );
+    }
+    assert_eq!(seen, EMPTY.len());
+}
+
+/// On, the switch has the colour of the text, like a ticked box.
+#[test]
+fn a_switch_that_is_on_has_no_colour_of_its_own() {
+    for t in [crate::theme::presets::day(), crate::theme::presets::night()] {
+        let t = Resolved::from_theme(&t);
+        let mut p = Recorder::default();
+        let r = Rect::new(40.0, 40.0, 28.0, 16.0);
+        toggle(&mut p, &Input::default(), r, true, &t);
+        let fills: Vec<Rgba> = p
+            .ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Rect(_, _, c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [t.text, t.surface]);
+    }
+}
+
 /// Off, the switch is as faint as its row: it has an outline.
 #[test]
 fn a_switch_that_is_off_has_an_outline() {

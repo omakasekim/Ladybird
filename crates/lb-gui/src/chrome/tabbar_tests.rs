@@ -360,6 +360,7 @@ fn the_badge_names_both_keys_while_an_agent_waits() {
     for sv in st.servers.values_mut() {
         for p in sv.panes.values_mut() {
             p.status.state = StatusState::Idle;
+            p.attention = Default::default();
         }
     }
     assert_eq!(tip_at(&mut h, &st, on), [all]);

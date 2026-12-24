@@ -174,9 +174,11 @@ pub fn overlay_frame(
 // ---------------------------------------------------------------------------------------------
 // Fixture state: two servers, a few sessions/tabs/panes in every status.
 
+use crate::i18n::{self, K};
 use crate::model::{ActivityItem, AppState, Conn, Focus, Overlays, ServerView};
 use lb_proto::model::{
-    Agent, GitInfo, Node, Pane, Session, SplitDir, Status, StatusSource, StatusState, Tab,
+    Agent, Attention, GitInfo, Need, Node, Pane, Session, SplitDir, Status, StatusSource,
+    StatusState, Tab,
 };
 use std::collections::BTreeMap;
 
@@ -208,7 +210,27 @@ pub fn pane(id: &str, title: &str, state: StatusState, agent: Option<Agent>) -> 
             behind: 0,
         }),
         lineage: None,
-        attention: Default::default(),
+        attention: marks(state, agent),
+    }
+}
+
+/// What the server tells of a pane that nobody has looked at yet.
+fn marks(state: StatusState, agent: Option<Agent>) -> Attention {
+    let ended = matches!(state, StatusState::Done | StatusState::Failed);
+    Attention {
+        need: (state == StatusState::Waiting).then_some(Need::Approval),
+        since: if state == StatusState::Waiting {
+            1000
+        } else {
+            0
+        },
+        unread: ended,
+        bell: false,
+        finished: match (state, agent) {
+            (StatusState::Failed, _) => Some(101),
+            (StatusState::Done, None) => Some(0),
+            _ => None,
+        },
     }
 }
 
@@ -240,7 +262,7 @@ pub fn fixture() -> AppState {
     use StatusState::*;
     let mut local = ServerView {
         id: "local".into(),
-        name: crate::i18n::t(crate::i18n::K::LocalMac).into(),
+        name: i18n::t(K::LocalMac).into(),
         url: "unix:///tmp/ladybird.sock".into(),
         conn: Conn::Online,
         sessions: vec![
@@ -264,6 +286,7 @@ pub fn fixture() -> AppState {
             },
         ],
         panes: BTreeMap::new(),
+        began: BTreeMap::new(),
         link: Default::default(),
     };
     for p in [
@@ -274,6 +297,15 @@ pub fn fixture() -> AppState {
         pane("p5", "zsh", Idle, None),
     ] {
         local.panes.insert(p.id.clone(), p);
+    }
+    // As the server tells them.
+    for (id, reason) in [
+        ("p1", "Do you want to apply this edit?"),
+        ("p4", "exit 101"),
+    ] {
+        if let Some(p) = local.panes.get_mut(id) {
+            p.status.reason = Some(reason.into());
+        }
     }
     let mut remote = ServerView {
         id: "build".into(),
@@ -288,6 +320,7 @@ pub fn fixture() -> AppState {
             created_at: 1000,
         }],
         panes: BTreeMap::new(),
+        began: BTreeMap::new(),
         link: Default::default(),
     };
     remote
@@ -349,6 +382,26 @@ pub fn fixture() -> AppState {
                 title: "cargo test failed".into(),
                 body: "exit 101".into(),
                 status: Some(local_status(Failed)),
+                read: true,
+                progress: None,
+            },
+            ActivityItem {
+                at: 8_100,
+                server: "build".into(),
+                pane: Some("upload".into()),
+                title: i18n::f(K::UpTitle, &["rows.csv"]),
+                body: i18n::f(K::UpDone, &["build-box", "2.4", "/tmp/rows.csv"]),
+                status: None,
+                read: false,
+                progress: None,
+            },
+            ActivityItem {
+                at: 2_500,
+                server: "build".into(),
+                pane: None,
+                title: i18n::f(K::Disconnected, &["build-box"]),
+                body: "connection refused".into(),
+                status: None,
                 read: true,
                 progress: None,
             },
@@ -498,7 +551,7 @@ pub fn fleets() -> super::fleet::Fleets {
         "id": "f1", "state": "finished", "created_at": 100, "into": "main", "title": "Fix the typo",
         "attempts": [{
             "id": "gemini-1", "n": 1, "kind": "gemini", "state": "timed_out", "elapsed_s": 7300.0,
-            "worktree": tree("gemini-1"), "reason": "no result after 2h",
+            "worktree": tree("gemini-1"), "reason": "stopped after 120 min",
             "work": { "commits": 0, "files": 0, "insertions": 0, "deletions": 0, "uncommitted": 0 },
         }],
     });

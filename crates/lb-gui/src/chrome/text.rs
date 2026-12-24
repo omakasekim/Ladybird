@@ -123,7 +123,8 @@ impl Measurer {
 
     /// Word-wraps `text` into at most `max_lines` byte ranges no wider than `max_w`; the last
     /// one holds the rest (draw it with [`draw_fit`](Self::draw_fit)). A word wider than a line
-    /// breaks inside.
+    /// breaks inside. No sentence ends with one lonely word when the lines above can give it
+    /// company.
     pub fn wrap(
         &mut self,
         p: &mut dyn Painter,
@@ -133,7 +134,49 @@ impl Measurer {
         max_w: f32,
         max_lines: usize,
     ) -> Vec<(usize, usize)> {
+        const LONELY: f32 = 0.34;
+        let (mut lines, words) = self.wrap_full(p, text, size, weight, max_w, max_lines);
+        if lines.len() < 2 || !words || weight == Weight::Mono {
+            return lines;
+        }
+        let mut last = self.last_w(p, text, size, weight, &lines);
+        let mut w = max_w;
+        while last < max_w * LONELY && w > max_w * 0.6 {
+            w -= max_w * 0.04;
+            let (tried, words) = self.wrap_full(p, text, size, weight, w, max_lines);
+            let end = self.last_w(p, text, size, weight, &tried);
+            if tried.len() != lines.len() || !words || end > max_w {
+                break;
+            }
+            (lines, last) = (tried, end);
+        }
+        lines
+    }
+
+    fn last_w(
+        &mut self,
+        p: &mut dyn Painter,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        lines: &[(usize, usize)],
+    ) -> f32 {
+        let last = lines.last().copied();
+        last.map_or(0.0, |(a, b)| self.width(p, &text[a..b], size, weight))
+    }
+
+    /// Every line as full as it gets. Also whether all words stayed whole.
+    fn wrap_full(
+        &mut self,
+        p: &mut dyn Painter,
+        text: &str,
+        size: f32,
+        weight: Weight,
+        max_w: f32,
+        max_lines: usize,
+    ) -> (Vec<(usize, usize)>, bool) {
         let mut out = Vec::new();
+        let mut words = true;
         let mut start = 0;
         while start < text.len() {
             if out.len() + 1 >= max_lines || self.width(p, &text[start..], size, weight) <= max_w {
@@ -151,6 +194,7 @@ impl Measurer {
             }
             if end == start {
                 // One long word: as many characters as fit, at least one.
+                words = false;
                 for (i, c) in text[start..].char_indices() {
                     let e = start + i + c.len_utf8();
                     if i > 0 && self.width(p, &text[start..e], size, weight) > max_w {
@@ -162,7 +206,7 @@ impl Measurer {
             out.push((start, end));
             start = end + (text[end..].len() - text[end..].trim_start().len());
         }
-        out
+        (out, words)
     }
 
     /// Draws `text` at (x, y) clipped to `max_w` with a trailing ellipsis. Returns drawn width.
@@ -261,6 +305,33 @@ mod tests {
         assert_eq!(wrap("abcdefghij", 35.0, 3), ["abcde", "fghij"]);
         assert_eq!(wrap("많은 글자를 나눕니다", 60.0, 2).len(), 2);
         assert!(wrap("", 60.0, 2).is_empty());
+    }
+
+    #[test]
+    fn no_sentence_ends_with_one_lonely_word() {
+        let mut p = Recorder::default(); // 7 px per char
+        let mut m = Measurer::default();
+        let mut wrap = |s: &'static str, weight: Weight, n: usize| -> Vec<&'static str> {
+            m.wrap(&mut p, s, 13.0, weight, 210.0, n)
+                .into_iter()
+                .map(|(a, b)| &s[a..b])
+                .collect()
+        };
+        let s = "Three changed files are saved first.";
+        let even = ["Three changed files are", "saved first."];
+        assert_eq!(wrap(s, Weight::Regular, 4), even);
+        assert_eq!(wrap(s, Weight::Regular, 2), even);
+        // Code stays as full as it gets, and so does what is cut at its end.
+        let full = ["Three changed files are saved", "first."];
+        assert_eq!(wrap(s, Weight::Mono, 4), full);
+        let long = "One two three four five six seven eight nine ten eleven twelve thirteen";
+        assert_eq!(
+            wrap(long, Weight::Regular, 2)[0],
+            "One two three four five six"
+        );
+        // Another line is never the price.
+        let two = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bb";
+        assert_eq!(wrap(two, Weight::Regular, 4).len(), 2);
     }
 
     #[test]

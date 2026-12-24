@@ -1,8 +1,9 @@
 //! Client-side state shared by the GUI core and the chrome. The core keeps it; the chrome only
 //! reads it, and changes the GUI through `Intent`s.
 
-use lb_proto::model::{Pane, Session, Status};
+use lb_proto::model::{Pane, Session, Status, StatusState};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 pub type ServerId = String;
 
@@ -23,8 +24,13 @@ pub struct ServerView {
     pub conn: Conn,
     pub sessions: Vec<Session>,
     pub panes: BTreeMap<String, Pane>,
+    /// Panes that had nothing to do and have begun to work, and when this window learnt it.
+    pub began: BTreeMap<String, Instant>,
     pub link: Link,
 }
+
+/// How long a pane works before a sign says so: a command of a moment would only flash.
+pub const SETTLE: Duration = Duration::from_millis(500);
 
 /// How the way to a remote server is doing (net/ping.rs). Stays empty for this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -48,6 +54,44 @@ impl AppState {
 }
 
 impl ServerView {
+    /// The new status of a pane. True when its sign is due after [`SETTLE`].
+    pub fn set_status(&mut self, pane: &str, status: Status, now: Instant) -> bool {
+        let Some(p) = self.panes.get_mut(pane) else {
+            return false;
+        };
+        let was = std::mem::replace(&mut p.status, status);
+        self.note_work(pane, Some(was.state), now)
+    }
+
+    /// The panes of a new snapshot. True when the sign of one is due after [`SETTLE`].
+    pub fn set_panes(&mut self, panes: BTreeMap<String, Pane>, now: Instant) -> bool {
+        let old = std::mem::replace(&mut self.panes, panes);
+        self.began.retain(|id, _| self.panes.contains_key(id));
+        let ids: Vec<String> = self.panes.keys().cloned().collect();
+        let mut due = false;
+        for id in ids {
+            due |= self.note_work(&id, old.get(&id).map(|p| p.status.state), now);
+        }
+        due
+    }
+
+    /// A pane that this window has not seen before, or that goes on after an answer, works at once.
+    fn note_work(&mut self, pane: &str, was: Option<StatusState>, now: Instant) -> bool {
+        let works = |p: &Pane| p.status.state == StatusState::Working;
+        if !self.panes.get(pane).is_some_and(works) {
+            self.began.remove(pane);
+            return false;
+        }
+        let rested = matches!(
+            was,
+            Some(StatusState::Idle | StatusState::Done | StatusState::Failed)
+        );
+        if rested {
+            self.began.insert(pane.to_owned(), now);
+        }
+        rested
+    }
+
     /// The connection in a word or two for the quiet places (sidebar, status bar): "42 ms",
     /// "reconnecting"; empty for a server that is simply there.
     pub fn link_text(&self) -> std::borrow::Cow<'static, str> {

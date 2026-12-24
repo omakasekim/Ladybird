@@ -14,9 +14,11 @@ mod en;
 mod ko;
 #[cfg(any(target_os = "macos", test))]
 mod menu;
+mod reason;
 
 #[cfg(target_os = "macos")]
 pub use menu::menu;
+pub use reason::reason;
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -138,8 +140,8 @@ keys! {
     ActRunbook, RbPick, RbNone, RbRemote, RbPending, RbOk, RbFailed, RbSkipped, RbHint,
     RbFinished, AxRunbook,
     // Local model help (chrome/ai.rs, `ai.explain`).
-    ActAiExplain, AiThinking, AiCopyCommand, AiClose, AiPasteHint, AiNoPane, AiPrivatePane,
-    AiNoFailure, AiNoAnswer,
+    ActAiExplain, AiThinking, AiPasteCommand, AiClose, AiPasteHint, AiNoPane, AiPrivatePane,
+    AiNoFailure, AiNoAnswer, AiOff, AiConnect, AiTimeout,
     // SSH domains (app/domains.rs).
     ActDomainTab, DmPick, DmNewHost, DmPlain, DmOther, DmOtherHint, DmBadHost, DmTrust, DmTrusted,
     DmMissing, DmInstall, DmInstalling,
@@ -181,9 +183,8 @@ keys! {
     Quit, PasteRefused, PasteRefusedBody,
     // Empty window and connection state (chrome/empty.rs, chrome/toast.rs).
     EmNoSessions, EmStarting, EmNoServer, EmRetrying, EmOpenLog, EmWelcome, EmTipPalette,
-    EmTipSplit, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnLostLocalDo, ConnLostDo, ConnLostCert, RetryIn,
+    EmTipSplit, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnLostLocalDo, ConnLostDo, ConnLostCert,
     UpTitle, UpProgress, UpDone, UpFailed, ServerOffline, HistoryUnavailable, AgoSuffix,
-    ExitCode,
     // Palette: more actions and where a row comes from.
     ActQuit, ActEditConfig, ActCloseSession, ActRenameTab, ActRenameSession,
     PalSession, PalTab, PalPane, PalLayout, PalSetting, PalHost, PalHostOpen, PalLayoutOpen,
@@ -201,6 +202,9 @@ keys! {
     PalServer,
     // Palette: the row that lists the keys.
     PalKeys,
+    // Why it is so, in the server's own words (i18n/reason.rs).
+    WhyRestored, WhyWhich, WhyNoStart, WhyNoStartFor, WhyPaneClosed, WhyStoppedEarly, WhyStopped, WhyStoppedAfter,
+    WhyRestart, WhyRestartGoOn, WhyRestartGone,
     // Fleets (chrome/fleet.rs).
     ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlQueuedUntil, FlStartingNow, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned, FlPick, FlPickTitle, FlPickHint, FlPicked, FlUnlisted, FlPickAll, FlPickNone, FlBack, FlTake, FlAlso, FlAlsoMany, FlHas, FlTakeAskOne, FlTakeAsk, FlTookOne, FlTook, FlLeaveAsk, FlLeaveBody, FlLeaveYes, FlLeft, FlLeftTitle, FlOnMachine,
 }
@@ -294,6 +298,22 @@ pub fn f(k: K, args: &[&str]) -> String {
     let mut s = String::with_capacity(t(k).len() + 16);
     fmt_into(&mut s, k, args);
     s
+}
+
+/// A length of time in whole seconds: "42s", "3m 05s", "1h 02m". Written the same way wherever
+/// the window says how long something took.
+pub fn duration(s: u64) -> String {
+    match s {
+        0..60 => f(K::DurS, &[&s.to_string()]),
+        60..3600 => f(
+            K::DurMinS,
+            &[&(s / 60).to_string(), &format!("{:02}", s % 60)],
+        ),
+        _ => f(
+            K::DurHMin,
+            &[&(s / 3600).to_string(), &format!("{:02}", (s / 60) % 60)],
+        ),
+    }
 }
 
 /// The palette title for a built-in action, by action name.

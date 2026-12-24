@@ -184,7 +184,7 @@ A command typed with a leading space is never recorded.
 | `domain.pick` | New tab on an SSH host: a registered server, a ~/.ssh/config host or a plain shell |
 | `fleet.open` | Fleets: what several agents made of one task, side by side; look at one, merge it, clean up |
 | `agents.overview` | Agents overview: every agent pane with its state, what it waits for, last line and time |
-| `agents.next` | Go to the next agent that waits for you |
+| `agents.next` | Go to the next pane that waits for you, then to failures nobody has seen |
 
 ## Default keymap
 

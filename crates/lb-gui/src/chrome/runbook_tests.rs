@@ -102,8 +102,8 @@ fn rows_show_every_state() {
     for mark in ["✓", "✗", "▶", "·", "-"] {
         assert!(p.texts().contains(&mark), "mark {mark}");
     }
-    assert!(p.has_text("1.2 s"), "ok duration");
-    assert!(p.has_text("exit 2 · 0.3 s"), "failed exit code and time");
+    assert!(p.has_text("1.2s"), "ok duration");
+    assert!(p.has_text("exit 2 · 0.3s"), "failed exit code and time");
     assert!(p.has_text("running"));
     assert!(p.has_text("pending"));
     assert!(p.has_text("skipped"));
@@ -116,8 +116,7 @@ fn rows_show_every_state() {
             if *c == t.selected && r.y <= my && r.bottom() > my)),
         "running row highlight"
     );
-    let failed = readable(t.failed, t.sidebar, t.text);
-    assert!(contrast(failed, t.sidebar) >= crate::theme::contrast::MIN_TEXT);
+    let failed = t.ink(StatusState::Failed);
     let colour_of = |s: &str| {
         p.ops.iter().find_map(|o| match o {
             Op::Text(_, _, x, _, _, c) if x == s => Some(*c),
@@ -125,21 +124,8 @@ fn rows_show_every_state() {
         })
     };
     assert_eq!(colour_of("test"), Some(failed));
-    assert_eq!(colour_of("exit 2 · 0.3 s"), Some(failed));
+    assert_eq!(colour_of("exit 2 · 0.3s"), Some(failed));
     assert_eq!(p.clip_depth, 0);
-}
-
-#[test]
-fn failed_colour_is_readable_in_every_theme() {
-    for th in crate::theme::presets::all() {
-        let t = Resolved::from_theme(&th);
-        let c = readable(t.failed, t.sidebar, t.text);
-        assert!(
-            contrast(c, t.sidebar) >= crate::theme::contrast::MIN_TEXT,
-            "{}",
-            th.name
-        );
-    }
 }
 
 #[test]
@@ -310,8 +296,8 @@ fn a11y_lists_the_steps() {
     frame(&mut c, &st, &Input::default());
     let snap = c.runbook.a11y_view().unwrap();
     assert_eq!(snap.rows.len(), 5);
-    assert_eq!(snap.rows[0], ("1. build".to_string(), "1.2 s".to_string()));
-    assert_eq!(snap.rows[1].1, "exit 2 · 0.3 s");
+    assert_eq!(snap.rows[0], ("1. build".to_string(), "1.2s".to_string()));
+    assert_eq!(snap.rows[1].1, "exit 2 · 0.3s");
     assert_eq!(snap.running, Some(2));
     let mut nodes = Vec::new();
     let (list, focus) = a11y_nodes(&snap, 2.0, &mut nodes);

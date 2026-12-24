@@ -28,10 +28,27 @@ pub const FONT_LG: f32 = 15.0;
 pub const DOT: f32 = 6.0;
 pub const ICON: f32 = 14.0;
 
+/// Buttons at the foot of a panel or a question, and those in a header.
+pub const BTN_H: f32 = 32.0;
+pub const HEADER_BTN_H: f32 = 28.0;
+
+/// Panels with a list of rows, and those with more to show beside the rows or in them.
 pub const PALETTE_W: f32 = 600.0;
+pub const WIDE_W: f32 = 720.0;
 pub const PALETTE_MAX_ROWS: usize = 9;
+/// Instead of the rows, when there are none: the room for one sentence.
+pub const EMPTY_H: f32 = 48.0;
 pub const ACTIVITY_W: f32 = 380.0;
 pub const SETTINGS_W: f32 = 560.0;
+
+/// The room of a panel with a list: `w` wide if the window is, below one line for all of them, so
+/// that nothing jumps when one gives way to another. Its height is the most there is.
+pub fn list_place(win: Rect, w: f32) -> Rect {
+    let w = w.min(win.w - 48.0).max(200.0).round();
+    let top = (win.y + (win.h * 0.12).clamp(44.0, 100.0)).round();
+    let x = (win.x + (win.w - w) * 0.5).round();
+    Rect::new(x, top, w, (win.y + win.h - top - 12.0).max(0.0))
+}
 
 /// Wheel convention: `Input::scroll` is logical px, positive = wheel up / two-finger swipe
 /// down (content moves toward the top). Returns how far to move a scroll offset, in px,

@@ -406,11 +406,11 @@ pub use complex::{Fit, ShapedCluster, script_is_rtl, shaping_script};
 #[cfg(all(unix, not(target_os = "macos")))]
 mod linux;
 #[cfg(all(unix, not(target_os = "macos")))]
-use linux::{FALLBACK_FILES, MONO_SETS, UI_FONT};
+use linux::{FALLBACK_FILES, MONO_SETS, UI_FONT, UI_WIDE};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{FALLBACK_FILES, MONO_SETS, UI_FONT};
+use windows::{FALLBACK_FILES, MONO_SETS, UI_FONT, UI_WIDE};
 #[cfg(not(any(unix, windows)))]
 const FALLBACK_FILES: &[&str] = &[];
 
@@ -421,6 +421,17 @@ const UI_FONT: &[&str] = &[
 ];
 #[cfg(not(any(unix, windows)))]
 const UI_FONT: &[&str] = &[];
+
+/// The wide letters that go with [`UI_FONT`] (Korean, Chinese characters, kana): file and face for the
+/// weights regular, medium and bold. Without them a Korean title is as thin as the text below it.
+#[cfg(target_os = "macos")]
+const UI_WIDE: &[[(&str, u32); 3]] = &[[
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0),
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 2),
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 4),
+]];
+#[cfg(not(any(unix, windows)))]
+const UI_WIDE: &[[(&str, u32); 3]] = &[];
 
 const DEFAULT_MONO: &[&str] = &[
     "JetBrains Mono",
@@ -448,6 +459,8 @@ pub struct Fonts {
     /// glyph misses every face loaded so far (startup perf), in the same order as before.
     pending_fallback: usize,
     ui: [Option<usize>; 3],
+    /// The faces of [`UI_WIDE`], opened when the first such letter is drawn.
+    ui_wide: Option<[Option<usize>; 3]>,
     db: Option<Arc<fontdb::Database>>,
     /// Faces from the full system DB already tried (by path+index), to avoid reloading.
     tried: HashMap<(PathBuf, u32), Option<usize>>,
@@ -497,6 +510,7 @@ impl Fonts {
             fallback: Vec::new(),
             pending_fallback: 0,
             ui: [None; 3],
+            ui_wide: None,
             db,
             tried: HashMap::new(),
             char_face: HashMap::new(),
@@ -1690,6 +1704,26 @@ impl Fonts {
         self.raster_cell(face, g, style, cells, grid)
     }
 
+    /// The face for wide letters in UI text of the weight `wi`.
+    fn ui_wide(&mut self, wi: usize) -> Option<usize> {
+        if self.ui_wide.is_none() {
+            let mut found = [None; 3];
+            for set in UI_WIDE {
+                let mut last = None;
+                for (i, (file, face)) in set.iter().enumerate() {
+                    // Without that weight, the one before it.
+                    last = self.load_path(Path::new(file), *face, &[]).or(last);
+                    found[i] = last;
+                }
+                if last.is_some() {
+                    break;
+                }
+            }
+            self.ui_wide = Some(found);
+        }
+        self.ui_wide.and_then(|f| f[wi])
+    }
+
     /// UI text glyph lookup.
     pub fn ui_glyph(&mut self, c: char, weight: UiWeight) -> Option<(usize, u16)> {
         if let Some(r) = self.ui_glyph.get(&(c, weight)) {
@@ -1702,6 +1736,18 @@ impl Fonts {
         };
         let mut r = None;
         if let Some(fi) = self.ui[wi] {
+            let g = self.face_has(fi, c);
+            if g != 0 {
+                r = Some((fi, g));
+            }
+        }
+        // Not the terminal's font, which may be a monospace one with Korean letters of its own.
+        let wide = unicode_width::UnicodeWidthChar::width(c) == Some(2);
+        if r.is_none()
+            && wide
+            && !default_emoji_presentation(c)
+            && let Some(fi) = self.ui_wide(wi)
+        {
             let g = self.face_has(fi, c);
             if g != 0 {
                 r = Some((fi, g));
@@ -1881,6 +1927,36 @@ mod tests {
                 .find_by_id(swash::StringId::Family, None)
                 .map(|s| s.to_string())
         })
+    }
+
+    /// A Korean title is heavier than the text below it, like a Latin one, whatever the terminal's font has.
+    #[test]
+    fn korean_in_the_window_has_the_three_weights() {
+        let mut fonts = Fonts::new("Menlo", 14.0, None);
+        let weights = [UiWeight::Regular, UiWeight::Medium, UiWeight::Bold];
+        if fonts.ui_wide(0).is_none() || fonts.ui_wide(1) == fonts.ui_wide(0) {
+            eprintln!("skipping korean_in_the_window_has_the_three_weights: no such font here");
+            return;
+        }
+        for c in ['가', '설', '日'] {
+            let ink = weights.map(|w| {
+                let (face, g) = fonts.ui_glyph(c, w).expect("a face has it");
+                let r = fonts.raster_ui(face, g, 48.0, 0.0).expect("it is drawn");
+                r.data.iter().map(|a| u32::from(*a)).sum::<u32>()
+            });
+            assert!(ink[0] < ink[1], "{c}: medium {ink:?}");
+            assert!(ink[1] <= ink[2], "{c}: bold {ink:?}");
+        }
+        // Whatever else the window writes comes from its own font, if that has it.
+        let own = fonts.ui[1].expect("a font for the window");
+        for c in ['A', '⌘'] {
+            if fonts.face_has(own, c) != 0 {
+                let from = fonts.ui_glyph(c, UiWeight::Medium).map(|r| r.0);
+                assert_eq!(from, Some(own), "{c}");
+            }
+        }
+        let emoji = fonts.ui_glyph('😀', UiWeight::Medium).map(|r| r.0);
+        assert!(emoji.is_none() || emoji.is_some_and(|fi| fonts.faces[fi].color));
     }
 
     #[test]

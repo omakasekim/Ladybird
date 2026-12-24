@@ -299,7 +299,7 @@ fn picker_sig(cx: &Ctx) -> u64 {
             p.title.hash(&mut h);
             p.label.hash(&mut h);
             p.cwd.hash(&mut h);
-            data::rank(p.status.state).hash(&mut h);
+            data::rank(data::sign(sv, p)).hash(&mut h);
         }
     }
     h.finish()
@@ -769,7 +769,7 @@ impl Finder {
                     let mut it = Item::new(s.name.as_str(), detail, Act::Focus(f));
                     let mut best = StatusState::Idle;
                     for t in &s.tabs {
-                        let ts = data::tab_status(t, sv);
+                        let ts = data::tab_state(t, sv);
                         if data::rank(ts) > data::rank(best) {
                             best = ts;
                         }
@@ -792,7 +792,7 @@ impl Finder {
                     }
                     if let Some(f) = data::focus_tab(sv, s, t) {
                         let mut it = Item::new(title, detail.clone(), Act::Focus(f));
-                        it.status = Some(data::tab_status(t, sv));
+                        it.status = Some(data::tab_state(t, sv));
                         it.kind = Some(K::PalTab);
                         // With several panes each has its own row.
                         if single && let Some(a) = pane.and_then(|p| p.agent) {
@@ -823,7 +823,7 @@ impl Finder {
                                 it.hay.push_str(&g.repo);
                             }
                             it.preview_key = Some(format!("{}/{}", sv.id, id));
-                            it.status = Some(p.status.state);
+                            it.status = Some(data::sign(sv, p));
                             it.agent = p.agent.is_some();
                             if let Some(a) = p.agent {
                                 it.hay.push(' ');
@@ -849,13 +849,11 @@ impl Finder {
     }
 
     fn build_context(&mut self, cx: &Ctx) {
-        let cwd = cx
-            .state
-            .focus
-            .as_ref()
-            .and_then(|f| cx.state.servers.get(&f.server)?.panes.get(&f.pane))
-            .map(|p| p.cwd.clone())
-            .unwrap_or_default();
+        let focus = cx.state.focus.as_ref();
+        let cwd = focus.and_then(|f| {
+            let sv = cx.state.servers.get(&f.server)?;
+            Some(data::short_path(sv, &sv.panes.get(&f.pane)?.cwd))
+        });
         let mut a = Item::new(
             i18n::t(K::CtxLastOutput),
             "",
@@ -867,7 +865,7 @@ impl Finder {
         self.items.push(a);
         self.items.push(Item::new(
             i18n::t(K::CtxCwd),
-            cwd,
+            cwd.unwrap_or_default(),
             Act::What(ContextWhat::Cwd),
         ));
         self.items.push(Item::new(
@@ -884,10 +882,9 @@ impl Finder {
                 if focus.is_some_and(|f| f.server == sv.id && &f.pane == id) {
                     continue;
                 }
+                let several = cx.state.servers.len() > 1;
                 let detail = match data::locate(sv, id) {
-                    Some((s, t)) => {
-                        format!("{} · {} · {}", data::tab_title(t, sv), s.name, sv.name)
-                    }
+                    Some((s, t)) => data::place(sv, p, s, t, several),
                     None => sv.name.clone(),
                 };
                 let mut it = Item::new(
@@ -895,7 +892,7 @@ impl Finder {
                     detail,
                     Act::Target(sv.id.clone(), id.clone()),
                 );
-                it.status = Some(p.status.state);
+                it.status = Some(data::sign(sv, p));
                 it.agent = p.agent.is_some();
                 self.items.push(it);
             }
@@ -911,28 +908,34 @@ impl Finder {
         } else {
             i18n::t(K::HistoryEmpty).into()
         };
+        // The commands are those of the server that the pane in view is on.
+        let focus = cx.state.focus.as_ref();
+        let sv = focus.and_then(|f| cx.state.servers.get(&f.server));
         for r in &h.rows {
             let title = history_title(&r.command);
-            let mut detail = String::new();
-            if let Some(cwd) = r.cwd.as_deref().filter(|c| !c.is_empty()) {
-                detail.push_str(cwd);
-                detail.push_str(" · ");
-            }
+            let cwd = r.cwd.as_deref().filter(|c| !c.is_empty());
+            let dir = cwd.map(|c| sv.map_or_else(|| c.to_owned(), |s| data::short_path(s, c)));
             let at = (r.start.max(0) / 1000) as u64;
-            detail.push_str(&data::ago_phrase(cx.state.now, at));
-            if let Some(code) = r.exit.filter(|c| *c != 0) {
-                detail.push_str(" · ");
-                detail.push_str(&i18n::f(K::ExitCode, &[&code.to_string()]));
-            }
-            if let Some(n) = r.count.filter(|n| *n > 1) {
-                detail.push_str(&format!(" · {n}×"));
-            }
+            // That it failed comes first: a narrow window cuts the end.
+            let failed = r.exit.filter(|c| *c != 0);
+            let parts = [
+                failed.map(|c| i18n::f(K::AtFailed, &[&c.to_string()])),
+                dir.clone(),
+                Some(data::ago_phrase(cx.state.now, at)),
+                r.count.filter(|n| *n > 1).map(|n| format!("{n}×")),
+            ];
+            let detail = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let mut it = Item::new(title, detail, Act::Command(r.command.clone()));
             it.hay.clear();
             it.hay.push_str(&r.command);
-            if let Some(cwd) = &r.cwd {
+            // By its folder, however one writes it.
+            for d in dir
+                .as_deref()
+                .into_iter()
+                .chain(cwd.filter(|c| Some(*c) != dir.as_deref()))
+            {
                 it.hay.push(' ');
-                it.hay.push_str(cwd);
+                it.hay.push_str(d);
             }
             self.items.push(it);
         }
@@ -1246,11 +1249,10 @@ impl Finder {
         };
         let has_recents = is_palette && self.matcher.is_empty() && self.recent_count > 0;
 
-        let w = PALETTE_W.min(win.w - 48.0).max(200.0);
+        let place = list_place(win, PALETTE_W);
+        let w = place.w;
         let head_h = title.map_or(0.0, |_| TITLE_ROW);
-        let panel_y = (win.y + (win.h * 0.16).max(56.0)).round();
-        let max_body_h =
-            (win.bottom() - panel_y - head_h - INPUT_ROW - HAIRLINE - 8.0).max(ROW + 8.0);
+        let max_body_h = (place.h - head_h - INPUT_ROW - HAIRLINE).max(ROW + 8.0);
 
         let mut visible = n.min(base_max_rows);
         let mut show_recent_header = has_recents && self.list.top == 0;
@@ -1270,13 +1272,13 @@ impl Finder {
         let body_h = if !list {
             0.0
         } else if n == 0 {
-            ROW + 8.0
+            EMPTY_H
         } else {
             visible as f32 * ROW + header_h + preview_h + 8.0
         };
         let raw_h = head_h + INPUT_ROW + if list { HAIRLINE + body_h } else { 0.0 };
-        let h = raw_h.min((win.bottom() - panel_y).max(0.0));
-        let panel = Rect::new((win.x + (win.w - w) * 0.5).round(), panel_y, w.round(), h);
+        let h = raw_h.min((win.bottom() - place.y).max(0.0));
+        let panel = Rect::new(place.x, place.y, w, h);
         self.panel = panel;
         widgets::panel(cx.p, panel, t);
 
@@ -1346,7 +1348,7 @@ impl Finder {
             let hr = Rect::new(panel.x + 8.0, cur_y, panel.w - 16.0, HEADER_ROW);
             let lh_xs = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
             cx.p.text(
-                hr.x + 12.0,
+                hr.x + 8.0,
                 hr.center_v(lh_xs) + 2.0,
                 i18n::t(K::Recent),
                 FONT_XS,
@@ -1393,18 +1395,18 @@ impl Finder {
                 self.list.selected = ri;
                 out = Outcome::Chosen(ii as usize);
             }
-            let mut x = top_r.x + 12.0;
+            // Marks stand under the sign of the search field, words under its text or, without a mark, under
+            // the title.
+            let mut x = top_r.x + 8.0;
             let cy = top_r.y + top_r.h * 0.5;
-            // Dots and agent marks stand in one column.
-            let mid = x + 6.0;
+            let mid = x + ICON * 0.5;
             if item.agent {
                 let c = item.status.map_or(t.text_muted, |s| status_or_muted(t, s));
                 cx.p.icon(Rect::new(mid - 7.0, cy - 7.0, 14.0, 14.0), Icon::Agent, c);
                 x += 24.0;
             } else if let Some(s) = item.status {
-                if s == StatusState::Idle {
-                    widgets::dot(cx.p, mid, cy, DOT, t.idle, None);
-                } else {
+                // A pane where nothing happens has no sign, as in the sidebar; its place stays.
+                if s != StatusState::Idle {
                     widgets::dot(cx.p, mid, cy, DOT, t.status(s), None);
                 }
                 x += 24.0;
@@ -1414,7 +1416,7 @@ impl Finder {
             } else {
                 widgets::key_hint(cx.p, cx.m, top_r.right() - 8.0, cy, &item.hint, t) + 12.0
             };
-            let avail = top_r.right() - 12.0 - hint_w - x;
+            let avail = top_r.right() - 8.0 - hint_w - x;
             // History rows are commands.
             let title_weight = match item.act {
                 Act::Command(_) => Weight::Mono,
@@ -1446,7 +1448,7 @@ impl Finder {
             }
             if is_selected && is_picker && self.preview_count > 0 {
                 let px = x;
-                let p_avail = top_r.right() - 12.0 - px;
+                let p_avail = top_r.right() - 8.0 - px;
                 for (k, line) in self
                     .preview_lines
                     .iter()
@@ -1618,7 +1620,13 @@ mod tests {
                 Some(0),
                 5_000,
             ),
-            row(1, "cargo build --release", "/repo", Some(0), 1_000),
+            row(
+                1,
+                "cargo build --release",
+                "/Users/me/code/api",
+                Some(0),
+                1_000,
+            ),
         ];
         st.history.generation = 1;
         st.overlays.history = true;
@@ -1651,8 +1659,9 @@ mod tests {
         assert_eq!(shown[4], "cargo build --release");
         assert!(p.has_text("git status"), "{:?}", p.texts());
         assert!(p.has_text("/repo · now"), "{:?}", p.texts());
-        assert!(p.has_text("/repo · 3m ago · ✕ exit 101"), "{:?}", p.texts());
+        assert!(p.has_text("exit 101 · /repo · 3m ago"), "{:?}", p.texts());
         assert!(p.has_text("/tmp · 1h ago"), "{:?}", p.texts());
+        assert!(p.has_text("~/code/api · 2h ago"), "{:?}", p.texts());
         assert!(
             !p.texts().iter().any(|t| t.contains("exit 0")),
             "success has no exit mark"
@@ -1683,6 +1692,17 @@ mod tests {
                 open: false
             }
         )));
+    }
+
+    #[test]
+    fn history_is_found_by_folder() {
+        let st = hist_state();
+        for folder in ["~/code/api", "/Users/me/code/api"] {
+            let mut h = H::new();
+            h.frame(&st, S::History, &Input::default());
+            h.frame(&st, S::History, &typed(folder));
+            assert_eq!(h.f.shown().collect::<Vec<_>>(), ["cargo build --release"]);
+        }
     }
 
     #[test]
@@ -2086,6 +2106,7 @@ mod tests {
         let mut h = H::new();
         let (p, _) = h.frame(&st, S::Context(ContextPick::Copy), &Input::default());
         assert!(p.has_text("Copy context"));
+        assert!(p.has_text("~/code/ladybird"), "{:?}", p.texts());
         assert_eq!(h.f.shown().count(), 3);
         h.frame(&st, S::Context(ContextPick::Copy), &key(Key::Down));
         let (_, out) = h.frame(&st, S::Context(ContextPick::Copy), &key(Key::Enter));

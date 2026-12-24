@@ -36,8 +36,19 @@ pub enum AiMsg {
         /// The model sent nothing.
         empty: bool,
     },
-    /// The request failed (one line, already user-facing).
-    Error(String),
+    /// The request failed.
+    Error(lb_ai::Error),
+}
+
+/// What went wrong in the user's language, for what users meet; the technical part stays as it is.
+/// Only on the thread that draws: a language belongs to a thread.
+fn error_text(e: &lb_ai::Error) -> String {
+    match e {
+        lb_ai::Error::Disabled => i18n::t(K::AiOff).to_owned(),
+        lb_ai::Error::Connect(m) => i18n::f(K::AiConnect, &[m]),
+        lb_ai::Error::Timeout => i18n::t(K::AiTimeout).to_owned(),
+        e => e.to_string(),
+    }
 }
 
 /// The worker: ask the model about `ctx` and stream the answer through `send`. Blocks until
@@ -66,7 +77,7 @@ pub(crate) fn run(
             empty: answer.trim().is_empty(),
         }),
         Err(lb_ai::Error::Cancelled) => {}
-        Err(e) => send(AiMsg::Error(e.to_string())),
+        Err(e) => send(AiMsg::Error(e)),
     }
 }
 
@@ -102,9 +113,9 @@ impl App {
         };
         let cfg = self.ai_config();
         let refused = if !cfg.enabled {
-            Some(lb_ai::Error::Disabled.to_string())
+            Some(error_text(&lb_ai::Error::Disabled))
         } else {
-            lb_ai::resolve(&cfg).err().map(|e| e.to_string())
+            lb_ai::resolve(&cfg).err().map(|e| error_text(&e))
         };
         if let Some(e) = refused {
             view.busy = false;
@@ -189,7 +200,7 @@ impl App {
         }
     }
 
-    /// "Copy suggested command": type it into the focused pane WITHOUT running it (no CR/LF,
+    /// "Paste command": type it into the focused pane WITHOUT running it (no CR/LF,
     /// no control characters; bracketed when the pane asks for it).
     pub(crate) fn ai_paste(&mut self, text: &str) {
         self.ai_close();
@@ -221,7 +232,7 @@ pub(crate) fn apply(v: &mut AiView, m: AiMsg) {
         }
         AiMsg::Error(e) => {
             v.busy = false;
-            v.error = Some(crate::chrome::ai::one_line(&e));
+            v.error = Some(crate::chrome::ai::one_line(&error_text(&e)));
         }
     }
 }
@@ -347,14 +358,14 @@ mod tests {
             &mut |m| got.push(m),
         );
         assert!(
-            matches!(got.as_slice(), [AiMsg::Error(e)] if e.contains("cannot reach")),
+            matches!(got.as_slice(), [AiMsg::Error(lb_ai::Error::Connect(_))]),
             "{got:?}"
         );
         // Disabled never connects.
         let mut got = Vec::new();
         let off = lb_ai::AiConfig::default();
         run(&off, &ctx(), &cancel, &mut |m| got.push(m));
-        assert!(matches!(got.as_slice(), [AiMsg::Error(e)] if e.contains("local AI is off")));
+        assert_eq!(got, [AiMsg::Error(lb_ai::Error::Disabled)]);
         // Cancelled before it starts: nothing at all.
         let cancel = AtomicBool::new(true);
         let mut got = Vec::new();
@@ -385,8 +396,29 @@ mod tests {
             },
         );
         assert_eq!(v.error.as_deref(), Some("The model gave no answer"));
-        apply(&mut v, AiMsg::Error("line one\nline two\x1b".into()));
-        assert_eq!(v.error.as_deref(), Some("line one line two"));
+        let said = |v: &mut AiView, e| {
+            apply(v, AiMsg::Error(e));
+            v.error.clone().unwrap_or_default()
+        };
+        let e = lb_ai::Error::Model("line one\nline two\x1b".into());
+        assert_eq!(said(&mut v, e), "model server: line one line two");
+        // What users meet is said in their language.
+        let refused = || lb_ai::Error::Connect("connection refused".into());
+        assert_eq!(
+            said(&mut v, refused()),
+            "Cannot reach the model server: connection refused"
+        );
+        let before = i18n::current();
+        i18n::set(i18n::Locale::Ko);
+        assert_eq!(
+            said(&mut v, refused()),
+            "모델 서버에 연결할 수 없음: connection refused"
+        );
+        for e in [lb_ai::Error::Disabled, lb_ai::Error::Timeout] {
+            let s = said(&mut v, e);
+            assert!(!s.contains("server") && !s.contains("off"), "{s}");
+        }
+        i18n::set(before);
 
         let err = |code, m: &str| RpcError {
             code,

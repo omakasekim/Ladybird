@@ -712,8 +712,7 @@ fn narrow(what: &str) -> Scene {
     sc
 }
 
-/// Agent awareness (v0.6): attention badges on the sidebar's pane rows and the accent mark on
-/// background tabs that have one.
+/// Every kind of news about panes: in the sidebar with the reason beside it, and as signs on the tabs.
 fn attention(th: Th) -> Scene {
     use lb_proto::model::{Attention, Need};
     let mut sc = chrome(th, 1.0);
@@ -963,6 +962,13 @@ pub fn all() -> Vec<Scene> {
         ("welcome", Th::Dark, Locale::Ko, SIZE),
         ("tab-tip", Th::Light, Locale::Ko, SIZE),
         ("badge-tip", Th::Dark, Locale::En, SIZE),
+        ("sidebar", Th::Light, Locale::Ko, SIZE),
+        ("sidebar-one", Th::Dark, Locale::En, SIZE),
+        ("mode", Th::Dark, Locale::En, SIZE),
+        ("mode-status", Th::Light, Locale::En, SIZE),
+        ("activity", Th::Dark, Locale::Ko, NARROW),
+        ("ai-error", Th::Light, Locale::En, SIZE),
+        ("config-error", Th::Dark, Locale::Ko, SIZE),
     ] {
         v.push(ui(name, th, locale, size));
     }

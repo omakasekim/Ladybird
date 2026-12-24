@@ -11,8 +11,9 @@ use crate::chrome::widgets::hit;
 use crate::i18n::{self, K};
 use crate::render::mono;
 use crate::theme::contrast::{MIN_TEXT, over};
-use crate::theme::{Resolved, contrast, mix, with_alpha};
+use crate::theme::{Resolved, mix, readable, with_alpha};
 use crate::ui::{Icon, Rect, Rgba, Weight};
+use lb_proto::model::StatusState;
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -62,10 +63,7 @@ fn tok_color(t: &Resolved, k: Tok) -> Rgba {
 
 /// `c`, moved toward `text` only as far as it takes to read on every one of `on`.
 pub(super) fn readable_on(c: Rgba, on: &[Rgba], text: Rgba) -> Rgba {
-    (0..=10)
-        .map(|i| mix(c, text, i as f32 / 10.0))
-        .find(|&m| on.iter().all(|&bg| contrast(m, bg) >= MIN_TEXT))
-        .unwrap_or(text)
+    readable(c, on, text, MIN_TEXT)
 }
 
 /// Colours of one kind of row.
@@ -112,7 +110,7 @@ pub(crate) struct Palette {
     pub(super) ctx: Side,
     pub(super) add: Side,
     pub(super) del: Side,
-    /// Hunk headers: background, position, section.
+    /// Hunk headers: background, their text, the text under the pointer.
     head: (Rgba, Rgba, Rgba),
 }
 
@@ -124,11 +122,7 @@ impl Palette {
             ctx: Side::new(t, None),
             add: Side::new(t, Some(add_color(t))),
             del: Side::new(t, Some(del_color(t))),
-            head: (
-                head,
-                readable_on(t.text_muted, &[head], t.text),
-                readable_on(t.accent, &[head], t.text),
-            ),
+            head: (head, readable_on(t.text_muted, &[head], t.text), t.text),
         }
     }
 
@@ -406,12 +400,12 @@ impl ReviewView {
                         act = Some(RowAct::Expand);
                     }
                     let s = i18n::f(K::RvMoreLines, &[&n.to_string()]);
-                    let c = readable_on(cx.t.accent, &[cx.t.surface], cx.t.text);
+                    let c = if h.hover { cx.t.text } else { cx.t.text_muted };
                     note(cx, rr, ty, &s, Weight::Medium, c);
                 }
                 Row::Cut(n) => {
                     let s = i18n::f(K::RvCutLines, &[&n.to_string()]);
-                    let c = readable_on(cx.t.waiting, &[cx.t.surface], cx.t.text);
+                    let c = cx.t.ink(StatusState::Waiting);
                     note(cx, rr, ty, &s, Weight::Medium, c);
                 }
                 Row::Binary | Row::NoText => {
@@ -521,7 +515,7 @@ impl ReviewView {
         hi: usize,
         pal: &Palette,
     ) -> Option<RowAct> {
-        let (bg, muted, accent) = pal.head;
+        let (bg, muted, strong) = pal.head;
         cx.p.rect(rr, 0.0, bg);
         let h = &file.hunks[hi];
         let mut act = None;
@@ -546,7 +540,7 @@ impl ReviewView {
             let w = cx.m.width(cx.p, &s, FONT_XS, Weight::Medium);
             if !s.is_empty() && w < room * 0.5 {
                 let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
-                let c = if over { accent } else { muted };
+                let c = if over { strong } else { muted };
                 cx.p.text(
                     rr.right() - w - 10.0,
                     rr.center_v(lh),
@@ -701,6 +695,7 @@ pub(crate) fn fit_path(path: &str, cols: usize) -> String {
 mod tests {
     use super::*;
     use crate::review::lex::{Lang, State, spans};
+    use crate::theme::contrast;
 
     fn themes() -> Vec<Resolved> {
         crate::theme::builtin()

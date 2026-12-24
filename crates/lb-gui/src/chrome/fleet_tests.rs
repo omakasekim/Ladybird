@@ -1,5 +1,5 @@
 use super::*;
-use crate::chrome::testing::{Recorder, fixture, fleets, overlay_frame};
+use crate::chrome::testing::{Op, Recorder, fixture, fleets, overlay_frame};
 
 fn state() -> AppState {
     let mut st = fixture();
@@ -180,7 +180,7 @@ fn left_and_right_switch_fleets() {
     let r = b.idle();
     assert!(r.has_text("f1") && r.has_text("2/2") && r.has_text("2h 01m"));
     assert!(
-        r.has_text("no result after 2h · no changes"),
+        r.has_text("stopped after 120 min · no changes"),
         "{:?}",
         r.texts()
     );
@@ -193,7 +193,17 @@ fn left_and_right_switch_fleets() {
     assert!(b.idle().has_text("f2"));
     b.st.fleets.list.clear();
     let r = b.idle();
-    assert!(r.has_text("No fleets. Start one in a terminal: lb fleet run"));
+    assert!(r.has_text("No fleets. Start one in a terminal: "));
+    // The command looks like one, and is read as part of the sentence.
+    let mono = r
+        .ops
+        .iter()
+        .any(|o| matches!(o, Op::Text(_, _, s, _, Weight::Mono, _) if s == "lb fleet run"));
+    assert!(mono, "{:?}", r.texts());
+    assert_eq!(
+        b.v.a11y_view(&b.st).status,
+        "No fleets. Start one in a terminal: lb fleet run"
+    );
     b.key(Key::Enter);
 }
 

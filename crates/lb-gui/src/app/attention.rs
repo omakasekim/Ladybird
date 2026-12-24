@@ -46,9 +46,11 @@ impl App {
         self.redraw();
     }
 
-    /// After any model change: ack the focused pane, keep the overview's lines fresh.
+    /// After any model change: ack the focused pane, keep the overview's lines and the Dock's number
+    /// fresh.
     pub(crate) fn after_attention(&mut self) {
         self.ack_focused();
+        self.update_badge();
         self.refresh_agent_lines(false);
     }
 
@@ -75,6 +77,7 @@ impl App {
         p.attention.unread = false;
         p.attention.bell = false;
         p.attention.finished = None;
+        self.update_badge();
         let now = Instant::now();
         if let Some((s, id, at)) = &self.attn.last_ack
             && *s == f.server

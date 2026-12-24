@@ -328,8 +328,7 @@ impl Builder {
                 let id = id_of(&["tab", &sv.id, &s.id, &t.id]);
                 let mut node = Node::new(Role::Tab);
                 node.set_label(data::tab_title(t, sv));
-                let status = data::tab_status(t, sv);
-                node.set_description(i18n::status(status));
+                node.set_description(i18n::status(data::tab_state(t, sv)));
                 let selected = st.focus.as_ref().is_some_and(|f| f.tab == t.id);
                 node.set_selected(selected);
                 node.set_position_in_set(i + 1);
@@ -362,10 +361,9 @@ impl Builder {
             let name = pane.map_or(p.id.as_str(), data::pane_name);
             let mut node = Node::new(Role::Terminal);
             match pane {
-                Some(pn) => node.set_label(i18n::f(
-                    K::AxPaneLabel,
-                    &[name, i18n::status(pn.status.state)],
-                )),
+                Some(pn) => {
+                    node.set_label(i18n::f(K::AxPaneLabel, &[name, data::state_word(pn)]));
+                }
                 None => node.set_label(name),
             }
             if let Some(pn) = pane {
@@ -374,11 +372,11 @@ impl Builder {
                 if let Some(b) = crate::chrome::agents::Badge::of(&pn.attention) {
                     b.text(&mut d);
                 }
-                if let Some(reason) = pn.status.reason.as_deref().filter(|r| !r.is_empty()) {
+                if let Some(why) = crate::chrome::agents::said(pn) {
                     if !d.is_empty() {
                         d.push_str(" · ");
                     }
-                    d.push_str(reason);
+                    d.push_str(&why);
                 }
                 if !d.is_empty() {
                     node.set_description(d);
@@ -437,7 +435,7 @@ impl Builder {
     }
 
     /// "Commands in {pane}": one group per block, named by the command, described by its exit
-    /// status and run time ("exit 1 · 2.4 s"); pressing one jumps to it.
+    /// status and run time ("exit 1 · 2.4s"); pressing one jumps to it.
     fn blocks(
         &mut self,
         p: &PaneSnap,
@@ -505,7 +503,7 @@ impl Builder {
         if let Some(s) = &ai.suggested {
             let id = id_of(&["ai", "copy"]);
             let mut b = Node::new(Role::Button);
-            b.set_label(i18n::t(K::AiCopyCommand));
+            b.set_label(i18n::t(K::AiPasteCommand));
             b.set_description(crate::chrome::ai::paste_text(s));
             b.add_action(Action::Click);
             self.targets
@@ -709,23 +707,20 @@ impl Builder {
         if st.overlays.activity {
             let mut list = Node::new(Role::ListBox);
             list.set_label(i18n::t(K::Activity));
-            let n = st.activity.len().min(ACTIVITY_MAX);
+            let (entries, _) = crate::chrome::activity::entries(st);
+            let n = entries.len().min(ACTIVITY_MAX);
             let mut focus = None;
-            for (i, a) in st.activity.iter().take(n).enumerate() {
+            for (i, e) in entries.into_iter().take(n).enumerate() {
                 let id = id_of(&["activity", &i.to_string()]);
                 let mut o = Node::new(Role::ListBoxOption);
-                o.set_label(a.title.as_str());
-                if !a.body.is_empty() {
-                    o.set_description(a.body.as_str());
+                o.set_label(e.title.as_ref());
+                if !e.body.is_empty() {
+                    o.set_description(e.body.as_ref());
                 }
                 o.set_position_in_set(i + 1);
                 o.set_size_of_set(n);
                 o.set_selected(i == selected);
-                if let Some(f) = a.pane.as_deref().and_then(|p| {
-                    st.servers
-                        .get(&a.server)
-                        .and_then(|sv| data::focus_pane(sv, p))
-                }) {
+                if let Some(f) = e.focus {
                     o.add_action(Action::Click);
                     self.targets.insert(id, Target::Activity(f));
                 }

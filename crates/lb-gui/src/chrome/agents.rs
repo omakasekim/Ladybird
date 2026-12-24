@@ -8,16 +8,15 @@ use super::widgets::{self, ButtonKind, ListState};
 use super::{Ctx, data};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Intent, Overlay, ServerView};
-use crate::theme::Resolved;
-use crate::ui::{Icon, Rect, Rgba, Weight};
+use crate::theme::{TINT, with_alpha};
+use crate::ui::{Icon, Rect, Weight};
 use lb_proto::model::{Attention, Need, Pane, StatusState};
+use std::borrow::Cow;
 
 const HEADER_H: f32 = 44.0;
 const ROW: f32 = 52.0;
 const LIST_PAD: f32 = 4.0;
-const EMPTY_H: f32 = 120.0;
 const MAX_H: f32 = 560.0;
-const W: f32 = 620.0;
 const BADGE_H: f32 = 18.0;
 
 /// What a badge says.
@@ -54,11 +53,6 @@ impl Badge {
         }
     }
 
-    /// The user is asked something (strong colour, counts for "needs you").
-    pub fn asks(self) -> bool {
-        matches!(self, Badge::Approval | Badge::Input | Badge::Bell)
-    }
-
     /// Localized text (into `out`).
     pub fn text(self, out: &mut String) {
         out.clear();
@@ -80,27 +74,15 @@ impl Badge {
         }
     }
 
-    pub fn color(self, t: &Resolved) -> Rgba {
+    /// The state whose colours it has.
+    pub fn state(self) -> StatusState {
         match self {
-            Badge::Approval | Badge::Input | Badge::Bell => t.waiting,
-            Badge::Stalled => t.text_muted,
-            Badge::Failed(_) => t.failed,
-            Badge::Finished => t.done,
-            Badge::Unread => t.accent,
+            Badge::Approval | Badge::Input | Badge::Bell => StatusState::Waiting,
+            Badge::Stalled => StatusState::Working,
+            Badge::Failed(_) => StatusState::Failed,
+            Badge::Finished | Badge::Unread => StatusState::Done,
         }
     }
-}
-
-/// Whether any pane of a tab has a badge (tab bar marker).
-pub fn tab_has_badge(tab: &lb_proto::model::Tab, sv: &ServerView) -> bool {
-    let mut any = false;
-    data::for_each_pane(&tab.layout, &mut |id| {
-        any |= sv
-            .panes
-            .get(id)
-            .is_some_and(|p| Badge::of(&p.attention).is_some());
-    });
-    any
 }
 
 /// A small pill badge ending at `right`, vertically centred on `cy`. Returns its width (0 when
@@ -114,11 +96,12 @@ pub fn draw_badge(
     max_w: f32,
 ) -> f32 {
     b.text(scratch);
-    pill(cx, right, cy, scratch, b.color(cx.t), max_w)
+    pill(cx, right, cy, scratch, b.state(), max_w)
 }
 
-/// Text on a tint of its colour, ending at `right`. Returns its width (0 when there is no room).
-pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, c: Rgba, max_w: f32) -> f32 {
+/// Text on a tint of a state's colour, ending at `right`. Returns its width (0 when there is no
+/// room).
+pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, s: StatusState, max_w: f32) -> f32 {
     let tw = cx.m.width(cx.p, text, FONT_XS, Weight::Medium);
     let w = (tw + 12.0).min(max_w);
     if w < 24.0 {
@@ -130,7 +113,7 @@ pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, c: Rgba, max_w: f32) 
         w,
         BADGE_H,
     );
-    cx.p.rect(r, BADGE_H * 0.5, crate::theme::with_alpha(c, 0.16));
+    cx.p.rect(r, BADGE_H * 0.5, with_alpha(cx.t.status(s), TINT));
     let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
     cx.m.draw_fit(
         cx.p,
@@ -139,7 +122,7 @@ pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, c: Rgba, max_w: f32) 
         text,
         FONT_XS,
         Weight::Medium,
-        c,
+        cx.t.ink(s),
         r.w - 12.0,
     );
     w
@@ -148,28 +131,23 @@ pub fn pill(cx: &mut Ctx, right: f32, cy: f32, text: &str, c: Rgba, max_w: f32) 
 /// One overview row: (server id, pane id).
 pub type RowKey = (String, String);
 
-/// Agent panes in overview order: those with a badge that asks first, then other badges,
-/// working, the rest; servers in sidebar order, then pane number.
+/// Agent panes in overview order: what waits for the user, what failed, what has finished, what works, and
+/// the rest, each as the sidebar has them.
 pub fn rows(state: &AppState) -> Vec<RowKey> {
-    let mut v: Vec<(u8, u32, RowKey)> = Vec::new();
-    for (si, sv) in data::servers(state).enumerate() {
-        for p in sv.panes.values().filter(|p| p.agent.is_some()) {
-            let rank = match Badge::of(&p.attention) {
-                Some(b) if b.asks() => 0,
-                Some(_) => 1,
-                None if p.status.state == StatusState::Working => 2,
-                None => 3,
-            };
-            let num = lb_proto::model::pane_number(&p.id).unwrap_or(u32::MAX);
-            v.push((
-                rank,
-                (si as u32) << 24 | num.min(0xff_ffff),
-                (sv.id.clone(), p.id.clone()),
-            ));
-        }
-    }
-    v.sort_by_key(|x| (x.0, x.1));
-    v.into_iter().map(|x| x.2).collect()
+    let mut v: Vec<data::At> = data::panes(state)
+        .into_iter()
+        .filter(|a| a.pane.agent.is_some())
+        .collect();
+    v.sort_by_key(|a| match data::state(a.pane) {
+        StatusState::Waiting => 0,
+        StatusState::Failed => 1,
+        StatusState::Done => 2,
+        StatusState::Working => 3,
+        StatusState::Idle => 4,
+    });
+    v.iter()
+        .map(|a| (a.sv.id.clone(), a.pane.id.clone()))
+        .collect()
 }
 
 fn lookup<'a>(state: &'a AppState, k: &RowKey) -> Option<(&'a ServerView, &'a Pane)> {
@@ -177,16 +155,25 @@ fn lookup<'a>(state: &'a AppState, k: &RowKey) -> Option<(&'a ServerView, &'a Pa
     Some((sv, sv.panes.get(&k.1)?))
 }
 
-/// The line under a row's title: the last line `attention.list` reported, else the status
-/// reason, else the folder it works in.
-pub fn detail<'a>(state: &'a AppState, k: &RowKey, p: &'a Pane) -> &'a str {
-    state
-        .agent_lines
-        .get(k)
-        .map(String::as_str)
-        .or(p.status.reason.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&p.cwd)
+/// What the state of a pane is about, where that says more than its badge: the question, or why it failed.
+pub fn said(p: &Pane) -> Option<Cow<'_, str>> {
+    let why = i18n::reason(p.status.reason.as_deref()?.trim());
+    let mut badge = String::new();
+    if let Some(b) = Badge::of(&p.attention) {
+        b.text(&mut badge);
+    }
+    (!why.is_empty() && why != badge).then_some(why)
+}
+
+/// The line under a row's title: the last line `attention.list` reported, else what its state is about,
+/// else the folder it works in.
+pub fn detail(state: &AppState, k: &RowKey, p: &Pane) -> String {
+    let line = state.agent_lines.get(k).map(|l| i18n::reason(l.trim()));
+    if let Some(s) = line.filter(|l| !l.is_empty()).or_else(|| said(p)) {
+        return s.into_owned();
+    }
+    let sv = state.servers.get(&k.0);
+    sv.map_or_else(String::new, |sv| data::short_path(sv, &p.cwd))
 }
 
 /// Accessible label of a row: "claude, waiting, needs approval, Do you want…, 2m".
@@ -197,7 +184,7 @@ pub fn row_label(state: &AppState, k: &RowKey) -> String {
     let mut s = String::with_capacity(96);
     s.push_str(data::pane_name(p));
     s.push_str(", ");
-    s.push_str(i18n::status(p.status.state));
+    s.push_str(data::state_word(p));
     let mut b = String::new();
     if let Some(badge) = Badge::of(&p.attention) {
         badge.text(&mut b);
@@ -207,7 +194,7 @@ pub fn row_label(state: &AppState, k: &RowKey) -> String {
     let d = detail(state, k, p);
     if !d.is_empty() {
         s.push_str(", ");
-        s.push_str(d);
+        s.push_str(&d);
     }
     data::ago(state.now, p.status.since, &mut b);
     s.push_str(", ");
@@ -235,24 +222,18 @@ impl AgentsView {
         }
         let rows = rows(cx.state);
         let len = rows.len();
-        let max_h = MAX_H
-            .min(cx.window.h - 120.0)
-            .max(HEADER_H + HAIRLINE + ROW);
+        let place = list_place(cx.window, PALETTE_W);
+        let max_h = MAX_H.min(place.h).max(HEADER_H + HAIRLINE + ROW);
         let visible =
             (((max_h - HEADER_H - HAIRLINE - 2.0 * LIST_PAD) / ROW).floor() as usize).max(1);
         let shown = len.min(visible);
-        let h = if len == 0 {
+        let body_h = if len == 0 {
             EMPTY_H
         } else {
-            HEADER_H + HAIRLINE + 2.0 * LIST_PAD + shown as f32 * ROW
+            2.0 * LIST_PAD + shown as f32 * ROW
         };
-        let w = W.min(cx.window.w - 48.0).max(240.0);
-        let panel = Rect::new(
-            (cx.window.x + (cx.window.w - w) * 0.5).round(),
-            (cx.window.y + TABBAR_H + 48.0).round(),
-            w,
-            h,
-        );
+        let h = HEADER_H + HAIRLINE + body_h;
+        let panel = Rect::new(place.x, place.y, place.w, h);
 
         if cx.escape() {
             cx.close(Overlay::Agents);
@@ -287,15 +268,16 @@ impl AgentsView {
         let mut fleets = false;
         if !cx.state.fleets.list.is_empty() {
             let label = i18n::t(K::ActFleet);
-            let bw = cx.m.width(cx.p, label, FONT, Weight::Medium) + 24.0;
-            let r = Rect::new(right + 8.0 - bw, header.y + 8.0, bw, HEADER_H - 16.0).snap();
-            fleets = widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Secondary, cx.t);
-            right = r.x - 12.0;
+            let bw = (cx.m.width(cx.p, label, FONT, Weight::Medium) + 16.0).round();
+            let y = header.center_v(HEADER_BTN_H);
+            let r = Rect::new(right + 8.0 - bw, y, bw, HEADER_BTN_H);
+            fleets = widgets::button(cx.p, cx.m, cx.input, r, label, ButtonKind::Ghost, cx.t);
+            right = r.x - 8.0;
         }
         let asking = rows
             .iter()
             .filter_map(|k| lookup(cx.state, k))
-            .filter(|(_, p)| Badge::of(&p.attention).is_some_and(Badge::asks))
+            .filter(|(_, p)| data::needs_you(p))
             .count();
         if asking > 0 {
             self.scratch.clear();
@@ -311,23 +293,14 @@ impl AgentsView {
                 &self.scratch,
                 FONT_SM,
                 Weight::Regular,
-                cx.t.waiting,
+                cx.t.ink(StatusState::Waiting),
             );
         }
         let (line, body) = rest.take_top(HAIRLINE);
         cx.p.rect(line, 0.0, cx.t.hairline);
 
         if len == 0 {
-            let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
-            let tw = cx.m.width(cx.p, i18n::t(K::AgNone), FONT, Weight::Regular);
-            cx.p.text(
-                (body.x + (body.w - tw) * 0.5).round(),
-                body.center_v(lh),
-                i18n::t(K::AgNone),
-                FONT,
-                Weight::Regular,
-                cx.t.text_faint,
-            );
+            super::rich::note(cx, body.inset(16.0, 0.0), i18n::t(K::AgNone));
         } else if let Some(i) = self.draw_rows(cx, &rows, body.inset(0.0, LIST_PAD), visible) {
             activate = Some(i);
         }
@@ -388,12 +361,6 @@ impl AgentsView {
                 clicked = Some(n);
             }
             let top = (row.y + (ROW - title_lh - gap - body_lh) * 0.5).round();
-            let st = p.status.state;
-            let color = if st == StatusState::Idle {
-                t.idle
-            } else {
-                t.status(st)
-            };
             cx.p.icon(
                 Rect::new(
                     row.x + 16.0,
@@ -402,7 +369,7 @@ impl AgentsView {
                     14.0,
                 ),
                 Icon::Agent,
-                color,
+                t.status(data::state(p)),
             );
 
             // Right column: time in this state, then the badge to its left.
@@ -429,7 +396,7 @@ impl AgentsView {
             }
             let text_x = row.x + 40.0;
             let name = data::pane_name(p);
-            let strong = Badge::of(&p.attention).is_some_and(Badge::asks);
+            let strong = data::needs_you(p);
             let used = cx.m.draw_fit(
                 cx.p,
                 text_x,
@@ -445,7 +412,7 @@ impl AgentsView {
                 right - text_x,
             );
             // State word after the name, if it fits.
-            let sw = i18n::status(st);
+            let sw = data::state_word(p);
             let sx = text_x + used + 8.0;
             if sx < right - 24.0 {
                 cx.m.draw_fit(
@@ -463,7 +430,7 @@ impl AgentsView {
                 cx.p,
                 text_x,
                 (top + title_lh + gap).round(),
-                detail(state, k, p),
+                &detail(state, k, p),
                 FONT_SM,
                 Weight::Regular,
                 t.text_muted,
@@ -481,6 +448,7 @@ mod tests {
     use crate::chrome::testing::*;
     use crate::chrome::text::Measurer;
     use crate::model::Focus;
+    use crate::theme::Resolved;
     use crate::ui::{Input, Key};
     use lb_proto::model::Agent;
 
@@ -573,10 +541,66 @@ mod tests {
         assert_eq!(Badge::of(&a), Some(Badge::Bell));
         a.need = Some(Need::Approval);
         assert_eq!(Badge::of(&a), Some(Badge::Approval));
-        assert!(Badge::Approval.asks() && !Badge::Stalled.asks());
         let mut s = String::new();
         Badge::Failed(2).text(&mut s);
         assert!(s.contains('2'), "{s}");
+    }
+
+    /// The badge says "exit 101", so the line below has something else to say.
+    #[test]
+    fn the_line_does_not_repeat_the_badge() {
+        let mut st = fixture();
+        let key = |p: &str| ("local".to_string(), p.to_string());
+        let line = |st: &AppState, p: &str| detail(st, &key(p), &st.servers["local"].panes[p]);
+        assert_eq!(line(&st, "p1"), "Do you want to apply this edit?");
+        assert_eq!(line(&st, "p4"), "~/code/ladybird");
+        // Seen, there is no badge any more: now the line says how it ended.
+        set(&mut st, "p4", |p| p.attention = Attention::default());
+        assert_eq!(line(&st, "p4"), "exit 101");
+        // An agent that asked without words of its own.
+        set(&mut st, "p1", |p| {
+            p.status.reason = Some("permission".into())
+        });
+        assert_eq!(line(&st, "p1"), "~/code/ladybird");
+        // What stands on its screen comes first.
+        st.agent_lines.insert(key("p1"), " Edited 3 files ".into());
+        assert_eq!(line(&st, "p1"), "Edited 3 files");
+    }
+
+    /// The reason to look at an agent is the order: a question, a failure, a result, work, nothing.
+    #[test]
+    fn agents_stand_in_the_order_of_their_need() {
+        use StatusState::*;
+        let mut st = fixture();
+        let sv = st.servers.get_mut("local").unwrap();
+        sv.sessions[0].tabs.push(tab(
+            "t9",
+            "more",
+            &["p10", "p11", "p12", "p13", "p14", "p15"],
+        ));
+        for (id, s) in [
+            ("p10", Idle),
+            ("p11", Working),
+            ("p12", Done),
+            ("p13", Failed),
+            ("p14", Waiting),
+            ("p15", Done),
+        ] {
+            sv.panes
+                .insert(id.into(), pane(id, id, s, Some(Agent::Claude)));
+        }
+        // Seen already, so there is nothing new in it.
+        sv.panes.get_mut("p15").unwrap().attention = Attention::default();
+        let order: Vec<String> = rows(&st).into_iter().map(|k| k.1).collect();
+        assert_eq!(
+            order,
+            ["p1", "p14", "p13", "p12", "p2", "p11", "p10", "p15"]
+        );
+        // Its line still says that it is done.
+        let label = row_label(&st, &("local".into(), "p15".into()));
+        assert!(label.starts_with("p15, done, ~/code/ladybird"), "{label}");
+        let (rec, _) = run(&mut AgentsView::default(), &st, &Input::default(), true);
+        assert!(rec.has_text("3 need you"), "{:?}", rec.texts());
     }
 
     #[test]
@@ -588,6 +612,10 @@ mod tests {
         extra.label = Some("reviewer".into());
         extra.attention.need = Some(Need::Approval);
         extra.agent = Some(Agent::Codex);
+        set(&mut st, "p1", |p| {
+            p.status.state = StatusState::Working;
+            p.attention = Attention::default();
+        });
         st.servers
             .get_mut("local")
             .unwrap()
@@ -646,7 +674,13 @@ mod tests {
     fn down_moves_and_escape_closes() {
         let mut st = state();
         let a = first_agent(&st);
-        set(&mut st, &a, |p| p.attention.finished = Some(3));
+        set(&mut st, &a, |p| {
+            p.status.state = StatusState::Failed;
+            p.attention = Attention {
+                finished: Some(3),
+                ..Attention::default()
+            };
+        });
         let mut v = AgentsView::default();
         let (rec, _) = run(&mut v, &st, &Input::default(), true);
         let mut s = String::new();
@@ -675,10 +709,15 @@ mod tests {
         }
         let mut v = AgentsView::default();
         let (rec, _) = run(&mut v, &st, &Input::default(), true);
-        assert!(rec.has_text(i18n::t(K::AgNone)));
+        assert!(rec.has_text("No agents. Start one in a pane: "));
+        assert!(
+            rec.has_text("claude") && rec.has_text("codex"),
+            "{}",
+            rec.dump()
+        );
         i18n::set(i18n::Locale::Ko);
         let (rec, _) = run(&mut v, &st, &Input::default(), true);
-        assert!(rec.has_text(i18n::text(i18n::Locale::Ko, K::AgNone)));
+        assert!(rec.has_text("에이전트가 없습니다. 패널에서 시작하세요: "));
         i18n::set(i18n::Locale::En);
     }
 }

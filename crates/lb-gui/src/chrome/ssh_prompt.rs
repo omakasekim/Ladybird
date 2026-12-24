@@ -58,7 +58,6 @@ const MIN_TOP: f32 = 64.0;
 const PAD: f32 = 24.0;
 const GAP: f32 = 8.0;
 const FIELD_H: f32 = 32.0;
-const BTN_H: f32 = 32.0;
 const BTN_MIN_W: f32 = 88.0;
 const BTN_TEXT_PAD: f32 = 16.0;
 const MAX_LINES: usize = 12;
@@ -270,7 +269,7 @@ impl SshPromptView {
             cy += GAP * 2.0;
             let box_r = Rect::new(inner.x, cy, inner.w, FIELD_H);
             cx.p.rect(box_r, RADIUS_SM, cx.t.surface2);
-            cx.p.border(box_r, RADIUS_SM, HAIRLINE, cx.t.focus_ring);
+            cx.p.border(box_r, RADIUS_SM, FOCUS_W, cx.t.focus_ring);
             let fr = box_r.inset(10.0, 0.0);
             match pr.kind {
                 PromptKind::Passphrase => {
@@ -351,7 +350,7 @@ impl SshPromptView {
         }
         if !self.has_field(&pr.kind) {
             let fr = if self.focus == 1 { r_other } else { r_safe };
-            cx.p.border(fr.inset(-2.0, -2.0), RADIUS_SM + 2.0, 2.0, cx.t.focus_ring);
+            widgets::focus_ring(cx.p, fr, RADIUS_SM, cx.t);
         }
 
         if let Some(a) = answer {

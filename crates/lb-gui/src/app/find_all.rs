@@ -269,9 +269,9 @@ impl App {
         self.redraw();
     }
 
-    /// `agents.next`.
+    /// `agents.next`: whoever waits for an answer, and then the failures nobody has seen.
     pub(crate) fn next_agent(&mut self) {
-        match crate::chrome::sidebar::next_waiting(&self.state) {
+        match crate::chrome::sidebar::next_needing(&self.state) {
             Some(f) => {
                 self.state.overlays = Default::default();
                 self.intent(Intent::Focus(f));

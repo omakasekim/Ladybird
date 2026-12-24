@@ -10,7 +10,7 @@ use super::{ChromeLayout, Ctx};
 use crate::i18n::{self, K};
 use crate::model::ServerView;
 use crate::model::{Intent, Overlay};
-use crate::theme::{mix, with_alpha};
+use crate::theme::with_alpha;
 use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
 use lb_proto::model::{Session, StatusState, Tab};
 use serde_json::json;
@@ -18,6 +18,9 @@ use serde_json::json;
 const DRAG_SLOP: f32 = 4.0;
 const PULSE_PERIOD: f64 = 1.6;
 const GAP: f32 = 4.0;
+/// In a tab: the middle of its sign, and where its title begins.
+const SIGN_X: f32 = 12.0;
+const TITLE_X: f32 = 20.0;
 /// Overflowing tabs keep this width and the strip scrolls (wide enough for "build 12" plus
 /// the dot and close button).
 const TAB_MIN_W: f32 = 120.0;
@@ -463,23 +466,16 @@ impl TabBar {
             cx.p.rect(r, RADIUS_SM, f);
         }
 
-        let st = data::tab_status(tab, row.sv);
-        let mut x = r.x + 12.0;
+        // The title does not move when a sign comes or goes.
+        let st = data::tab_state(tab, row.sv);
         if st != StatusState::Idle {
             let moving = st == StatusState::Working && !cx.state.reduce_motion;
             let pv = moving.then(|| pulse(input.time));
             acc.any_working |= moving;
-            widgets::dot(cx.p, x + DOT * 0.5, r.y + r.h * 0.5, DOT, t.status(st), pv);
-            x += DOT + 8.0;
+            let (x, y) = (r.x + SIGN_X, r.y + r.h * 0.5);
+            widgets::dot(cx.p, x, y, DOT, t.status(st), pv);
         }
-
-        // [attention] a small accent mark on background tabs with news (agents.rs badge rule).
-        if !is_active && super::agents::tab_has_badge(tab, row.sv) {
-            // Where the close button appears under the pointer.
-            if !h.hover {
-                widgets::dot(cx.p, r.right() - 16.0, r.y + r.h * 0.5, 5.0, t.accent, None);
-            }
-        }
+        let x = r.x + TITLE_X;
 
         if editing_this {
             let field_r = Rect::new(x - 4.0, r.y + 4.0, r.right() - x, r.h - 8.0);
@@ -659,21 +655,13 @@ impl TabBar {
         self.hot.push(r);
         let h = hit(cx.input, r);
         if h.hover {
-            let mut tip =
-                Tip::new(r).line(i18n::t(K::ActActivity), Hint::Action("activity.toggle"));
-            if super::sidebar::next_waiting(cx.state).is_some() {
-                tip = tip.line(i18n::t(K::ActNextAgent), Hint::Action("agents.next"));
-            }
-            cx.tip = Some(tip);
+            cx.tip = Some(
+                Tip::new(r)
+                    .line(i18n::t(K::ActActivity), Hint::Action("activity.toggle"))
+                    .line(i18n::t(K::ActNextAgent), Hint::Action("agents.next")),
+            );
         }
-        let fill = if h.pressed {
-            mix(t.accent, t.text, 0.15)
-        } else if h.hover {
-            mix(t.accent, t.accent_text, 0.1)
-        } else {
-            t.accent
-        };
-        cx.p.rect(r, r.h * 0.5, fill);
+        cx.p.rect(r, r.h * 0.5, widgets::accent_fill(t, h));
         cx.p.icon(
             Rect::new(r.x + 8.0, cy - 6.0, 12.0, 12.0),
             Icon::Bell,
@@ -702,7 +690,7 @@ fn tab_tip(sv: &ServerView, tab: &Tab, at: Rect, cut: Option<&str>) -> Tip {
         tip = tip.line(title, Hint::None);
     }
     if let Some(p) = data::loudest_pane(tab, sv) {
-        let state = i18n::status(p.status.state);
+        let state = data::state_word(p);
         tip = tip.line(format!("{} · {state}", data::pane_name(p)), Hint::None);
     }
     let pane = tab.active_pane.as_deref().and_then(|id| sv.panes.get(id));

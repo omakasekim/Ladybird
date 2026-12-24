@@ -657,7 +657,7 @@ OpenAI-compatible server). Code: `crates/lb-ai` (client), `lb-server/src/ai.rs`
   the model may be wrong or hostile. Every chunk of the answer is stripped of C0/C1
   control characters (ESC, CSI, OSC, BEL, CR, DEL) and bidi overrides before it is
   printed or drawn, so it cannot drive the terminal, set the clipboard (OSC 52) or spoof
-  text. Nothing is executed: the GUI's "Copy suggested command" pastes the first command
+  text. Nothing is executed: the window's *Paste command* pastes the first command
   of the first shell code block as one line with no newline, so it waits at the prompt
   for you to read and press Enter. The answer is capped at 64 KiB and each read gives up
   after `ai.timeout_s` (60 s) of silence.

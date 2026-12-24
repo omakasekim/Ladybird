@@ -1,27 +1,33 @@
-//! Sidebar (hidden by default, `sidebar.toggle`): what needs you first, then every server's
-//! sessions, tabs and panes. Click any row to focus it.
+//! Sidebar (hidden by default, `sidebar.toggle`): what needs you first, then every session with its
+//! tabs and panes. Click any row to go there.
+//!
+//! Every level has its text in one column, and the sign of a row stands under the text of the level
+//! above it. A row without a sign has nothing to tell.
 
 use super::Ctx;
-use super::data;
+use super::agents::{self, Badge};
+use super::data::{self, At};
 use super::style::*;
-use super::widgets::{self, hit};
+use super::tip::Hint;
+use super::widgets::{self, hit, state_fill};
 use crate::i18n::{self, K};
-use crate::model::{AppState, Conn, Focus, Intent, ServerView};
-use crate::theme::Resolved;
+use crate::model::{AppState, Focus, Intent, ServerView};
 use crate::ui::{Icon, Rect, Weight};
 use lb_proto::model::{Pane, StatusState};
 
 const ROW: f32 = 28.0;
 const ROW2: f32 = 40.0;
 const HEAD: f32 = 28.0;
+/// Space around the rows, and inside a row before a session's name and after everything.
+const PAD: f32 = 8.0;
+/// From one level's text to that of the next: session, tab, pane of a split tab.
+const STEP: f32 = 16.0;
 
 #[derive(Default)]
 pub struct Sidebar {
     scroll: f32,
     content_h: f32,
     scratch: String,
-    /// Attention badge text (agents.rs).
-    badge: String,
 }
 
 /// Row drawing cursor (content coordinates, scrolled).
@@ -32,90 +38,54 @@ struct Cur {
 
 impl Cur {
     fn next(&mut self, h: f32) -> Option<Rect> {
-        let r = Rect::new(self.area.x + 8.0, self.y, self.area.w - 16.0, h);
+        let r = Rect::new(self.area.x + PAD, self.y, self.area.w - 2.0 * PAD, h);
         self.y += h;
         (r.bottom() > self.area.y && r.y < self.area.bottom()).then_some(r)
     }
 }
 
-fn conn_color(t: &Resolved, c: &Conn) -> crate::ui::Rgba {
-    match c {
-        Conn::Online => t.done,
-        Conn::Connecting => t.waiting,
-        Conn::Offline(_) => t.failed,
-    }
+/// One row of a group or of the tree.
+struct Row<'a> {
+    /// 0 a session, 1 a tab or a pane in a group, 2 a pane of a split tab.
+    level: usize,
+    /// The state its sign shows, and whether an agent has it.
+    sign: Option<(StatusState, bool)>,
+    title: &'a str,
+    /// Second line, on a row of two lines.
+    detail: String,
+    badge: Option<Badge>,
+    /// It needs the user, has the focus, or holds what has it.
+    strong: bool,
+    chosen: bool,
 }
 
-/// Agent panes (`agent` set, the `lb agent ls` rule) by state, across every server.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AgentCounts {
-    pub working: usize,
-    pub waiting: usize,
-    pub done: usize,
-    pub failed: usize,
-    /// Every agent pane, idle ones included.
-    pub total: usize,
+/// The pane after the focused one in [`data::needing`], going around: whoever waits for an answer, and
+/// after those the failures that nobody has seen. `None` when nothing needs the user.
+pub fn next_needing(state: &AppState) -> Option<Focus> {
+    let list = data::needing(state);
+    let here = state
+        .focus
+        .as_ref()
+        .and_then(|f| list.iter().position(|a| a.is(f)));
+    let i = here.map_or(0, |i| (i + 1) % list.len());
+    list.get(i).map(At::focus)
 }
 
-impl AgentCounts {
-    /// Display order: working, waiting, done, failed.
-    pub fn by_state(&self) -> [(StatusState, usize); 4] {
-        [
-            (StatusState::Working, self.working),
-            (StatusState::Waiting, self.waiting),
-            (StatusState::Done, self.done),
-            (StatusState::Failed, self.failed),
-        ]
+/// "ladybird · main", with a star after a branch that has uncommitted changes, as git's own prompt
+/// has it.
+pub fn repo_line(p: &Pane) -> String {
+    let Some(g) = &p.git else {
+        return String::new();
+    };
+    let mut s = g.repo.clone();
+    if let Some(b) = &g.branch {
+        s.push_str(" · ");
+        s.push_str(b);
     }
-}
-
-pub fn agent_counts(state: &AppState) -> AgentCounts {
-    let mut c = AgentCounts::default();
-    for p in state
-        .servers
-        .values()
-        .flat_map(|sv| sv.panes.values())
-        .filter(|p| p.agent.is_some())
-    {
-        c.total += 1;
-        match p.status.state {
-            StatusState::Working => c.working += 1,
-            StatusState::Waiting => c.waiting += 1,
-            StatusState::Done => c.done += 1,
-            StatusState::Failed => c.failed += 1,
-            StatusState::Idle => {}
-        }
+    if g.dirty {
+        s.push('*');
     }
-    c
-}
-
-/// The waiting pane (an agent, or one that `lb status` says waits) after the focused one, in sidebar order (local servers first, then
-/// sessions, tabs and layout order), wrapping around. `None` when none is waiting.
-pub fn next_waiting(state: &AppState) -> Option<Focus> {
-    let mut list: Vec<Focus> = Vec::new();
-    for sv in data::servers(state) {
-        for s in &sv.sessions {
-            for tab in &s.tabs {
-                data::for_each_pane(&tab.layout, &mut |id| {
-                    let p = sv.panes.get(id);
-                    if p.is_some_and(|p| p.status.state == StatusState::Waiting) {
-                        list.push(Focus {
-                            server: sv.id.clone(),
-                            session: s.id.clone(),
-                            tab: tab.id.clone(),
-                            pane: id.to_string(),
-                        });
-                    }
-                });
-            }
-        }
-    }
-    let cur = state.focus.as_ref().and_then(|f| {
-        list.iter()
-            .position(|w| w.server == f.server && w.pane == f.pane)
-    });
-    let i = cur.map_or(0, |i| (i + 1) % list.len());
-    list.into_iter().nth(i)
+    s
 }
 
 impl Sidebar {
@@ -138,470 +108,306 @@ impl Sidebar {
         cx.p.push_clip(inner);
         let mut cur = Cur {
             area: inner,
-            y: inner.y + 8.0 - self.scroll,
+            y: inner.y + PAD - self.scroll,
         };
         let state = cx.state;
-        let focus = state.focus.as_ref();
-        let mut chosen: Option<Focus> = None;
+        let all = data::panes(state);
+        let mut chosen = self.groups(cx, &mut cur, &all);
 
-        // Agents overview: per-state counts; a click cycles through waiting agents.
-        let counts = agent_counts(state);
-        if counts.total > 0 {
-            if let Some(r) = cur.next(HEAD)
-                && self.agents_overview(cx, r, &counts)
-            {
-                chosen = next_waiting(state);
-            }
-            cur.y += 4.0;
-        }
-
-        // Attention groups: whatever needs you, and the agents that work or are done. A shell's dot
-        // in the tree below says as much; listing it here too only pushed the tree down.
-        let agent = |p: &Pane, s| p.agent.is_some() && p.status.state == s;
-        type Listed<'a> = &'a dyn Fn(&Pane) -> bool;
-        let groups: [(K, Listed); 3] = [
-            (K::NeedsYou, &|p| data::needs_you(p.status.state)),
-            (K::Working, &|p| agent(p, StatusState::Working)),
-            (K::Done, &|p| agent(p, StatusState::Done)),
-        ];
-        for (label, pred) in groups {
-            let label = i18n::t(label);
-            let count = cx
-                .state
-                .servers
-                .values()
-                .flat_map(|sv| sv.panes.values())
-                .filter(|p| pred(p))
-                .count();
-            if count == 0 {
-                continue;
-            }
+        let servers: Vec<&ServerView> = data::servers(state).collect();
+        for sv in &servers {
             if let Some(r) = cur.next(HEAD) {
-                self.header(cx, r, label, Some(count));
-            }
-            for sv in data::servers(cx.state) {
-                for p in sv.panes.values().filter(|p| pred(p)) {
-                    if let Some(r) = cur.next(ROW2)
-                        && self.pane_row(cx, r, sv, p, None, 0.0, true, false)
-                    {
-                        chosen = data::focus_pane(sv, &p.id);
-                    }
+                // Between several servers their names are the headings.
+                if servers.len() > 1 {
+                    self.header(cx, r, &sv.name, &sv.link_text());
+                } else {
+                    self.header(cx, r, i18n::t(K::Sessions), "");
                 }
             }
-            cur.y += 8.0;
-        }
-
-        // Tree.
-        if let Some(r) = cur.next(HEAD) {
-            self.header(cx, r, i18n::t(K::Sessions), None);
-        }
-        for sv in data::servers(cx.state) {
-            if let Some(r) = cur.next(ROW) {
-                self.server_row(cx, r, sv);
-            }
-            for s in &sv.sessions {
-                let focused_session = focus
-                    .as_ref()
-                    .is_some_and(|f| f.server == sv.id && f.session == s.id);
-                if let Some(r) = cur.next(ROW) {
-                    let h = hit(input, r);
-                    if h.hover {
-                        cx.p.rect(r, RADIUS_SM, t.hover);
-                    }
-                    let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Medium);
-                    cx.m.draw_fit(
-                        cx.p,
-                        r.x + 12.0,
-                        r.center_v(lh),
-                        &s.name,
-                        FONT_SM,
-                        Weight::Medium,
-                        if focused_session {
-                            t.text
-                        } else {
-                            t.text_muted
-                        },
-                        r.w - 24.0,
-                    );
-                    if h.clicked {
-                        chosen = data::focus_session(sv, s);
-                    }
-                }
-                for tab in &s.tabs {
-                    let active = focus
-                        .as_ref()
-                        .is_some_and(|f| f.server == sv.id && f.tab == tab.id);
-                    let multi = data::pane_count(&tab.layout) > 1;
-                    let pane = tab.active_pane.as_deref().and_then(|id| sv.panes.get(id));
-                    let tab_git = pane.and_then(|p| p.git.as_ref());
-                    let h_row = if tab_git.is_some() { ROW2 } else { ROW };
-                    if let Some(r) = cur.next(h_row) {
-                        let h = hit(input, r);
-                        if active && !multi {
-                            cx.p.rect(r, RADIUS_SM, t.selected);
-                        } else if h.hover {
-                            cx.p.rect(r, RADIUS_SM, t.hover);
-                        }
-                        let st = data::tab_status(tab, sv);
-                        let title = data::tab_title(tab, sv);
-                        let git = pane;
-                        self.scratch.clear();
-                        self.labelled(cx, r, 24.0, st, false, title, git, active);
-                        if h.clicked {
-                            chosen = data::focus_tab(sv, s, tab);
-                        }
-                    }
-                    if multi {
-                        let mut ids: [Option<&str>; 16] = [None; 16];
-                        let mut k = 0;
-                        data::for_each_pane(&tab.layout, &mut |id| {
-                            if k < ids.len() {
-                                ids[k] = Some(id);
-                                k += 1;
-                            }
-                        });
-                        for id in ids.iter().flatten() {
-                            let Some(p) = sv.panes.get(*id) else { continue };
-                            // Only repeat git info when it differs from the tab's.
-                            let own_git = p.git.is_some() && p.git.as_ref() != tab_git;
-                            let h_row = if own_git { ROW2 } else { ROW };
-                            if let Some(r) = cur.next(h_row)
-                                && self.pane_row(cx, r, sv, p, focus, 36.0, false, own_git)
-                            {
-                                chosen = data::focus_pane(sv, &p.id);
-                            }
-                        }
-                    }
-                }
-            }
-            cur.y += 4.0;
+            chosen = self.sessions(cx, &mut cur, sv).or(chosen);
         }
         cx.p.pop_clip();
-        self.content_h = cur.y + self.scroll - inner.y + 8.0;
+        self.content_h = cur.y + self.scroll - inner.y + PAD;
 
         if let Some(f) = chosen {
             cx.out.push(Intent::Focus(f));
         }
     }
 
-    fn header(&mut self, cx: &mut Ctx, r: Rect, label: &str, count: Option<usize>) {
+    /// What needs the user, and the agents that work or have finished. A shell's sign in the tree below says
+    /// as much; listing it here too would only push the tree down.
+    fn groups(&mut self, cx: &mut Ctx, cur: &mut Cur, all: &[At]) -> Option<Focus> {
+        if all.iter().any(|a| a.pane.agent.is_some())
+            && let Some(r) = cur.next(HEAD)
+        {
+            self.agents_line(cx, r);
+        }
+        let agents = |s| {
+            let is = move |a: &&At| {
+                let p = a.pane;
+                p.agent.is_some() && data::sign(a.sv, p) == s && !data::needs_you(p)
+            };
+            all.iter().filter(is).copied().collect::<Vec<At>>()
+        };
+        let several = cx.state.servers.len() > 1;
+        let mut chosen = None;
+        for (label, list) in [
+            (K::NeedsYou, data::needing(cx.state)),
+            (K::Working, agents(StatusState::Working)),
+            (K::Done, agents(StatusState::Done)),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            if let Some(r) = cur.next(HEAD) {
+                if label == K::NeedsYou {
+                    next_on_click(cx, r);
+                }
+                self.header(cx, r, i18n::t(label), &list.len().to_string());
+            }
+            for a in list {
+                let Some(r) = cur.next(ROW2) else { continue };
+                let p = a.pane;
+                // The badge says why; whoever looks at the pane sees it there.
+                let here = cx.state.focus.as_ref().is_some_and(|f| a.is(f));
+                let row = Row {
+                    level: 1,
+                    sign: Some((data::sign(a.sv, p), p.agent.is_some())),
+                    title: data::pane_name(p),
+                    detail: data::place(a.sv, p, a.session, a.tab, several),
+                    badge: Badge::of(&p.attention).filter(|_| !here),
+                    strong: label == K::NeedsYou,
+                    chosen: false,
+                };
+                if self.row(cx, r, &row) {
+                    chosen = Some(a.focus());
+                }
+            }
+            cur.y += PAD;
+        }
+        chosen
+    }
+
+    /// A server's sessions with their tabs, and the panes of a tab that is split.
+    fn sessions(&mut self, cx: &mut Ctx, cur: &mut Cur, sv: &ServerView) -> Option<Focus> {
+        let focus = cx.state.focus.as_ref().filter(|f| f.server == sv.id);
+        let mut chosen = None;
+        for s in &sv.sessions {
+            if let Some(r) = cur.next(ROW) {
+                let row = Row {
+                    level: 0,
+                    sign: None,
+                    title: &s.name,
+                    detail: String::new(),
+                    badge: None,
+                    strong: focus.is_some_and(|f| f.session == s.id),
+                    chosen: false,
+                };
+                if self.row(cx, r, &row) {
+                    chosen = data::focus_session(sv, s);
+                }
+            }
+            for tab in &s.tabs {
+                let split = data::pane_count(&tab.layout) > 1;
+                let main = tab.active_pane.as_deref().and_then(|id| sv.panes.get(id));
+                let repo = main.map(repo_line).unwrap_or_default();
+                if let Some(r) = cur.next(if repo.is_empty() { ROW } else { ROW2 }) {
+                    let here = focus.is_some_and(|f| f.tab == tab.id);
+                    let agent = !split && main.is_some_and(|p| p.agent.is_some());
+                    let row = Row {
+                        level: 1,
+                        sign: Some((data::tab_state(tab, sv), agent)),
+                        title: data::tab_title(tab, sv),
+                        detail: repo.clone(),
+                        badge: None,
+                        strong: here,
+                        chosen: here && !split,
+                    };
+                    if self.row(cx, r, &row) {
+                        chosen = data::focus_tab(sv, s, tab);
+                    }
+                }
+                if !split {
+                    continue;
+                }
+                let mut ids = Vec::new();
+                data::for_each_pane(&tab.layout, &mut |id| ids.push(id));
+                for p in ids.into_iter().filter_map(|id| sv.panes.get(id)) {
+                    // Only what differs from the line of the tab.
+                    let detail = Some(repo_line(p))
+                        .filter(|l| *l != repo)
+                        .unwrap_or_default();
+                    let Some(r) = cur.next(if detail.is_empty() { ROW } else { ROW2 }) else {
+                        continue;
+                    };
+                    let here = focus.is_some_and(|f| f.pane == p.id);
+                    let row = Row {
+                        level: 2,
+                        sign: Some((data::sign(sv, p), p.agent.is_some())),
+                        title: data::pane_name(p),
+                        detail,
+                        badge: None,
+                        strong: here,
+                        chosen: here,
+                    };
+                    if self.row(cx, r, &row) {
+                        chosen = data::focus_pane(sv, &p.id);
+                    }
+                }
+            }
+            cur.y += GRID;
+        }
+        chosen
+    }
+
+    /// A quiet heading, with a word or a number at its right end.
+    fn header(&mut self, cx: &mut Ctx, r: Rect, label: &str, right: &str) {
         let t = cx.t;
         let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
         let y = r.center_v(lh) + 2.0;
-        cx.p.text(r.x + 8.0, y, label, FONT_XS, Weight::Medium, t.text_faint);
-        if let Some(c) = count {
-            use std::fmt::Write;
-            self.scratch.clear();
-            let _ = write!(self.scratch, "{c}");
-            let w = cx.m.width(cx.p, &self.scratch, FONT_XS, Weight::Medium);
-            cx.p.text(
-                r.right() - 8.0 - w,
-                y,
-                &self.scratch,
-                FONT_XS,
-                Weight::Medium,
-                t.text_faint,
-            );
+        let end = r.right() - PAD;
+        let w = cx.m.width(cx.p, right, FONT_XS, Weight::Medium);
+        if !right.is_empty() {
+            cx.p.text(end - w, y, right, FONT_XS, Weight::Medium, t.text_faint);
         }
-    }
-
-    /// "Agents" label, then a coloured dot and count per non-empty state, right aligned.
-    /// Returns true when clicked.
-    fn agents_overview(&mut self, cx: &mut Ctx, r: Rect, c: &AgentCounts) -> bool {
-        use std::fmt::Write;
-        let t = cx.t;
-        let h = hit(cx.input, r);
-        if h.hover && c.waiting > 0 {
-            cx.p.rect(r, RADIUS_SM, t.hover);
-        }
-        let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
-        let y = r.center_v(lh);
-        let lw = cx.p.text(
-            r.x + 8.0,
+        let x = r.x + PAD;
+        cx.m.draw_fit(
+            cx.p,
+            x,
             y,
-            i18n::t(K::Agents),
+            label,
             FONT_XS,
             Weight::Medium,
             t.text_faint,
+            end - w - PAD - x,
         );
-        // [review] "Review" chip: opens the worktree review overlay (review/).
-        let label = i18n::t(K::RvTitle);
-        let cw = cx.m.width(cx.p, label, FONT_XS, Weight::Medium) + 12.0;
-        let chip = Rect::new((r.x + 8.0 + lw + 6.0).round(), r.center_v(18.0), cw, 18.0);
-        let ch = hit(cx.input, chip);
-        cx.p.rect(chip, RADIUS_SM, if ch.hover { t.hover } else { t.selected });
-        cx.p.text(
-            chip.x + 6.0,
-            chip.center_v(lh),
-            label,
-            FONT_XS,
-            Weight::Medium,
-            t.text_muted,
-        );
-        if ch.clicked {
-            cx.out.push(Intent::Action {
-                name: "review.open".into(),
-                args: serde_json::json!({}),
-            });
-            return false;
-        }
-        // [attention] "Overview" chip: the agents overview (agents.rs).
-        let label = i18n::t(K::AgOverview);
-        let ow = cx.m.width(cx.p, label, FONT_XS, Weight::Medium) + 12.0;
-        let chip = Rect::new((chip.right() + 4.0).round(), chip.y, ow, 18.0);
-        let oh = hit(cx.input, chip);
-        cx.p.rect(chip, RADIUS_SM, if oh.hover { t.hover } else { t.selected });
-        cx.p.text(
-            chip.x + 6.0,
-            chip.center_v(lh),
-            label,
-            FONT_XS,
-            Weight::Medium,
-            t.text_muted,
-        );
-        if oh.clicked {
-            cx.out.push(Intent::Action {
-                name: "agents.overview".into(),
-                args: serde_json::json!({}),
-            });
-            return false;
-        }
-        let mut x = r.right() - 8.0;
-        for (st, n) in c.by_state().into_iter().rev() {
-            if n == 0 {
-                continue;
-            }
-            self.scratch.clear();
-            let _ = write!(self.scratch, "{n}");
-            let w = cx.m.width(cx.p, &self.scratch, FONT_XS, Weight::Medium);
-            x -= w;
-            let strong = st == StatusState::Waiting;
-            cx.p.text(
-                x,
-                y,
-                &self.scratch,
-                FONT_XS,
-                Weight::Medium,
-                if strong { t.text } else { t.text_muted },
-            );
-            widgets::dot(
-                cx.p,
-                x - 4.0 - DOT * 0.5,
-                r.y + r.h * 0.5,
-                DOT,
-                t.status(st),
-                None,
-            );
-            x -= 4.0 + DOT + 10.0;
-        }
-        self.scratch.clear();
-        h.clicked
     }
 
-    fn server_row(&mut self, cx: &mut Ctx, r: Rect, sv: &ServerView) {
-        let t = cx.t;
-        let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
-        cx.p.icon(
-            Rect::new(r.x + 6.0, r.center_v(ICON), ICON, ICON),
-            Icon::Server,
-            t.text_muted,
-        );
-        let state = sv.link_text();
-        let state = state.as_ref();
-        let sw = if state.is_empty() {
-            0.0
-        } else {
-            cx.m.width(cx.p, state, FONT_XS, Weight::Regular) + 8.0
-        };
+    /// "Agents", and at the right what there is to see of them: the overview and their changes.
+    fn agents_line(&mut self, cx: &mut Ctx, r: Rect) {
+        let mut right = r.right();
+        for (label, action) in [
+            (K::RvTitle, "review.open"),
+            (K::AgOverview, "agents.overview"),
+        ] {
+            let label = i18n::t(label);
+            let (w, lh) = cx.m.measure(cx.p, label, FONT_XS, Weight::Medium);
+            let w = (w + 2.0 * PAD).round();
+            let b = Rect::new(right - w, r.center_v(20.0), w, 20.0);
+            let h = hit(cx.input, b);
+            if let Some(f) = state_fill(cx.t, h) {
+                cx.p.rect(b, RADIUS_SM, f);
+            }
+            cx.p.text(
+                b.x + PAD,
+                b.center_v(lh),
+                label,
+                FONT_XS,
+                Weight::Medium,
+                cx.t.text_muted,
+            );
+            cx.explain(
+                b,
+                i18n::action(action).unwrap_or(label),
+                Hint::Action(action),
+            );
+            if h.clicked {
+                cx.out.push(Intent::Action {
+                    name: action.into(),
+                    args: serde_json::Value::Null,
+                });
+            }
+            right = b.x;
+        }
+        let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Medium);
+        let x = r.x + PAD;
         cx.m.draw_fit(
             cx.p,
-            r.x + 28.0,
+            x,
             r.center_v(lh),
-            &sv.name,
-            FONT_SM,
-            Weight::Regular,
-            t.text_muted,
-            r.w - 28.0 - 20.0 - sw,
+            i18n::t(K::Agents),
+            FONT_XS,
+            Weight::Medium,
+            cx.t.text_faint,
+            right - x,
         );
-        let dx = r.right() - 10.0;
-        widgets::dot(
-            cx.p,
-            dx,
-            r.y + r.h * 0.5,
-            DOT,
-            conn_color(t, &sv.conn),
-            None,
-        );
-        if !state.is_empty() {
-            let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
-            cx.p.text(
-                dx - 8.0 - sw + 4.0,
-                r.center_v(lh),
-                state,
-                FONT_XS,
-                Weight::Regular,
-                t.text_faint,
-            );
-        }
     }
 
     /// Returns true when clicked.
-    #[allow(clippy::too_many_arguments)]
-    fn pane_row(
-        &mut self,
-        cx: &mut Ctx,
-        r: Rect,
-        sv: &ServerView,
-        p: &Pane,
-        focus: Option<&Focus>,
-        indent: f32,
-        with_place: bool,
-        show_git: bool,
-    ) -> bool {
+    fn row(&mut self, cx: &mut Ctx, r: Rect, row: &Row) -> bool {
         let t = cx.t;
         let h = hit(cx.input, r);
-        let focused = focus.is_some_and(|f| f.server == sv.id && f.pane == p.id);
-        if focused {
+        if row.chosen {
             cx.p.rect(r, RADIUS_SM, t.selected);
         } else if h.hover {
             cx.p.rect(r, RADIUS_SM, t.hover);
         }
-        let name = data::pane_name(p);
-        self.scratch.clear();
-        if with_place {
-            // Secondary line: where it lives.
-            if let Some((s, tab)) = data::locate(sv, &p.id) {
-                self.scratch.push_str(data::tab_title(tab, sv));
-                self.scratch.push_str(" · ");
-                self.scratch.push_str(&s.name);
-            }
-        }
-        let indent = if indent == 0.0 { 12.0 } else { indent };
-        // [attention] badge at the right end (not on the focused pane: you are looking at it).
-        let mut r = r;
-        let looking = cx
-            .state
-            .focus
-            .as_ref()
-            .is_some_and(|f| f.server == sv.id && f.pane == p.id);
-        if !looking && let Some(b) = super::agents::Badge::of(&p.attention) {
-            let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
-            let cy = if r.h >= ROW2 {
-                (r.y + 5.0).round() + lh * 0.5
-            } else {
-                r.y + r.h * 0.5
-            };
-            let mut s = std::mem::take(&mut self.badge);
-            let w = super::agents::draw_badge(cx, r.right() - 6.0, cy, b, &mut s, r.w * 0.45);
-            self.badge = s;
-            if w > 0.0 {
-                r.w -= w + 4.0;
-            }
-        }
-        self.labelled(
-            cx,
-            r,
-            indent,
-            p.status.state,
-            p.agent.is_some(),
-            name,
-            show_git.then_some(p),
-            focused,
-        );
-        h.clicked
-    }
-
-    /// Icon/dot + title, plus `repo · branch` (and a dirty dot) on a second line when the row
-    /// is tall enough.
-    #[allow(clippy::too_many_arguments)]
-    fn labelled(
-        &mut self,
-        cx: &mut Ctx,
-        r: Rect,
-        indent: f32,
-        st: StatusState,
-        agent: bool,
-        title: &str,
-        git_of: Option<&Pane>,
-        strong: bool,
-    ) {
-        let t = cx.t;
-        let two = r.h >= ROW2;
         let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
-        let lh_xs = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
-        let line1 = if two {
+        let two = r.h >= ROW2;
+        let y = if two {
             (r.y + 5.0).round()
         } else {
             r.center_v(lh)
         };
-        let icx = r.x + indent;
-        let icy = line1 + lh * 0.5;
-        let color = if st == StatusState::Idle {
-            t.idle
-        } else {
-            t.status(st)
-        };
-        if agent {
-            cx.p.icon(
-                Rect::new(icx - 7.0, (icy - 7.0).round(), 14.0, 14.0),
-                Icon::Agent,
-                color,
-            );
-        } else {
-            widgets::dot(cx.p, icx, icy, DOT, color, None);
+        let mid = y + lh * 0.5;
+        let x = r.x + PAD + STEP * row.level as f32;
+        let sign_x = x - STEP + GRID;
+        match row.sign {
+            Some((s, true)) => {
+                let at = Rect::new(sign_x - 7.0, (mid - 7.0).round(), 14.0, 14.0);
+                cx.p.icon(at, Icon::Agent, t.status(s));
+            }
+            Some((s, false)) if s != StatusState::Idle => {
+                widgets::dot(cx.p, sign_x, mid, DOT, t.status(s), None);
+            }
+            _ => {}
         }
-        let x = icx + 12.0;
-        let w = r.right() - 8.0 - x;
-        cx.m.draw_fit(
-            cx.p,
-            x,
-            line1,
-            title,
-            FONT_SM,
-            if strong {
-                Weight::Medium
-            } else {
-                Weight::Regular
-            },
-            if strong { t.text } else { t.text_muted },
-            w,
-        );
-        if !two {
-            return;
-        }
-        let y2 = line1 + lh + 1.0;
-        let git = git_of.and_then(|p| p.git.as_ref());
-        if let Some(g) = git {
-            self.scratch.clear();
-            self.scratch.push_str(&g.repo);
-            if let Some(b) = &g.branch {
-                self.scratch.push_str(" · ");
-                self.scratch.push_str(b);
+        let mut right = r.right() - PAD;
+        if let Some(b) = row.badge {
+            let mut s = std::mem::take(&mut self.scratch);
+            let w = agents::draw_badge(cx, right, mid, b, &mut s, r.w * 0.45);
+            self.scratch = s;
+            if w > 0.0 {
+                right -= w + PAD;
             }
         }
-        if self.scratch.is_empty() {
-            return;
+        // A session is a heading of its own, also while another one has the focus.
+        let weight = if row.strong || row.level == 0 {
+            Weight::Medium
+        } else {
+            Weight::Regular
+        };
+        let color = if row.strong { t.text } else { t.text_muted };
+        cx.m.draw_fit(cx.p, x, y, row.title, FONT_SM, weight, color, right - x);
+        if two {
+            cx.m.draw_fit(
+                cx.p,
+                x,
+                y + lh + 1.0,
+                &row.detail,
+                FONT_XS,
+                Weight::Regular,
+                t.text_faint,
+                r.right() - PAD - x,
+            );
         }
-        let s = std::mem::take(&mut self.scratch);
-        let used = cx.m.draw_fit(
-            cx.p,
-            x,
-            y2,
-            &s,
-            FONT_XS,
-            Weight::Regular,
-            t.text_faint,
-            w - if git.is_some_and(|g| g.dirty) {
-                12.0
-            } else {
-                0.0
-            },
-        );
-        if git.is_some_and(|g| g.dirty) {
-            widgets::dot(cx.p, x + used + 7.0, y2 + lh_xs * 0.5, 5.0, t.waiting, None);
-        }
-        self.scratch = s;
-        self.scratch.clear();
+        h.clicked
+    }
+}
+
+/// The heading of what needs the user goes to the next of them.
+fn next_on_click(cx: &mut Ctx, r: Rect) {
+    let h = hit(cx.input, r);
+    if let Some(f) = state_fill(cx.t, h) {
+        cx.p.rect(r, RADIUS_SM, f);
+    }
+    let next = "agents.next";
+    cx.explain(r, i18n::t(K::ActNextAgent), Hint::Action(next));
+    if h.clicked {
+        cx.out.push(Intent::Action {
+            name: next.into(),
+            args: serde_json::Value::Null,
+        });
     }
 }
 
@@ -610,6 +416,7 @@ mod tests {
     use super::*;
     use crate::chrome::testing::*;
     use crate::chrome::text::Measurer;
+    use crate::theme::Resolved;
     use crate::ui::Input;
     use lb_proto::model::Agent;
 
@@ -638,19 +445,44 @@ mod tests {
         (p, out)
     }
 
+    fn frame_of(st: &AppState) -> Recorder {
+        frame(
+            &mut Sidebar::default(),
+            &mut Measurer::default(),
+            st,
+            &Input::default(),
+        )
+        .0
+    }
+
+    /// The fixture with this machine alone.
+    fn alone() -> AppState {
+        let mut st = fixture();
+        st.servers.remove("build");
+        st
+    }
+
+    fn press_on(p: &Recorder, word: &str) -> Input {
+        let (_, y) = p
+            .text_pos(word)
+            .unwrap_or_else(|| panic!("{word}: {:?}", p.texts()));
+        Input {
+            mouse: (100.0, y + 4.0),
+            clicked: true,
+            down: true,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn groups_then_tree() {
         let mut st = fixture();
-        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
-        // A shell that is done has its dot in the tree and no row of its own above it.
-        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        // A shell that is done has its sign in the tree and no row of its own above it.
+        let p = frame_of(&st);
         assert!(!p.texts().contains(&"Done"), "{:?}", p.texts());
-        let panes = &mut st.servers.get_mut("local").unwrap().panes;
-        let agent = panes.values().find_map(|p| p.agent);
-        let shell = panes.values_mut().find(|p| p.agent.is_none()).unwrap();
-        shell.status.state = StatusState::Done;
-        shell.agent = agent;
-        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        let shell = st.servers.get_mut("local").unwrap().panes.get_mut("p3");
+        *shell.unwrap() = pane("p3", "gemini", StatusState::Done, Some(Agent::Gemini));
+        let p = frame_of(&st);
         let texts = p.texts();
         let pos = |s: &str| {
             texts
@@ -660,10 +492,11 @@ mod tests {
         };
         assert!(pos("Needs you") < pos("Working"));
         assert!(pos("Working") < pos("Done"));
-        assert!(pos("Done") < pos("Sessions"));
-        assert!(pos("Sessions") < pos("this Mac"));
+        // The servers are the headings of the tree when there are several.
+        assert!(pos("Done") < pos("this Mac"));
         assert!(pos("this Mac") < pos("main"));
         assert!(pos("build-box") > pos("main"));
+        assert!(!texts.contains(&"Sessions"));
         assert!(p.has_text("offline"), "remote server connection state");
         assert!(p.has_text("ladybird · main"), "git info");
         assert!(p.icons().contains(&Icon::Agent));
@@ -671,33 +504,99 @@ mod tests {
         assert_eq!(p.count_shadows(), 0);
     }
 
+    /// With one server there is nothing to tell apart: its name and state would only be noise.
+    #[test]
+    fn one_server_is_not_mentioned() {
+        let p = frame_of(&alone());
+        assert!(p.has_text("Sessions"));
+        assert!(!p.has_text("this Mac"), "{:?}", p.texts());
+    }
+
+    /// Three columns of text, and every sign under the text of the level above.
+    #[test]
+    fn levels_stand_in_columns() {
+        let p = frame_of(&alone());
+        let x = |s: &str| p.text_pos(s).map(|(x, _)| x);
+        for s in [
+            "Agents",
+            "Needs you",
+            "Working",
+            "Sessions",
+            "main",
+            "notes",
+        ] {
+            assert_eq!(x(s), Some(16.0), "{s}");
+        }
+        for s in ["agents", "server", "tests"] {
+            assert_eq!(x(s), Some(32.0), "{s}");
+        }
+        // The last "claude" is the pane in its split tab.
+        let at = |o: &Op| match o {
+            Op::Text(x, _, s, _, _, _) if s == "claude" => Some(*x),
+            _ => None,
+        };
+        let columns: Vec<f32> = p.ops.iter().filter_map(at).collect();
+        assert_eq!(columns, [32.0, 48.0]);
+        for o in &p.ops {
+            if let Op::Rect(r, _, _) = o
+                && r.w == DOT
+            {
+                let left = r.x;
+                assert!(left == 17.0 || left == 33.0, "a dot at {left}");
+            }
+        }
+    }
+
+    /// Rows without news have no sign: what is there means something.
+    #[test]
+    fn idle_rows_have_no_dot() {
+        let mut st = alone();
+        for p in st.servers.get_mut("local").unwrap().panes.values_mut() {
+            p.status.state = StatusState::Idle;
+            p.attention = Default::default();
+            p.agent = None;
+        }
+        let p = frame_of(&st);
+        let dots = |o: &&Op| matches!(o, Op::Rect(r, _, _) if r.w == DOT && r.h == DOT);
+        assert_eq!(p.ops.iter().filter(dots).count(), 0);
+        for group in ["Agents", "Needs you", "Working", "Done"] {
+            assert!(!p.has_text(group), "{group}");
+        }
+        assert!(p.has_text("Sessions"));
+    }
+
+    #[test]
+    fn uncommitted_changes_are_a_star_and_not_a_warning() {
+        let mut st = alone();
+        let sv = st.servers.get_mut("local").unwrap();
+        for p in sv.panes.values_mut() {
+            p.status.state = StatusState::Idle;
+            p.attention = Default::default();
+        }
+        sv.panes.get_mut("p4").unwrap().git.as_mut().unwrap().dirty = true;
+        let p = frame_of(&st);
+        assert!(p.has_text("ladybird · main*"), "{:?}", p.texts());
+        let t = Resolved::default();
+        assert!(
+            !p.ops
+                .iter()
+                .any(|o| matches!(o, Op::Rect(_, _, c) if *c == t.waiting))
+        );
+    }
+
     #[test]
     fn click_focuses_rows() {
         let st = fixture();
         let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
         let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
-        let (_, y) = p.text_pos("tests").unwrap();
-        let input = Input {
-            mouse: (100.0, y + 4.0),
-            clicked: true,
-            down: true,
-            ..Default::default()
-        };
-        let (_, out) = frame(&mut sb, &mut m, &st, &input);
+        let (_, out) = frame(&mut sb, &mut m, &st, &press_on(&p, "tests"));
         assert!(
             out.iter()
                 .any(|i| matches!(i, Intent::Focus(f) if f.tab == "t3" && f.pane == "p4")),
             "{out:?}"
         );
         // A pane in the "Needs you" group.
-        let (_, y) = p.text_pos("claude").unwrap();
-        let input = Input {
-            mouse: (100.0, y + 4.0),
-            clicked: true,
-            down: true,
-            ..Default::default()
-        };
-        let (_, out) = frame(&mut sb, &mut m, &st, &input);
+        let (_, out) = frame(&mut sb, &mut m, &st, &press_on(&p, "claude"));
         assert!(
             out.iter()
                 .any(|i| matches!(i, Intent::Focus(f) if f.pane == "p1"))
@@ -732,21 +631,6 @@ mod tests {
         assert_eq!(sb.scroll, 0.0);
     }
 
-    #[test]
-    fn quiet_when_nothing_happens() {
-        let mut st = fixture();
-        for sv in st.servers.values_mut() {
-            for p in sv.panes.values_mut() {
-                p.status.state = StatusState::Idle;
-            }
-        }
-        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
-        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
-        assert!(!p.has_text("Needs you"));
-        assert!(!p.has_text("Working"));
-        assert!(p.has_text("Sessions"));
-    }
-
     /// The fixture plus a waiting agent on the remote server.
     fn two_waiting() -> AppState {
         let mut st = fixture();
@@ -760,136 +644,96 @@ mod tests {
         st
     }
 
+    /// Everything the badge counts can be reached with one key, whoever waits first.
     #[test]
-    fn agent_counts_span_servers() {
+    fn next_goes_through_all_that_needs_the_user_and_around() {
         let mut st = two_waiting();
-        if let Some(sv) = st.servers.get_mut("local") {
-            sv.panes.insert(
-                "p6".into(),
-                pane("p6", "pi", StatusState::Failed, Some(Agent::Codex)),
-            );
-            sv.panes.insert(
-                "p7".into(),
-                pane("p7", "idle", StatusState::Idle, Some(Agent::Codex)),
-            );
+        // Focus is local p1 (waiting): next is the remote one, then the failure, then p1 again.
+        let mut way = Vec::new();
+        for _ in 0..3 {
+            let f = next_needing(&st).unwrap();
+            way.push(format!("{}/{}/{}", f.server, f.tab, f.pane));
+            st.focus = Some(f);
         }
-        let c = agent_counts(&st);
-        assert_eq!(
-            c,
-            AgentCounts {
-                working: 1,
-                waiting: 2,
-                done: 0,
-                failed: 1,
-                total: 5,
-            }
-        );
-        // Non-agent panes (p3 working, p4 failed, remote p1 done) are not counted.
-        assert_eq!(agent_counts(&fixture()).total, 2);
-    }
-
-    #[test]
-    fn next_waiting_cycles_and_wraps() {
-        let mut st = two_waiting();
-        // Focus is local p1 (waiting): next is the remote one.
-        let f = next_waiting(&st).unwrap();
-        assert_eq!(
-            (f.server.as_str(), f.tab.as_str(), f.pane.as_str()),
-            ("build", "t2", "p2")
-        );
-        st.focus = Some(f);
-        // Wraps back to the local one.
-        let f = next_waiting(&st).unwrap();
-        assert_eq!((f.server.as_str(), f.pane.as_str()), ("local", "p1"));
-        // Focus on a non-waiting pane: first waiting in order.
+        assert_eq!(way, ["build/t2/p2", "local/t3/p4", "local/t1/p1"]);
+        assert_eq!(data::needs_you_count(&st), way.len());
+        // From a pane that needs nothing, and from none: the first one.
         st.focus = data::focus_pane(&st.servers["local"], "p3");
-        assert_eq!(next_waiting(&st).unwrap().pane, "p1");
+        assert_eq!(next_needing(&st).unwrap().pane, "p1");
         st.focus = None;
-        assert_eq!(next_waiting(&st).unwrap().pane, "p1");
-        // Only one waiting and it is focused: stays on it.
-        let st1 = fixture();
-        assert_eq!(next_waiting(&st1).unwrap().pane, "p1");
-        // Nobody waiting.
-        let mut none = fixture();
-        for sv in none.servers.values_mut() {
+        assert_eq!(next_needing(&st).unwrap().pane, "p1");
+        // Once the failure was seen it is out.
+        let failed = st.servers.get_mut("local").unwrap().panes.get_mut("p4");
+        failed.unwrap().attention = Default::default();
+        st.focus = data::focus_pane(&st.servers["build"], "p2");
+        assert_eq!(next_needing(&st).unwrap().pane, "p1");
+        for sv in st.servers.values_mut() {
             for p in sv.panes.values_mut() {
-                if p.status.state == StatusState::Waiting {
-                    p.status.state = StatusState::Working;
-                }
+                p.status.state = StatusState::Working;
+                p.attention = Default::default();
             }
         }
-        assert_eq!(next_waiting(&none), None);
+        assert_eq!(next_needing(&st), None);
     }
 
     #[test]
-    fn overview_draws_counts_and_cycles_on_click() {
-        let st = two_waiting();
+    fn headings_lead_to_the_overview_the_review_and_the_next_pane() {
+        let st = fixture();
         let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
         let (p, out) = frame(&mut sb, &mut m, &st, &Input::default());
         assert!(out.is_empty());
-        let texts = p.texts();
-        let first = texts.iter().position(|t| *t == "Agents").expect("overview");
-        assert!(first < texts.iter().position(|t| *t == "Needs you").unwrap());
-        // Drawn right to left: failed/done are zero and skipped, then waiting 2, working 1.
-        // [review] then the "Review" chip, [attention] then "Overview".
-        assert_eq!(
-            &texts[first + 1..first + 5],
-            &["Review", "Overview", "2", "1"]
-        );
-        let t = Resolved::default();
-        let (_, y) = p.text_pos("Agents").unwrap();
-        let dots_on_row = |c| {
-            p.ops
-                .iter()
-                .any(|o| matches!(o, Op::Rect(r, _, col) if *col == c && r.y < y + 16.0 && r.y > y - 8.0 && r.w <= DOT + 0.1))
-        };
-        assert!(dots_on_row(t.waiting), "{}", p.dump());
-        assert!(dots_on_row(t.working));
-        let click = Input {
-            // On the "Agents" label (the Review chip follows it).
-            mouse: (20.0, y + 4.0),
-            clicked: true,
-            down: true,
-            ..Default::default()
-        };
-        let (_, out) = frame(&mut sb, &mut m, &st, &click);
-        assert!(
-            out.iter()
-                .any(|i| matches!(i, Intent::Focus(f) if f.server == "build" && f.pane == "p2")),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn overview_hidden_without_agents() {
-        let mut st = fixture();
-        for sv in st.servers.values_mut() {
-            for p in sv.panes.values_mut() {
-                p.agent = None;
-            }
+        for (word, action) in [
+            ("Overview", "agents.overview"),
+            ("Review", "review.open"),
+            ("Needs you", "agents.next"),
+        ] {
+            let (x, y) = p.text_pos(word).unwrap();
+            let click = Input {
+                mouse: (x + 4.0, y + 4.0),
+                clicked: true,
+                down: true,
+                ..Default::default()
+            };
+            let (_, out) = frame(&mut sb, &mut m, &st, &click);
+            assert!(
+                matches!(out.as_slice(), [Intent::Action { name, .. }] if name == action),
+                "{word}: {out:?}"
+            );
         }
-        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
-        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
-        assert!(!p.has_text("Agents"));
-        assert!(p.has_text("Sessions"));
+    }
+
+    /// A question of a command needs the user as much as one of an agent, also where no agent runs.
+    #[test]
+    fn a_shell_that_asks_is_listed_too() {
+        let mut st = alone();
+        for p in st.servers.get_mut("local").unwrap().panes.values_mut() {
+            p.agent = None;
+            p.status.state = StatusState::Working;
+            p.attention = Default::default();
+        }
+        assert!(!frame_of(&st).has_text("Agents"));
+        let p5 = st.servers.get_mut("local").unwrap().panes.get_mut("p5");
+        p5.unwrap().attention.need = Some(lb_proto::model::Need::Input);
+        let p = frame_of(&st);
+        assert!(p.has_text("Needs you") && p.has_text("asks for input"));
+        assert!(!p.has_text("Agents"), "{:?}", p.texts());
     }
 
     #[test]
-    fn attention_badges_on_pane_rows_but_not_the_focused_one() {
+    fn badges_say_why_but_not_of_the_pane_in_view() {
         let mut st = fixture();
         st.focus = None;
         let sv = st.servers.get_mut("local").unwrap();
         sv.panes.get_mut("p4").unwrap().attention.finished = Some(3);
-        sv.panes.get_mut("p2").unwrap().attention.need = Some(lb_proto::model::Need::Approval);
-        let (mut sb, mut m) = (Sidebar::default(), Measurer::default());
-        let (p, out) = frame(&mut sb, &mut m, &st, &Input::default());
-        assert!(out.is_empty());
-        assert!(p.has_text(i18n::t(K::AtApproval)), "{:?}", p.texts());
-        assert!(p.has_text("exit 3"), "{:?}", p.texts());
+        let p = frame_of(&st);
+        // Once each, in the group: the tree below repeats no words.
+        for why in [i18n::t(K::AtApproval), "exit 3"] {
+            assert_eq!(p.texts().iter().filter(|s| **s == why).count(), 1, "{why}");
+        }
         assert_eq!(p.clip_depth, 0);
         // The focused pane shows no badge: the user is looking at it.
         st.focus = data::focus_pane(&st.servers["local"], "p4");
-        let (p, _) = frame(&mut sb, &mut m, &st, &Input::default());
+        let p = frame_of(&st);
         assert!(!p.has_text("exit 3"), "{:?}", p.texts());
     }
 }

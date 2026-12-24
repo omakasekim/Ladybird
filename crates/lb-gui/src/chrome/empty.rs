@@ -153,11 +153,20 @@ impl EmptyView {
             Why::NoServer(m) => self.draw_no_server(cx, ws, m),
             Why::NoSessions => {
                 let h = 32.0 + START.len() as f32 * ROW;
-                let mut y = (ws.y + ((ws.h - h) * 0.42).max(8.0)).round();
-                centred(cx, ws, y, i18n::t(K::EmNoSessions), Weight::Medium);
-                y += 32.0;
+                let y = (ws.y + ((ws.h - h) * 0.42).max(8.0)).round();
                 let w = COL_W.min(ws.w - 32.0);
-                let col = Rect::new((ws.x + (ws.w - w) * 0.5).round(), y, w, h - 32.0);
+                let x = (ws.x + (ws.w - w) * 0.5).round();
+                cx.m.draw_fit(
+                    cx.p,
+                    x + 12.0,
+                    y,
+                    i18n::t(K::EmNoSessions),
+                    FONT,
+                    Weight::Medium,
+                    cx.t.text,
+                    w - 24.0,
+                );
+                let col = Rect::new(x, y + 32.0, w, h - 32.0);
                 self.rect = Some(col);
                 rows(cx, col, START);
             }
@@ -408,8 +417,9 @@ mod tests {
         let st = empty();
         let mut ch = Chrome::default();
         let (p, _) = frame(&mut ch, &st, &at(0.0));
-        assert!(p.has_text("No open sessions"));
+        let title = p.text_pos("No open sessions").expect("the title");
         let pos = p.text_pos("New session").unwrap();
+        assert_eq!(title.0, pos.0, "title and rows start on one line");
         assert!(ch.wants_mouse(pos, &st));
         let click = Input {
             mouse: (pos.0 + 2.0, pos.1 + 2.0),

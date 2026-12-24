@@ -548,6 +548,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                began: Default::default(),
                 link: Default::default(),
             },
         );
@@ -602,6 +603,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                began: Default::default(),
                 link: Default::default(),
             },
         );
@@ -633,6 +635,7 @@ impl App {
                 conn: Conn::Connecting,
                 sessions: Vec::new(),
                 panes: Default::default(),
+                began: Default::default(),
                 link: Default::default(),
             },
         );
@@ -679,6 +682,11 @@ impl App {
             eprintln!("lb-trace redraw from {}", std::panic::Location::caller());
         }
         self.needs_redraw = true;
+    }
+
+    /// A frame at `t`, or earlier if one is due before.
+    pub(crate) fn redraw_by(&mut self, t: Instant) {
+        self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
     }
 
     pub(crate) fn scale(&self) -> f32 {
@@ -1241,6 +1249,8 @@ impl App {
                 );
             }
         }
+        // What was clicked or typed can change a surface after it was drawn: the next frame shows it.
+        let acted = self.ui_in.acted();
         // Per-frame input edges are consumed.
         self.ui_in.clicked = false;
         self.ui_in.double = false;
@@ -1252,7 +1262,7 @@ impl App {
         self.ui_in.text.clear();
         // A RedrawIn alone schedules a later frame; only real intents redraw at once (otherwise
         // a 10 fps status animation turned into continuous 60 fps frames).
-        let had = intents.iter().any(|i| !matches!(i, Intent::RedrawIn(_)));
+        let had = acted || intents.iter().any(|i| !matches!(i, Intent::RedrawIn(_)));
         for i in intents {
             self.intent(i);
         }

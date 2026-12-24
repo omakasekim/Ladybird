@@ -109,6 +109,13 @@ pub struct Input {
     pub preedit: String,
 }
 
+impl Input {
+    /// Something was clicked, pressed or typed in this frame.
+    pub fn acted(&self) -> bool {
+        self.clicked || self.right_clicked || !self.keys.is_empty() || !self.text.is_empty()
+    }
+}
+
 pub trait Painter {
     fn rect(&mut self, r: Rect, radius: f32, fill: Rgba);
     fn border(&mut self, r: Rect, radius: f32, width: f32, color: Rgba);

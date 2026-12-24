@@ -14,17 +14,15 @@ use super::style::*;
 use super::widgets::{self, ButtonKind, Edit, ListState, TextInput, hit};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Intent, LayoutItem, LayoutNode, LayoutOp, LayoutShape, Overlay};
-use crate::theme::with_alpha;
 use crate::ui::{Icon, Input, Key, Rect, Weight};
+use lb_proto::model::StatusState;
 
-const W: f32 = 680.0;
 const LIST_W: f32 = 296.0;
 /// Narrower panels show the list alone.
 const PREVIEW_MIN: f32 = 520.0;
 const ROW: f32 = 44.0;
 const ROWS: usize = 6;
 const INPUT_ROW: f32 = 48.0;
-const BTN_H: f32 = 28.0;
 const PAD: f32 = 16.0;
 /// Tabs drawn in the preview.
 const THUMBS: usize = 4;
@@ -518,10 +516,8 @@ impl LayoutsPicker {
                 Ask::Select(i) => self.list.selected = i,
             }
         }
-        let win = cx.window;
-        let w = W.min(win.w - 48.0).max(200.0);
-        let top = (win.y + (win.h * 0.14).clamp(44.0, 120.0)).round();
-        let room = win.bottom() - top - 12.0;
+        let place = list_place(cx.window, WIDE_W);
+        let (w, room) = (place.w, place.h);
         let wide = w >= PREVIEW_MIN;
         // Before the keys: how many rows the last footer leaves.
         let foot = self.foot_h(cx, w);
@@ -538,13 +534,13 @@ impl LayoutsPicker {
             let max = w - 2.0 * PAD;
             let s = i18n::t(K::LyEmpty);
             let n = cx.m.wrap(cx.p, s, FONT, Weight::Regular, max, 3).len();
-            28.0 + n as f32 * 20.0
+            EMPTY_H + n.saturating_sub(1) as f32 * 20.0
         } else {
             rows as f32 * ROW + 8.0
         };
         let head = if typing { 36.0 } else { 0.0 };
         let h = head + INPUT_ROW + HAIRLINE + body + foot;
-        let r = Rect::new((win.x + (win.w - w) * 0.5).round(), top, w.round(), h);
+        let r = Rect::new(place.x, place.y, w, h);
         self.panel = r;
         let t = cx.t;
         widgets::panel(cx.p, r, t);
@@ -617,6 +613,8 @@ impl LayoutsPicker {
             };
             let msg = i18n::t(msg);
             let max = area.w - 2.0 * PAD;
+            let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
+            let first = area.take_top(EMPTY_H).0.center_v(lh);
             for (i, (a, b)) in
                 cx.m.wrap(cx.p, msg, FONT, Weight::Regular, max, 3)
                     .into_iter()
@@ -625,7 +623,7 @@ impl LayoutsPicker {
                 cx.m.draw_fit(
                     cx.p,
                     area.x + PAD,
-                    area.y + 14.0 + i as f32 * 20.0,
+                    first + i as f32 * 20.0,
                     &msg[a..b],
                     FONT,
                     Weight::Regular,
@@ -668,10 +666,10 @@ impl LayoutsPicker {
                 self.deleting = None;
                 self.on = None;
             }
-            let max = r.w - 20.0;
+            let max = r.w - 16.0;
             cx.m.draw_fit(
                 cx.p,
-                r.x + 12.0,
+                r.x + 8.0,
                 r.y + 5.0,
                 &it.name,
                 FONT,
@@ -681,13 +679,13 @@ impl LayoutsPicker {
             );
             cx.m.draw_fit(
                 cx.p,
-                r.x + 12.0,
+                r.x + 8.0,
                 r.y + 5.0 + lh.ceil() + 1.0,
                 &detail(it, st.now),
                 FONT_SM,
                 Weight::Regular,
                 if it.error.is_some() {
-                    t.failed
+                    t.ink(StatusState::Failed)
                 } else {
                     t.text_muted
                 },
@@ -770,7 +768,11 @@ impl LayoutsPicker {
                 &text[a..b],
                 FONT_SM,
                 Weight::Regular,
-                if bad { t.failed } else { t.text_muted },
+                if bad {
+                    t.ink(StatusState::Failed)
+                } else {
+                    t.text_muted
+                },
                 max,
             );
         }
@@ -938,12 +940,8 @@ fn draw_node(cx: &mut Ctx, r: Rect, n: &LayoutNode) {
             runs,
             ..
         } => {
-            // What runs stands out: an accent bar and full-strength text.
+            // What runs stands out by its full-strength text; the line below the drawing counts it.
             let pad = 6.0;
-            if *runs {
-                let bar = Rect::new(r.x + 1.0, r.y + 1.0, 2.0, (r.h - 2.0).max(0.0));
-                cx.p.rect(bar, 0.0, with_alpha(t.accent, 0.9));
-            }
             let label = command
                 .as_deref()
                 .or(name.as_deref())

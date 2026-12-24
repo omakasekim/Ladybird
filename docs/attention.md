@@ -89,19 +89,31 @@ by mistake.
 
 ## Where it shows
 
-- **Sidebar**: each pane row has a small badge on its right: *needs approval*, *asks for input*,
-  *bell*, *quiet* (stalled), *exit N*, *finished* or *new output*. The pane you are looking at
-  shows none.
-- **Tab bar**: background tabs with any badge get a small accent mark in the corner.
-- **Agents overview** (`agents.overview` in the palette, or the *Overview* chip on the
-  sidebar's Agents row): every agent pane on every server. Panes asking for you come first,
-  then other badges, then working agents. Each row shows the state, the badge, the last line
-  (the question when it is waiting) and how long the pane has been in that state. Up and Down
-  move the selection, Enter focuses the pane and Escape closes. Each row has an AccessKit label:
-  "claude, waiting, needs approval, Do you want to proceed?, 5m". The strings exist in English
-  and Korean. The overview asks the servers for last lines (`attention.list`) at most once a
-  second, and only while it is open.
+One rule decides everywhere what needs you: a pane that waits for an answer, and a failure that
+nobody has seen. A question stands until it is answered. What has ended is news until somebody has
+looked at the pane; after that it is a prompt like any other, whatever its last command returned. A
+command that fails while you look at its pane is no news at all.
+
+- **The number** at the right of the tab bar, and at the Dock icon on macOS: how many panes need you.
+- **Tabs**: a dot in the colour of the state that matters most in the tab: a question, a failure,
+  work, something finished. A tab where nothing happens has none, and work has one only after half a
+  second.
+- **Sidebar**: *Needs you* lists exactly the panes that the number counts, each with a small badge:
+  *needs approval*, *asks for input*, *bell* or *exit N*. *Working* and *Done* list agents, with
+  *quiet* (stalled), *finished* or *new output*. The pane you are looking at shows no badge.
+- **Activity** (a click on the number): the same panes with their questions, and below them what
+  happened before.
+- **`agents.next`** (⇧⌘J) goes from one to the next: the questions first, then the failures.
+- **Agents overview** (`agents.overview` in the palette, or *Overview* on the sidebar's Agents row):
+  every agent pane on every server. Those that wait for you come first, then what failed, what has
+  finished, what works, and the rest. Each row shows the state, the badge, the last line (the question
+  when it is waiting) and how long the pane has been in that state. Up and Down move the selection,
+  Enter focuses the pane and Escape closes. Each row has an AccessKit label: "claude, waiting, needs
+  approval, Do you want to proceed?, 5m". The overview asks the servers for last lines
+  (`attention.list`) at most once a second, and only while it is open.
 - **Screen readers**: a pane's description starts with its badge.
+- All of it is in English and Korean, also the reasons that the server gives (*resumed after a
+  restart*, *which conversation?*).
 
 ## Desktop notifications are opt-in
 

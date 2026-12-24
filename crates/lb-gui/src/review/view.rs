@@ -4,12 +4,15 @@ use super::code::{add_color, del_color, fit_path};
 use super::diff::{FileDiff, Status};
 use super::{Confirm, Mode, ReviewView};
 use crate::chrome::Ctx;
+use crate::chrome::dialogs;
 use crate::chrome::style::*;
 use crate::chrome::widgets::{self, ButtonKind, Edit, hit};
 use crate::i18n::{self, K};
-use crate::model::Overlay;
-use crate::theme::Resolved;
+use crate::model::{Confirm as Question, Overlay};
+use crate::theme::contrast::{MIN_TEXT, over};
+use crate::theme::{Resolved, readable};
 use crate::ui::{Icon, Key, Rect, Rgba, Weight};
+use lb_proto::model::StatusState;
 use std::fmt::Write as _;
 
 pub const HEADER_H: f32 = 44.0;
@@ -20,13 +23,16 @@ pub const FILE_ROW_H: f32 = 24.0;
 const LIST_MIN_W: f32 = 560.0;
 /// Columns one sideways key press moves.
 const H_STEP: isize = 8;
+/// The colour of a file's letter, which is also read on a chosen row.
 fn status_color(t: &Resolved, s: Status) -> Rgba {
-    match s {
+    let c = match s {
         Status::Added => add_color(t),
         Status::Deleted => del_color(t),
         Status::Renamed | Status::Copied => t.ansi[4],
         Status::Modified => t.ansi[3],
-    }
+    };
+    let chosen = Rgba(over(t.selected.0, t.surface.0));
+    readable(c, &[t.surface, chosen], t.text, MIN_TEXT)
 }
 
 /// Status word (accessibility, tooltips).
@@ -45,6 +51,11 @@ impl ReviewView {
     pub fn draw(&mut self, cx: &mut Ctx, area: Rect, opened: bool) {
         let _ = opened;
         self.poll();
+        // The click or key that opens a question is not its answer.
+        let asked = self.mode != Mode::Browse;
+        if !asked {
+            self.keys(cx);
+        }
         let panel = area.inset(GRID * 2.0, GRID * 2.0);
         self.panel = panel;
         widgets::panel(cx.p, panel, cx.t);
@@ -86,10 +97,9 @@ impl ReviewView {
         self.footer(cx, footer);
         // Dialogs on top; input goes to them only.
         match self.mode.clone() {
-            Mode::Compose => self.compose_dialog(cx, panel),
-            Mode::Confirm(c) => self.confirm_dialog(cx, panel, &c),
-            Mode::Browse => self.keys(cx),
-            Mode::Busy => {}
+            Mode::Compose if asked => self.compose_dialog(cx, panel),
+            Mode::Confirm(c) if asked => self.confirm_dialog(cx, panel, &c),
+            _ => {}
         }
         if self.listing || self.diff_loading || self.mode == Mode::Busy {
             // The worker wakes us; this is a fallback for a missed wake.
@@ -170,13 +180,13 @@ impl ReviewView {
 
     fn header(&mut self, cx: &mut Ctx, r: Rect) {
         let t = cx.t;
-        let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Bold);
+        let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Medium);
         let y = r.center_v(lh);
         let mut x = r.x;
         let title = i18n::t(K::RvTitle);
-        let title_w = cx.m.width(cx.p, title, FONT_LG, Weight::Bold);
+        let title_w = cx.m.width(cx.p, title, FONT_LG, Weight::Medium);
         // Buttons, right to left.
-        let bh = 28.0;
+        let bh = HEADER_BTN_H;
         let by = r.center_v(bh);
         let mut right = r.right();
         let close = Rect::new(right - bh, by, bh, bh);
@@ -214,10 +224,11 @@ impl ReviewView {
             show_title = shown == 0 && fits(0, with_title);
         }
         if show_title {
-            x += cx.p.text(x, y, title, FONT_LG, Weight::Bold, t.text);
+            x += cx.p.text(x, y, title, FONT_LG, Weight::Medium, t.text);
         }
+        // The main one stands at the right, as everywhere.
         let mut clicked = None;
-        for ((k, label, kind), w) in buttons[..shown].iter().zip(&widths).rev() {
+        for ((k, label, kind), w) in buttons[..shown].iter().zip(&widths) {
             let w = *w;
             let br = Rect::new(right - w, by, w, bh);
             right -= w + GRID * 2.0;
@@ -272,17 +283,43 @@ impl ReviewView {
         );
     }
 
+    /// The worktrees in a row, the chosen one always among them; at the end how many have no room.
     fn strip(&mut self, cx: &mut Ctx, r: Rect) {
+        const COUNT_W: f32 = 40.0;
         let t = cx.t;
+        let widths: Vec<f32> = self
+            .worktrees
+            .iter()
+            .map(|w| cx.m.width(cx.p, w.title(), FONT_SM, Weight::Medium) + 20.0)
+            .collect();
+        let all: f32 = widths.iter().map(|w| w + GRID).sum::<f32>() - GRID;
+        let room = if all <= r.w { r.w } else { r.w - COUNT_W };
+        let mut first = 0;
+        let upto = |first: usize| -> f32 {
+            widths[first..=self.wt]
+                .iter()
+                .map(|w| w + GRID)
+                .sum::<f32>()
+                - GRID
+        };
+        while first < self.wt && upto(first) > room {
+            first += 1;
+        }
         let mut x = r.x;
         let mut pick = None;
-        for (i, w) in self.worktrees.iter().enumerate() {
-            let label = w.title();
-            let tw = cx.m.width(cx.p, label, FONT_SM, Weight::Medium);
-            let cw = tw + 20.0;
-            if x + cw > r.right() {
+        let mut shown = 0;
+        for (i, w) in self.worktrees.iter().enumerate().skip(first) {
+            // One with a very long name is cut rather than left out.
+            let cw = if i == first {
+                widths[i].min(room)
+            } else {
+                widths[i]
+            };
+            if x + cw > r.x + room {
                 break;
             }
+            shown += 1;
+            let label = w.title();
             let c = Rect::new(x, r.center_v(22.0), cw, 22.0);
             let h = hit(cx.input, c);
             let sel = i == self.wt;
@@ -292,18 +329,28 @@ impl ReviewView {
                 cx.p.rect(c, RADIUS_SM, t.hover);
             }
             let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Medium);
-            cx.p.text(
+            cx.m.draw_fit(
+                cx.p,
                 c.x + 10.0,
                 c.center_v(lh),
                 label,
                 FONT_SM,
                 Weight::Medium,
                 if sel { t.text } else { t.text_muted },
+                cw - 20.0,
             );
             if h.clicked && cx.keys && self.mode == Mode::Browse {
                 pick = Some(i);
             }
             x += cw + GRID;
+        }
+        let hidden = self.worktrees.len() - shown;
+        if hidden > 0 {
+            let s = format!("+{hidden}");
+            let w = cx.m.width(cx.p, &s, FONT_SM, Weight::Regular);
+            let lh = cx.m.line_h(cx.p, FONT_SM, Weight::Regular);
+            let at = (r.right() - w, r.center_v(lh));
+            cx.p.text(at.0, at.1, &s, FONT_SM, Weight::Regular, t.text_muted);
         }
         if let Some(i) = pick {
             self.select_worktree(i);
@@ -457,7 +504,11 @@ impl ReviewView {
         let y = r.center_v(lh);
         let mut x = r.x;
         if let Some((m, err)) = &self.message {
-            let c = if *err { t.failed } else { t.done };
+            let c = t.ink(if *err {
+                StatusState::Failed
+            } else {
+                StatusState::Done
+            });
             x +=
                 cx.m.draw_fit(cx.p, x, y, m, FONT_XS, Weight::Medium, c, r.w * 0.5) + GRID * 4.0;
         } else if self.mode == Mode::Busy {
@@ -467,7 +518,7 @@ impl ReviewView {
                 i18n::t(K::RvWorking),
                 FONT_XS,
                 Weight::Medium,
-                t.working,
+                t.text_muted,
             ) + GRID * 4.0;
         }
         if let Some(d) = &self.diff
@@ -484,85 +535,42 @@ impl ReviewView {
                 &s,
                 FONT_XS,
                 Weight::Medium,
-                t.waiting,
+                t.ink(StatusState::Waiting),
                 r.w * 0.4,
             ) + GRID * 4.0;
         }
         key_hints(cx, x, r, i18n::t(K::RvKeys));
     }
 
-    fn dialog_rect(panel: Rect, h: f32) -> Rect {
-        let w = 460.0f32.min(panel.w - 32.0);
-        Rect::new(
-            (panel.x + (panel.w - w) * 0.5).round(),
-            (panel.y + panel.h * 0.3).round(),
-            w,
-            h,
-        )
-    }
-
+    /// Asks like every other question, and takes `y` and `n` as well.
     fn confirm_dialog(&mut self, cx: &mut Ctx, panel: Rect, c: &Confirm) {
-        let t = cx.t;
-        cx.p.rect(panel, RADIUS_LG, t.scrim);
+        cx.p.rect(panel, RADIUS_LG, cx.t.scrim);
         let (title, body) = self.confirm_text(c);
-        let room = 460.0f32.min(panel.w - 32.0) - 40.0;
-        let lines = cx.m.wrap(cx.p, &body, FONT_SM, Weight::Regular, room, 4);
-        let extra = lines.len().saturating_sub(1) as f32 * 16.0;
-        let d = Self::dialog_rect(panel, 118.0 + extra);
-        cx.p.rect(d, RADIUS_LG, t.surface);
-        cx.p.border(d, RADIUS_LG, HAIRLINE, t.hairline);
-        let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Bold);
-        cx.m.draw_fit(
-            cx.p,
-            d.x + 20.0,
-            d.y + 16.0,
-            &title,
-            FONT_LG,
-            Weight::Bold,
-            t.text,
-            d.w - 40.0,
-        );
-        for (i, (a, b)) in lines.iter().enumerate() {
-            cx.m.draw_fit(
-                cx.p,
-                d.x + 20.0,
-                d.y + 24.0 + lh + i as f32 * 16.0,
-                &body[*a..*b],
-                FONT_SM,
-                Weight::Regular,
-                t.text_muted,
-                d.w - 40.0,
-            );
-        }
-        let bh = 30.0;
-        let ok_label = i18n::t(match c {
+        let yes = i18n::t(match c {
             Confirm::Approve => K::RvApprove,
             Confirm::Discard => K::RvDiscard,
             Confirm::Send { .. } => K::Send,
         });
-        let ok_w = cx.m.width(cx.p, ok_label, FONT, Weight::Medium) + 28.0;
-        let ok = Rect::new(d.right() - 20.0 - ok_w, d.bottom() - 16.0 - bh, ok_w, bh);
-        let cancel_w = cx.m.width(cx.p, i18n::t(K::Cancel), FONT, Weight::Medium) + 28.0;
-        let cancel = Rect::new(ok.x - GRID * 2.0 - cancel_w, ok.y, cancel_w, bh);
-        let yes = widgets::button(cx.p, cx.m, cx.input, ok, ok_label, ButtonKind::Primary, t);
-        let no = widgets::button(
-            cx.p,
-            cx.m,
-            cx.input,
-            cancel,
-            i18n::t(K::Cancel),
-            ButtonKind::Secondary,
-            t,
-        );
+        let question = Question {
+            title,
+            body,
+            yes: yes.to_owned(),
+            danger: *c == Confirm::Discard,
+        };
+        let answer = dialogs::ask(cx, panel, &question, &mut self.buttons);
         if !cx.keys {
             return;
         }
-        let typed_yes = !cx.input.mods.cmd && !cx.input.mods.ctrl && cx.input.text == "y";
-        let typed_no = !cx.input.mods.cmd && !cx.input.mods.ctrl && cx.input.text == "n";
-        if no || typed_no || cx.input.keys.contains(&Key::Escape) {
-            self.cancel();
-        } else if yes || typed_yes || cx.input.keys.contains(&Key::Enter) {
-            self.confirm(cx.out);
+        let typed = match cx.input.text.as_str() {
+            _ if cx.input.mods.cmd || cx.input.mods.ctrl => None,
+            "y" => Some(true),
+            "n" => Some(false),
+            _ => None,
+        };
+        match answer.or(typed) {
+            Some(true) => self.confirm(cx.out),
+            Some(false) => self.cancel(),
+            None => {}
         }
     }
 
@@ -607,26 +615,29 @@ impl ReviewView {
     }
 
     fn compose_dialog(&mut self, cx: &mut Ctx, panel: Rect) {
+        const TITLE_H: f32 = 20.0;
+        const FIELD_H: f32 = 32.0;
+        const HINT_H: f32 = 16.0;
+        const SPACE: f32 = 12.0;
         let t = cx.t;
         cx.p.rect(panel, RADIUS_LG, t.scrim);
-        let d = Self::dialog_rect(panel, 130.0);
-        cx.p.rect(d, RADIUS_LG, t.surface);
-        cx.p.border(d, RADIUS_LG, HAIRLINE, t.hairline);
+        let h = TITLE_H + SPACE + FIELD_H + SPACE + HINT_H;
+        let (_, d) = dialogs::panel(cx, panel, h);
         let who = self
             .current()
             .map(|w| w.title().to_string())
             .unwrap_or_default();
         cx.m.draw_fit(
             cx.p,
-            d.x + 20.0,
-            d.y + 18.0,
+            d.x,
+            d.y,
             &i18n::f(K::RvComposeTitle, &[&who]),
             FONT_LG,
-            Weight::Bold,
+            Weight::Medium,
             t.text,
-            d.w - 40.0,
+            d.w,
         );
-        let field = Rect::new(d.x + 20.0, d.y + 52.0, d.w - 40.0, 32.0);
+        let field = Rect::new(d.x, d.y + TITLE_H + SPACE, d.w, FIELD_H);
         let ed = if cx.keys {
             self.compose.handle(cx.input)
         } else {
@@ -644,8 +655,8 @@ impl ReviewView {
         );
         let lh = cx.m.line_h(cx.p, FONT_XS, Weight::Regular);
         cx.p.text(
-            d.x + 20.0,
-            field.bottom() + 12.0 + (16.0 - lh) * 0.5,
+            d.x,
+            (field.bottom() + SPACE + (HINT_H - lh) * 0.5).round(),
             i18n::t(K::RvComposeHint),
             FONT_XS,
             Weight::Regular,

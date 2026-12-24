@@ -22,6 +22,7 @@ use crate::model::{AppState, Conn, Intent, Overlay};
 use crate::theme::{parse_hex, with_alpha};
 use crate::ui::{Icon, Input, Key, Rect, Weight};
 use lb_common::settings::{self, Kind, Opt};
+use lb_proto::model::StatusState;
 use rows::{Row, Section, fmt_num, unit};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -211,7 +212,10 @@ pub(crate) fn choose_theme(st: &AppState, name: &str) -> Vec<Intent> {
     let get = |k: &str| st.config.as_ref().and_then(|c| c.settings.get(k));
     let key = if get("follow_system_appearance").and_then(Value::as_bool) != Some(true) {
         "theme"
-    } else if get("theme_light").and_then(Value::as_str) == Some(st.theme.name.as_str()) {
+    } else if get("theme_light")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case(&st.theme.name))
+    {
         "theme_light"
     } else {
         "theme_dark"
@@ -1807,7 +1811,7 @@ impl SettingsView {
                     e,
                     FONT_SM,
                     Weight::Regular,
-                    t.failed,
+                    t.ink(StatusState::Failed),
                     text_w,
                 );
             }
@@ -2129,7 +2133,7 @@ impl SettingsView {
             cx.p.rect(r, RADIUS_SM, f);
         }
         cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
-        let theme = self.themes(cx.state).iter().find(|x| x.name == name);
+        let theme = crate::theme::by_name(self.themes(cx.state), &name);
         let x = r.x + 8.0;
         draw_swatch(cx, theme, x, r);
         let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);

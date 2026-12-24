@@ -163,13 +163,13 @@ fn durations_are_recorded() {
 #[test]
 fn formats_in_english_and_korean() {
     crate::i18n::set(Locale::En);
-    assert_eq!(fmt_duration(420), "0.4 s");
-    assert_eq!(fmt_duration(2_449), "2.4 s");
-    assert_eq!(fmt_duration(42_000), "42 s");
-    assert_eq!(fmt_duration(185_000), "3 min 05 s");
-    assert_eq!(fmt_duration(3_725_000), "1 h 02 min");
-    assert_eq!(status_text(Some(1), false, Some(2_400)), "exit 1 · 2.4 s");
-    assert_eq!(status_text(None, true, Some(12_000)), "running · 12 s");
+    assert_eq!(fmt_duration(420), "0.4s");
+    assert_eq!(fmt_duration(2_449), "2.4s");
+    assert_eq!(fmt_duration(42_000), "42s");
+    assert_eq!(fmt_duration(185_000), "3m 05s");
+    assert_eq!(fmt_duration(3_725_000), "1h 02m");
+    assert_eq!(status_text(Some(1), false, Some(2_400)), "exit 1 · 2.4s");
+    assert_eq!(status_text(None, true, Some(12_000)), "running · 12s");
     assert_eq!(status_text(Some(0), false, None), "exit 0");
     assert_eq!(group_thousands(1_204), "1,204");
     assert_eq!(group_thousands(12), "12");
@@ -432,7 +432,7 @@ fn draws_marks_fold_rows_and_header() {
     draw(&mut p, &theme, &g, &d, true);
     assert!(p.has_text("1,204 lines hidden"));
     assert!(p.has_text("cargo test --workspace"));
-    assert!(p.has_text("exit 101 · 3.2 s"));
+    assert!(p.has_text("exit 101 · 3.2s"));
     // Marks: thin, in the left padding, spanning their rows with a 1 px gap.
     let marks: Vec<Rect> = p
         .ops
@@ -485,7 +485,7 @@ fn header_cuts_long_commands_and_keeps_the_status() {
     };
     let mut p = Recorder::default();
     draw(&mut p, &theme, &g, &d, false);
-    assert!(p.has_text("running · 1 min 05 s"));
+    assert!(p.has_text("running · 1m 05s"));
     let cmd = p
         .texts()
         .into_iter()
@@ -495,7 +495,7 @@ fn header_cuts_long_commands_and_keeps_the_status() {
     assert!(cmd.ends_with('…'), "{cmd}");
     // Command and status do not overlap.
     let (cx, _) = p.text_pos(&cmd).unwrap_or_default();
-    let (sx, _) = p.text_pos("running · 1 min 05 s").unwrap_or_default();
+    let (sx, _) = p.text_pos("running · 1m 05s").unwrap_or_default();
     assert!(
         cx + crate::chrome::testing::text_w(&cmd, 12.0) <= sx,
         "{}",
@@ -649,12 +649,12 @@ fn status_bar_shows_the_latest_block() {
         (p, redraw)
     };
     let (p, redraw) = draw(&st);
-    assert!(p.has_text("exit 2 · 1 min 05 s"), "{:?}", p.texts());
+    assert!(p.has_text("exit 2 · 1m 05s"), "{:?}", p.texts());
     assert!(p.has_text("this Mac"), "the rest still fits");
     assert_eq!(redraw, None);
     // Failed: the status colour.
     assert!(p.ops.iter().any(|o| matches!(o, Op::Text(_, _, s, _, _, c)
-        if s.starts_with("exit 2") && *c == t.failed)));
+        if s.starts_with("exit 2") && *c == t.ink(lb_proto::model::StatusState::Failed))));
     // Running: ticks once a second.
     st.block_info = Some(BlockInfo {
         exit: None,
@@ -662,7 +662,7 @@ fn status_bar_shows_the_latest_block() {
         duration_ms: Some(3_000),
     });
     let (p, redraw) = draw(&st);
-    assert!(p.has_text("running · 3.0 s"));
+    assert!(p.has_text("running · 3.0s"));
     assert_eq!(redraw, Some(1.0));
     // None: nothing extra.
     st.block_info = None;

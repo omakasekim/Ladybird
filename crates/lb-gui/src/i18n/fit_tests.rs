@@ -7,7 +7,6 @@ use super::*;
 use crate::chrome::Chrome;
 use crate::chrome::surfaces::{self, Surface};
 use crate::chrome::testing::Recorder;
-use crate::ui::Rect;
 
 const W: f32 = 960.0;
 const H: f32 = 620.0;
@@ -18,15 +17,7 @@ fn chrome_strings(l: Locale) -> Vec<&'static str> {
 }
 
 fn draw(s: &Surface) -> Recorder {
-    let mut c = Chrome::default();
-    (s.prepare)(&mut c);
-    let l = c.layout(Rect::new(0.0, 0.0, W, H), &s.state);
-    let mut p = Recorder::default();
-    for i in &s.frames {
-        p.clear();
-        let _ = c.draw(&mut p, i, &s.state, &l);
-    }
-    p
+    s.record(W, H)
 }
 
 fn cut_chrome_strings(l: Locale) -> Vec<String> {
@@ -94,7 +85,18 @@ fn korean_surfaces_show_korean() {
                 K::ActReloadConfig,
             ],
         ),
-        ("sidebar", &[K::NeedsYou, K::Working, K::Sessions]),
+        // With several servers their names stand where "Sessions" would.
+        (
+            "sidebar",
+            &[
+                K::NeedsYou,
+                K::Working,
+                K::LocalMac,
+                K::Agents,
+                K::AgOverview,
+                K::RvTitle,
+            ],
+        ),
         ("activity", &[K::Activity, K::MarkAllRead]),
         ("paste", &[K::PasteBody, K::Cancel, K::Paste]),
         ("search", &[K::InvalidRegex]),

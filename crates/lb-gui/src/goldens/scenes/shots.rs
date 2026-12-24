@@ -86,11 +86,11 @@ fn work(name: &str, th: Th) -> Scene {
     tabs[1].active_pane = Some("p2".into());
     tabs.truncate(2);
     for (p, title, cwd) in [
-        ("p1", "claude", "/Users/demo/code/importer"),
-        ("p2", "codex", "/Users/demo/code/manual"),
-        ("p3", "cargo run", "/Users/demo/code/importer"),
-        ("p4", "cargo test", "/Users/demo/code/importer"),
-        ("p5", "zsh", "/Users/demo/notes"),
+        ("p1", "claude", "/Users/me/code/importer"),
+        ("p2", "codex", "/Users/me/code/manual"),
+        ("p3", "cargo run", "/Users/me/code/importer"),
+        ("p4", "cargo test", "/Users/me/code/importer"),
+        ("p5", "make site", "/Users/me/notes"),
     ] {
         let p = sv.panes.get_mut(p).expect("a pane of the fixture");
         p.title = title.into();
@@ -99,24 +99,36 @@ fn work(name: &str, th: Th) -> Scene {
             g.repo = cwd.rsplit('/').next().unwrap_or_default().into();
         }
     }
+    if let Some(p) = sv.panes.get_mut("p2") {
+        p.status.since = 9_340;
+    }
     if let Some(p) = sv.panes.get_mut("p1") {
+        p.status.since = 9_900;
+        p.status.reason = Some("Apply this edit?".into());
         p.attention = Attention {
             need: Some(Need::Approval),
             since: 9_900,
             ..Default::default()
         };
     }
+    // The failed tests are in view, so they are no news. What failed in another session is.
+    if let Some(p) = sv.panes.get_mut("p4") {
+        p.attention = Attention::default();
+    }
+    if let Some(p) = sv.panes.get_mut("p5") {
+        p.status.state = StatusState::Failed;
+        p.status.reason = Some("exit 2".into());
+        p.status.since = 9_400;
+        p.attention = Attention {
+            unread: true,
+            finished: Some(2),
+            since: 9_400,
+            ..Default::default()
+        };
+    }
     for (pane, line) in [("p1", "Apply this edit?"), ("p2", "Reading docs/rows.md")] {
         let at = ("local".to_owned(), pane.to_owned());
         st.agent_lines.insert(at, line.into());
-    }
-    for a in &mut st.activity {
-        if a.status
-            .as_ref()
-            .is_some_and(|s| s.state == StatusState::Waiting)
-        {
-            a.body = "Apply this edit?".into();
-        }
     }
     for (p, feed) in [("p1", EDIT), ("p3", SERVER), ("p4", TESTS)] {
         sc.feeds.insert(p.into(), feed.into());
@@ -142,8 +154,8 @@ fn shots() -> Vec<Scene> {
         let mut sc = work(name, th);
         sc.state.sidebar_open = true;
         sc.state.status_bar = true;
-        // Room for the panes beside it.
-        sc.size = (1120.0, 640.0);
+        // Room for the panes beside it, and for every row in it.
+        sc.size = (1120.0, 680.0);
         sc
     };
     let mut search = open("night-search", Th::Dark, |st| {

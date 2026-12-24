@@ -33,6 +33,7 @@ use rows::COLLAPSED_LINES;
 #[cfg(test)]
 mod tests;
 
+use crate::chrome::dialogs::Buttons;
 use crate::chrome::widgets::TextInput;
 use crate::model::{AppState, Intent};
 use diff::Diff;
@@ -179,6 +180,8 @@ pub struct ReviewView {
     /// The file more context is being fetched for.
     context_loading: Option<usize>,
     pub mode: Mode,
+    /// Where the keyboard is in a question.
+    buttons: Buttons,
     /// Last outcome: (text, is_error).
     pub message: Option<(String, bool)>,
     pub(crate) compose: TextInput,
@@ -243,6 +246,7 @@ impl Default for ReviewView {
             context: HashMap::new(),
             context_loading: None,
             mode: Mode::Browse,
+            buttons: Buttons::default(),
             message: None,
             compose: TextInput::default(),
             want: None,
@@ -638,6 +642,8 @@ impl ReviewView {
     /// Opens the confirmation for `what` (never runs anything by itself).
     pub fn ask(&mut self, what: Confirm) {
         if self.current().is_some() && self.mode == Mode::Browse {
+            // What is thrown away does not come back: Enter alone does not do it.
+            self.buttons = Buttons::new(what != Confirm::Discard);
             self.mode = Mode::Confirm(what);
         }
     }
@@ -657,7 +663,10 @@ impl ReviewView {
             return;
         }
         match self.agent_pane(st) {
-            Some((server, pane)) => self.mode = Mode::Confirm(Confirm::Send { server, pane, text }),
+            Some((server, pane)) => {
+                self.buttons = Buttons::new(true);
+                self.mode = Mode::Confirm(Confirm::Send { server, pane, text });
+            }
             None => {
                 self.mode = Mode::Browse;
                 self.message = Some((crate::i18n::t(crate::i18n::K::RvNoPane).into(), true));

@@ -9,8 +9,8 @@ use super::{Ctx, data};
 use crate::i18n::{self, K};
 use crate::model::{AppState, FindGroup, FindHit, FindTarget, Intent, Overlay};
 use crate::ui::{Icon, Key, Rect, Weight};
+use lb_proto::model::StatusState;
 
-const W: f32 = 720.0;
 const INPUT_ROW: f32 = 48.0;
 const HEAD: f32 = 28.0;
 const ROW: f32 = 28.0;
@@ -110,9 +110,8 @@ impl FindAll {
             }
         }
         let n = flat(&v.groups).count();
-        let win = cx.window;
-        let top = (win.y + (win.h * 0.1).max(44.0)).round();
-        let room = (win.bottom() - top - INPUT_ROW - HAIRLINE - 24.0).max(ROW);
+        let place = list_place(cx.window, WIDE_W);
+        let room = (place.h - INPUT_ROW - HAIRLINE - 2.0 * PAD).max(ROW);
 
         // Keys.
         let mut go = None;
@@ -144,10 +143,13 @@ impl FindAll {
         let notes = v.notes.len() as f32 * ROW;
         let heads = v.groups.len() as f32 * HEAD;
         let content = heads + n as f32 * ROW + notes;
-        let body_h = if content > 0.0 { content } else { ROW }.min(room);
-        let w = W.min(win.w - 48.0).max(200.0).round();
+        let body_h = if content > 0.0 {
+            content.min(room)
+        } else {
+            EMPTY_H - 2.0 * PAD
+        };
         let h = INPUT_ROW + HAIRLINE + 2.0 * PAD + body_h;
-        let panel = Rect::new((win.x + (win.w - w) * 0.5).round(), top, w, h.round());
+        let panel = Rect::new(place.x, place.y, place.w, h.round());
         self.panel = panel;
         widgets::panel(cx.p, panel, t);
 
@@ -190,7 +192,7 @@ impl FindAll {
         let body = Rect::new(panel.x, line.bottom() + PAD, panel.w, body_h);
         if content == 0.0 {
             let (msg, color) = if v.error.is_some() {
-                (i18n::t(K::InvalidRegex), t.failed)
+                (i18n::t(K::InvalidRegex), t.ink(StatusState::Failed))
             } else if self.field.text.is_empty() {
                 (i18n::t(K::FindAllHint), t.text_faint)
             } else if v.busy || changed {

@@ -161,11 +161,42 @@ fn overlay_draws_streamed_text_then_the_error_line() {
         p.texts()
     );
     assert!(p.has_text("The subcommand is misspelled"), "answer kept");
-    assert!(
-        !p.has_text("Copy suggested command"),
-        "no command, no button"
-    );
+    assert!(!p.has_text("Paste command"), "no command, no button");
     assert!(p.has_text("Close"));
+}
+
+/// Only an error: no empty box above it, no edge of one, and nothing to scroll.
+#[test]
+fn an_error_alone_has_no_box() {
+    let mut st = fixture();
+    let mut v = view("");
+    v.busy = false;
+    let said = "no model server at 127.0.0.1:11434";
+    v.error = Some(said.into());
+    st.ai = Some(v);
+    let mut c = Chrome::default();
+    let (p, _) = frame(&mut c, &st, &Input::default());
+    let (left, command) = p.text_pos("$ cargo biuld").expect("the command");
+    let (_, error) = p.text_pos(said).expect("the error");
+    assert!(command < error);
+    let between: Vec<_> = p
+        .ops
+        .iter()
+        .filter(|o| match o {
+            Op::Rect(r, ..) | Op::Border(r, ..) => {
+                r.x >= left && r.y > command && r.y <= error && r.right() <= left + W
+            }
+            _ => false,
+        })
+        .collect();
+    assert!(between.is_empty(), "{between:?}");
+    let down = Input {
+        keys: vec![Key::Down, Key::End],
+        ..Default::default()
+    };
+    let (p, _) = frame(&mut c, &st, &down);
+    assert_eq!(p.text_pos(said).map(|at| at.1), Some(error));
+    assert_eq!(c.ai.scroll, 0.0);
 }
 
 #[test]
@@ -240,7 +271,7 @@ fn a_long_answer_opens_at_its_first_line() {
 }
 
 #[test]
-fn copy_button_pastes_one_line_and_never_a_newline() {
+fn the_button_pastes_one_line_and_never_a_newline() {
     let mut st = fixture();
     let mut v = view("Run this:\n```sh\ncargo build\n```");
     v.busy = false;
@@ -248,9 +279,9 @@ fn copy_button_pastes_one_line_and_never_a_newline() {
     st.ai = Some(v);
     let mut c = Chrome::default();
     let (p, _) = frame(&mut c, &st, &Input::default());
-    assert!(p.has_text("Pasted into the pane, not run"));
+    assert!(p.has_text("Runs only when you press Enter"));
     assert!(p.has_text("$ cargo build --release[2K"), "{:?}", p.texts());
-    let (x, y) = p.text_pos("Copy suggested command").expect("button");
+    let (x, y) = p.text_pos("Paste command").expect("button");
     let click = Input {
         mouse: (x + 4.0, y + 4.0),
         clicked: true,

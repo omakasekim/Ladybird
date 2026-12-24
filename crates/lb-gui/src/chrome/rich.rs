@@ -2,6 +2,8 @@
 //! in an AI answer. A `Code` list holds the byte ranges of a string set in the terminal font;
 //! wrapping, measuring and drawing all take it, so a line never ends up wider than measured.
 
+use super::Ctx;
+use super::style::{FONT, RectExt};
 use super::text::Measurer;
 use crate::ui::{Painter, Rect, Rgba, Weight};
 
@@ -83,6 +85,23 @@ pub fn split_code(text: &str) -> (String, Code, Vec<bool>) {
         close(&out, start, &mut code, &mut fenced);
     }
     (out, code, fenced)
+}
+
+/// The sentence of an empty list, in the middle of `r`: what is not there, and the command that makes
+/// one, between backticks in the text.
+pub fn note(cx: &mut Ctx, r: Rect, text: &str) {
+    let (text, code, _) = split_code(text);
+    let line = Rich {
+        text: &text,
+        code: &code,
+        size: FONT,
+        weight: Weight::Regular,
+    };
+    let lh = cx.m.line_h(cx.p, FONT, Weight::Regular);
+    let at = (r.x, r.center_v(lh));
+    cx.p.push_clip(r);
+    line.draw(cx.p, cx.m, at, (0, text.len()), cx.t.text_muted, None);
+    cx.p.pop_clip();
 }
 
 /// The pieces of `a..b`: (start, end, is code, index into `code`).

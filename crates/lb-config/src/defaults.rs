@@ -158,7 +158,10 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
         "agents.overview",
         "Agents overview: every agent pane with its state, what it waits for, last line and time",
     ),
-    ("agents.next", "Go to the next agent that waits for you"),
+    (
+        "agents.next",
+        "Go to the next pane that waits for you, then to failures nobody has seen",
+    ),
 ];
 
 /// Built-in actions with no default key: reached from the palette and the block menu

@@ -121,7 +121,7 @@ impl AiConfig {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// `ai.enabled` is not true.
     Disabled,

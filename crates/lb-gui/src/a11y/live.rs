@@ -7,7 +7,7 @@
 use crate::chrome::data;
 use crate::i18n::{self, K};
 use crate::model::AppState;
-use lb_proto::model::StatusState;
+use lb_proto::model::{Need, StatusState};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,12 @@ impl Announcer {
         for sv in st.servers.values() {
             for p in sv.panes.values() {
                 let key = (sv.id.clone(), p.id.clone());
-                let s = p.status.state;
+                // "Password:" of a running command is a question too.
+                let s = if p.attention.need.is_some_and(Need::asks) {
+                    StatusState::Waiting
+                } else {
+                    p.status.state
+                };
                 let before = self.last.insert(key, s);
                 if self.seeded && before != Some(s) && worth_saying(s, p.agent.is_some()) {
                     let name = data::pane_name(p).to_owned();
@@ -93,8 +98,10 @@ impl Announcer {
                     &[name],
                 ),
                 many => {
-                    let need: Vec<&(String, StatusState)> =
-                        many.iter().filter(|(_, s)| data::needs_you(*s)).collect();
+                    let need: Vec<&(String, StatusState)> = many
+                        .iter()
+                        .filter(|(_, s)| matches!(s, StatusState::Waiting | StatusState::Failed))
+                        .collect();
                     match need.as_slice() {
                         [] => {
                             let names: Vec<&str> = many.iter().map(|(n, _)| n.as_str()).collect();

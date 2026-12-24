@@ -12,6 +12,7 @@ use super::widgets::{self, hit};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Conn, Intent};
 use crate::ui::{Rect, Weight};
+use lb_proto::model::StatusState;
 use serde_json::Value;
 
 pub const ERROR_SECS: f64 = 8.0;
@@ -161,7 +162,7 @@ impl Toast {
                     self.lines = wrap(cx, &msg, w, 2);
                 }
                 let title = i18n::t(K::ConfigError);
-                self.draw_card(cx, bottom, title, cx.t.failed);
+                self.draw_card(cx, bottom, title, cx.t.ink(StatusState::Failed));
             }
             Shown::Reloaded => {
                 self.lines.clear();
@@ -225,7 +226,7 @@ impl Toast {
             };
             self.lines = wrap(cx, &text, width, 3);
         }
-        self.draw_card(cx, bottom, &title, cx.t.waiting);
+        self.draw_card(cx, bottom, &title, cx.t.ink(StatusState::Waiting));
     }
 
     /// One line, as wide as it needs, with "Undo" when it can be undone.
@@ -332,43 +333,18 @@ fn card_w(cx: &Ctx) -> f32 {
     MAX_W.min(cx.window.w - 4.0 * PAD).max(120.0)
 }
 
-/// Word-wrap `msg` into at most `max_lines` lines of `width`; the last line is ellipsized by
-/// the caller's `draw_fit` when the rest does not fit.
+/// `msg` in at most `max_lines` lines of `width`; what does not fit in the last one is cut when it is
+/// drawn (`draw_fit`).
 fn wrap(cx: &mut Ctx, msg: &str, width: f32, max_lines: usize) -> Vec<String> {
-    let clean: String = msg
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+    let words: Vec<&str> = msg
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
         .collect();
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut words = clean.split_whitespace().peekable();
-    while let Some(word) = words.next() {
-        let candidate = if cur.is_empty() {
-            word.to_owned()
-        } else {
-            format!("{cur} {word}")
-        };
-        if cur.is_empty() || cx.m.width(cx.p, &candidate, FONT, Weight::Regular) <= width {
-            cur = candidate;
-            continue;
-        }
-        lines.push(std::mem::take(&mut cur));
-        if lines.len() == max_lines - 1 {
-            // Last line: the rest of the message, ellipsized when drawn.
-            let mut rest = word.to_owned();
-            for w in words.by_ref() {
-                rest.push(' ');
-                rest.push_str(w);
-            }
-            lines.push(rest);
-            return lines;
-        }
-        cur = word.to_owned();
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    lines
+    let text = words.join(" ");
+    cx.m.wrap(cx.p, &text, FONT, Weight::Regular, width, max_lines)
+        .into_iter()
+        .map(|(a, b)| text[a..b].to_owned())
+        .collect()
 }
 
 #[cfg(test)]
@@ -541,6 +517,72 @@ mod tests {
             p.has_text("certificate has changed"),
             "no flicker between attempts"
         );
+    }
+
+    /// At no width of the window does the advice end with one lonely word.
+    #[test]
+    fn the_advice_has_even_lines() {
+        let far = |why: &str| {
+            let mut st = with_error(None);
+            st.focus = Some(crate::model::Focus {
+                server: "build".into(),
+                session: "s9".into(),
+                tab: "t9".into(),
+                pane: "p1".into(),
+            });
+            st.servers.get_mut("build").unwrap().conn = Conn::Offline(why.into());
+            st
+        };
+        let mut here = with_error(None);
+        here.servers.get_mut("local").unwrap().conn = Conn::Offline("closed".into());
+        let states = [
+            here,
+            far("No route to host (os error 65)"),
+            far("the certificate of build:7711 does NOT match; lb known forget build:7711"),
+        ];
+        let prev = i18n::current();
+        for locale in [i18n::Locale::En, i18n::Locale::Ko] {
+            i18n::set(locale);
+            for (n, st) in states.iter().enumerate() {
+                for w in (360..=1200).step_by(20) {
+                    let mut ch = Chrome::default();
+                    let win = Rect::new(0.0, 0.0, w as f32, 800.0);
+                    let mut p = Recorder::default();
+                    for time in [0.0, 2.0] {
+                        p = Recorder::default();
+                        let l = ch.layout(win, st);
+                        let input = Input {
+                            time,
+                            mouse: (-1.0, -1.0),
+                            ..Default::default()
+                        };
+                        ch.draw(&mut p, &input, st, &l);
+                    }
+                    // The card is drawn last: its border, the title, then the lines.
+                    let at = p.ops.iter().rposition(|o| matches!(o, Op::Border(..)));
+                    let said: Vec<&str> = p.ops[at.unwrap()..]
+                        .iter()
+                        .filter_map(|o| match o {
+                            Op::Text(_, _, s, ..) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    let room = ch.toast.rect.unwrap().w - 2.0 * PAD;
+                    let lines = &said[1..];
+                    assert!(!lines.is_empty(), "{n} at {w}: {said:?}");
+                    assert!(
+                        lines.iter().all(|s| !s.ends_with('…')),
+                        "{n} at {w}: {said:?}"
+                    );
+                    let last = text_w(lines[lines.len() - 1], FONT);
+                    assert!(
+                        lines.len() == 1 || last >= room / 3.0,
+                        "{n} at {w}: {lines:?}"
+                    );
+                }
+            }
+        }
+        i18n::set(prev);
     }
 
     #[test]

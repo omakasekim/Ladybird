@@ -9,6 +9,7 @@ use crate::chrome::widgets::{self, ButtonKind, Edit, TextInput};
 use crate::i18n::{self, K};
 use crate::model::{AppState, Conn, Intent, ServerView};
 use crate::ui::{Input, Rect, Weight};
+use lb_proto::model::StatusState;
 
 const GAP: f32 = 8.0;
 
@@ -294,12 +295,13 @@ impl Page {
             let mut placed = Vec::new();
             for (k, stop, act) in buttons {
                 let w = (cx.m.width(cx.p, i18n::t(*k), FONT, Weight::Medium) + 16.0).round();
-                let b = Rect::new(right - w, row.center_v(CTRL_H), w, CTRL_H);
-                let kind = if asking {
-                    ButtonKind::Secondary
+                // A word without a box ends at the edge itself.
+                let (kind, out) = if asking {
+                    (ButtonKind::Secondary, 0.0)
                 } else {
-                    ButtonKind::Ghost
+                    (ButtonKind::Ghost, 8.0)
                 };
+                let b = Rect::new(right - w + out, row.center_v(CTRL_H), w, CTRL_H);
                 if widgets::button(cx.p, cx.m, bi, b, i18n::t(*k), kind, t) {
                     acts.push(act.clone());
                 }
@@ -340,7 +342,10 @@ impl Page {
             // Pin mismatch: say so plainly, with the one command that clears it.
             let w = at.x + at.w - x;
             let hint = i18n::f(K::PinForgetHint, &[hp]);
-            for (text, color) in [(i18n::t(K::PinMismatch), t.failed), (&hint, t.text_muted)] {
+            for (text, color) in [
+                (i18n::t(K::PinMismatch), t.ink(StatusState::Failed)),
+                (&hint, t.text_muted),
+            ] {
                 for (a, b) in cx.m.wrap(cx.p, text, FONT_SM, Weight::Regular, w, 2) {
                     cx.m.draw_fit(
                         cx.p,
@@ -454,7 +459,7 @@ impl Page {
                 i18n::t(e),
                 FONT_SM,
                 Weight::Regular,
-                t.failed,
+                t.ink(StatusState::Failed),
                 at.w,
             );
             y += 8.0 + LINE;

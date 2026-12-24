@@ -429,29 +429,16 @@ pub fn agent_text(t: &Terminal, b: &Block) -> String {
 
 // ----- formatting ---------------------------------------------------------------------------
 
-/// "0.4 s", "12 s", "3 min 05 s", "1 h 02 min" (localized).
+/// "0.4s", "12s", "3m 05s", "1h 02m" (localized).
 pub fn fmt_duration(ms: u64) -> String {
-    let s = ms / 1000;
     if ms < 10_000 {
         let tenths = (ms + 50) / 100;
         return i18n::f(K::DurS, &[&format!("{}.{}", tenths / 10, tenths % 10)]);
     }
-    if s < 60 {
-        return i18n::f(K::DurS, &[&s.to_string()]);
-    }
-    if s < 3600 {
-        return i18n::f(
-            K::DurMinS,
-            &[&(s / 60).to_string(), &format!("{:02}", s % 60)],
-        );
-    }
-    i18n::f(
-        K::DurHMin,
-        &[&(s / 3600).to_string(), &format!("{:02}", (s / 60) % 60)],
-    )
+    i18n::duration(ms / 1000)
 }
 
-/// "exit 1 · 2.4 s", "running · 12 s", "exit 0" (no time when unknown).
+/// "exit 1 · 2.4s", "running · 12s", "exit 0" (no time when unknown).
 pub fn status_text(exit: Option<i32>, running: bool, duration_ms: Option<u64>) -> String {
     let mut s = if running {
         i18n::t(K::BlockRunning).to_owned()

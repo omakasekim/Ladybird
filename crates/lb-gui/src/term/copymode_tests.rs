@@ -467,6 +467,12 @@ fn overlay_draws_cursor_box_and_pill() {
         })
         .collect();
     assert_eq!(boxes, vec![Rect::new(38.0, 48.0, 20.0, 20.0)]);
+    // The accent is for the cursor alone.
+    let red = p.ops.iter().filter_map(|o| match o {
+        Op::Border(r, _, _, c) if *c == th.accent => Some(*r),
+        _ => None,
+    });
+    assert_eq!(red.collect::<Vec<_>>(), boxes);
     assert_eq!(p.texts(), vec!["COPY  3/10"]);
     assert!(
         pill.y + pill.h <= pane.h && pill.y > pane.h / 2.0,
