@@ -368,7 +368,7 @@ LB_E2E_ONLY=v6 scripts/web-e2e.sh  # only the v0.6 checks
 LB_E2E_ONLY=v9:answer,stays scripts/web-e2e.sh  # only these two sections of the v0.9 ones
 LB_E2E_ONLY=v8:flood LB_E2E_TIMES=10 scripts/web-e2e.sh  # ctrl+c out of a flood on a slow link, ten times
 
-# Browserless smoke test: the real client on jsdom in Node against a private ladybirdd.
+# Browserless smoke test: the real client on jsdom (27 or newer) in Node against a private ladybirdd.
 JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <repo>
 ```
 

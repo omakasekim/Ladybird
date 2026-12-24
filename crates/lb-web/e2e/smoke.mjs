@@ -3,7 +3,7 @@
 // server. No browser, no window, no screen. Canvas 2D and createImageBitmap are stubs that
 // record calls (no pixels: the browser e2e, e2e.mjs, reads pixels back).
 //
-// Usage: JSDOM=<path to jsdom/lib/api.js> node smoke.mjs <repo root>
+// Usage: JSDOM=<path to jsdom/lib/api.js, 27 or newer> node smoke.mjs <repo root>
 // Checks: startup and attach, mouse modes and wheel, OSC 52 policy by role, kitty/zlib/sixel
 // images (placement rects drawn), the touch toolbar with sticky ctrl/alt, live Latin and
 // Hangul composition, pinch zoom, and reconnect with backoff across a server restart.
