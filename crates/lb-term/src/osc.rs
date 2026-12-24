@@ -53,7 +53,13 @@ pub(crate) struct OscScanner {
     num: u32,
     num_len: u8,
     buf: Vec<u8>,
+    /// The command that runs was announced by a mark with [`OWN`].
+    own: bool,
 }
+
+/// What Ladybird's shell integration adds to its marks where a shell has marks of its own (`aid`: the id of an
+/// application in the proposal for these marks).
+const OWN: &[u8] = b"aid=ladybird";
 
 impl Default for OscScanner {
     fn default() -> Self {
@@ -62,6 +68,7 @@ impl Default for OscScanner {
             num: 0,
             num_len: 0,
             buf: Vec::new(),
+            own: false,
         }
     }
 }
@@ -214,9 +221,25 @@ impl OscScanner {
         self.buf.extend_from_slice(part);
     }
 
+    /// Whether a mark is to be believed. fish 4 writes marks of its own beside those of Ladybird's shell
+    /// integration: its end of a command comes first, and is wrong when the command was only stopped.
+    fn counts(&mut self, kind: MarkKind) -> bool {
+        let own = self.buf.split(|b| *b == b';').any(|p| p == OWN);
+        match kind {
+            MarkKind::OutputStart => self.own |= own,
+            MarkKind::CommandEnd(_) if self.own && !own => return false,
+            // A prompt before that is one of a shell in the shell, on another computer for example.
+            MarkKind::CommandEnd(_) | MarkKind::PromptStart => self.own = false,
+            MarkKind::CommandStart => {}
+        }
+        true
+    }
+
     fn finish(&mut self, out: &mut Vec<TermEvent>, marks: &mut Vec<Mark>, offset: usize) {
         if self.num == 133 {
-            if let Some(kind) = parse_133(&self.buf) {
+            if let Some(kind) = parse_133(&self.buf)
+                && self.counts(kind)
+            {
                 marks.push(Mark { offset, kind });
             }
             self.buf.clear();
@@ -627,6 +650,36 @@ mod tests {
         assert_eq!(marks[0].offset, 8);
         assert_eq!(marks[3].offset, input.len());
         assert!(out.is_empty());
+    }
+
+    /// fish 4 says 0 of a command that was stopped with ctrl+z, before the integration says 148.
+    #[test]
+    fn who_announced_a_command_says_how_it_ended() {
+        let ends = |input: &str| -> Vec<Option<i32>> {
+            let mut s = OscScanner::default();
+            let (mut out, mut marks) = (Vec::new(), Vec::new());
+            s.scan(input.as_bytes(), &mut out, &mut marks);
+            let code = |m: &Mark| match m.kind {
+                MarkKind::CommandEnd(code) => Some(code),
+                _ => None,
+            };
+            marks.iter().filter_map(code).collect()
+        };
+        let (start, end) = ("\x1b]133;C;aid=ladybird\x07", ";aid=ladybird\x07");
+        let its = "\x1b]133;C;cmdline_url=cat\x07";
+        let stopped = format!("\x1b]133;D;0\x07\x1b]133;D;148{end}\x1b]133;A\x07");
+        assert_eq!(ends(&format!("{its}{start}^Z{stopped}")), [Some(148)]);
+        assert_eq!(ends(&format!("{start}{its}^Z{stopped}")), [Some(148)]);
+        // The next command, by a shell without the integration, and one in a shell on another computer.
+        let plain = "\x1b]133;C\x07\x1b]133;D;1\x07";
+        assert_eq!(
+            ends(&format!("{start}{stopped}{plain}")),
+            [Some(148), Some(1)]
+        );
+        assert_eq!(
+            ends(&format!("{start}\x1b]133;A\x07{plain}\x1b]133;D;2{end}")),
+            [Some(1), Some(2)]
+        );
     }
 
     #[test]

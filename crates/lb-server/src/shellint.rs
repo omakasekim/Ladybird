@@ -226,7 +226,7 @@ if status is-interactive
 
     function __lb_preexec --on-event fish_preexec
         set -g __lb_jobs (jobs -g)
-        printf '\033]133;C\007'
+        printf '\033]133;C;aid=ladybird\007'
     end
 
     function __lb_postexec --on-event fish_postexec
@@ -242,7 +242,7 @@ if status is-interactive
                 set __lb_code 148
             end
         end
-        printf '\033]133;D;%d\007' $__lb_code
+        printf '\033]133;D;%d;aid=ladybird\007' $__lb_code
         return $__lb_status
     end
 end
