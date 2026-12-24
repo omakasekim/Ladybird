@@ -65,7 +65,7 @@ def text(v):
         f"| Linux x86_64, glibc 2.28 or newer | `ladybird-{v}-x86_64-linux.tar.gz` |",
         f"| Linux arm64, glibc 2.28 or newer | `ladybird-{v}-aarch64-linux.tar.gz` |",
         "",
-        f"[How to install them]({URL}/blob/v{v}/README.md#quickstart). The app is not notarised by Apple, "
+        f"[How to install them]({URL}/blob/v{v}/README.md#install). The app is not notarised by Apple, "
         "so macOS refuses the first start until you allow it. `SHA256SUMS` has the checksums; "
         "`shasum -a 256 -c SHA256SUMS --ignore-missing` compares them.",
     ])
