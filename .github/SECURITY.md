@@ -1,8 +1,11 @@
 # Reporting a security problem
 
-Please do not open a public issue for it. Use **Report a vulnerability** on the
+Please do not describe it in a public issue. Use **Report a vulnerability** on the
 [security page](https://github.com/omakasekim/Ladybird/security) of this repository. Only the maintainer can read
 what you write there, and the answer comes in the same place.
+
+If that button is not there, open an issue that only says you have found a security problem, not where or how. You
+get a private way to send the rest.
 
 What helps: what an attacker can do, the steps or a small example, the version (`lb version`) and the system.
 
