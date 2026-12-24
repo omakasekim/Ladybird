@@ -2,10 +2,11 @@
 // rectangles drawn without asking the server, the client under a path of a reverse proxy, and a
 // phone that vanished. Its own ladybirdd and its own headless Chrome, like v8.mjs.
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launch } from './cdp.mjs';
 import { startProxy } from './proxy.mjs';
+import { stop } from './stop.mjs';
 
 const NAME = 'mac.tail1234.ts.net';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -477,8 +478,6 @@ printf '\\033[12;1Hdrawn'; sleep 600
   } catch (e) { ok('v9 section ran', false, String(e.stack || e)); } finally {
     await browser?.close().catch(() => {});
     proxy?.close();
-    server.kill('SIGTERM');
-    await sleep(300);
-    rmSync(home, { recursive: true, force: true });
+    await stop(ok, 'the server of the v9 checks', server);
   }
 }

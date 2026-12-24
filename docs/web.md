@@ -411,7 +411,8 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   - Screenshots land in `$LB_E2E_OUT`, default `.scratch/webe2e/out` (controller, viewer and owner
     pages, splits, colours, images, iTerm2, scrollback, IME, a resized guest, and phones in
     portrait, small and landscape). Homes, profiles and Chrome's temporary files are deleted at the
-    end, also when the run is stopped.
+    end, also when the run is stopped. A server that does not end within 10 s of being told to, and a
+    folder that cannot be deleted, are failed checks of their own (`e2e/stop.mjs`).
   - 234 checks; a full run takes about 3 minutes. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;

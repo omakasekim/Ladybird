@@ -8,11 +8,12 @@
 // images (placement rects drawn), the touch toolbar with sticky ctrl/alt, live Latin and
 // Hangul composition, pinch zoom, and reconnect with backoff across a server restart.
 import { spawn, execFileSync, fork } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { deflateSync } from 'node:zlib';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { remove, stop } from './stop.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(f, ms = 5000) {
@@ -147,17 +148,18 @@ async function main(root) {
     console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${!cond && detail ? ' :: ' + detail : ''}`);
   };
   const freePort = () => new Promise((res) => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
-  const procs = [];
-  const home = mkdtempSync('/tmp/lbs-');
+  const procs = [], folders = [];
+  const tmp = (p) => { const d = mkdtempSync(p); folders.push(d); return d; };
+  const home = tmp('/tmp/lbs-');
   const port = await freePort();
   let srvEnv;
   const startServer = () => {
     srvEnv = { ...process.env, LADYBIRD_HOME: home, LADYBIRD_NO_OSASCRIPT: '1', SHELL: '/bin/sh' };
     const p = spawn(bin('ladybirdd'), ['--home', home, '--port', String(port)], { env: srvEnv, stdio: 'ignore' });
-    procs.push(p);
+    procs.push(['ladybirdd', p]);
     return p;
   };
-  let server = startServer();
+  const server = startServer();
   await until(() => existsSync(join(home, 'server.json')), 8000);
   await sleep(200);
   const lb = (...a) => execFileSync(bin('lb'), a, { env: srvEnv, encoding: 'utf8' }).trim();
@@ -165,7 +167,7 @@ async function main(root) {
   const ownerUrl = () => `${base}/app/#token=${JSON.parse(readFileSync(join(home, 'server.json'), 'utf8')).token}`;
 
   // The client files, as the server serves them.
-  const dir = mkdtempSync('/tmp/lbs-app-');
+  const dir = tmp('/tmp/lbs-app-');
   for (const f of ['app.js', 'lb_web.js', 'lb_web_bg.wasm', 'index.html']) {
     const r = await fetch(`${base}/app/${f}`);
     writeFileSync(join(dir, f), Buffer.from(await r.arrayBuffer()));
@@ -173,7 +175,7 @@ async function main(root) {
 
   async function page(url, touch = false) {
     const child = fork(fileURLToPath(import.meta.url), ['--page', dir, url, touch ? '1' : '0'], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-    procs.push(child);
+    procs.push(['a page', child]);
     let seq = 0;
     const waits = new Map();
     child.on('message', (m) => { const x = waits.get(m.id); if (x) { waits.delete(m.id); if (m.err) x.rej(new Error(m.err)); else x.res(m.v); } });
@@ -182,7 +184,7 @@ async function main(root) {
     return { ev, close: () => child.kill() };
   }
   // A pane in raw mode that appends every byte it receives to a file.
-  const dumps = mkdtempSync('/tmp/lbs-dump-');
+  const dumps = tmp('/tmp/lbs-dump-');
   function dumper(label, setup = '') {
     writeFileSync(join(dumps, label), '');
     lb('run', '--split', 'tab', '--label', label, '--', '/bin/sh', '-c',
@@ -244,7 +246,7 @@ async function main(root) {
     let six = '\x1bP0;1;0q"1;1;16;32#1;2;0;90;0#1';
     for (let band = 0; band < 6; band++) six += '!16~-';
     six += '\x1b\\';
-    const imgdir = mkdtempSync('/tmp/lbs-img-');
+    const imgdir = tmp('/tmp/lbs-img-');
     writeFileSync(join(imgdir, 'img'), `A \x1b_Ga=T,f=100,i=1,q=2;${b64(png(16, 32))}\x1b\\B\r\nC \x1b_Ga=T,f=32,o=z,s=16,v=32,i=2,q=2;${b64(deflateSync(rgba))}\x1b\\D\r\nE ${six}F\r\n`);
     lb('run', '--split', 'tab', '--label', 'images', '--', '/bin/sh', '-c', `cat ${join(imgdir, 'img')}; sleep 600`);
     await sleep(700);
@@ -280,7 +282,6 @@ async function main(root) {
     const apx = await p.ev(() => [...H.drawnPx]);
     ok('images: an animation shows lb_term\'s current frame (frame 2, not the red root)',
       apx.includes('40,40,40,255') && !apx.includes('255,255,255,255'), JSON.stringify(apx));
-    rmSync(imgdir, { recursive: true, force: true });
 
     // ---- OSC 52 ----
     lb('run', '--split', 'tab', '--label', 'clip', '--', '/usr/bin/env', 'PS1=$ ', '/bin/sh', '-i');
@@ -368,13 +369,12 @@ async function main(root) {
     const r = await page(keep);
     await until(async () => ((await r.ev(() => window.__lb.text())) || '').includes('survives'));
     ok('reconnect: share page attached', ((await r.ev(() => window.__lb.text())) || '').includes('survives-restart'));
-    server.kill('SIGTERM');
+    await stop(ok, 'the server to come back to', server);
     await until(() => r.ev(() => !H.$('#reconn').hidden), 8000);
     ok('reconnect: the pill shows while the server is down', await r.ev(() => !H.$('#reconn').hidden && /Reconnecting/.test(H.$('#reconn').textContent)));
     await sleep(4000);
     ok('reconnect: an unreachable server never ends at the token form', await r.ev(() => H.$('#login').hidden));
-    await until(() => !existsSync(join(home, 'server.json')), 5000);
-    server = startServer();
+    startServer();
     await until(() => r.ev(() => window.__lb.ready() && H.$('#reconn').hidden), 30000);
     ok('reconnect: back after the restart, pill gone', await r.ev(() => window.__lb.ready() && H.$('#reconn').hidden));
     await until(async () => ((await r.ev(() => window.__lb.text())) || '').includes('survives'), 8000);
@@ -388,11 +388,8 @@ async function main(root) {
   } catch (e) {
     ok('smoke ran to the end', false, String(e && e.stack || e));
   } finally {
-    for (const x of procs) x.kill('SIGTERM');
-    await sleep(300);
-    rmSync(home, { recursive: true, force: true });
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(dumps, { recursive: true, force: true });
+    await Promise.all(procs.map(([name, x]) => stop(ok, name, x)));
+    for (const d of folders) remove(ok, d);
     const failed = results.filter((x) => !x.pass).length;
     console.log(`\n${results.length - failed}/${results.length} passed`);
     process.exit(failed ? 1 : 0);

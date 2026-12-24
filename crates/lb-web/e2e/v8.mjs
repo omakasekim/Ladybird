@@ -2,10 +2,11 @@
 // link, for a screen reader and the keyboard, and on a phone. Its own ladybirdd and its own
 // headless Chrome, which finds the proxy under a real-looking https name.
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launch } from './cdp.mjs';
 import { startProxy } from './proxy.mjs';
+import { stop } from './stop.mjs';
 
 const NAME = 'mac.tail1234.ts.net', EVIL = 'evil.example';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -16,7 +17,6 @@ export async function v8({ ok, bin, tmp, env, out, work, chrome, freePort, extra
   const lb = (...a) => execFileSync(bin('lb'), a, { env: penv, encoding: 'utf8' }).trim();
   const port = await freePort();
   const start = async () => {
-    rmSync(join(home, 'server.json'), { force: true });
     const s = spawn(bin('ladybirdd'), ['--home', home, '--port', String(port)], { env: penv, stdio: 'ignore' });
     extra.push(s);
     for (let i = 0; i < 400 && !existsSync(join(home, 'server.json')); i++) await sleep(25);
@@ -399,8 +399,6 @@ export async function v8({ ok, bin, tmp, env, out, work, chrome, freePort, extra
   } catch (e) { ok('v8 section ran', false, String(e.stack || e)); } finally {
     await browser?.close().catch(() => {});
     proxy?.close();
-    server.kill('SIGTERM');
-    await sleep(300);
-    rmSync(home, { recursive: true, force: true });
+    await stop(ok, 'the server behind the proxy', server);
   }
 }

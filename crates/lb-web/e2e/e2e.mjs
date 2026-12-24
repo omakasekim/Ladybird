@@ -6,11 +6,12 @@
 // tokens, and checks rendering, typing, Korean IME composition, paste, tabs/splits, viewer
 // read-only, owner fit-resize and that the CSP raised no violations. See docs/web.md.
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { freePort, launch } from './cdp.mjs';
+import { remove, stop } from './stop.mjs';
 import { v8 } from './v8.mjs';
 import { v9 } from './v9.mjs';
 
@@ -24,8 +25,6 @@ const work = mkdtempSync(join(realpathSync(tmpdir().length > 40 ? '/tmp' : tmpdi
 process.env.TMPDIR = work;
 process.env.MAC_CHROMIUM_TMPDIR = work; // on macOS Chrome asks for this one, and killed it cleans up nothing
 const tmp = (p) => mkdtempSync(join(work, p));
-// The last to go may still write.
-const cleanUp = () => rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 const home = tmp('home-');
 const env = { ...process.env, LADYBIRD_HOME: home, LADYBIRD_NO_OSASCRIPT: '1', SHELL: '/bin/sh' };
 const lb = (...a) => execFileSync(bin('lb'), a, { env, encoding: 'utf8' }).trim();
@@ -38,16 +37,21 @@ const ok = (name, cond, detail = '') => {
 
 const server = spawn(bin('ladybirdd'), ['--home', home, '--port', '0', '--no-restore'], { env, stdio: 'ignore' });
 let browser;
-const extra = []; // more servers (the reconnect check)
-// Whatever happens (Ctrl-C, a kill, a hang, an error that nobody catches), every process this run started goes with it.
+const extra = []; // the servers and browsers of single sections
+// Every process this run started, and then the folder they worked in.
+async function stopAll() {
+  await Promise.all([server, ...extra].concat(browser?.proc ?? []).map((p) => (p.spawnfile === chrome
+    ? stop(ok, 'Chrome', p, { signal: 'SIGKILL' }) : stop(ok, 'ladybirdd', p))));
+  remove(ok, work);
+}
+// Whatever happens (Ctrl-C, a kill, a hang, an error that nobody catches), nothing of it stays.
 let stopping = false;
-function hardStop(why) {
+async function hardStop(why) {
   if (stopping) return; // what is being stopped can cause more errors
   stopping = true;
   console.log(`FAIL e2e stopped: ${why}`);
-  try { browser?.proc.kill('SIGKILL'); } catch { /* gone */ }
-  for (const p of [server, ...extra]) { try { p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM'); } catch { /* gone */ } }
-  setTimeout(() => { cleanUp(); process.exit(2); }, 300);
+  await stopAll();
+  process.exit(2);
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => hardStop(sig));
 process.on('uncaughtException', (e) => hardStop(String(e?.stack ?? e)));
@@ -125,7 +129,7 @@ main: try {
   ok('fragment token is stripped from the address bar', !(await p.evaluate(() => location.href)).includes('token'));
   ok('no request URL carries the token', p.requests.every((u) => !u.split('#')[0].includes('lbs_')), p.requests.join(' '));
   ok('role is controller', (await p.evaluate(() => window.__lb.role())) === 'controller');
-  // ready() means connected; the pane's snapshot can land a frame later.
+  // What the shell prints can come a moment later.
   await p.waitForFunction(() => (window.__lb.text() || '').includes('hello'), { timeout: 5000 }).catch(() => {});
   ok('snapshot renders the pane (UTF-8 via the WASM grid)', (await screen(p)).includes('hello 世 web'), JSON.stringify((await screen(p)).slice(0, 200)));
 
@@ -235,6 +239,7 @@ main: try {
     const th = tmp('lbt-');
     const tenv = { ...env, LADYBIRD_HOME: th };
     const tsrv = spawn(bin('ladybirdd'), ['--home', th, '--port', '0', '--tls', '--no-restore'], { env: tenv, stdio: 'ignore' });
+    extra.push(tsrv);
     try {
       for (let i = 0; i < 400 && !existsSync(join(th, 'server.json')); i++) await sleep(25);
       await sleep(200);
@@ -250,9 +255,7 @@ main: try {
       ok('TLS page: no CSP violations or errors', (await t.evaluate(() => window.__csp)).length === 0 && t.errors.length === 0, t.errors.join(' | '));
       await t.close();
     } finally {
-      tsrv.kill('SIGTERM');
-      await sleep(200);
-      rmSync(th, { recursive: true, force: true });
+      await stop(ok, 'the TLS server', tsrv);
     }
   }
 
@@ -264,11 +267,8 @@ main: try {
 } catch (e) {
   ok('e2e ran to the end', false, String(e && e.stack || e));
 } finally {
-  for (const p of extra) p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM');
   await browser?.close().catch(() => {});
-  server.kill('SIGTERM');
-  await sleep(300);
-  cleanUp();
+  await stopAll();
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
   process.exit(failed ? 1 : 0);
@@ -359,7 +359,6 @@ async function v5(base, sf, open) {
     ok('images: no console errors or CSP violations', pg.errors.length === 0 && (await pg.evaluate(() => window.__csp)).length === 0, pg.errors.join(' | '));
     await pg.screenshot({ path: join(out, 'images.png') });
     await pg.close();
-    rmSync(dir, { recursive: true, force: true });
   } catch (e) { ok('images section ran', false, String(e.stack || e)); }
 
   // ---- OSC 52: owner prompt, guests never ----
@@ -472,7 +471,7 @@ async function v5(base, sf, open) {
     await sleep(500);
     const cached = await pg.evaluate(async () => (await caches.keys()).length && (await (await caches.open((await caches.keys())[0])).keys()).map((r) => new URL(r.url).pathname));
     ok('PWA: the cache holds the static shell only', Array.isArray(cached) && cached.includes('/app/app.js') && cached.every((u) => u.startsWith('/app/') && !u.includes('ws')), JSON.stringify(cached));
-    rs.kill('SIGTERM');
+    await stop(ok, 'the server to come back to', rs);
     await pg.waitForFunction(() => !document.getElementById('reconn').hidden, { timeout: 8000 }).catch(() => {});
     ok('reconnect: the "reconnecting" pill shows', await pg.$eval('#reconn', (e) => !e.hidden && /Reconnecting/.test(e.textContent)));
     await sleep(3000);
@@ -486,9 +485,7 @@ async function v5(base, sf, open) {
     await pg.waitForFunction(() => (window.__lb.text() || '').includes('survives-restart'), { timeout: 5000 }).catch(() => {});
     ok('reconnect: panes resume from a fresh snapshot', ((await pg.evaluate(() => window.__lb.text())) || '').includes('survives-restart'));
     await pg.close();
-    rs.kill('SIGTERM');
-    await sleep(200);
-    rmSync(rh, { recursive: true, force: true });
+    await stop(ok, 'the server that came back', rs);
   } catch (e) { ok('reconnect section ran', false, String(e.stack || e)); }
 }
 
@@ -604,7 +601,6 @@ async function v6(base, sf, open) {
     await pn.close();
     await pg.screenshot({ path: join(out, 'iterm2.png') });
     await pg.close();
-    rmSync(dir, { recursive: true, force: true });
   } catch (e) { ok('iTerm2 section ran', false, String(e.stack || e)); }
 
   // ---- bracketed paste: wrapped, ESC stripped so the paste can't end the bracket early ----

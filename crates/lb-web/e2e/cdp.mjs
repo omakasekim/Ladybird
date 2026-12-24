@@ -4,8 +4,9 @@
 // Chrome always runs headless (`--headless=new`), muted, with a throwaway profile in
 // `userDataDir`, and is killed in `close()`. It never opens a window.
 import { spawn } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { ended } from './stop.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -203,8 +204,7 @@ class Page {
 }
 
 export async function launch({ executablePath, userDataDir, port, args = [] }) {
-  rmSync(userDataDir, { recursive: true, force: true });
-  mkdirSync(userDataDir, { recursive: true });
+  mkdirSync(userDataDir); // a new one: an old profile would bring what it remembers
   const proc = spawn(executablePath, [
     '--headless=new', '--mute-audio', '--no-first-run', '--no-default-browser-check',
     `--user-data-dir=${userDataDir}`, `--remote-debugging-port=${port}`,
@@ -260,8 +260,7 @@ export async function launch({ executablePath, userDataDir, port, args = [] }) {
     },
     async close() {
       await conn.call('Browser.close', {}).catch(() => {});
-      for (let i = 0; i < 40 && proc.exitCode === null; i++) await sleep(50);
-      if (proc.exitCode === null) proc.kill('SIGKILL');
+      if (!await ended(proc, 2000)) { proc.kill('SIGKILL'); await ended(proc, 10_000); }
       ws.close();
     },
   };
