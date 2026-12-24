@@ -143,9 +143,9 @@ pub enum Outcome {
     None,
 }
 
-/// The default macOS keymap, for the moment before the server's config arrives (a test keeps it
-/// equal to lb-config's). Afterwards the config's keymap is the whole keymap.
-pub const DEFAULTS: &[(&str, &str)] = &[
+/// The keys of a Mac until the config of the server on this computer arrives, and for a window without
+/// one. A test keeps them equal to lb-config's. Afterwards the config's keymap is the whole keymap.
+const MAC: &[(&str, &str)] = &[
     ("cmd+d", "split.right"),
     ("cmd+shift+d", "split.below"),
     ("cmd+w", "pane.close"),
@@ -205,6 +205,88 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+alt+shift+u", "split.above"),
 ];
 
+/// The same for every other system.
+const OTHER: &[(&str, &str)] = &[
+    ("ctrl+shift+d", "split.right"),
+    ("ctrl+alt+shift+d", "split.below"),
+    ("ctrl+shift+w", "pane.close"),
+    ("ctrl+alt+shift+enter", "pane.zoom"),
+    ("ctrl+alt+shift+f", "pane.fork"),
+    ("ctrl+alt+shift+r", "pane.restart"),
+    ("ctrl+shift+t", "tab.new"),
+    ("ctrl+alt+shift+w", "tab.close"),
+    ("ctrl+alt+shift+t", "close.undo"),
+    ("ctrl+alt+shift+]", "tab.next"),
+    ("ctrl+alt+shift+[", "tab.prev"),
+    ("ctrl+tab", "tab.next"),
+    ("ctrl+shift+tab", "tab.prev"),
+    ("ctrl+shift+n", "session.new"),
+    ("ctrl+shift+o", "session.picker"),
+    ("ctrl+shift+p", "palette.open"),
+    ("ctrl+alt+shift+p", "palette.open"),
+    ("ctrl+shift+j", "activity.toggle"),
+    ("ctrl+alt+shift+j", "agents.next"),
+    ("ctrl+shift+b", "sidebar.toggle"),
+    ("ctrl+shift+,", "settings.open"),
+    ("ctrl+shift+c", "copy"),
+    ("ctrl+shift+v", "paste"),
+    ("ctrl+shift+=", "font.bigger"),
+    ("ctrl+shift+plus", "font.bigger"),
+    ("ctrl+shift+-", "font.smaller"),
+    ("ctrl+shift+0", "font.reset"),
+    ("ctrl+shift+k", "clear"),
+    ("ctrl+shift+f", "search.open"),
+    ("ctrl+shift+y", "history.open"),
+    ("ctrl+shift+up", "block.prev"),
+    ("ctrl+shift+down", "block.next"),
+    ("ctrl+alt+shift+o", "block.copy_output"),
+    ("ctrl+alt+shift+b", "block.menu"),
+    ("ctrl+alt+shift+m", "block.select"),
+    ("ctrl+alt+shift+z", "block.fold"),
+    ("ctrl+alt+shift+h", "hints.open"),
+    ("ctrl+alt+shift+c", "context.copy"),
+    ("ctrl+alt+shift+s", "context.send"),
+    ("ctrl+alt+shift+,", "config.reload"),
+    ("ctrl+shift+q", "app.quit"),
+    ("ctrl+shift+x", "copy_mode.open"),
+    ("ctrl+shift+space", "hints.select"),
+    ("ctrl+alt+left", "pane.focus.left"),
+    ("ctrl+alt+right", "pane.focus.right"),
+    ("ctrl+alt+up", "pane.focus.up"),
+    ("ctrl+alt+down", "pane.focus.down"),
+    ("ctrl+alt+shift+left", "pane.resize.left"),
+    ("ctrl+alt+shift+right", "pane.resize.right"),
+    ("ctrl+alt+shift+up", "pane.resize.up"),
+    ("ctrl+alt+shift+down", "pane.resize.down"),
+    ("ctrl+alt+d", "split.left"),
+    ("ctrl+alt+u", "split.above"),
+];
+
+/// The whole default keymap: the table of the system, its tabs 1 to 9 (9 is the last one) and the resize mode.
+fn defaults(mac: bool) -> Vec<Bound> {
+    let (table, tab, resize) = if mac {
+        (MAC, "cmd+", "cmd+r")
+    } else {
+        (OTHER, "alt+", "ctrl+shift+r")
+    };
+    let key = |keys: &str, action: &str, args: Value| {
+        Some(Bound {
+            seq: parse_seq(keys)?,
+            action: action.to_string(),
+            args,
+        })
+    };
+    let plain = table.iter().map(|(k, a)| key(k, a, Value::Null));
+    let tabs = (1..=9).map(|i| {
+        let index = if i == 9 { -1 } else { i - 1 };
+        let args = serde_json::json!({ "index": index });
+        key(&format!("{tab}{i}"), "tab.goto", args)
+    });
+    let mode = serde_json::json!({ "name": "resize" });
+    let resize = key(resize, "mode.enter", mode);
+    plain.chain(tabs).chain([resize]).flatten().collect()
+}
+
 pub struct Engine {
     keymap: Vec<Bound>,
     modes: BTreeMap<String, Vec<Bound>>,
@@ -236,38 +318,14 @@ fn bound(b: &Binding) -> Option<Bound> {
 }
 
 impl Engine {
-    /// The config's keymap, or [`DEFAULTS`] while there is none. The config's already starts
+    /// The config's keymap, or [`defaults`] while there is none. The config's already starts
     /// from the platform's defaults with `ladybird.unbind` applied: adding ours to it would
     /// bring back what the user removed. (Action "none" also unbinds.)
     pub fn load(&mut self, cfg: Option<&ConfigResult>) {
-        let seed = cfg.is_none();
-        let mut map: Vec<Bound> = DEFAULTS
-            .iter()
-            .filter(|_| seed)
-            .filter_map(|(k, a)| {
-                Some(Bound {
-                    seq: parse_seq(k)?,
-                    action: (*a).to_string(),
-                    args: Value::Null,
-                })
-            })
-            .collect();
-        for i in (1..=9).filter(|_| seed) {
-            if let Some(seq) = parse_seq(&format!("cmd+{i}")) {
-                map.push(Bound {
-                    seq,
-                    action: "tab.goto".into(),
-                    args: serde_json::json!({ "index": if i == 9 { -1 } else { i - 1 } }),
-                });
-            }
-        }
-        if let Some(seq) = parse_seq("cmd+r").filter(|_| seed) {
-            map.push(Bound {
-                seq,
-                action: "mode.enter".into(),
-                args: serde_json::json!({ "name": "resize" }),
-            });
-        }
+        let mut map = match cfg {
+            Some(_) => Vec::new(),
+            None => defaults(cfg!(target_os = "macos")),
+        };
         self.modes.clear();
         if let Some(cfg) = cfg {
             for b in cfg.keymap.iter().filter_map(bound) {
@@ -464,9 +522,17 @@ mod tests {
         assert_eq!(parse_seq("ctrl+a d").unwrap().len(), 2);
     }
 
+    /// The keys of a window on `mac` or elsewhere before a config has come, whatever this computer is.
+    fn born(mac: bool) -> Engine {
+        Engine {
+            keymap: defaults(mac),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn defaults_and_override() {
-        let mut e = Engine::default();
+        let mut e = born(true);
         let now = Instant::now();
         assert_eq!(
             e.key(&ch("cmd+d"), &[], None, now),
@@ -518,11 +584,18 @@ mod tests {
             v.sort();
             v
         };
-        let theirs = lb_config::default_keymap(Platform::Mac);
-        let n = theirs.len();
-        let theirs = sorted(theirs);
-        assert_eq!(theirs.len(), n, "a default chord the GUI cannot parse");
-        assert_eq!(sorted(Engine::default().effective()), theirs);
+        for platform in [Platform::Mac, Platform::Other] {
+            let theirs = lb_config::default_keymap(platform);
+            let n = theirs.len();
+            let theirs = sorted(theirs);
+            assert_eq!(theirs.len(), n, "a default chord the GUI cannot parse");
+            let ours = born(platform == Platform::Mac);
+            assert_eq!(sorted(ours.effective()), theirs, "{platform:?}");
+            // A window has the keys of its own system from the start.
+            if platform == Platform::current() {
+                assert_eq!(sorted(Engine::default().effective()), theirs);
+            }
+        }
     }
 
     #[test]
@@ -629,7 +702,7 @@ mod tests {
 
     #[test]
     fn alternates() {
-        let mut e = Engine::default();
+        let mut e = born(true);
         // cmd+shift+= produces '+': the alt spelling matches "cmd++".
         let pressed = ch("cmd+shift+=");
         let alt = Chord {
@@ -645,7 +718,7 @@ mod tests {
 
     #[test]
     fn effective_roundtrips() {
-        let e = Engine::default();
+        let e = born(true);
         let eff = e.effective();
         assert!(
             eff.iter()
