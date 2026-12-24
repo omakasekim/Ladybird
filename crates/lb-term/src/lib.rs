@@ -1010,6 +1010,22 @@ impl Terminal {
         &self.title
     }
 
+    /// A shell with OSC 133 has drawn its prompt and waits for a command line.
+    pub fn at_command_line(&self) -> bool {
+        let waits = |b: &Block| b.output_start < 0;
+        self.shell.cmd_at.is_some() && self.shell.open.as_ref().is_some_and(waits)
+    }
+
+    /// The same, and the cursor is still where the command line begins: nothing stands on it. Not true for a
+    /// shell that says where it begins before it has drawn its prompt (fish).
+    pub fn command_line_is_empty(&self) -> bool {
+        let cursor = (
+            self.cursor_abs_line(),
+            self.term.grid().cursor.point.column.0,
+        );
+        self.at_command_line() && self.shell.cmd_at == Some(cursor)
+    }
+
     pub fn modes(&self) -> Modes {
         Modes {
             sgr_pixels: self.mode_state.xt.sgr_pixels,

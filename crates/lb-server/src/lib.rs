@@ -31,6 +31,7 @@ pub mod tcpfwd;
 pub mod term;
 pub mod tls;
 pub mod tree;
+pub mod typed;
 pub mod upload;
 pub mod watch;
 pub mod web;
@@ -302,10 +303,11 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 _ = srv.shutdown.notified() => break,
-                _ = term.recv() => break,
-                _ = int.recv() => break,
+                _ = term.recv() => srv.signal_ends_all(),
+                _ = int.recv() => srv.signal_ends_all(),
                 _ = hup.recv() => continue,
             }
+            break;
         }
     }
     #[cfg(windows)]

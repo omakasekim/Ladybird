@@ -58,6 +58,9 @@ pub struct Meta {
     /// not a map: `Op` is internally tagged, and serde cannot read integer map keys there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore: Vec<(u32, crate::workspace::PaneRestore)>,
+    /// Agents that run in shells (typed.rs), in pairs for the same reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub typed: Vec<(u32, crate::resume::Typed)>,
 }
 
 impl Meta {
@@ -70,6 +73,7 @@ impl Meta {
             next_pane: m.next_pane,
             active_session: m.active_session.clone(),
             restore: crate::workspace::live_restore(m),
+            typed: m.typed.clone().into_iter().collect(),
         }
     }
 }
@@ -134,6 +138,7 @@ pub fn apply(m: &mut Model, op: Op) {
             m.next_pane = meta.next_pane;
             m.active_session = meta.active_session;
             m.restore = meta.restore.into_iter().collect();
+            m.typed = meta.typed.into_iter().collect();
         }
     }
 }

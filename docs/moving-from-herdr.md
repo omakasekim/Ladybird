@@ -73,9 +73,9 @@ the letter. herdr can switch the input source for that moment
 
 - Ladybird is an app with its own window. In another terminal `lb attach PANE` shows one pane, without tabs
   and sidebar. In a browser, also on a phone, there is the [web client](web.md).
-- After a restart of the server, an agent comes back by itself if it is the program of its pane
-  (`lb agent spawn`, or `--run` above). One that you started at a prompt leaves a shell; the text of the
-  pane is still there.
+- After a restart of the server every agent comes back by itself, also one that you started at a prompt:
+  Ladybird types it there again. Claude Code and Codex go on with their own conversation
+  ([sessions.md](sessions.md#agents-and-their-conversations)).
 - The text of every pane survives a restart, always. In herdr that is an option.
 - Every command is a block with its exit code, so `lb capture PANE --last-block` gives exactly the output
   of the last one, and `lb search` looks through all panes.
@@ -85,7 +85,7 @@ the letter. herdr can switch the input source for that moment
 - It runs inside any terminal, over SSH and in a narrow window, with everything it has.
 - An update can keep your programs running (`herdr update --handoff`). Here an update ends them.
 - Its integrations tell it the state and the conversation of 18 kinds of agents, and it goes on with all of
-  them by itself after a restart. Ladybird knows claude, codex, gemini and agy, and takes the last
-  conversation of the folder.
+  them by itself after a restart. Ladybird knows claude, codex, gemini and agy. When two of one kind work in the
+  same folder and it is not known whose conversation is whose, it asks you.
 - It opens a worktree as a workspace with one key, shows a command in a popup, plays sounds, shows a clock
   or the output of a command in the tab bar, sets the title of the window, and has plugins.

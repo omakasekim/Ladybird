@@ -57,6 +57,19 @@ fn process_name(pid: i32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn process_argv(pid: i32) -> Option<Vec<String>> {
+    parse_procargs2(&procargs2(pid)?, 4096)
+}
+
+/// The value of one variable in the environment `pid` was started with. macOS only gives it for processes of the
+/// same user.
+#[cfg(target_os = "macos")]
+pub fn process_variable(pid: i32, name: &str) -> Option<String> {
+    variable_in_procargs2(&procargs2(pid)?, name)
+}
+
+/// The command line and the environment of `pid` as the kernel has them.
+#[cfg(target_os = "macos")]
+fn procargs2(pid: i32) -> Option<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     // SAFETY: querying the size only (null old pointer).
@@ -89,7 +102,7 @@ fn process_argv(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     buf.truncate(size);
-    parse_procargs2(&buf, 4096)
+    Some(buf)
 }
 
 /// Whether a `KERN_PROCARGS2` string looks like an environment (or Apple `key=value`) entry.
@@ -115,6 +128,33 @@ fn env_like(s: &[u8]) -> bool {
 /// of the buffer. A real argv whose last arguments are all `NAME=value` (`make CC=cc`) loses
 /// those arguments: callers only use argv to recognise programs, where shorter is safe.
 pub fn parse_procargs2(buf: &[u8], max: usize) -> Option<Vec<String>> {
+    let (parts, argc, env_start) = split_procargs2(buf)?;
+    // argv[0] is never part of the environment.
+    let end = argc.min(env_start.max(1)).min(parts.len()).min(max);
+    let argv: Vec<String> = parts[..end]
+        .iter()
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (!argv.is_empty()).then_some(argv)
+}
+
+/// The value of `name` in the environment of a `KERN_PROCARGS2` buffer. Nothing else of it is given to anybody.
+pub fn variable_in_procargs2(buf: &[u8], name: &str) -> Option<String> {
+    let (parts, argc, env_start) = split_procargs2(buf)?;
+    let value = |s: &&[u8]| {
+        let value = s.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        String::from_utf8(value.to_vec()).ok()
+    };
+    let words = argc.clamp(1, parts.len());
+    let found = parts[words..].iter().find_map(value);
+    // Behind a title without its NULs the environment begins before argc.
+    let titled = || parts.get(env_start.max(1)..words)?.iter().find_map(value);
+    found.or_else(titled)
+}
+
+/// The strings of a `KERN_PROCARGS2` buffer from argv on, argc, and which of them is the first of the trailing run
+/// that looks like an environment.
+fn split_procargs2(buf: &[u8]) -> Option<(Vec<&[u8]>, usize, usize)> {
     if buf.len() < 4 {
         return None;
     }
@@ -129,7 +169,7 @@ pub fn parse_procargs2(buf: &[u8], max: usize) -> Option<Vec<String>> {
     if parts.len() > 1 && parts.last().is_some_and(|s| !s.is_empty()) {
         parts.pop();
     }
-    // Index of the first string of the trailing environment run (empty strings are padding).
+    // Empty strings are padding.
     let mut env_start = parts.len();
     while env_start > 0 && {
         let s = parts[env_start - 1];
@@ -137,13 +177,7 @@ pub fn parse_procargs2(buf: &[u8], max: usize) -> Option<Vec<String>> {
     } {
         env_start -= 1;
     }
-    // argv[0] is never part of the environment.
-    let end = argc.min(env_start.max(1)).min(parts.len()).min(max);
-    let argv: Vec<String> = parts[..end]
-        .iter()
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    (!argv.is_empty()).then_some(argv)
+    Some((parts, argc, env_start))
 }
 
 /// Current working directory of `pid`.
@@ -293,6 +327,24 @@ mod tests {
             parse_procargs2(&procargs(9, &["a", "b"]), 1).unwrap(),
             ["a"]
         );
+        // One variable is looked up by its name, also behind a title without its NULs.
+        let dir = "CLAUDE_CONFIG_DIR=/work/claude";
+        for args in [
+            &["claude", "--resume", "x"][..],
+            &["claude", "", ""],
+            &["title over argv"],
+        ] {
+            let b = procargs(3, &[args, &["A=1", dir], &env].concat());
+            let value = |name| variable_in_procargs2(&b, name);
+            assert_eq!(value("CLAUDE_CONFIG_DIR").as_deref(), Some("/work/claude"));
+            assert_eq!(value("CLAUDE_CONFIG"), None);
+            assert_eq!(value("CODEX_HOME"), None);
+        }
+        let b = procargs(3, &["claude", "--name", "A=0", dir, "A=1"]);
+        assert_eq!(variable_in_procargs2(&b, "A").as_deref(), Some("1"));
+        let b = procargs(3, &["claude", dir, "--ide", "A=1"]);
+        assert_eq!(variable_in_procargs2(&b, "CLAUDE_CONFIG_DIR"), None);
+        assert_eq!(variable_in_procargs2(&[1, 0, 0, 0], "A"), None);
         // Truncated inside the environment: the partial entry has no '=' yet.
         let mut b = procargs(3, &["title over argv", "PATH=/bin"]);
         b.extend_from_slice(b"OPENAI_AP");

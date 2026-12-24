@@ -4,8 +4,9 @@ use crate::conn::ConnQueue;
 use crate::layout;
 use crate::luahost::{self, ConfigState, Host, LuaHandle};
 use crate::pty::{self, PaneInner, PaneRt, Spawn};
-use crate::resume::Go;
-use crate::term::{self, Started, TermEvent};
+use crate::resume::{Go, Seen, Typed};
+use crate::term::{self, TermEvent};
+use crate::typed::{Ended, Going, NOTHING_THERE};
 use crate::{git, procinfo, shellint, upload};
 use lb_proto::model::{Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab};
 use lb_proto::{ErrorCode, RpcError, StateSnapshot};
@@ -85,6 +86,9 @@ pub struct Model {
     /// Per-pane restore behaviour from layouts (v0.6, workspace.rs).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restore: BTreeMap<u32, crate::workspace::PaneRestore>,
+    /// Agents that were typed into shells, while they run (typed.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub typed: BTreeMap<u32, Typed>,
 }
 
 impl Model {
@@ -160,6 +164,7 @@ impl Model {
         self.panes.retain(|n, _| live.contains(n));
         self.shells.retain(|n| live.contains(n));
         self.restore.retain(|n, _| live.contains(n));
+        self.typed.retain(|n, _| live.contains(n));
         for n in &live {
             self.next_pane = self.next_pane.max(*n);
         }
@@ -275,6 +280,7 @@ impl Model {
             }
         }
         self.shells.remove(&num);
+        self.typed.remove(&num);
         self.panes.remove(&num)
     }
 }
@@ -364,9 +370,9 @@ pub struct Server {
     pub save: crate::journal::SaveHealth,
     /// One task, several agents (fleet/mod.rs).
     pub fleets: crate::fleet::Fleets,
-    /// Agents that were just started to go on with a conversation: when, and the command to run
-    /// when there is none (resume.rs).
-    going_on: Mutex<HashMap<u32, (Instant, Vec<String>)>>,
+    /// Agents that go on with a conversation, and those in shells that have just ended (typed.rs).
+    pub going_on: Mutex<HashMap<u32, Going>>,
+    pub ended: Mutex<HashMap<u32, Ended>>,
     /// The computer's clock against the time since it started, in milliseconds, as the `since`
     /// times in the model have it (`redate`).
     clock_offset: Mutex<i128>,
@@ -430,6 +436,7 @@ impl Server {
             hosts: crate::hosts::Hosts::load(&home),
             fleets: crate::fleet::Fleets::load(&home),
             going_on: Mutex::default(),
+            ended: Mutex::default(),
             home,
             token,
             started_at: now_s(),
@@ -549,7 +556,7 @@ impl Server {
             })
     }
 
-    fn setting_bool(&self, key: &str, default: bool) -> bool {
+    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
         self.config
             .read()
             .result
@@ -806,7 +813,7 @@ impl Server {
     ) -> anyhow::Result<Option<u32>> {
         let mut argv = pty::resolve_argv(command.to_vec());
         rt.set_shell(&argv);
-        if Started::of(&agent_cmdline(command)).is_some_and(|s| !s.task) {
+        if Seen::of(&agent_cmdline(command), None).is_some_and(|s| !s.task) {
             rt.inner.lock().attn.on_idle_agent();
         }
         // Only interactive shells get the integration (never `sh -c ...` or scripts).
@@ -854,12 +861,9 @@ impl Server {
     }
 
     /// The program of pane `num` is about to start with `go`.
-    fn goes_on(&self, num: u32, go: &Go) {
-        let mut list = self.going_on.lock();
-        match &go.fresh {
-            Some(fresh) => list.insert(num, (Instant::now(), fresh.clone())),
-            None => list.remove(&num),
-        };
+    pub fn goes_on(&self, num: u32, go: &Go) {
+        let since = Going::Since(Instant::now(), go.clone());
+        self.going_on.lock().insert(num, since);
     }
 
     /// Nobody typed into the pane since its program was started.
@@ -911,15 +915,18 @@ impl Server {
         let mut done = rt.published.lock();
         let pane = {
             let mut m = self.model.lock();
+            let shell = m.is_shell(num);
+            m.typed.remove(&num);
             let p = m
                 .panes
                 .get_mut(&num)
                 .ok_or_else(|| ApiErr::not_found("no such pane"))?;
             if let Some(go) = go {
                 p.command = go.command.clone();
-            } else if pty::is_interactive_shell(&p.command) {
+            } else if shell {
                 // An agent that was typed into it has ended with it.
                 p.agent = None;
+                p.resume = None;
             }
             p.exit_code = None;
             p.status = Status {
@@ -975,11 +982,15 @@ impl Server {
     /// anybody typed: there is none, or it cannot be opened. A new one starts instead. Once: the
     /// next end is the end.
     fn starts_afresh(self: &Arc<Self>, rt: &Arc<PaneRt>, code: i32) -> bool {
-        let Some((at, command)) = self.going_on.lock().remove(&rt.num) else {
+        let Some(Going::Since(at, go)) = self.going_on.lock().remove(&rt.num) else {
             return false;
         };
-        let typed = rt.inner.lock().tracker.last_input().is_some();
-        if !is_error(code) || typed || at.elapsed() > NOTHING_THERE {
+        let Some(command) = go.fresh else {
+            return false;
+        };
+        // The end of a shell is no answer of the agent that was typed into it (typed.rs).
+        let shell = self.model.lock().is_shell(rt.num);
+        if !is_error(code) || shell || at.elapsed() > NOTHING_THERE || !self.untouched(rt.num) {
             return false;
         }
         let (srv, rt) = (self.clone(), rt.clone());
@@ -992,12 +1003,7 @@ impl Server {
             text.extend_from_slice(&dim(&format!(
                 "It ended with exit code {code}, so a new conversation starts."
             )));
-            let go = Go {
-                command,
-                note: String::new(),
-                asks: false,
-                fresh: None,
-            };
+            let go = Go::on(command);
             if let Err(e) = srv.respawn(rt.num, Some(&go), &text) {
                 srv.stays_without(&rt, &go.command, &e.message);
             }
@@ -1242,10 +1248,14 @@ impl Server {
     /// See which agent runs in the foreground of a pane (`claude` that was typed into a shell, say).
     /// Returns whether that is another one than before, or none any more.
     pub fn check_foreground(&self, rt: &Arc<PaneRt>, now: Instant) -> bool {
+        // What ends because the server does comes back with it.
+        if self.shutting.load(Ordering::SeqCst) {
+            return false;
+        }
         let Some(leader) = rt.foreground_pid() else {
             return false;
         };
-        {
+        let before = {
             let inner = &mut *rt.inner.lock();
             let search = match inner.agent_pid {
                 Some(pid) => !procinfo::is_in_group(pid, leader),
@@ -1254,7 +1264,8 @@ impl Server {
             if !search {
                 return false;
             }
-        }
+            inner.agent_pid
+        };
         let (shell, known) = {
             let m = self.model.lock();
             let p = m.panes.get(&rt.num);
@@ -1262,21 +1273,39 @@ impl Server {
         };
         let found = procinfo::agent_in(leader, shell || !known);
         let pid = found.as_ref().map(|(pid, _)| *pid);
-        let started = found.and_then(|(_, argv)| how_started(rt, &argv));
+        let seen = found.and_then(|(_, argv)| Seen::of(&argv, typed_line(rt).as_deref()));
         // One that a script asks something does not make the script an agent.
-        let started = started.filter(|s| shell || !s.once);
-        if started.is_none() && !shell {
+        let seen = seen.filter(|s| shell || !s.once);
+        if seen.is_none() && !shell {
             // A pane started as an agent keeps its agent even if detection misses it.
             return false;
         }
-        let agent = started.map(|s| s.agent);
-        let other = {
+        let agent = seen.as_ref().map(|s| s.agent);
+        let typed = seen.as_ref().zip(pid).filter(|_| shell);
+        let typed = typed.and_then(|(s, pid)| self.typed_again(s, pid));
+        let (other, kept) = {
             let mut m = self.model.lock();
-            let p = m.panes.get_mut(&rt.num);
-            p.is_some_and(|p| std::mem::replace(&mut p.agent, agent) != agent)
+            let m = &mut *m;
+            let Some(p) = m.panes.get_mut(&rt.num) else {
+                return false;
+            };
+            let old = std::mem::replace(&mut p.agent, agent);
+            let was = match typed.clone() {
+                Some(t) => m.typed.insert(rt.num, t),
+                None => m.typed.remove(&rt.num),
+            };
+            // The conversation that it named was that of the agent that is gone.
+            let gone = shell && old.is_some() && (before.is_some() || agent.is_none());
+            let resume = gone.then(|| p.resume.take()).flatten();
+            if agent.is_none()
+                && let Some(t) = &was
+            {
+                self.remember_ended(rt.num, t.clone(), resume);
+            }
+            (old != agent, gone || was != typed)
         };
         // One that only gives an answer works until its command ends, however quiet it is.
-        let talks = agent.filter(|_| started.is_some_and(|s| !s.once));
+        let talks = agent.filter(|_| seen.as_ref().is_some_and(|s| !s.once));
         let (turned, status, attention) = {
             let inner = &mut *rt.inner.lock();
             let next = inner.agent_pid.is_some() && pid.is_some();
@@ -1285,7 +1314,7 @@ impl Server {
             // The next one in the same line (`claude; codex`) starts from the beginning.
             let ended = turned && inner.set_agent(None);
             let status = inner.set_agent(talks) || ended;
-            if started.is_some_and(|s| !s.task) {
+            if seen.as_ref().is_some_and(|s| !s.task) {
                 inner.attn.on_idle_agent();
             }
             let attention = crate::attention::refresh(inner, now, &self.attn.get());
@@ -1297,8 +1326,18 @@ impl Server {
         if status.is_some() || attention.is_some() {
             self.publish(rt, status, attention);
         }
-        if other {
+        if other || kept {
             self.changed();
+        }
+        if turned && agent.is_some() {
+            // It was typed to go on with a conversation, and shows its list first.
+            let asks = match self.going_on.lock().get_mut(&rt.num) {
+                Some(Going::Since(_, go)) => shell && std::mem::take(&mut go.asks),
+                _ => false,
+            };
+            if asks {
+                self.asks_which(rt);
+            }
         }
         if pid.is_some() {
             // It may have ended meanwhile, and the shell has said so before there was an agent to forget.
@@ -1307,7 +1346,7 @@ impl Server {
         other || turned
     }
 
-    pub fn on_term_event(&self, rt: &Arc<PaneRt>, ev: TermEvent) {
+    pub fn on_term_event(self: &Arc<Self>, rt: &Arc<PaneRt>, ev: TermEvent) {
         let num = rt.num;
         let id = rt.id.as_str();
         match ev {
@@ -1352,6 +1391,7 @@ impl Server {
             // Tracker effects were applied by the parser; the status is published from there.
             TermEvent::Status { .. } => {}
             TermEvent::CommandStart { .. } => {
+                self.command_starts(rt);
                 if let Some(h) = self.history.get() {
                     h.on_command_start(self, rt);
                 }
@@ -1402,14 +1442,11 @@ impl Server {
                 if let Some(h) = self.history.get() {
                     h.on_command_end(self, rt, block, exit_code);
                 }
-                // An agent that ran in the shell has ended with it.
-                let had = |p: &Pane| p.agent.is_some();
-                if self.model.lock().panes.get(&num).is_some_and(had) {
-                    self.check_foreground(rt, Instant::now());
-                }
+                self.agent_ended(rt, exit_code);
                 self.git_refresh(num);
             }
-            TermEvent::Progress { .. } | TermEvent::Reply(_) | TermEvent::Prompt => {}
+            TermEvent::Prompt => self.types_agent(rt),
+            TermEvent::Progress { .. } | TermEvent::Reply(_) => {}
         }
     }
 
@@ -1693,9 +1730,11 @@ impl Server {
         // (pane, prelude hint, env)
         type Plan = (u32, Vec<u8>, Vec<(String, String)>);
         let mut plans: Vec<Plan> = Vec::new();
+        let mut soon = BTreeMap::new();
         for (&num, p) in model.panes.iter_mut() {
             let shell = model.shells.contains(&num) || pty::is_interactive_shell(&p.command);
-            let (mut hint, mut env) = (Vec::new(), Vec::new());
+            let hint;
+            let mut env = Vec::new();
             if !shell {
                 // A layout's `restore = "rerun"` (workspace.rs) is the only way a plain
                 // command runs again; resume commands still win for agents.
@@ -1710,8 +1749,19 @@ impl Server {
                     goes.remove(&num);
                 }
             } else {
-                // An agent that was typed into it has ended with it.
+                // An agent that was typed into it has ended with it, and is typed again.
                 p.agent = None;
+                let had = model.typed.remove(&num);
+                let had = had.map(|t| self.types_again(p, t, goes.remove(&num)));
+                let typed;
+                (typed, hint) = had.unwrap_or_default();
+                if let Some((go, typed)) = typed {
+                    // Should the server end before it is there, the next one knows the same.
+                    model.typed.insert(num, typed.clone());
+                    soon.insert(num, Going::Soon(go, typed));
+                } else {
+                    p.resume = None;
+                }
             }
             // Bounded like `pane.resize`, whatever state.json or the journal says.
             p.cols = p.cols.clamp(2, 1000);
@@ -1738,6 +1788,7 @@ impl Server {
                 ready.push((rt, old, hint, env));
             }
         }
+        let mut typing = Vec::new();
         for (rt, old, hint, env) in ready {
             if old {
                 rt.renew(RESTORED);
@@ -1746,11 +1797,15 @@ impl Server {
             let go = goes.remove(&rt.num);
             if let Some(go) = &go {
                 self.goes_on(rt.num, go);
+            } else if let Some(going) = soon.remove(&rt.num) {
+                self.going_on.lock().insert(rt.num, going);
+                typing.push(rt.clone());
             }
             if self.start_restored(&rt, env) && go.is_some_and(|g| g.asks) {
                 self.asks_which(&rt);
             }
         }
+        self.types_in_time(typing);
         self.changed();
     }
 
@@ -1967,7 +2022,7 @@ fn drop_orphans(dir: &Path, m: &Model) {
     }
 }
 
-fn prog_name(argv: &[String]) -> &str {
+pub fn prog_name(argv: &[String]) -> &str {
     argv.first()
         .map(|c| c.rsplit('/').next().unwrap_or(c))
         .unwrap_or("")
@@ -2053,7 +2108,9 @@ pub fn ui_timeout(params: &Value) -> Duration {
 pub fn lb_shell_join(argv: &[String]) -> String {
     argv.iter()
         .map(|a| {
+            // zsh takes `=ls` for the path of ls.
             if !a.is_empty()
+                && !a.starts_with('=')
                 && a.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
             {
@@ -2066,17 +2123,11 @@ pub fn lb_shell_join(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// What the command line of an agent in the foreground says about it, or the line that was typed: some
-/// write their title over their own words.
-fn how_started(rt: &PaneRt, argv: &[String]) -> Option<Started> {
-    let started = Started::of(argv)?;
-    if !argv.iter().any(String::is_empty) {
-        return Some(started);
-    }
+/// The line that was typed for the command that runs in a shell now.
+fn typed_line(rt: &PaneRt) -> Option<String> {
     let inner = rt.inner.lock();
     let block = inner.term.blocks_iter().next_back();
-    let line = block.and_then(|b| b.command.as_deref()).unwrap_or_default();
-    Some(Started::typed(line, started.agent).unwrap_or(started))
+    block.filter(|b| b.running())?.command.clone()
 }
 
 /// Command line used for agent detection (`sh -c "claude ..."` → the inner words).
@@ -2115,16 +2166,13 @@ const RESTORED: &[u8] =
 const RESTARTED: &[u8] =
     b"\r\n\x1b[2m\xe2\x94\x80\xe2\x94\x80 restarted \xe2\x94\x80\xe2\x94\x80\x1b[0m\r\n";
 
-/// An agent that ends with an error so soon after it was told to go on has found nothing there.
-const NOTHING_THERE: Duration = Duration::from_secs(30);
-
 /// Whether a program has ended with an error of its own. 128 and more is for one that a signal has ended.
-fn is_error(code: i32) -> bool {
+pub fn is_error(code: i32) -> bool {
     (1..128).contains(&code)
 }
 
 /// A remark of Ladybird in a pane. Nothing for an empty one.
-fn dim(note: &str) -> Vec<u8> {
+pub fn dim(note: &str) -> Vec<u8> {
     if note.is_empty() {
         return Vec::new();
     }

@@ -84,6 +84,29 @@ pub fn cmdline_of(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
+/// The value of a variable in the environment that a process was started with. Only for those that say where an
+/// agent keeps its conversations (docs/SECURITY.md, "cmdline_of").
+#[cfg(target_os = "macos")]
+pub fn variable_of(pid: i32, name: &str) -> Option<String> {
+    lb_term::process::process_variable(pid, name)
+}
+
+#[cfg(target_os = "linux")]
+pub fn variable_of(pid: i32, name: &str) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let value = |v: &[u8]| {
+        v.strip_prefix(name.as_bytes())?
+            .strip_prefix(b"=")
+            .map(<[u8]>::to_vec)
+    };
+    String::from_utf8(raw.split(|b| *b == 0).find_map(value)?).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn variable_of(_pid: i32, _name: &str) -> Option<String> {
+    None
+}
+
 /// Whether a process is there and belongs to this group.
 #[cfg(unix)]
 pub fn is_in_group(pid: i32, pgid: i32) -> bool {

@@ -296,9 +296,10 @@ Heuristics (lb-term, source "heuristic") when a program does not speak the proto
   acknowledged change survives `kill -9` or power loss; recovery replays the journal up to the first
   torn record. Scrollback is flushed every 2 s.
 - On start the server restores sessions, tabs, layouts and scrollback. Each pane is respawned in its last
-  cwd: shells always; Claude Code and Codex with their conversation; other programs only if they have a `resume`
-  command (from the protocol, or a Lua `ladybird.resume_rule`). Otherwise a shell is started and the old command is
-  shown, dimmed, as a hint line.
+  cwd: shells always, and an agent that ran in one is typed into it again (`lb-server/src/typed.rs`: once the shell
+  has said with OSC 133 that it takes a command line); Claude Code and Codex with their conversation; other programs
+  only if they have a `resume` command (from the protocol, or a Lua `ladybird.resume_rule`). Otherwise a shell is
+  started and the old command is shown, dimmed, as a hint line.
 - Which conversation an agent goes on with is decided in `lb-server/src/resume.rs`, for all panes at once, so that no
   two open the same (docs/sessions.md, "Agents and their conversations"). A pane whose agent shows its list is
   `waiting` with the reason `which conversation?` (`lb_proto::model::WHICH`). An agent that ends with an error at

@@ -18,7 +18,7 @@ every 2 seconds, also with an atomic rename. This covers a crash, `kill -9`, pow
 - each pane's last working directory (from OSC 7; if the directory is gone, your home);
 - each pane's scrollback, followed by a dim `── restored ──` line;
 - each pane's process, by these rules:
-  - shells start again as shells; an agent that was typed into one has ended with it;
+  - shells start again as shells, and an agent that was typed into one is typed again (below);
   - agents go on with their conversation (below), and programs with a command to go on with
     (OSC 7711 `resume=`, `ladybird.resume_rule`) run that;
   - panes whose layout says `restore = "rerun"` run their command again;
@@ -49,9 +49,24 @@ The program is started as it was, with the options that hold for the next start 
 `--add-dir` or `--sandbox`. Its first message is not sent again. A command of your own (`ladybird.resume_rule`) runs
 word for word, except that the part that chooses the conversation is replaced when another pane is open in the folder.
 
+**An agent that you typed into a shell** comes back like any other. The shell starts as always, and at its first
+prompt Ladybird types the agent again, in the folder it ran in and so that it goes on with its own conversation
+(`claude --verbose --resume "TITLE"`). It has the options that you typed or that an alias or a function gave it,
+and the variables in front of it (`CLAUDE_CONFIG_DIR=~/work claude`). It is not typed
+
+- when it had ended, was put aside with ctrl+z, or only gives an answer (`claude -p`, `codex exec`);
+- when you type something else first;
+- when a part of its line is missing, because `ladybirdd` does not keep it: what looks like a key
+  (`OPENAI_API_KEY=sk-… codex`, or one among its options), and a variable whose value only the shell knew
+  (`NAME=$OTHER claude`). The pane then shows the line for you to type, and says what is missing;
+- without shell integration (`shell_integration = false`, or another shell than zsh, bash and fish), as nobody can tell
+  when the shell is ready. The pane shows the line.
+
 The same goes for a restarted pane, for a fork (a copy of the pane's own conversation), for layouts and for
-`lb session import --run`. To be sure that each agent finds its own without a question, give each a folder of its
-own: `lb agent spawn claude --worktree` ([plans.md](plans.md)).
+`lb session import --run`. A fork of an agent in a shell is an agent in a pane of its own, with the variables that were
+in front of it. Only a shell that is restarted by itself, while the server runs, stays a shell. To be sure that each
+agent finds its own without a question, give each a folder of its own: `lb agent spawn claude --worktree`
+([plans.md](plans.md)).
 
 Only the name on the terminal's title is used to tell conversations apart; Ladybird does not read the files in which
 agents keep them. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` therefore means more questions.
@@ -92,7 +107,8 @@ Unchanged files are hard links, so a copy takes little space. An ordinary upgrad
 `state.json` carries `"schema": 2` from v0.6.0 on. Older files have no `schema` field and read
 as 0. Schema 2 adds `restore`: per-pane entries `{ rerun?, title?, layout?, path? }` (a pinned
 title, and whether to re-run the command). In the journal the same entries ride inside the
-meta op as `[pane, entry]` pairs. Both fields are additive, so v0.5 servers ignore them and
+meta op as `[pane, entry]` pairs. `typed` has the agents that run in shells, in the same two forms:
+`{ command, vars?, lacks?, cwd? }`. All of this is additive, so older servers ignore it and
 load the rest. Layout environment values are never written to `state.json` or the journal. A
 re-run pane from an `init.lua` layout looks its env up again in the current config by layout
 name and pane path.

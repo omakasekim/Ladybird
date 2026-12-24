@@ -1219,16 +1219,27 @@ async fn pane_io_call(
             if let Some(rt) = srv.pane_rt(target) {
                 srv.check_foreground(&rt, Instant::now());
             }
-            let (go, command, agent, shell) = {
+            let (go, hint, command, agent, shell) = {
                 let m = srv.model.lock();
                 let x = m
                     .panes
                     .get(&target)
                     .ok_or_else(|| ApiErr::not_found("no such pane"))?;
                 let go = crate::resume::fork(&m, target, &rules, still);
-                let own = || x.resume.clone().unwrap_or_else(|| x.command.clone());
-                let command = go.as_ref().map_or_else(own, |g| g.command.clone());
-                (go, command, x.agent, m.shells.contains(&target))
+                let (go, hint) = match (go, m.typed.get(&target)) {
+                    (Some(go), Some(t)) => match crate::typed::copied(x, t, go) {
+                        Ok(go) => (Some(go), Vec::new()),
+                        Err(hint) => (None, hint),
+                    },
+                    (go, _) => (go, Vec::new()),
+                };
+                let command = match &go {
+                    Some(go) => go.command.clone(),
+                    None if hint.is_empty() => x.resume.as_ref().unwrap_or(&x.command).clone(),
+                    None => x.command.clone(),
+                };
+                let shell = m.shells.contains(&target);
+                (go, hint, command, x.agent, shell)
             };
             let label = os(&p, "label").filter(|l| !l.is_empty());
             if let Some(l) = &label
@@ -1261,7 +1272,7 @@ async fn pane_io_call(
                     x.agent = x.agent.or(agent);
                 }
             }
-            let pane = srv.start_going(num, Vec::new(), Vec::new(), go)?;
+            let pane = srv.start_going(num, Vec::new(), hint, go)?;
             Ok(json!({ "pane": pane }))
         }
         _ => Err(unknown_method(method)),

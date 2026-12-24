@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use lb_common::standins::{self, StandIns};
+use lb_common::standins::{self, StandIns, shells};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 struct World {
     home: Home,
+    its: StandIns,
+    shell: &'static str,
     srv: Option<Server>,
 }
 
@@ -22,6 +24,10 @@ type Line = (String, String, String);
 
 impl World {
     fn new(name: &str) -> World {
+        Self::with(name, shells()[0])
+    }
+
+    fn with(name: &str, shell: &'static str) -> World {
         let home = Home::new(name);
         let user = home.dir.join("user");
         for dir in ["proj", "other"] {
@@ -29,9 +35,14 @@ impl World {
         }
         let its = StandIns::new(&user).unwrap();
         for agent in standins::AGENTS {
-            its.add(agent, include_str!("fixtures/agent.sh")).unwrap();
+            its.agent(agent, include_str!("fixtures/agent.sh")).unwrap();
         }
-        let mut w = World { home, srv: None };
+        let mut w = World {
+            home,
+            its,
+            shell,
+            srv: None,
+        };
         w.start();
         w
     }
@@ -39,11 +50,23 @@ impl World {
     /// The stand-ins are the only agents that can be found, whatever this computer has.
     fn start(&mut self) {
         let path = format!("{}:{}", self.user("bin").display(), standins::PATH);
-        self.srv = Some(Server::start_env(
-            &self.home,
-            &[],
-            &[("PATH", Some(&path)), ("ZDOTDIR", None)],
-        ));
+        let env = [
+            ("PATH", Some(path.as_str())),
+            ("SHELL", Some(self.shell)),
+            ("ZDOTDIR", None),
+            ("CLAUDE_CONFIG_DIR", None),
+            ("CODEX_HOME", None),
+        ];
+        self.srv = Some(Server::start_env(&self.home, &[], &env));
+    }
+
+    /// More for the files that the shells of the panes read at their start.
+    fn shells_read(&self, lines: &str) {
+        for file in [".zshrc", ".bashrc", ".bash_profile"] {
+            let file = self.user(file);
+            let text = std::fs::read_to_string(&file).unwrap() + lines + "\n";
+            std::fs::write(file, text).unwrap();
+        }
     }
 
     fn user(&self, dir: &str) -> PathBuf {
@@ -57,6 +80,10 @@ impl World {
     /// Stop the server and start it again. The diary begins anew.
     fn restart(&mut self) -> Client {
         self.srv.take().unwrap().stop();
+        self.start_anew()
+    }
+
+    fn start_anew(&mut self) -> Client {
         let _ = std::fs::remove_file(self.user("opened"));
         self.start();
         self.client()
@@ -107,11 +134,48 @@ impl World {
         if !command.contains(&"-p") {
             c.wait_text(&id, &format!("in {}-", command[0]), 20);
         }
-        for m in messages {
-            say(c, &id, m);
-            c.wait_text(&id, &format!("heard {m}"), 20);
+        says(c, &id, messages);
+        id
+    }
+
+    /// A tab with a shell in `dir`, which has said itself that it finds the stand-ins.
+    fn shell(&self, c: &mut Client, dir: &str) -> String {
+        let first = c.call("state.get", json!({}))["sessions"] == json!([]);
+        let how = if first {
+            "session.create"
+        } else {
+            "tab.create"
+        };
+        let r = c.call(how, json!({ "cwd": self.user(dir) }));
+        let id = r["pane"]["id"].as_str().unwrap().to_string();
+        for name in standins::AGENTS {
+            say(c, &id, &format!("command -v {name}"));
+            c.wait_text(&id, self.its.path(name).to_str().unwrap(), 20);
         }
         id
+    }
+
+    /// Type `line` into a shell in `dir`, which starts an agent, and say `messages` to that.
+    fn typed(&self, c: &mut Client, dir: &str, line: &str, messages: &[&str]) -> String {
+        let id = self.shell(c, dir);
+        say(c, &id, line);
+        until(c, &id, line, |p| !p["agent"].is_null());
+        c.wait_text(&id, "arguments:", 20);
+        says(c, &id, messages);
+        id
+    }
+
+    /// Nothing opens a conversation, however long one waits.
+    fn stays_quiet(&self) {
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(self.diary().is_empty(), "{:?}", self.diary());
+    }
+}
+
+fn says(c: &mut Client, pane: &str, messages: &[&str]) {
+    for m in messages {
+        say(c, pane, m);
+        c.wait_text(pane, &format!("heard {m}"), 20);
     }
 }
 
@@ -140,6 +204,19 @@ fn until(c: &mut Client, id: &str, what: &str, is: impl Fn(&Value) -> bool) -> V
         );
         std::thread::sleep(Duration::from_millis(40));
     }
+}
+
+/// What is on the screen of a pane and above it.
+fn text(c: &mut Client, id: &str) -> String {
+    let r = c.call("pane.capture", json!({ "target": id, "scrollback": true }));
+    r["text"].as_str().unwrap().to_string()
+}
+
+/// What has been written since the last start of the server.
+fn since_restart(c: &mut Client, id: &str) -> String {
+    let text = text(c, id);
+    let (_, new) = text.rsplit_once("── restored ──").unwrap();
+    new.to_string()
 }
 
 /// The command of a pane without the folder of its program.
@@ -224,8 +301,7 @@ fn who_is_alone_goes_on_with_the_newest() {
     assert_eq!(command(&mut c, &b), "claude --continue");
     assert_eq!(command(&mut c, &x), "codex resume --last");
     // There is nothing to explain.
-    let text = c.call("pane.capture", json!({ "target": a, "scrollback": true }));
-    assert!(!text["text"].as_str().unwrap().contains("in this folder"));
+    assert!(!text(&mut c, &a).contains("in this folder"));
 }
 
 /// Codex shows no title, so which conversation belongs where is not known. It is asked for, and
@@ -406,27 +482,26 @@ fn a_program_that_cannot_start_is_not_started_over_and_over() {
     let mut w = World::new("cv-broken");
     let mut c = w.client();
     let a = w.agent(&mut c, "proj", &["claude"], &["one"]);
-    let script = w.user("bin/claude");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\necho started >>\"$HOME/starts\"\nexit 9\n",
-    )
-    .unwrap();
+    let b = w.typed(&mut c, "other", "claude", &["two"]);
+    let broken = "echo \"$LADYBIRD_PANE\" >>\"$HOME/starts\"\nexit 9\n";
+    w.its.agent("claude", broken).unwrap();
     drop(c);
     let mut c = w.restart();
+    let starts = || std::fs::read_to_string(w.user("starts")).unwrap_or_default();
     let t = Instant::now();
-    while pane(&mut c, &a)["exit_code"] != 9 {
-        assert!(
-            t.elapsed() < Duration::from_secs(20),
-            "{}",
-            pane(&mut c, &a)
-        );
+    while starts().lines().count() < 4 {
+        assert!(t.elapsed() < Duration::from_secs(20), "{}", starts());
         std::thread::sleep(Duration::from_millis(50));
     }
-    std::thread::sleep(Duration::from_millis(500));
-    let starts = std::fs::read_to_string(w.user("starts")).unwrap();
-    assert_eq!(starts.lines().count(), 2);
+    std::thread::sleep(Duration::from_secs(1));
+    let starts = starts();
+    for id in [&a, &b] {
+        assert_eq!(starts.lines().filter(|l| l == id).count(), 2, "{starts}");
+    }
     assert_eq!(pane(&mut c, &a)["status"]["state"], "failed");
+    let p = pane(&mut c, &b);
+    assert_eq!(p["attention"]["finished"], 9, "{p}");
+    assert_eq!(p["agent"], Value::Null);
 }
 
 /// A fork is a copy of the pane's own conversation, not of the newest one in the folder, and never
@@ -518,4 +593,374 @@ fn a_layout_and_an_import_open_nothing_twice() {
     let now = w.opened(2);
     assert_eq!(now[&new[0]], before[&a]);
     assert_eq!(now[&new[1]], before[&b]);
+}
+
+/// `test` in every shell that is here, side by side.
+fn in_all_shells(test: fn(&'static str)) {
+    std::thread::scope(|s| {
+        for shell in shells() {
+            s.spawn(move || test(shell));
+        }
+    });
+}
+
+/// Most people type the name of an agent into a shell. The shell starts again, and the agent is typed again.
+#[test]
+fn agents_in_shells_are_back_in_their_own() {
+    in_all_shells(|shell| {
+        let mut w = World::with("cv-typed", shell);
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude --verbose", &["fix the login"]);
+        let b = w.typed(&mut c, "proj", "claude", &["write the tests", "all"]);
+        let d = w.agent(&mut c, "proj", &["claude"], &["read the docs"]);
+        let x = w.typed(&mut c, "proj", "codex", &["look around"]);
+        let before = w.opened(4);
+        for killed in [false, true, false] {
+            drop(c);
+            c = if killed {
+                w.srv.take().unwrap().kill9();
+                w.start_anew()
+            } else {
+                w.restart()
+            };
+            assert_eq!(w.opened(4), before, "{shell}, killed: {killed}");
+            for (id, agent, line) in [
+                (&a, "claude", "claude --verbose --resume 'fix the login'"),
+                (&b, "claude", "claude --resume 'write the tests'"),
+                (&x, "codex", "codex resume --last"),
+            ] {
+                until(&mut c, id, line, |p| p["agent"] == agent);
+                assert!(since_restart(&mut c, id).contains(line), "{shell}: {line}");
+                assert_eq!(pane(&mut c, id)["command"][0], shell);
+            }
+            assert!(command(&mut c, &d).ends_with("claude --resume read the docs"));
+            // Nobody has given it anything to do, so there is nothing new to see.
+            let p = until(&mut c, &a, "at rest", |p| p["status"]["state"] != "working");
+            assert!(p["attention"].get("unread").is_none(), "{shell}: {p}");
+        }
+        // One that has ended, and a shell that is started again by itself, stay a shell.
+        say(&mut c, &a, "/exit");
+        until(&mut c, &a, "a shell", |p| {
+            p["agent"].is_null() && p["attention"]["need"] == "prompt"
+        });
+        c.call("pane.restart", json!({ "target": b }));
+        until(&mut c, &b, "a shell", |p| p["agent"].is_null());
+        drop(c);
+        let mut c = w.restart();
+        let now = w.opened(2);
+        assert!(now[&d] == before[&d] && now[&x] == before[&x], "{now:?}");
+        for id in [&a, &b] {
+            assert!(!since_restart(&mut c, id).contains("claude"), "{shell}");
+        }
+    });
+}
+
+/// An agent in a shell that does not know its conversation is typed so that it shows its list.
+#[test]
+fn an_agent_in_a_shell_asks_which_was_its_own() {
+    let mut w = World::new("cv-typed-asks");
+    let mut c = w.client();
+    let a = w.typed(&mut c, "proj", "codex --search", &["one"]);
+    let b = w.agent(&mut c, "proj", &["codex"], &["two"]);
+    let before = w.opened(2);
+    drop(c);
+    let mut c = w.restart();
+    assert!(w.opened(2).is_empty(), "{:?}", w.diary());
+    asks(&mut c, &a);
+    let new = since_restart(&mut c, &a);
+    assert!(
+        new.contains(&format!("Codex was open in this folder in {b} too")),
+        "{new}"
+    );
+    assert!(new.contains("codex --search resume"), "{new}");
+    say(&mut c, &a, &before[&a]);
+    say(&mut c, &b, &before[&b]);
+    assert_eq!(w.opened(4), before);
+    until(&mut c, &a, "content", |p| p["status"]["state"] != "waiting");
+}
+
+/// What an alias or a function has put in front of it and behind it, its own place for its conversations, and
+/// the folder it was started in.
+#[test]
+fn an_agent_is_typed_with_all_that_it_had() {
+    in_all_shells(|shell| {
+        if shell.ends_with("fish") {
+            return;
+        }
+        let mut w = World::with("cv-typed-how", shell);
+        w.shells_read("alias work='CLAUDE_CONFIG_DIR=~/work claude --verbose'");
+        w.shells_read("ide() { claude --ide \"$@\"; }");
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "work --add-dir ../other", &["one"]);
+        let b = w.typed(&mut c, "proj", "claude", &["two"]);
+        // bash 3.2 has nothing that runs before a line in brackets, so nobody hears of it.
+        let elsewhere = match shell.ends_with("bash") {
+            true => "cd ../other && ide 'three and four'",
+            false => "(cd ../other && ide 'three and four')",
+        };
+        let d = w.typed(&mut c, "proj", elsewhere, &[]);
+        c.wait_text(&d, "heard three and four", 20);
+        let x = w.typed(
+            &mut c,
+            "proj",
+            "OPENAI_API_KEY=sk-ant-0123456789abcdef0123456789 codex",
+            &["five"],
+        );
+        let before = w.opened(4);
+        drop(c);
+        let mut c = w.restart();
+        let mut without = before.clone();
+        without.remove(&x);
+        assert_eq!(w.opened(3), without, "{shell}");
+        let user = std::fs::canonicalize(w.user("")).unwrap();
+        let user = user.display();
+        for (id, line) in [
+            (
+                &a,
+                format!(
+                    "CLAUDE_CONFIG_DIR={} claude --verbose --add-dir ../other --continue",
+                    w.user("work").display()
+                ),
+            ),
+            (&b, "claude --continue".into()),
+            (&d, format!("cd {user}/other && claude --ide --continue")),
+        ] {
+            let new = since_restart(&mut c, id).replace('\n', "");
+            assert!(new.contains(&line), "{shell}: {line} is not in {new}");
+        }
+        // A key is not kept, and without it the agent would be another one.
+        let new = since_restart(&mut c, &x);
+        assert!(
+            new.contains("Not kept: OPENAI_API_KEY. To go on: codex resume --last"),
+            "{new}"
+        );
+        assert_eq!(pane(&mut c, &x)["agent"], Value::Null);
+        for file in ["state.json", "state.journal"] {
+            let text = std::fs::read(w.home.dir.join(file)).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&text).contains("sk-ant"), "{file}");
+        }
+    });
+}
+
+/// A copy of an agent in a shell runs in a pane of its own, with the variables that were in front of it.
+#[test]
+fn a_fork_of_an_agent_in_a_shell_has_the_same_account() {
+    let mut w = World::new("cv-typed-fork");
+    let mut c = w.client();
+    let line = "CLAUDE_CONFIG_DIR=~/work claude --ide";
+    let a = w.typed(&mut c, "proj", line, &["one"]);
+    let b = w.typed(&mut c, "proj", "claude", &["two"]);
+    let x = w.typed(
+        &mut c,
+        "proj",
+        "OPENAI_API_KEY=sk-ant-0123456789abcdef0123456789 codex",
+        &["three"],
+    );
+    let had = w.opened(3);
+    let fork = |c: &mut Client, of: &str| {
+        let r = c.call("pane.fork", json!({ "target": of }));
+        r["pane"]["id"].as_str().unwrap().to_string()
+    };
+    let f = fork(&mut c, &a);
+    let now = w.opened(5);
+    assert!(now[&f] != had[&a] && now[&b] == had[&b], "{now:?}");
+    let copy = (f.clone(), "copy".to_string(), had[&a].clone());
+    assert!(w.diary().contains(&copy), "{:?}", w.diary());
+    let env = format!("env CLAUDE_CONFIG_DIR={} claude", w.user("work").display());
+    let own = format!("{env} --ide --continue --fork-session");
+    assert_eq!(command(&mut c, &f), own);
+    // A key is not kept, so the user has to type that one.
+    let g = fork(&mut c, &x);
+    c.wait_text(
+        &g,
+        "Not kept: OPENAI_API_KEY. To go on: codex fork --last",
+        20,
+    );
+    let p = pane(&mut c, &g);
+    assert!(p["agent"].is_null() && w.diary().len() == 5, "{p}");
+    // The copy finds its own again.
+    says(&mut c, &f, &["four"]);
+    c.call("pane.close", json!({ "target": a }));
+    drop(c);
+    let mut c = w.restart();
+    let again = w.opened(2);
+    assert!(again[&f] == now[&f] && again[&b] == had[&b], "{again:?}");
+    assert_eq!(command(&mut c, &f), format!("{env} --ide --continue"));
+}
+
+/// `claude -p`, another program, and an agent that was put aside with ctrl+z are not started by themselves.
+#[test]
+fn only_an_agent_that_somebody_talks_to_is_typed_again() {
+    let mut w = World::new("cv-typed-none");
+    let mut c = w.client();
+    let a = w.typed(&mut c, "proj", "claude -p 'What is new?'", &[]);
+    let b = w.shell(&mut c, "proj");
+    say(&mut c, &b, "sleep 1000 || claude");
+    until(&mut c, &b, "at work", |p| p["status"]["state"] == "working");
+    let d = w.typed(&mut c, "proj", "claude", &["one"]);
+    c.call("pane.input", json!({ "target": d, "data": "\u{1a}" }));
+    until(&mut c, &d, "aside", |p| p["agent"].is_null());
+    drop(c);
+    let mut c = w.restart();
+    w.stays_quiet();
+    for id in [&a, &b, &d] {
+        let p = pane(&mut c, id);
+        assert_eq!(p["agent"], Value::Null, "{p}");
+        assert!(!since_restart(&mut c, id).contains("claude"));
+    }
+}
+
+/// Nothing was said before the restart: the agent finds nothing, and is typed once more without that.
+#[test]
+fn where_nothing_was_said_a_new_conversation_is_typed() {
+    in_all_shells(|shell| {
+        let mut w = World::with("cv-typed-empty", shell);
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude --verbose", &[]);
+        w.opened(1);
+        drop(c);
+        let mut c = w.restart();
+        assert_eq!(w.opened(1).len(), 1);
+        let new = since_restart(&mut c, &a);
+        assert!(new.contains("claude --verbose --continue"), "{new}");
+        assert!(new.contains("No conversation found to continue"), "{new}");
+        until(&mut c, &a, "claude", |p| p["agent"] == "claude");
+        says(&mut c, &a, &["hello"]);
+        // It is an agent like any other now.
+        let before = w.opened(1);
+        drop(c);
+        let mut c = w.restart();
+        assert_eq!(w.opened(1), before);
+        until(&mut c, &a, "claude", |p| p["agent"] == "claude");
+    });
+}
+
+/// Nobody can tell when a shell without its integration is ready, so the pane only says what to type.
+#[test]
+fn without_shell_integration_the_line_is_only_shown() {
+    let mut w = World::new("cv-typed-hint");
+    let off = "ladybird.set { shell_integration = false }\n";
+    std::fs::write(w.home.dir.join("init.lua"), off).unwrap();
+    w.srv.take().unwrap().stop();
+    let mut c = w.start_anew();
+    let a = w.typed(&mut c, "proj", "claude", &["it's one"]);
+    let b = w.typed(&mut c, "proj", "claude", &["two"]);
+    drop(c);
+    let mut c = w.restart();
+    w.stays_quiet();
+    for (id, line) in [(&a, "'it'\\''s one'"), (&b, "two")] {
+        let new = since_restart(&mut c, id);
+        let line = format!("To go on: claude --resume {line})");
+        assert!(new.contains(&line), "{line} is not in {new}");
+        assert_eq!(pane(&mut c, id)["agent"], Value::Null);
+    }
+}
+
+/// Who types something else before the shell is ready wants something else, and nothing is typed into that.
+#[test]
+fn a_command_of_the_user_comes_first() {
+    in_all_shells(|shell| {
+        if shell.ends_with("fish") {
+            return;
+        }
+        let mut w = World::with("cv-typed-first", shell);
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude", &["one"]);
+        let b = w.typed(&mut c, "other", "claude", &["two"]);
+        w.shells_read("echo reading; sleep 1");
+        // The prompt has begun, but it takes a while until somebody reads what is typed.
+        w.shells_read("[ -z \"$ZSH_VERSION\" ] || setopt prompt_subst; PS1='$(sleep 0.5)$ '");
+        drop(c);
+        let mut c = w.restart();
+        c.wait_text(&a, "reading", 20);
+        say(&mut c, &a, "cat; echo over-$?");
+        // The other one is not in the way of anybody.
+        assert_eq!(w.opened(1).keys().next(), Some(&b), "{shell}");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(w.diary().len(), 1, "{shell}: {:?}", w.diary());
+        let new = since_restart(&mut c, &a);
+        assert!(!new.contains("claude"), "{shell}: {new}");
+        c.call("pane.input", json!({ "target": a, "data": "\u{4}" }));
+        // Not at a later prompt either, nor after the next restart.
+        c.wait_text(&a, "over-0", 20);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(w.diary().len(), 1, "{shell}: {:?}", w.diary());
+        drop(c);
+        let c = w.restart();
+        assert_eq!(w.opened(1).keys().next(), Some(&b), "{shell}");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(w.diary().len(), 1, "{shell}: {:?}", w.diary());
+        drop(c);
+    });
+}
+
+/// When the computer shuts down, everything gets its signal at nearly the same time, the agents first.
+#[test]
+fn agents_that_a_shutdown_ends_come_back() {
+    let mut w = World::new("cv-typed-off");
+    let mut c = w.client();
+    let a = w.typed(&mut c, "proj", "claude", &["one"]);
+    let b = w.typed(&mut c, "other", "claude", &["two"]);
+    let before = w.opened(2);
+    let user = w.user("");
+    let signal = |id: &str| {
+        let pid = std::fs::read_to_string(user.join(format!("pid-{id}"))).unwrap();
+        // SAFETY: a plain system call. The agent leads a process group of its own in the shell.
+        let done = unsafe { libc::kill(-pid.trim().parse::<i32>().unwrap(), libc::SIGTERM) };
+        assert_eq!(done, 0);
+    };
+    for id in [&a, &b] {
+        signal(id);
+        until(&mut c, id, "a shell", |p| p["agent"].is_null());
+    }
+    drop(c);
+    drop(w.srv.take());
+    let mut c = w.start_anew();
+    assert_eq!(w.opened(2), before);
+    // Without a shutdown whoever ends an agent has ended it.
+    until(&mut c, &a, "claude", |p| p["agent"] == "claude");
+    signal(&a);
+    until(&mut c, &a, "a shell", |p| p["agent"].is_null());
+    drop(c);
+    let c = w.restart();
+    assert_eq!(w.opened(1).keys().next(), Some(&b));
+    drop(c);
+}
+
+/// A pane that was closed and brought back has the agent that went on in it meanwhile.
+#[test]
+fn an_agent_in_a_shell_outlives_undo() {
+    let mut w = World::new("cv-typed-undo");
+    let mut c = w.client();
+    let a = w.typed(&mut c, "proj", "claude", &["one"]);
+    let b = w.typed(&mut c, "proj", "claude", &["two"]);
+    let before = w.opened(2);
+    c.call("pane.close", json!({ "target": a, "undo_s": 60 }));
+    c.call("close.undo", json!({}));
+    assert_eq!(pane(&mut c, &a)["agent"], "claude");
+    drop(c);
+    let mut c = w.restart();
+    assert_eq!(w.opened(2), before);
+    for (id, title) in [(&a, "one"), (&b, "two")] {
+        let line = format!("claude --resume {title}");
+        assert!(since_restart(&mut c, id).contains(&line));
+    }
+}
+
+/// Startup files that switch the integration off: nobody knows when that shell is ready.
+#[test]
+fn a_shell_that_does_not_say_when_it_is_ready_gets_the_line_shown() {
+    // bash reads them before it gets the integration.
+    let Some(zsh) = shells().into_iter().find(|s| s.ends_with("zsh")) else {
+        return;
+    };
+    let mut w = World::with("cv-typed-mute", zsh);
+    let mut c = w.client();
+    let a = w.typed(&mut c, "proj", "claude", &["one"]);
+    w.shells_read("precmd_functions=(); echo mute");
+    drop(c);
+    let mut c = w.restart();
+    c.wait_text(&a, "mute", 20);
+    c.wait_text(&a, "(To go on: claude --continue)", 60);
+    assert!(w.diary().is_empty(), "{:?}", w.diary());
 }

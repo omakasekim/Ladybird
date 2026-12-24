@@ -307,6 +307,16 @@ Open items from that review, all **fixed in v0.3.0**:
   setproctitle rewrite). Trade-off: trailing `NAME=value` arguments (`make CC=cc`) are dropped
   too. That only shortens what agent detection sees, so it fails safe. Test:
   `process::tests::procargs2_never_reads_the_environment` (lb-term).
+  Two variables are looked up by their name, and nothing else of an environment is read out, kept or shown:
+  `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, only of an agent that runs in a shell. They say where it keeps its
+  conversations, so without them it would come back with those of another account (`procinfo::variable_of`).
+- **An agent that was typed into a shell is typed again after a restart**, so its command line is kept in
+  `state.json` and the journal (0600, like everything there). Its first message is not. Options and variables in
+  front of it (`OPENAI_API_KEY=… codex`) in which the command history would hide something (docs/config.md, "Command
+  history") are dropped before anything is written, and so is every value that only the shell knew. The line is typed as
+  a paste, quoted for the shell, and never with a control character in it, whatever an agent has put into its title.
+  Tests: `resume::tests::how_an_agent_is_typed_again`, `resume::tests::the_line_that_is_typed`,
+  `conversations::an_agent_is_typed_with_all_that_it_had` (lb-server).
 - **bash shell integration made scripts interactive.** `bash script.sh` and `bash -c cmd` got
   `--rcfile … -i`, so a script ran with the user's bashrc, aliases and job control. Now
   `shellint::bash_is_interactive` follows bash's rule: interactive with `-i`, or with neither

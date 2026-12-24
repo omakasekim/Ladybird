@@ -4,14 +4,26 @@
 # (https://code.claude.com/docs/en/sessions.md, https://learn.chatgpt.com/docs/developer-commands).
 # Where they do not say what happens, it ends with an error. It talks to nobody.
 #
+# CLAUDE_CONFIG_DIR and CODEX_HOME say where its conversations are, as with the programs.
+#
 # A conversation exists from its first message on. That message is its title, which `claude` shows
 # in the terminal's title. Every line typed is a message, but `/clear` starts another conversation
 # and `/exit` ends the program. $HOME/opened gets one line for whatever a pane opens or asks.
 
 name=${0##*/}
-all="$HOME/conversations/$name"
-folder="$all/$(pwd -P | tr / -)"
-mkdir -p "$folder"
+case $name in
+claude) own=${CLAUDE_CONFIG_DIR-} ;;
+codex) own=${CODEX_HOME-} ;;
+esac
+numbers="$HOME/conversations"
+folder="${own:-$HOME}/conversations/$name/$(pwd -P | tr / -)"
+mkdir -p "$folder" "$numbers"
+
+# A name that no other conversation has.
+number() {
+    n=1
+    until mkdir "$numbers/.$name-$n" 2>/dev/null; do n=$((n + 1)); done
+}
 
 note() { printf '%s %s %s\n' "$LADYBIRD_PANE" "$1" "$2" >>"$HOME/opened"; }
 
@@ -24,8 +36,7 @@ title() {
 }
 
 new() {
-    n=1
-    until mkdir "$all/.$n" 2>/dev/null; do n=$((n + 1)); done
+    number
     enter "$name-$n"
 }
 
@@ -86,12 +97,13 @@ this() {
 branch() {
     from=$id copy=''
     note copy "$from"
-    n=1
-    until mkdir "$all/.$n" 2>/dev/null; do n=$((n + 1)); done
+    number
     cp "$folder/$from" "$folder/$name-$n"
     enter "$name-$n"
 }
 
+# Whom to send a signal: in a shell the program leads its process group.
+echo "$PPID" >"$HOME/pid-$LADYBIRD_PANE"
 printf 'arguments:%s\n' "$(printf ' [%s]' "$@")"
 how=new which='' copy='' prompt=''
 while [ $# -gt 0 ]; do

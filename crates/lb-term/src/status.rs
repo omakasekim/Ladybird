@@ -85,8 +85,18 @@ fn agent_at(cmdline: &[String]) -> Option<(usize, Agent)> {
         // No path but a title, which the program has written over its words (`npm install codex`).
         return None;
     }
+    // `env NAME=value claude`
+    let vars = match cmdline {
+        [first, rest @ ..] if first.rsplit('/').next() == Some("env") => {
+            rest.iter().take_while(|w| variable(w).is_some()).count()
+        }
+        _ => 0,
+    };
     for (i, a) in cmdline.iter().enumerate() {
-        if i >= 6 {
+        if (1..=vars).contains(&i) {
+            continue;
+        }
+        if i >= vars + 6 {
             break;
         }
         let a = a.as_str();
@@ -117,56 +127,19 @@ fn agent_at(cmdline: &[String]) -> Option<(usize, Agent)> {
     None
 }
 
+/// The name in `NAME=value`, as a shell and `env` take it in front of a command.
+pub fn variable(word: &str) -> Option<&str> {
+    let (name, _) = word.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    ((first.is_ascii_alphabetic() || first == '_') && chars.all(ok)).then_some(name)
+}
+
 /// Whether a word names this package (`@openai/codex@latest`) or a file in it.
 fn is_package(word: &str, package: &str) -> bool {
     let after = word.split_once(package).map(|(_, rest)| rest);
     after.is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '@']))
-}
-
-/// What the command line of an agent says about it.
-///
-/// ```
-/// use lb_term::status::Started;
-/// let of = |a: &[&str]| Started::of(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
-/// assert!(of(&["claude", "-p", "What is new?"]).once);
-/// assert!(!of(&["python3", "-m", "aider"]).once);
-/// assert!(of(&["codex", "Fix the tests"]).task);
-/// assert!(!of(&["codex", "--full-auto"]).task);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Started {
-    pub agent: Agent,
-    /// It gives one answer and ends (`claude -p`, `codex exec`): nobody talks to it.
-    pub once: bool,
-    /// It has something to do from the start (`claude "Fix the tests"`). Also true when that cannot be told
-    /// from the value of an option (`--model opus`).
-    pub task: bool,
-}
-
-impl Started {
-    pub fn of(cmdline: &[String]) -> Option<Started> {
-        let (at, agent) = agent_at(cmdline)?;
-        let words = &cmdline[at + 1..];
-        let once: &[&str] = match agent {
-            Agent::Claude => &["-p", "--print"],
-            Agent::Codex => &["exec", "e", "review"],
-            Agent::Gemini => &["-p", "--prompt"],
-            Agent::Aider => &["-m", "--message", "-f", "--message-file"],
-            Agent::Other => &["run", "-p", "--print", "-x", "--execute"],
-        };
-        Some(Started {
-            agent,
-            once: words.iter().any(|w| once.contains(&w.as_str())),
-            task: words.iter().any(|w| !w.starts_with('-')),
-        })
-    }
-
-    /// The same from the line that was typed: some programs write their title over their own words.
-    pub fn typed(line: &str, agent: Agent) -> Option<Started> {
-        let words: Vec<String> = line.split_whitespace().map(String::from).collect();
-        let mut from = (0..words.len()).filter_map(|i| Started::of(&words[i..]));
-        from.find(|s| s.agent == agent)
-    }
 }
 
 /// Whether a shell gives this exit code to a command that was only stopped (ctrl+z): 128 and the number of
@@ -729,6 +702,10 @@ mod tests {
             Some(Agent::Gemini)
         );
         assert_eq!(detect_agent(&s(&["opencode"])), Some(Agent::Other));
+        let env = "env A=/x/y B= C=1 D=2 E=3 F=4 npx -y @openai/codex";
+        let env: Vec<&str> = env.split(' ').collect();
+        assert_eq!(detect_agent(&s(&env)), Some(Agent::Codex));
+        assert_eq!(detect_agent(&s(&["env", "A=claude", "vim"])), None);
         assert_eq!(detect_agent(&s(&["zsh", "-l"])), None);
         assert_eq!(detect_agent(&s(&["vim", "claude.md"])), None);
         assert_eq!(detect_agent(&[]), None);
@@ -763,28 +740,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_a_command_line_says_about_an_agent() {
-        let of = |v: &[&str]| Started::of(&s(v)).map(|s| (s.once, s.task));
-        assert_eq!(of(&["claude"]), Some((false, false)));
-        assert_eq!(of(&["claude", "--continue"]), Some((false, false)));
-        assert_eq!(of(&["claude", "Fix the tests"]), Some((false, true)));
-        assert_eq!(of(&["claude", "-p", "Why?"]), Some((true, true)));
-        assert_eq!(of(&["node", "/x/codex", "exec", "go"]), Some((true, true)));
-        assert_eq!(of(&["codex", "resume", "--last"]), Some((false, true)));
-        // The words in front of its name are not for the agent.
-        assert_eq!(of(&["python3", "-m", "aider"]), Some((false, false)));
-        assert_eq!(of(&["vim", "claude"]), None);
-        // Written over: nobody knows, and the end of its work is not to be missed.
-        assert_eq!(of(&["claude", "", ""]), Some((false, true)));
-        let typed = |line| Started::typed(line, Agent::Claude).map(|s| (s.once, s.task));
-        assert_eq!(typed("claude -p 'Why?'"), Some((true, true)));
-        assert_eq!(typed("cd x && claude --continue"), Some((false, false)));
-        assert_eq!(typed("codex; claude"), Some((false, false)));
-        assert_eq!(typed("work"), None);
-    }
-
-    /// The shell says that a command starts before it has started the program.
     #[test]
     fn an_agent_that_is_typed_into_a_shell() {
         let t0 = Instant::now();

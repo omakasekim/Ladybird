@@ -9,6 +9,7 @@
 //! Nothing here is persisted: after a server restart a closed pane is simply closed.
 
 use crate::layout;
+use crate::resume::Typed;
 use crate::server::{ApiErr, ApiResult, Model, Server};
 use crate::workspace::PaneRestore;
 use lb_proto::model::{Direction, Node, Pane, Session, Status, StatusSource, StatusState, Tab};
@@ -16,7 +17,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longest time a closed pane is kept.
 pub const MAX_UNDO_S: f64 = 60.0;
@@ -35,6 +36,7 @@ struct Kept {
     num: u32,
     pane: Pane,
     shell: bool,
+    typed: Option<Typed>,
     restore: Option<PaneRestore>,
 }
 
@@ -94,12 +96,14 @@ fn soft_close(srv: &Arc<Server>, nums: &[u32]) -> Option<u64> {
         let mut panes = Vec::with_capacity(nums.len());
         for &num in nums {
             let (shell, restore) = (m.shells.contains(&num), m.restore.get(&num).cloned());
+            let typed = m.typed.get(&num).cloned();
             if let Some(pane) = m.remove_pane(num) {
                 m.restore.remove(&num);
                 panes.push(Kept {
                     num,
                     pane,
                     shell,
+                    typed,
                     restore,
                 });
             }
@@ -224,6 +228,8 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
             .and_then(|n| srv.pane_rt(n))
         {
             srv.republish(&rt);
+            // Its agent may have ended.
+            srv.check_foreground(&rt, Instant::now());
         }
     }
     srv.changed();
@@ -331,6 +337,9 @@ fn restore(m: &mut Model, e: Entry) -> Value {
         panes.push(json!(pane.id));
         if k.shell {
             m.shells.insert(k.num);
+        }
+        if let Some(t) = k.typed {
+            m.typed.insert(k.num, t);
         }
         if let Some(r) = k.restore {
             m.restore.insert(k.num, r);
@@ -458,6 +467,7 @@ mod tests {
             .map(|&num| Kept {
                 num,
                 shell: m.shells.contains(&num),
+                typed: m.typed.get(&num).cloned(),
                 restore: None,
                 pane: m.remove_pane(num).unwrap(),
             })
@@ -481,9 +491,16 @@ mod tests {
             },
         ]);
         let mut m = model(&[("t1", l.clone())]);
+        let agent = Typed {
+            command: vec!["claude".into()],
+            ..Typed::default()
+        };
+        m.typed.insert(2, agent.clone());
         let e = take(&mut m, &[2]);
         assert!(!layout::contains(&m.sessions[0].tabs[0].layout, "p2"));
+        assert!(m.typed.is_empty());
         let r = restore(&mut m, e);
+        assert_eq!(m.typed.get(&2), Some(&agent));
         assert_eq!(m.sessions[0].tabs[0].layout, l);
         assert_eq!(m.sessions[0].tabs[0].active_pane.as_deref(), Some("p2"));
         assert_eq!(r["pane"], "p2");

@@ -5,32 +5,9 @@
 mod common;
 
 use common::*;
-use lb_common::standins::{self, StandIns};
+use lb_common::standins::{self, StandIns, shells};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-
-/// The shells with an integration that are on this computer.
-fn shells() -> Vec<&'static str> {
-    let all = [
-        "/bin/zsh",
-        "/usr/bin/zsh",
-        "/bin/bash",
-        "/opt/homebrew/bin/bash",
-        "/opt/homebrew/bin/fish",
-        "/usr/local/bin/fish",
-        "/usr/bin/fish",
-    ];
-    let mut found: Vec<&str> = Vec::new();
-    for shell in all {
-        let name = |s: &str| s.rsplit('/').next().map(str::to_string);
-        // A second bash is another version, a second zsh is the same one.
-        let again = found.iter().any(|f| name(f) == name(shell)) && !shell.contains("homebrew");
-        if !again && std::path::Path::new(shell).exists() {
-            found.push(shell);
-        }
-    }
-    found
-}
 
 struct World {
     srv: Server,
@@ -112,8 +89,6 @@ fn state(p: &Value) -> &str {
 /// The ways to start an agent, all in one line: by its name and path, behind an alias and functions, scripts
 /// that become it or have it as a child, a shim that takes its time, `npx`, and an interpreter.
 fn ways(its: &StandIns) -> Vec<String> {
-    let user = its.path("..");
-    let user = user.display();
     its.add("become", "#!/bin/sh\nexec claude \"$@\"\n")
         .unwrap();
     its.add("has", "#!/bin/sh\nclaude \"$@\"\necho bye\n")
@@ -127,10 +102,12 @@ fn ways(its: &StandIns) -> Vec<String> {
     .unwrap();
     its.add(
         "node-claude",
-        &format!("#!/bin/bash\nexec -a node /bin/bash {user}/claude \"$@\"\n"),
+        &format!(
+            "#!/bin/bash\nexec -a node /bin/bash '{}' \"$@\"\n",
+            its.script("claude").display()
+        ),
     )
     .unwrap();
-    std::fs::copy(its.path("../agent.sh"), its.path("../claude")).unwrap();
     [
         "claude",
         &format!("'{}'", its.path("claude").display()),
@@ -391,16 +368,16 @@ fn what_is_about_an_agent_is_none() {
     }
 }
 
-/// The agent has ended with the server. The shell that is there instead is none.
+/// The agent has ended with the server. The shell that is there instead is none, as long as nobody types it
+/// again (conversations.rs).
 #[test]
 fn after_a_restart_the_shell_is_a_shell() {
-    let mut w = World::new(shells()[0], true);
+    let mut w = World::new(shells()[0], false);
     let mut c = w.srv.client();
     let id = w.pane(&mut c);
+    let rests = |p: &Value| p["agent"] == "claude" && state(p) != "working";
     types(&mut c, &id, "claude");
-    until(&mut c, &id, "at rest", |p| {
-        p["agent"] == "claude" && state(p) == "done"
-    });
+    until(&mut c, &id, "at rest", rests);
     drop(c);
     w.srv.stop();
     w.srv = World::serve(&w.home, w.shell);
@@ -409,9 +386,7 @@ fn after_a_restart_the_shell_is_a_shell() {
     assert!(p["agent"].is_null() && state(&p) == "idle", "{p}");
     w.asks(&mut c, &id, "claude");
     types(&mut c, &id, "claude");
-    until(&mut c, &id, "at rest", |p| {
-        p["agent"] == "claude" && state(p) == "done"
-    });
+    until(&mut c, &id, "at rest", rests);
     // The same when only the pane starts again.
     let r = c.call("pane.restart", json!({ "target": id }));
     assert!(r["pane"]["agent"].is_null(), "{r}");

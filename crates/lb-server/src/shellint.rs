@@ -289,6 +289,11 @@ pub fn install(home: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether there is an integration for the shell of `argv`.
+pub fn knows(argv: &[String]) -> bool {
+    argv.first().is_some_and(|a| detect_shell(a).is_some())
+}
+
 /// Is the script that [`inject`] would point `argv`'s shell at really there? Without it zsh would
 /// start with an empty `ZDOTDIR` and skip the user's own startup files, and bash would refuse
 /// its `--rcfile`. It goes missing on a full disk or when someone empties `shell/`.
