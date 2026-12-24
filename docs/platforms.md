@@ -158,10 +158,11 @@ Nothing has been built or run on Windows. What exists compiles for `x86_64-pc-wi
 ## How it was verified
 
 From macOS (Apple silicon) with rustup's stable std for each target and `zig` 0.17 as C compiler
-and linker. Wrappers live in `.scratch/platforms/` and `env.sh` defines `xc`.
+and linker. `xc` stands for rustup's `cargo` with `CARGO_TARGET_DIR=target/xc` and, for the target,
+`CC_*`, `AR_*` and `CARGO_TARGET_*_LINKER` set to `zig cc` / `zig ar` wrappers, as
+`packaging/linux/make-tarball.sh` writes them. They are not in the repository.
 
 ```sh
-. .scratch/platforms/env.sh       # CC_/AR_/LINKER for each target, xc = rustup cargo + target/xc
 xc check -p lb_server -p lb_cli -p lb_gui --target x86_64-unknown-linux-gnu
 xc check -p lb_server -p lb_cli -p lb_gui --target aarch64-unknown-linux-gnu
 xc check -p lb_server -p lb_cli -p lb_gui --target x86_64-unknown-freebsd
@@ -171,8 +172,12 @@ packaging/linux/smoke-container.sh --skip-build                      # headless 
 packaging/linux/smoke-container.sh --skip-build --target x86_64-unknown-linux-gnu
 # Linux unit and integration tests: cross-build the test binaries here, run them in a container.
 xc test --no-run --target aarch64-unknown-linux-gnu -p lb_proto -p lb_term -p lb_config \
-  -p lb_server -p lb_cli -p lb_gui     # then run each binary from its crate dir (zsh installed)
+  -p lb_server -p lb_cli -p lb_gui     # then run each binary from its crate dir (git and zsh installed)
 ```
+
+For v0.8, on aarch64 with git 2.39 and zsh 5.9: the unit tests of lb-common, lb-server, lb-cli and
+lb-remote, and the suites for faults, crashes, upgrades, the long run, history, sharing, fleets and plans.
+The live scenarios `faults` and `smoke` passed with the release build.
 
 The smoke test does the following in a fresh home:
 1. Starts `ladybirdd --port 0`.

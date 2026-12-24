@@ -4,7 +4,8 @@
 //! `App::frame` does (workspace background and dividers, pane batches, the overlay layer with
 //! dimming, quick-select hints and the copy-mode cursor, then the chrome with its modals) and
 //! renders it with the real wgpu renderer into an offscreen texture: no window, no surface.
-//! The pixels are compared with a PNG under `tests/goldens/<os>/` with a per-pixel tolerance.
+//! The pixels are compared with a PNG under `tests/goldens/<os>/` with a per-pixel tolerance, and
+//! the average colours of small squares with the one of the same name in `means/`.
 //!
 //! - `LB_GOLDENS=update` (re)writes the PNGs instead of comparing.
 //! - `LB_GOLDENS_ONLY=name,name` runs only those scenes.
@@ -37,6 +38,12 @@ pub const TILE: u32 = 16;
 /// At most this many pixels of one tile may differ.
 pub const MAX_TILE_DIFF: usize = 8;
 
+/// Side of the squares (px) whose average colour is stored next to the golden. A faint fill, a
+/// hairline or a dot is within the tolerances above, and lost in the rounding of the golden.
+pub const MEAN: u32 = 8;
+/// A channel of such an average may differ by this much.
+pub const MEAN_TOL: u8 = 1;
+
 /// Extra drawing on the overlay layer of one scene.
 #[derive(Clone, Debug, Default)]
 pub enum Mode {
@@ -67,8 +74,8 @@ pub struct Scene {
     pub locale: crate::i18n::Locale,
     /// The chrome frames up to the one that is kept (the last).
     pub frames: Vec<Input>,
-    /// Leave out this text or icon of the chrome (counted in drawing order), to check that the
-    /// comparison notices.
+    /// Leave out this rectangle, border, text or icon of the chrome (counted in drawing order), to
+    /// check that the comparison notices.
     pub omit: Option<usize>,
 }
 
@@ -109,6 +116,25 @@ impl Image {
             h: self.h,
             rgb: self.rgb.iter().map(|&c| quantize(c)).collect(),
         }
+    }
+
+    /// The average colour of every `MEAN` square, one pixel each.
+    pub fn means(&self) -> Image {
+        let (w, h) = (self.w.div_ceil(MEAN), self.h.div_ceil(MEAN));
+        let mut sums = vec![[0u32; 4]; (w * h) as usize];
+        for (i, p) in self.rgb.as_chunks::<3>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % self.w, i as u32 / self.w);
+            let sum = &mut sums[(y / MEAN * w + x / MEAN) as usize];
+            for (s, c) in sum.iter_mut().zip(p) {
+                *s += u32::from(*c);
+            }
+            sum[3] += 1;
+        }
+        let rgb = sums
+            .iter()
+            .flat_map(|&[r, g, b, n]| [r, g, b].map(|c| ((c + n / 2) / n) as u8))
+            .collect();
+        Image { w, h, rgb }
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -280,6 +306,24 @@ pub fn compare(a: &Image, b: &Image) -> Option<(Diff, Image)> {
     ))
 }
 
+/// The first square whose average colour is over `MEAN_TOL` off: where it is in the frame (px), how
+/// far off, and how many there are. `means` was taken of the golden before it was rounded.
+pub fn compare_means(img: &Image, means: &Image) -> Option<((u32, u32), u8, usize)> {
+    let now = img.means();
+    if (now.w, now.h) != (means.w, means.h) {
+        return Some(((0, 0), u8::MAX, (now.w * now.h) as usize));
+    }
+    let off = |i: usize| {
+        let at = i * 3..i * 3 + 3;
+        let (a, b) = (&now.rgb[at.clone()], &means.rgb[at]);
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max()
+    };
+    let mut bad = (0..(now.w * now.h) as usize)
+        .filter_map(|i| off(i).filter(|&d| d > MEAN_TOL).map(|d| (i as u32, d)));
+    let (i, d) = bad.next()?;
+    Some(((i % now.w * MEAN, i / now.w * MEAN), d, 1 + bad.count()))
+}
+
 pub fn workspace_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -314,7 +358,7 @@ pub fn render(scene: &mut Scene) -> anyhow::Result<Image> {
     r
 }
 
-/// Draws everything except the `nth` text or icon.
+/// Draws everything except the `nth` rectangle, border, text or icon.
 struct Without<'a> {
     p: &'a mut dyn Painter,
     nth: usize,
@@ -330,10 +374,14 @@ impl Without<'_> {
 
 impl Painter for Without<'_> {
     fn rect(&mut self, r: Rect, radius: f32, fill: Rgba) {
-        self.p.rect(r, radius, fill);
+        if !self.skip() {
+            self.p.rect(r, radius, fill);
+        }
     }
     fn border(&mut self, r: Rect, radius: f32, width: f32, color: Rgba) {
-        self.p.border(r, radius, width, color);
+        if !self.skip() {
+            self.p.border(r, radius, width, color);
+        }
     }
     fn shadow(&mut self, r: Rect, radius: f32, blur: f32, color: Rgba) {
         self.p.shadow(r, radius, blur, color);
@@ -632,21 +680,25 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
             None => full,
         };
         let path = dir.join(format!("{}.png", sc.name));
+        let means = dir.join("means").join(format!("{}.png", sc.name));
         if update {
-            if let Err(e) = img.quantized().save(&path) {
-                fails.push(format!("{}: write {}: {e}", sc.name, path.display()));
+            for (i, path) in [(img.quantized(), &path), (img.means(), &means)] {
+                if let Err(e) = i.save(path) {
+                    fails.push(format!("{}: write {}: {e}", sc.name, path.display()));
+                }
             }
             continue;
         }
-        let golden = match Image::load(&path) {
-            Ok(g) => g,
+        let load = |p: &Path| Image::load(p).map_err(|e| (p.to_owned(), e));
+        let (golden, means) = match load(&path).and_then(|g| Ok((g, load(&means)?))) {
+            Ok(both) => both,
             // LB_GOLDENS_EXTRA scenes are for looking at (LB_GOLDENS_OUT); none are stored.
             Err(_) if extra => continue,
-            Err(e) => {
+            Err((at, e)) => {
                 fails.push(format!(
                     "{}: no golden at {} ({e}); run with LB_GOLDENS=update",
                     sc.name,
-                    path.display()
+                    at.display()
                 ));
                 continue;
             }
@@ -664,7 +716,13 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
                     sc.name, d.pixels, d.total, d.max_delta, d.tile, d.tile_at
                 ))
             }
-            Some(_) => None,
+            Some(_) => compare_means(&img, &means).map(|(at, by, n)| {
+                format!(
+                    "{}: the average colour of {n} {MEAN}x{MEAN} squares is off, by {by} levels in \
+                     the first one, at {at:?}",
+                    sc.name
+                )
+            }),
         };
         if let Some(b) = bad {
             let _ = img.save(&scratch.join(format!("{}.actual.png", sc.name)));

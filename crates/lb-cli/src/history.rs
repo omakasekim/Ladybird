@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use lb_remote::registry::{Registry, Transport};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Args, Debug)]
@@ -162,6 +162,31 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// The current directory as the shell names it. Commands are recorded under `$PWD`, which keeps the
+/// symlinks one came through; the server looks for the real path as well, but cannot guess the other
+/// way round. `$PWD` counts only while it is this directory.
+fn shell_dir(pwd: Option<std::ffi::OsString>, real: PathBuf) -> PathBuf {
+    match pwd.map(PathBuf::from) {
+        Some(p) if p.is_absolute() && p.canonicalize().ok() == real.canonicalize().ok() => p,
+        _ => real,
+    }
+}
+
+/// `dir` seen from `here`, with `.` and `..` taken out as `cd` does.
+fn join_dir(here: &Path, dir: &str) -> PathBuf {
+    let mut out = here.to_path_buf();
+    for c in Path::new(dir).components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `history.search` params from the flags.
 pub fn search_params(a: &HistoryArgs, now: f64) -> Result<Value> {
     let mut p = json!({ "limit": a.limit, "unique": a.unique, "regex": a.regex, "output": a.output, "under": a.under, "failed": a.failed });
@@ -169,10 +194,13 @@ pub fn search_params(a: &HistoryArgs, now: f64) -> Result<Value> {
     if !a.query.is_empty() {
         o.insert("query".into(), json!(a.query.join(" ")));
     }
-    let cwd = if a.here {
-        Some(std::env::current_dir()?.to_string_lossy().into_owned())
-    } else {
-        a.cwd.clone()
+    let asked = if a.here { Some(".") } else { a.cwd.as_deref() };
+    let cwd = match asked {
+        Some(d) if !Path::new(d).is_absolute() => {
+            let here = shell_dir(std::env::var_os("PWD"), std::env::current_dir()?);
+            Some(join_dir(&here, d).to_string_lossy().into_owned())
+        }
+        d => d.map(str::to_owned),
     };
     for (k, v) in [
         ("cwd", cwd),
@@ -500,6 +528,24 @@ pub fn search(ctx: &Ctx, a: SearchArgs) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commands are recorded under the path the shell shows, which may lead through a symlink.
+    #[test]
+    #[cfg(unix)]
+    fn here_is_the_directory_the_shell_shows() {
+        let t = lb_common::testdir::TestDir::new("here");
+        let real = t.join("real").join("sub");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(t.join("real"), t.join("link")).unwrap();
+        let link = t.join("link").join("sub");
+        assert_eq!(shell_dir(Some(link.clone().into()), real.clone()), link);
+        // Not set, left over from another directory, or not a full path.
+        for pwd in [None, Some(t.join("link").into()), Some("sub".into())] {
+            assert_eq!(shell_dir(pwd, real.clone()), real);
+        }
+        assert_eq!(join_dir(&link, "."), link);
+        assert_eq!(join_dir(&link, "../other"), t.join("link").join("other"));
+    }
 
     #[test]
     fn when_and_ago() {

@@ -223,8 +223,7 @@ mod tests {
 
     #[test]
     fn report_format() {
-        let d = std::env::temp_dir().join(format!("lb-cfg-report-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&d);
+        let d = lb_common::testdir::TestDir::new("cfg-report");
         std::fs::write(d.join("init.lua"), "x").unwrap();
         let r = human_report(
             &d,
@@ -237,6 +236,5 @@ mod tests {
         );
         assert!(r.contains("error: init.lua:1: syntax error"));
         assert!(r.ends_with("1 error, 1 warning"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

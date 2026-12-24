@@ -801,7 +801,13 @@ fn requests_that_make_no_sense_start_nothing() {
     std::fs::remove_file(t.srv.home.join("fleets")).unwrap();
 
     // Names are made safe, and one that would clash with anything is not used.
-    t.git(&["branch", "lb/A-B-claude-1"]);
+    // Where the disk ignores case, so does git's list of branches.
+    let taken = if cfg!(target_os = "macos") {
+        "lb/A-B-claude-1"
+    } else {
+        "lb/a-b-claude-1"
+    };
+    t.git(&["branch", taken]);
     let f = t.run(&[
         "-a",
         "claude",
@@ -1009,6 +1015,7 @@ fn methods_are_listed_and_owner_only() {
             "fleet.list",
             "fleet.get",
             "fleet.compare",
+            "fleet.diff",
             "fleet.pick",
             "fleet.stop",
             "fleet.clean"
@@ -1040,6 +1047,132 @@ fn methods_are_listed_and_owner_only() {
         .output()
         .unwrap();
     fails(&out, "share token cannot call fleet.list");
+    let out = over_ws(&t, token)
+        .args(["call", "fleet.diff", r#"{"attempt":"1"}"#])
+        .output()
+        .unwrap();
+    fails(&out, "share token cannot call fleet.diff");
+}
+
+/// `lb` as another machine would call this server.
+fn over_ws(t: &T, token: &str) -> std::process::Command {
+    let v = std::fs::read(t.srv.home.join("server.json")).unwrap();
+    let port = serde_json::from_slice::<Value>(&v).unwrap()["port"]
+        .as_u64()
+        .unwrap();
+    let mut c = t.srv.lb_cmd();
+    c.args([
+        "--server",
+        &format!("ws://127.0.0.1:{port}/ws"),
+        "--token",
+        token,
+    ]);
+    c
+}
+
+/// The work of an attempt is read through the server: its worktree may be on another machine.
+#[test]
+fn a_diff_comes_from_the_server() {
+    let t = setup("fl-diff");
+    commit_file(&t.srv, &t.repo, "a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    commit_file(&t.srv, &t.repo, "old.txt", "a\nb\nc\nd\n");
+    t.job(
+        "claude-1",
+        &format!(
+            "sed -i.bak s/5/five/ a.txt; rm a.txt.bak; git mv old.txt new.txt; {COMMIT}\
+             printf 'x\\033[2J\\n' > '새 파일'; printf 'later\\n' >> a.txt\n"
+        ),
+    );
+    t.job("codex-1", "sleep 30\n");
+    t.run(&["-a", "claude", "-a", "codex", "--name", "d", "go"]);
+    t.until("d", "claude is done and codex works", |f| {
+        at(f, "claude-1")["state"] == "done" && at(f, "codex-1")["state"] == "running"
+    });
+    let diff = |p: Value| t.srv.call("fleet.diff", p);
+    let v = diff(json!({ "fleet": "d", "attempt": "claude-1" }));
+    let s = v["diff"].as_str().unwrap();
+    assert_eq!(v["attempt"], "claude-1");
+    assert_eq!(
+        (&v["truncated"], &v["bytes"]),
+        (&json!(false), &json!(s.len()))
+    );
+    for l in [
+        "-5\n+five\n",
+        "+later\n",
+        "rename to new.txt\n",
+        "+++ b/새 파일\t\n@@ -0,0 +1 @@\n+x\u{1b}[2J\n",
+    ] {
+        assert!(s.contains(l), "{l:?} in {s:?}");
+    }
+    // The same files that compare counts.
+    let c = t.ok(&["compare", "d"])["fleet"].clone();
+    assert_eq!(
+        at(&c, "claude-1")["work"]["files"],
+        s.matches("diff --git ").count()
+    );
+    // What the window's own tests are fed with: real answers, without this machine's paths.
+    if let Some(out) = std::env::var_os("LB_WRITE_FIXTURES") {
+        let all = json!({ "compare": { "fleet": c }, "diff": v }).to_string();
+        let all = all.replace(t.srv.user.to_str().unwrap(), "/home/me");
+        std::fs::write(out, all.replace("/private/home/me", "/home/me")).unwrap();
+    }
+    // One file, whole.
+    let v = diff(json!({ "attempt": "1", "files": ["a.txt"], "context": 1000 }));
+    let s = v["diff"].as_str().unwrap();
+    assert!(
+        s.contains("@@ -1,9 +1,10 @@") && !s.contains("new.txt"),
+        "{s}"
+    );
+    let v = diff(json!({ "attempt": "1", "max_bytes": 200 }));
+    assert_eq!(v["truncated"], true);
+    assert!(v["diff"].as_str().unwrap().ends_with("bytes in all)\n"));
+    // While it runs there is a diff too, and nothing in it yet.
+    assert_eq!(diff(json!({ "attempt": "codex-1" }))["diff"], "");
+
+    let refused = |p: Value, why: &str| {
+        let p = p.to_string();
+        fails(
+            &lb_in(&t.srv, &t.repo, &["call", "fleet.diff", &p], &[]),
+            why,
+        );
+    };
+    refused(json!({}), "missing `attempt`");
+    refused(json!({ "attempt": "9" }), "no attempt 9");
+    for f in ["../README", "/etc/passwd", "a/../../b", ""] {
+        refused(json!({ "attempt": "1", "files": [f] }), "not a path inside");
+    }
+    refused(json!({ "attempt": "1", "context": -1 }), "context must be");
+    refused(
+        json!({ "attempt": "1", "max_bytes": 1u64 << 40 }),
+        "max_bytes must be",
+    );
+
+    // `lb fleet pick` with `--server` prints it, harmless for the terminal.
+    let info = std::fs::read(t.srv.home.join("server.json")).unwrap();
+    let info: Value = serde_json::from_slice(&info).unwrap();
+    let out = over_ws(&t, info["token"].as_str().unwrap())
+        .args(["fleet", "pick", "d", "claude-1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("+five\n") && text.contains("+x^[[2J\n"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+
+    // The directory was deleted by hand: the commits are still there.
+    std::fs::remove_dir_all(dir(&t.get("d"), "claude-1")).unwrap();
+    let v = diff(json!({ "attempt": "claude-1" }));
+    let s = v["diff"].as_str().unwrap();
+    assert!(s.contains("+five\n") && !s.contains("later"), "{s}");
+    t.ok(&["stop", "d"]);
+    t.ok(&["clean", "d", "--force"]);
+    refused(
+        json!({ "fleet": "d", "attempt": "claude-1" }),
+        "was cleaned up",
+    );
 }
 
 /// An agent can write to the repository's config. A program it names there is not run because
@@ -1064,6 +1197,68 @@ fn a_program_in_the_repositorys_config_is_not_run() {
     let why = at(&c, "claude-1")["work"]["error"].as_str().unwrap();
     assert!(why.contains("git config"), "{why}");
     fails(&t.out(&["pick", "c", "1", "--merge"]), "git config");
+    let p = r#"{"attempt":"1"}"#;
+    fails(
+        &lb_in(&t.srv, &t.repo, &["call", "fleet.diff", p], &[]),
+        "git config",
+    );
     let _ = t.out(&["clean", "c", "--force"]);
     assert!(!ran.exists(), "somebody else's program ran");
+}
+
+/// What the panel of the window sends (`lb-gui/src/app/fleet.rs`, `requests_say_what_was_asked_for`),
+/// and what it tells the user to run afterwards.
+#[test]
+fn requests_of_the_window_pick_files_and_leave_conflicts() {
+    let t = setup("fl-window");
+    commit_file(&t.srv, &t.repo, "a.txt", "1\n");
+    commit_file(&t.srv, &t.repo, "old.txt", "a\nb\nc\nd\n");
+    t.job(
+        "claude-1",
+        &format!("echo one > a.txt; git mv old.txt new.txt; {COMMIT} echo x > rest.txt\n"),
+    );
+    t.run(&["-a", "claude", "--name", "w", "go"]);
+    t.until("w", "it is done", |f| at(f, "claude-1")["state"] == "done");
+    let pick = |more: Value| {
+        let mut p = json!({ "fleet": "w", "attempt": "claude-1", "commit": "" });
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        t.srv.call("fleet.pick", p)
+    };
+    // A renamed file goes by both of its names, as one commit.
+    let v = pick(json!({ "files": ["old.txt", "new.txt"] }));
+    assert_eq!(v["merged"], true, "{v}");
+    let changed = ["show", "--name-status", "--format=", "-M", "HEAD"];
+    assert_eq!(git(&t.srv, &t.repo, &changed), "R100\told.txt\tnew.txt");
+
+    commit_file(&t.srv, &t.repo, "a.txt", "uno\n");
+    let head = git(&t.srv, &t.repo, &["rev-parse", "HEAD"]);
+    let repo = t.repo.to_str().unwrap();
+    for (what, abort) in [
+        (json!({ "files": ["a.txt"] }), "cherry-pick"),
+        (json!({ "merge": true }), "merge"),
+    ] {
+        let v = pick(what.clone());
+        assert_eq!((&v["merged"], &v["left"]), (&json!(false), &json!(false)));
+        assert_eq!(v["conflicts"][0]["path"], "a.txt", "{v}");
+        assert_eq!(v["fleet"]["repo"], repo);
+        assert_eq!(git(&t.srv, &t.repo, &["status", "--porcelain", "-uno"]), "");
+        let mut leave = what;
+        leave["conflicts"] = json!("leave");
+        assert_eq!(pick(leave)["left"], true);
+        assert_eq!(
+            git(&t.srv, &t.repo, &["diff", "--name-only", "--diff-filter=U"]),
+            "a.txt"
+        );
+        git(&t.srv, &t.repo, &[abort, "--abort"]);
+        assert_eq!(git(&t.srv, &t.repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&t.srv, &t.repo, &["status", "--porcelain", "-uno"]), "");
+    }
+    // The review's Discard.
+    let p = json!({ "fleet": "w", "attempts": ["claude-1"], "force": true });
+    let v = t.srv.call("fleet.clean", p);
+    let id = v["removed"][0]["recover"].as_str().unwrap();
+    assert!(id.len() >= 7 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    git(&t.srv, &t.repo, &["branch", "claude-1", id]);
 }

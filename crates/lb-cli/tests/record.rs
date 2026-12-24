@@ -259,6 +259,42 @@ fn share_cli_create_ls_revoke() {
     assert!(!o.status.success());
 }
 
+/// `lb share host`: the names of a reverse proxy, and the links that use them.
+#[test]
+fn share_host_add_ls_rm() {
+    let srv = Server::start("sharehost");
+    let out = |args: &[&str]| {
+        let o = srv.lb(args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    assert!(out(&["share", "host"]).starts_with("no proxy names"));
+    let link = |v: &serde_json::Value| v["web_url"].as_str().unwrap().to_string();
+    let create = ["share", "create", "--read-only", "--web"];
+    assert!(link(&srv.json(&create)).starts_with("http://127.0.0.1:"));
+    let o = srv.lb(&["share", "host", "add", "http://mac.ts.net"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("must serve https"));
+    let s = out(&["share", "host", "add", "https://Mac.ts.net/"]);
+    assert!(s.starts_with("allowed https://mac.ts.net/app"), "{s}");
+    assert!(s.contains("http://127.0.0.1:"), "{s}");
+    assert_eq!(
+        out(&["share", "host", "ls"]).trim(),
+        "https://mac.ts.net/app"
+    );
+    let v = srv.json(&create);
+    let token = v["token"].as_str().unwrap();
+    assert_eq!(link(&v), format!("https://mac.ts.net/app#token={token}"));
+    let s = out(&["share", "host", "rm", "mac.ts.net"]);
+    assert_eq!(s.trim(), "removed mac.ts.net; closed 0 connection(s)");
+    assert!(
+        !srv.lb(&["share", "host", "rm", "mac.ts.net"])
+            .status
+            .success()
+    );
+    assert!(link(&srv.json(&create)).starts_with("http://127.0.0.1:"));
+}
+
 #[test]
 fn share_token_over_wss() {
     // A plain harness server for its temp dirs, stopped; the same home is then served with TLS.

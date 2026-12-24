@@ -14,6 +14,8 @@
 //! model only calls [`Fleets::poke`], which takes neither.
 
 mod check;
+#[cfg(test)]
+mod clock_tests;
 mod ops;
 mod sched;
 
@@ -66,6 +68,11 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "fleet.compare",
         "One fleet with what each attempt changed (commits, files, lines) and the files several of them touched",
         r#"{"fleet?":"id"}"#,
+    ),
+    (
+        "fleet.diff",
+        "What an attempt changed since the fleet started, as unified diff text (uncommitted and new files included)",
+        r#"{"fleet?":"id","attempt":"id|number|pane|worktree","files?":"[path]: only these (both names of a rename)","context?":"int: unchanged lines around each change (3)","max_bytes?":"int: cut at the end of a line after this many (8388608, which is also the most)"}"#,
     ),
     (
         "fleet.pick",
@@ -132,6 +139,8 @@ struct Live {
     deadline: Option<Instant>,
     /// When it last stopped working.
     settled: Option<Instant>,
+    /// The same moment as `since_ms`, on the clock nobody can set.
+    since_up: Option<u64>,
     /// Its process is being stopped: its status means nothing now.
     stopping: bool,
     /// A thread is making its worktree and pane.
@@ -284,14 +293,32 @@ impl Attempt {
         if self.time_unknown || self.started_at.is_none() {
             return None;
         }
-        let cur = self.since_ms.map_or(0, |s| now_ms().saturating_sub(s));
-        Some(self.ran_ms + cur)
+        Some(self.ran_ms + self.stretch(&crate::shareclock::now()))
+    }
+    /// It starts working just now.
+    fn begin(&mut self) {
+        let now = crate::shareclock::now();
+        self.since_ms = Some(now.wall_ms);
+        self.live.since_up = Some(now.up_ms);
+    }
+    /// How long it has been working since `since_ms`. The computer's clock may have been set in
+    /// between, so it is asked only when there is nothing better.
+    fn stretch(&self, now: &crate::shareclock::Reading) -> u64 {
+        match (self.since_ms, self.live.since_up) {
+            (None, _) => 0,
+            (Some(_), Some(up)) => now.up_ms.saturating_sub(up),
+            (Some(wall), None) => now.wall_ms.saturating_sub(wall),
+        }
+    }
+    /// It is not working any more: count what it worked. False if it was not working.
+    fn pause(&mut self) -> bool {
+        self.ran_ms += self.stretch(&crate::shareclock::now());
+        self.live.since_up = None;
+        self.since_ms.take().is_some()
     }
     /// It stopped working just now.
     fn settle(&mut self, state: State, reason: Option<String>) {
-        if let Some(s) = self.since_ms.take() {
-            self.ran_ms += now_ms().saturating_sub(s);
-        }
+        self.pause();
         self.state = state;
         self.reason = reason;
         self.finished_at = Some(now_ms() / 1000);
@@ -481,8 +508,7 @@ impl Fleets {
         let mut ids = Vec::new();
         for f in map.values_mut() {
             for a in &mut f.attempts {
-                if let Some(s) = a.since_ms.take() {
-                    a.ran_ms += now_ms().saturating_sub(s);
+                if a.pause() {
                     ids.push(f.id.clone());
                 }
                 if let Some(c) = &a.live.cancel {
@@ -528,6 +554,7 @@ pub fn call(srv: &Arc<Server>, method: &str, p: &Value) -> ApiResult<Value> {
             Ok(json!({ "fleet": view(srv, &fleets.get(&id)?) }))
         }
         "fleet.compare" => ops::compare(srv, &fleets.pick_id(p)?),
+        "fleet.diff" => ops::diff(srv, &fleets.pick_id(p)?, p),
         "fleet.pick" => ops::pick(srv, &fleets.pick_id(p)?, p),
         "fleet.stop" => ops::stop(srv, &fleets.pick_id(p)?, p),
         "fleet.clean" => ops::clean(srv, &fleets.pick_id(p)?, p),

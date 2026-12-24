@@ -37,6 +37,28 @@ pub enum ShareCmd {
     /// Delete a share token (by id or label) and disconnect whoever uses it.
     #[command(alias = "rm")]
     Revoke { id: String },
+    /// The public names of a reverse proxy in front of the server (`tailscale serve`, Caddy,
+    /// nginx). None by default: the server then only answers to this computer's own names.
+    Host {
+        #[command(subcommand)]
+        action: Option<HostCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HostCmd {
+    /// Let browsers open the web client at https://NAME. The proxy must serve https itself and
+    /// forward to http://127.0.0.1:<port> with the `Host` header unchanged (docs/web.md).
+    Add {
+        /// The exact name, with the port when it is not 443: mac.tail1234.ts.net:8443
+        name: String,
+    },
+    /// List the names (the default).
+    #[command(alias = "list")]
+    Ls,
+    /// Refuse a name again and disconnect whoever came in by it.
+    #[command(alias = "remove")]
+    Rm { name: String },
 }
 
 /// Browser link for a share token: the server's own `/app`, token in the URL fragment.
@@ -228,7 +250,13 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
                 }
                 None => format!("lb --server <url> --token {token} attach <pane>"),
             };
-            let web_url = web.then(|| web_link(ctx, sf.as_ref(), host, port, token));
+            // A proxy in front of the server: its name and certificate are the ones that work
+            // from other machines.
+            let proxy = res.pointer("/web_hosts/0").and_then(Value::as_str);
+            let web_url = web.then(|| match proxy {
+                Some(h) => format!("https://{h}/app#token={token}"),
+                None => web_link(ctx, sf.as_ref(), host, port, token),
+            });
             if let Some(u) = &web_url {
                 out["web_url"] = json!(u);
             }
@@ -280,6 +308,7 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
                     .join("\n")
             })?;
         }
+        ShareCmd::Host { action } => host(ctx, action.unwrap_or(HostCmd::Ls))?,
         ShareCmd::Revoke { id } => {
             let res = ctx.call("share.revoke", json!({ "id": id }))?;
             ctx.out(&res, || {
@@ -299,6 +328,58 @@ pub fn run(ctx: &Ctx, cmd: ShareCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn host(ctx: &Ctx, cmd: HostCmd) -> Result<()> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("?").to_string();
+    match cmd {
+        HostCmd::Ls => {
+            let res = ctx.call("share.hosts", json!({}))?;
+            let shown = clean_value(&res);
+            ctx.out(&res, || {
+                let list = shown.get("hosts").and_then(Value::as_array);
+                let names: Vec<String> = list
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|h| format!("https://{h}/app"))
+                    .collect();
+                if names.is_empty() {
+                    "no proxy names: only this computer's own names are answered".into()
+                } else {
+                    names.join("\n")
+                }
+            })
+        }
+        HostCmd::Add { name } => {
+            let res = ctx.call("share.host_add", json!({ "host": name }))?;
+            let port = ctx
+                .call("share.hosts", json!({}))?
+                .get("port")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let shown = clean_value(&res);
+            ctx.out(&res, || {
+                format!(
+                    "allowed https://{}/app\n\
+                     The proxy forwards to http://127.0.0.1:{port} and keeps the Host header.\n\
+                     A link for someone: `lb share create --web`",
+                    text(&shown, "host")
+                )
+            })
+        }
+        HostCmd::Rm { name } => {
+            let res = ctx.call("share.host_remove", json!({ "host": name }))?;
+            let shown = clean_value(&res);
+            ctx.out(&res, || {
+                format!(
+                    "removed {}; closed {} connection(s)",
+                    text(&shown, "host"),
+                    shown.get("closed").and_then(Value::as_u64).unwrap_or(0)
+                )
+            })
+        }
+    }
 }
 
 #[cfg(test)]

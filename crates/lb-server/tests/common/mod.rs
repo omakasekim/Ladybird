@@ -42,7 +42,13 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // A shell that is still on its way out may write its history in between.
+        for _ in 0..10 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -171,6 +177,41 @@ pub fn rss_kb(pid: u32) -> u64 {
         .and_then(|l| l.trim().strip_suffix("kB"))
         .and_then(|n| n.trim().parse().ok())
         .expect("VmRSS")
+}
+
+/// Descriptors the process has open.
+#[cfg(target_os = "macos")]
+pub fn open_files(pid: u32) -> usize {
+    // SAFETY: no buffer asks for the size it would need, as the call documents.
+    let room = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDLISTFDS,
+            0,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert!(room > 0, "proc_pidinfo: no such process");
+    let mut buf = vec![0u8; room as usize];
+    // SAFETY: the buffer has the size passed along.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDLISTFDS,
+            0,
+            buf.as_mut_ptr().cast(),
+            room,
+        )
+    };
+    n.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>()
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_files(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .count()
 }
 
 impl Drop for Server {

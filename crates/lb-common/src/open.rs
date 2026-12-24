@@ -961,8 +961,7 @@ mod tests {
 
     #[test]
     fn file_kinds() {
-        let dir = std::env::temp_dir().join(format!("lb-open-kind-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("open-kind");
         let f = dir.join("run.txt");
         std::fs::write(&f, "x").unwrap();
         let fs = f.to_string_lossy().into_owned();

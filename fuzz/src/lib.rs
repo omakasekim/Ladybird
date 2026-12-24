@@ -44,6 +44,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("bidi_rows", v6::bidi_rows),
     ("runbook", v6::runbook),
     ("ssh_config", v6::ssh_config),
+    ("key_file", v6::key_file),
 ];
 
 pub fn target(name: &str) -> Option<fn(&[u8])> {

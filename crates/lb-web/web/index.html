@@ -17,56 +17,91 @@
 <script type="module" src="/app/app.js"></script>
 </head>
 <body>
+<button id="skip" class="peek" type="button" data-t="Go to the terminal">Go to the terminal</button>
 <header id="bar" hidden>
-  <nav id="tabs" aria-label="Tabs"></nav>
+  <nav id="tabs" aria-label="Sessions, tabs and panes" data-tl="Sessions, tabs and panes"></nav>
   <div id="right">
-    <button id="reconn" class="pill warn" type="button" hidden title="Retry now">Reconnecting…</button>
+    <button id="reconn" class="pill warn" type="button" hidden title="Retry now" data-tt="Retry now">Reconnecting…</button>
     <span id="who" class="pill" hidden></span>
-    <button id="fit" class="pill" type="button" hidden title="Resize the shared pane to this screen">Fit</button>
-    <button id="copy" class="pill" type="button" title="Copy the selection, or the visible screen">Copy</button>
-    <button id="more" class="pill" type="button" aria-haspopup="true" aria-expanded="false" title="Settings">&#8943;</button>
-    <span id="conn" class="dot" title="Connecting"></span>
+    <button id="fit" class="pill" type="button" hidden title="Resize the shared pane to this screen" data-tt="Resize the shared pane to this screen" data-t="Fit">Fit</button>
+    <button id="copy" class="pill" type="button" title="Copy the selection, or the visible screen" data-tt="Copy the selection, or the visible screen" data-t="Copy">Copy</button>
+    <button id="more" class="pill" type="button" aria-controls="menu" aria-expanded="false" title="Settings" data-tt="Settings" aria-label="Settings" data-tl="Settings">&#8943;</button>
+    <span id="conn" class="dot" role="img" title="Connecting" aria-label="Connecting"></span>
   </div>
 </header>
-<div id="menu" hidden>
-  <label id="m-clip-row">Clipboard from programs
-    <select id="m-clip"><option value="ask">Ask</option><option value="allow">Allow</option><option value="block">Block</option></select>
+<div id="menu" role="group" aria-label="Settings" data-tl="Settings" hidden>
+  <label id="m-clip-row"><span data-t="Clipboard from programs">Clipboard from programs</span>
+    <select id="m-clip"><option value="ask" data-t="Ask">Ask</option><option value="allow" data-t="Allow">Allow</option><option value="block" data-t="Block">Block</option></select>
   </label>
-  <div class="row">Text size
-    <span><button type="button" data-z="-1" aria-label="Smaller">A&#8722;</button><button type="button" data-z="0">Reset</button><button type="button" data-z="1" aria-label="Larger">A+</button></span>
+  <div class="row"><b data-t="Text size">Text size</b>
+    <span><button type="button" data-z="-1" aria-label="Smaller" data-tl="Smaller">A&#8722;</button><button type="button" data-z="0" data-t="Reset">Reset</button><button type="button" data-z="1" aria-label="Larger" data-tl="Larger">A+</button></span>
   </div>
-  <label class="row">Remember this link on this device <input id="m-remember" type="checkbox"></label>
-  <button id="m-install" type="button" hidden>Install app</button>
-  <p id="m-ios" hidden>To install: Share, then Add to Home Screen.</p>
+  <label class="row"><b data-t="Announce output to screen readers">Announce output to screen readers</b> <input id="m-speak" type="checkbox"></label>
+  <label class="row"><b data-t="Remember this link on this device">Remember this link on this device</b> <input id="m-remember" type="checkbox"></label>
+  <button id="m-install" type="button" hidden data-t="Install app">Install app</button>
+  <p id="m-ios" hidden data-t="To install: Share, then Add to Home Screen.">To install: Share, then Add to Home Screen.</p>
 </div>
 <div id="clip" role="alertdialog" aria-labelledby="clip-msg" hidden>
   <p id="clip-msg"></p>
   <code id="clip-text"></code>
-  <div><button id="clip-ok" type="button">Copy</button><button id="clip-always" type="button">Always this session</button><button id="clip-no" type="button">Ignore</button></div>
+  <div><button id="clip-ok" type="button" data-t="Copy">Copy</button><button id="clip-always" type="button" data-t="Always this session">Always this session</button><button id="clip-no" type="button" data-t="Ignore">Ignore</button></div>
 </div>
-<main id="work" aria-live="off"></main>
-<div id="keys" hidden>
+<main id="work">
+  <button id="tail" type="button" hidden title="Back to live output" data-tt="Back to live output" aria-label="Back to live output" data-tl="Back to live output">&#8595;</button>
+  <div id="selbar" role="toolbar" aria-label="Selection" data-tl="Selection" hidden>
+    <button id="sel-copy" type="button" data-t="Copy">Copy</button>
+    <button id="sel-open" type="button" data-t="Open link">Open link</button>
+    <button id="sel-paste" type="button" data-t="Paste">Paste</button>
+    <button id="sel-close" type="button" aria-label="Close" data-tl="Close">&#10005;</button>
+  </div>
+</main>
+<div id="keys2" class="keys" role="toolbar" aria-label="More keys" data-tl="More keys" hidden>
+  <button type="button" data-k="paste" class="wide" data-t="Paste">Paste</button>
+  <button type="button" data-k="~">~</button>
+  <button type="button" data-k="Home">home</button>
+  <button type="button" data-k="End">end</button>
+  <button type="button" data-k="PageUp">pgup</button>
+  <button type="button" data-k="PageDown">pgdn</button>
+  <button type="button" data-k="Insert">ins</button>
+  <button type="button" data-k="Delete">del</button>
+  <button type="button" data-k="F1">F1</button>
+  <button type="button" data-k="F2">F2</button>
+  <button type="button" data-k="F3">F3</button>
+  <button type="button" data-k="F4">F4</button>
+  <button type="button" data-k="F5">F5</button>
+  <button type="button" data-k="F6">F6</button>
+  <button type="button" data-k="F7">F7</button>
+  <button type="button" data-k="F8">F8</button>
+  <button type="button" data-k="F9">F9</button>
+  <button type="button" data-k="F10">F10</button>
+  <button type="button" data-k="F11">F11</button>
+  <button type="button" data-k="F12">F12</button>
+</div>
+<div id="keys" class="keys" role="toolbar" aria-label="Terminal keys" data-tl="Terminal keys" hidden>
   <button type="button" data-k="Escape">esc</button>
   <button type="button" data-k="Tab">tab</button>
-  <button type="button" data-k="ctrl" id="ctrlkey">ctrl</button>
-  <button type="button" data-k="alt" id="altkey">alt</button>
-  <button type="button" data-k="ArrowLeft" aria-label="left">&#8592;</button>
-  <button type="button" data-k="ArrowDown" aria-label="down">&#8595;</button>
-  <button type="button" data-k="ArrowUp" aria-label="up">&#8593;</button>
-  <button type="button" data-k="ArrowRight" aria-label="right">&#8594;</button>
+  <button type="button" data-k="ctrl" id="ctrlkey" aria-pressed="false">ctrl</button>
+  <button type="button" data-k="alt" id="altkey" aria-pressed="false">alt</button>
+  <button type="button" data-k="ArrowLeft" aria-label="left" data-tl="left">&#8592;</button>
+  <button type="button" data-k="ArrowDown" aria-label="down" data-tl="down">&#8595;</button>
+  <button type="button" data-k="ArrowUp" aria-label="up" data-tl="up">&#8593;</button>
+  <button type="button" data-k="ArrowRight" aria-label="right" data-tl="right">&#8594;</button>
   <button type="button" data-k="|">|</button>
-  <button type="button" data-k="~">~</button>
   <button type="button" data-k="/">/</button>
+  <button type="button" data-k="more" aria-controls="keys2" aria-expanded="false" aria-label="More keys" data-tl="More keys">&#8943;</button>
 </div>
 <form id="login" hidden autocomplete="off">
   <div class="mark" aria-hidden="true"></div>
   <h1>Ladybird</h1>
-  <p id="login-msg">Paste a share link or token.</p>
-  <input id="token" type="password" placeholder="lbs_… or a link with #token=" spellcheck="false" autocapitalize="off" autocomplete="off">
-  <label class="remember"><input id="remember" type="checkbox"> Remember on this device</label>
-  <button type="submit">Connect</button>
+  <p id="login-msg" role="alert">Paste a share link or token.</p>
+  <input id="token" type="password" aria-label="Share link or token" data-tl="Share link or token" aria-describedby="login-msg" placeholder="lbs_… or a link with #token=" spellcheck="false" autocapitalize="off" autocomplete="off">
+  <label class="remember"><input id="remember" type="checkbox"> <span data-t="Remember on this device">Remember on this device</span></label>
+  <button type="submit" data-t="Connect">Connect</button>
 </form>
-<textarea id="ime" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+<textarea id="ime" aria-label="Terminal input" data-tl="Terminal input" aria-describedby="ime-help" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<p id="ime-help" hidden data-t="Everything you type goes to the terminal, Tab too. Ctrl+Shift+F6 leaves it.">Everything you type goes to the terminal, Tab too. Ctrl+Shift+F6 leaves it.</p>
+<div id="say" class="sr" role="status"></div>
+<div id="live" class="sr" role="log" aria-live="polite"></div>
 <span id="preedit" hidden></span>
 </body>
 </html>

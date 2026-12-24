@@ -276,6 +276,8 @@ pub struct Emu {
     evicted: u64,
     /// Images (kitty graphics, see `gfx.rs`).
     pub gfx: crate::gfx::Gfx,
+    /// Modes of functions that only the server has (see `ext.rs`).
+    pub ext: crate::ext::Ext,
 }
 
 impl Emu {
@@ -309,6 +311,7 @@ impl Emu {
             irm_busy: false,
             evicted: 0,
             gfx: crate::gfx::Gfx::default(),
+            ext: crate::ext::Ext::default(),
         }
     }
 
@@ -349,6 +352,16 @@ impl Emu {
         } else {
             (self.evicted + self.history.len() as u64) as i64
         }
+    }
+
+    /// Row `row` of the active screen, wherever the view is scrolled to.
+    pub fn screen_line(&self, row: usize) -> Option<&Line> {
+        self.scr().lines.get(row)
+    }
+
+    /// History line `i`, oldest first.
+    pub fn history_line(&self, i: usize) -> Option<&Line> {
+        self.history.get(i)
     }
 
     /// Absolute line of the oldest history line.
@@ -751,6 +764,7 @@ impl Emu {
     }
 
     fn swap_alt(&mut self) {
+        self.gfx.resync |= self.ext.was_shifted;
         if !self.alt_active {
             self.alt.cursor = self.primary.cursor;
             self.primary.saved = self.primary.cursor;
@@ -781,6 +795,9 @@ impl Handler for Emu {
     }
 
     fn input(&mut self, c: char) {
+        if self.ext.translates(c) {
+            self.gfx.resync = true;
+        }
         if self.has(modes::INSERT) && !self.irm_busy {
             // lb_term `xterm::insert_input`: print, then repair wide chars the shift split.
             if !self.scr().cursor.needs_wrap {
@@ -878,6 +895,7 @@ impl Handler for Emu {
     }
 
     fn goto(&mut self, line: i32, col: usize) {
+        let col = self.origin_col(col);
         self.goto_abs(i64::from(line), col);
     }
 
@@ -888,9 +906,9 @@ impl Handler for Emu {
 
     fn goto_col(&mut self, col: usize) {
         // xterm: column only (alacritty re-applied the DECOM row offset).
-        let cols = self.cols;
+        let col = self.origin_col(col);
         let c = self.cur();
-        c.col = col.min(cols - 1);
+        c.col = col;
         c.needs_wrap = false;
     }
 
@@ -923,6 +941,14 @@ impl Handler for Emu {
     }
 
     fn move_down(&mut self, n: usize) {
+        // VPR is not held back by the bottom margin, except in DECOM.
+        if self.ext.vpr && !self.has(modes::ORIGIN) {
+            let last = self.rows - 1;
+            let c = self.cur();
+            c.row = c.row.saturating_add(n.max(1)).min(last);
+            c.needs_wrap = false;
+            return;
+        }
         self.vertical(false, n, false);
     }
 
@@ -934,6 +960,7 @@ impl Handler for Emu {
     }
 
     fn move_backward(&mut self, n: usize) {
+        self.back_past_edge(n);
         let c = self.cur();
         c.col = c.col.saturating_sub(n);
         c.needs_wrap = false;
@@ -976,6 +1003,7 @@ impl Handler for Emu {
     }
 
     fn backspace(&mut self) {
+        self.back_past_edge(1);
         let c = self.cur();
         if c.col > 0 {
             c.col -= 1;
@@ -1041,6 +1069,7 @@ impl Handler for Emu {
     }
 
     fn erase_chars(&mut self, count: usize) {
+        self.gfx.resync |= self.ext.iso;
         let c = self.scr().cursor;
         self.split_at(c.col);
         self.split_at(c.col.saturating_add(count.max(1)));
@@ -1113,6 +1142,9 @@ impl Handler for Emu {
     }
 
     fn save_cursor_position(&mut self) {
+        if self.ext.slrm {
+            return;
+        }
         let i = usize::from(self.alt_active);
         self.saved_origin[i] = self.has(modes::ORIGIN);
         let s = self.scr_mut();
@@ -1120,6 +1152,7 @@ impl Handler for Emu {
     }
 
     fn restore_cursor_position(&mut self) {
+        self.gfx.resync |= self.ext.was_shifted;
         // xterm: DECRC restores DECOM too (setting it homes the cursor), then the cursor.
         let want = self.saved_origin[usize::from(self.alt_active)];
         self.set_origin(want);
@@ -1132,6 +1165,7 @@ impl Handler for Emu {
     }
 
     fn clear_line(&mut self, mode: LineClearMode) {
+        self.gfx.resync |= self.ext.iso;
         // xterm (lb_term `xterm::clear_line`): EL drops a pending wrap first, so EL 0 then
         // erases the last column too; partial erases repair split wide chars.
         self.cur().needs_wrap = false;
@@ -1170,6 +1204,7 @@ impl Handler for Emu {
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
+        self.gfx.resync |= self.ext.iso;
         if matches!(mode, ClearMode::All) && !self.gfx.placements.is_empty() {
             // ED 2 clears the images on the screen first (lb_term `graphics::on_clear_screen`).
             let (top, rows, alt) = (self.screen_top(), self.rows as i64, self.alt_active);
@@ -1346,7 +1381,7 @@ impl Handler for Emu {
             P::LineWrap => self.mode |= modes::LINE_WRAP,
             P::Origin => {
                 self.mode |= modes::ORIGIN;
-                self.goto_abs(0, 0);
+                self.goto(0, 0);
             }
             P::ColumnMode => self.deccolm(),
             _ => {}
@@ -1399,7 +1434,7 @@ impl Handler for Emu {
         }
         self.top = (top.max(1) - 1).min(self.rows);
         self.bottom = bottom.min(self.rows);
-        self.goto_abs(0, 0);
+        self.goto(0, 0);
     }
 
     fn set_keypad_application_mode(&mut self) {
@@ -1415,6 +1450,7 @@ impl Handler for Emu {
     }
 
     fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.ext.shifted = false;
         self.active_charset = index as usize;
     }
 
@@ -1523,6 +1559,22 @@ impl Emu {
             c.col = 0;
         }
         c.needs_wrap = false;
+    }
+
+    /// A 0-based column as sent: in DECOM it counts from the left margin and ends at the right.
+    fn origin_col(&self, col: usize) -> usize {
+        match self.ext.margins {
+            Some((l, r)) if self.has(modes::ORIGIN) => l.saturating_add(col).min(r),
+            _ => col.min(self.cols - 1),
+        }
+    }
+
+    /// Reverse wraparound would go on in the row above.
+    fn back_past_edge(&mut self, n: usize) {
+        if self.ext.rev_wrap || self.ext.rev_wrap_ext {
+            let c = self.scr().cursor;
+            self.gfx.resync |= c.needs_wrap || n.max(1) > c.col;
+        }
     }
 
     fn set_origin(&mut self, on: bool) {

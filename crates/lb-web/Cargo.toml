@@ -16,6 +16,8 @@ vte = { version = "0.15", default-features = false, features = ["std", "ansi"] }
 unicode-width = "0.2"
 # Must match the wasm-bindgen CLI used by build.sh exactly.
 wasm-bindgen = "=0.2.129"
+# Snapshots come compressed; inflating here keeps their order with the output that follows.
+miniz_oxide = "0.8"
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
@@ -23,5 +25,3 @@ wasm-bindgen-test = "0.3"
 # The oracle test replays lb_term snapshots (native only: alacritty_terminal is not wasm-ready).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 lb_term = { path = "../lb-term" }
-# Inflates the frames lb-web hands to the browser, to compare them with lb_term's pixels.
-miniz_oxide = "0.8"

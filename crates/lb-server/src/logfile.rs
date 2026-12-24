@@ -132,9 +132,7 @@ mod tests {
 
     #[test]
     fn rotates_and_caps() {
-        let home = std::env::temp_dir().join(format!("lb-logrot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
+        let home = lb_common::testdir::TestDir::new("logrot");
         let dir = home.join(DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let mut r = Rotating {
@@ -159,6 +157,5 @@ mod tests {
         }
         let live = std::fs::read_to_string(path(&dir, 0)).unwrap();
         assert!(live.contains("message 399"));
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

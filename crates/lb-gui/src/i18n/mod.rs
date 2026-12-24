@@ -128,7 +128,7 @@ keys! {
     RvDiscard, RvUnified, RvSplit, RvConfirm, RvConfirmMerge, RvConfirmMergeBody, RvConfirmCommit,
     RvConfirmDiscard, RvConfirmDiscardBody, RvConfirmSend, RvComposeTitle, RvComposePlaceholder,
     RvComposeHint, RvNoPane, RvBinary, RvNoText, RvMoreLines, RvCutLines, RvTruncated, RvMerged,
-    RvDiscarded, RvSent, RvFailed, RvKeys, RvUnsafePath, RvStats, RvAhead, RvDirty, RvWorking,
+    RvDiscarded, RvSent, RvFailed, RvKeys, RvUnsafePath, RvOn, RvThere, RvTooOld, RvStats, RvAhead, RvDirty, RvWorking,
     RvAdded, RvDeleted, RvModified, RvRenamed, RvCopied, RvAxTitle, RvAxFile, RvAxHunk,
     RvHidden, RvContext, RvContextBig, RvContextGone, RvExpand, RvAxLines, RvAxAdd, RvAxDel, RvAxCtx,
     // Runbooks (chrome/runbook.rs, app/runbook.rs).
@@ -197,7 +197,7 @@ keys! {
     // Palette: a remote server row.
     PalServer,
     // Fleets (chrome/fleet.rs).
-    ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned,
+    ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned, FlPick, FlPickTitle, FlPickHint, FlPicked, FlUnlisted, FlPickAll, FlPickNone, FlBack, FlTake, FlAlso, FlAlsoMany, FlHas, FlTakeAskOne, FlTakeAsk, FlTookOne, FlTook, FlLeaveAsk, FlLeaveBody, FlLeaveYes, FlLeft, FlLeftTitle, FlOnMachine,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that

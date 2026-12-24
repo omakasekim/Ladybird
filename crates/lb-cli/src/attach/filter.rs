@@ -87,10 +87,12 @@ impl Filter {
     }
 
     /// Bytes that undo what a pane may have left set in the outer terminal: alternate screen,
-    /// mouse and focus reporting, bracketed paste, kitty keyboard flags, hidden cursor, colours.
+    /// mouse and focus reporting, bracketed paste, kitty keyboard flags, hidden cursor, margins
+    /// (setting them moves the cursor, so it is saved around that), protection, reverse
+    /// wraparound, national character sets, colours.
     pub fn reset_bytes(&self) -> Vec<u8> {
         let mut v = b"\x1b[0m\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\
-\x1b[?2004l\x1b[=0u\x1b[?25h"
+\x1b[?2004l\x1b[=0u\x1b[?25h\x1b7\x1b[?69l\x1b[r\x1b8\x1b[0\"q\x1b[?45l\x1b[?1045l\x1b[?42l\x1b(B\x0f"
             .to_vec();
         if self.touched_colors {
             v.extend_from_slice(b"\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\");
@@ -754,6 +756,34 @@ mod tests {
         assert_eq!(run_split(b"\x1b[1\r2Hok"), b"\r\x1b[12Hok");
         // An OSC ended by another escape sequence.
         assert_eq!(run_split(b"\x1b]2;t\x1b[1mok"), b"\x1b[1mok");
+    }
+
+    #[test]
+    fn reset_undoes_margins_and_sets_and_keeps_the_cursor() {
+        // All of these reach the outer terminal, so detaching has to undo them.
+        let left = b"\x1b[2;4r\x1b[?69h\x1b[3;9s\x1b[?42h\x1b(K\x1b[?45h\x1b[1\"q";
+        assert_eq!(run_split(left), left);
+        let r = Filter::new().reset_bytes();
+        let at = |n: &[u8]| {
+            r.windows(n.len())
+                .position(|w| w == n)
+                .expect("in the reset")
+        };
+        // DECLRMM and DECSTBM move the cursor: inside DECSC/DECRC.
+        let (save, restore) = (at(b"\x1b7"), at(b"\x1b8"));
+        for m in [&b"\x1b[?69l"[..], b"\x1b[r"] {
+            assert!(save < at(m) && at(m) < restore);
+        }
+        // DECRC brings the character sets back, so they are reset after it.
+        assert!(at(b"\x1b(B") > restore);
+        for m in [
+            &b"\x1b[0\"q"[..],
+            b"\x1b[?45l",
+            b"\x1b[?1045l",
+            b"\x1b[?42l",
+        ] {
+            at(m);
+        }
     }
 
     #[test]

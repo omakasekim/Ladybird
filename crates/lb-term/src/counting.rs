@@ -186,6 +186,9 @@ impl Handler for Counting<'_> {
         if self.mode.xt.single_shift.is_some() {
             return crate::xterm::shifted_input(self, c);
         }
+        if self.mode.xt.special {
+            return crate::xterm::special_input(self, c);
+        }
         if !self.mode.xt.irm_busy && self.term.mode().contains(TermMode::INSERT) {
             return crate::xterm::insert_input(self, c);
         }
@@ -198,9 +201,10 @@ impl Handler for Counting<'_> {
         let full = may_wrap && self.at_full_bottom();
         if self.extra.graphemes {
             // Widening a cluster in the last column wraps it to the next line.
-            match crate::grapheme::join(self.term, c) {
+            match crate::grapheme::join(self.term, c, None) {
                 Joined::No => {}
-                Joined::InPlace => return,
+                // Only margins make a cluster `Carried`.
+                Joined::InPlace | Joined::Carried(_) => return,
                 Joined::Wrapped => {
                     self.extra.evicted += u64::from(full);
                     return;
@@ -219,6 +223,9 @@ impl Handler for Counting<'_> {
 
     #[inline(always)]
     fn linefeed(&mut self) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::index(self);
+        }
         let b = self.at_full_bottom();
         self.term.linefeed();
         self.after_lf(b);
@@ -226,6 +233,13 @@ impl Handler for Counting<'_> {
 
     #[inline(always)]
     fn newline(&mut self) {
+        if self.mode.xt.lr.is_some() {
+            crate::margins::index(self);
+            if self.term.mode().contains(TermMode::LINE_FEED_NEW_LINE) {
+                crate::margins::carriage_return(self);
+            }
+            return;
+        }
         let b = self.at_full_bottom();
         self.term.newline();
         self.after_lf(b);
@@ -233,6 +247,9 @@ impl Handler for Counting<'_> {
 
     #[inline(always)]
     fn scroll_up(&mut self, n: usize) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::scroll(self, n, true);
+        }
         let r = &self.mode.scroll_region;
         if r.start == 0 {
             self.count_pushed(n.min(r.end));
@@ -273,11 +290,11 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn goto(&mut self, a0: i32, a1: usize) {
-        self.term.goto(a0, a1)
+        crate::xterm::goto(self, a0, a1)
     }
     #[inline(always)]
     fn goto_line(&mut self, a0: i32) {
-        self.term.goto_line(a0)
+        crate::xterm::goto_line(self, a0)
     }
     #[inline(always)]
     fn goto_col(&mut self, a0: usize) {
@@ -313,10 +330,16 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn move_forward(&mut self, a0: usize) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::forward(self, a0);
+        }
         self.term.move_forward(a0)
     }
     #[inline(always)]
     fn move_backward(&mut self, a0: usize) {
+        if self.mode.xt.moves_back_specially() {
+            return crate::margins::backward(self, a0);
+        }
         self.term.move_backward(a0)
     }
     #[inline(always)]
@@ -333,10 +356,16 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn backspace(&mut self) {
+        if self.mode.xt.moves_back_specially() {
+            return crate::margins::backward(self, 1);
+        }
         self.term.backspace()
     }
     #[inline(always)]
     fn carriage_return(&mut self) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::carriage_return(self);
+        }
         self.term.carriage_return()
     }
     #[inline(always)]
@@ -354,15 +383,24 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn scroll_down(&mut self, a0: usize) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::scroll(self, a0, false);
+        }
         self.term.scroll_down(a0)
     }
     #[inline(always)]
     fn insert_blank_lines(&mut self, a0: usize) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::shift_lines(self, a0, true);
+        }
         self.term.insert_blank_lines(a0);
         crate::xterm::to_left_margin(self)
     }
     #[inline(always)]
     fn delete_lines(&mut self, a0: usize) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::shift_lines(self, a0, false);
+        }
         // DL on the first row of a region at the top of the screen feeds the history.
         let r = &self.mode.scroll_region;
         if r.start == 0 && r.end > 0 && self.term.grid().cursor.point.line.0 == 0 {
@@ -385,7 +423,7 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn move_forward_tabs(&mut self, a0: u16) {
-        self.term.move_forward_tabs(a0)
+        crate::xterm::forward_tabs(self, a0)
     }
     #[inline(always)]
     fn save_cursor_position(&mut self) {
@@ -401,6 +439,25 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn clear_screen(&mut self, a0: ClearMode) {
+        if crate::rect::guarded(self)
+            && !matches!(a0, ClearMode::Saved)
+            && crate::rect::any_protected(self)
+        {
+            crate::graphics::on_clear_screen(self, &a0);
+            return crate::rect::erase_display(self, a0);
+        }
+        if !matches!(a0, ClearMode::Saved) {
+            let rows = self.term.screen_lines();
+            let y = self.term.grid().cursor.point.line.0.max(0) as usize;
+            let rows = match a0 {
+                ClearMode::Above => 0..y,
+                ClearMode::Below => y..rows,
+                _ => 0..rows,
+            };
+            crate::margins::forget_wrapped(self, rows);
+        }
+        // Before the lines are counted: images are found by line number.
+        crate::graphics::on_clear_screen(self, &a0);
         // ED 3 drops the scrollback. Count those lines as evicted so absolute line numbers
         // (blocks, search) keep their meaning; blocks in them are dropped by the caller.
         if matches!(a0, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -412,7 +469,6 @@ impl Handler for Counting<'_> {
             // ED 2 on the primary screen pushes the screen into history.
             self.count_pushed(self.used_rows());
         }
-        crate::graphics::on_clear_screen(self, &a0);
         let (above, below) = (
             matches!(a0, ClearMode::Above),
             matches!(a0, ClearMode::Below),
@@ -456,10 +512,20 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn reverse_index(&mut self) {
+        if self.mode.xt.lr.is_some() {
+            return crate::margins::reverse_index(self);
+        }
         self.term.reverse_index()
     }
     #[inline(always)]
     fn terminal_attribute(&mut self, a0: Attr) {
+        if matches!(a0, Attr::Reset) {
+            // SGR 0 leaves DECSCA and SPA alone.
+            let keep = self.term.grid().cursor.template.flags & crate::rect::PROTECTED;
+            self.term.terminal_attribute(a0);
+            self.term.grid_mut().cursor.template.flags |= keep;
+            return;
+        }
         self.term.terminal_attribute(crate::xterm::attr(a0))
     }
     #[inline(always)]
@@ -516,7 +582,11 @@ impl Handler for Counting<'_> {
     #[inline(always)]
     fn set_scrolling_region(&mut self, a0: usize, a1: Option<usize>) {
         self.mode.set_scrolling_region(a0, a1);
-        self.term.set_scrolling_region(a0, a1)
+        self.term.set_scrolling_region(a0, a1);
+        // It homed the cursor, to the left margin in DECOM.
+        if self.mode.xt.lr.is_some() && a0 < a1.unwrap_or(self.term.screen_lines()) {
+            crate::margins::home(self);
+        }
     }
     #[inline(always)]
     fn set_keypad_application_mode(&mut self) {
@@ -533,6 +603,10 @@ impl Handler for Counting<'_> {
     }
     #[inline(always)]
     fn configure_charset(&mut self, a0: CharsetIndex, a1: StandardCharset) {
+        if self.mode.xt.national[a0 as usize] != Default::default() {
+            self.mode.xt.national[a0 as usize] = Default::default();
+            self.mode.xt.update();
+        }
         self.term.configure_charset(a0, a1)
     }
     #[inline(always)]
@@ -559,6 +633,7 @@ impl Handler for Counting<'_> {
     fn decaln(&mut self) {
         self.term.decaln();
         // DEC STD 070: DECALN also resets the margins and homes the cursor.
+        crate::margins::set_margins(self, None);
         self.set_scrolling_region(1, None)
     }
     #[inline(always)]

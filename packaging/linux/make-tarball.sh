@@ -32,6 +32,8 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo/Cargo.toml" | head -1)
 out=${OUT_DIR:-$repo/dist}
 glibc=${GLIBC:-2.28}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+# Keep build-machine paths (home directory, checkout) out of the shipped binaries' panic messages.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$repo=. --remap-path-prefix=$HOME=~"
 pkgs=(-p lb_server -p lb_cli)
 bins=(ladybirdd lb lb-probe)
 if [ "$gui" = 1 ]; then pkgs+=(-p lb_gui); bins+=(ladybird); fi

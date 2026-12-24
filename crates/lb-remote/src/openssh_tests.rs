@@ -377,6 +377,15 @@ async fn encrypted_and_older_key_files() {
         (KeyType::Rsa3072, KeyFormat::OpenSsh),
         // What ssh-keygen wrote before 7.8, so what many people still have as id_rsa.
         (KeyType::Rsa3072, KeyFormat::Pem),
+        (KeyType::Ecdsa256, KeyFormat::Pem),
+        (KeyType::Ecdsa384, KeyFormat::Pem),
+        (KeyType::Ecdsa521, KeyFormat::Pem),
+        // How these are encrypted, and how the curve is written, depends on the crypto library
+        // ssh-keygen was built with.
+        (KeyType::Rsa3072, KeyFormat::Pkcs8),
+        (KeyType::Ecdsa256, KeyFormat::Pkcs8),
+        (KeyType::Ecdsa384, KeyFormat::Pkcs8),
+        (KeyType::Ecdsa521, KeyFormat::Pkcs8),
     ]
     .into_iter()
     .enumerate()
@@ -390,32 +399,30 @@ async fn encrypted_and_older_key_files() {
             }
         }
     }
-    // Rarer formats, which depend on the crypto library ssh-keygen was built with. The key
-    // works, or the error says that the file (not the passphrase) is the problem, without
-    // asking for a passphrase that cannot help, and its advice works.
-    for (i, (kind, format)) in [
-        (KeyType::Ecdsa256, KeyFormat::Pem),
-        (KeyType::Rsa3072, KeyFormat::Pkcs8),
-        (KeyType::Ecdsa384, KeyFormat::Pkcs8),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for (pass, want) in [("", 0), (PASS, 2)] {
-            let id = r.dir.path().join(format!("o{i}{}", pass.len()));
-            openssh::keygen(&id, kind, format, pass).unwrap();
-            match login_with(&r, &id, PASS).await {
-                Ok(asked) => assert_eq!(asked, want, "{kind:?} {format:?}"),
-                Err(e) => {
-                    assert!(
-                        format!("{e:#}").contains(OLD_FORMAT),
-                        "{kind:?} {format:?}: {e:#}"
-                    );
-                    openssh::convert_key(&id, pass).unwrap();
-                    assert_eq!(login_with(&r, &id, PASS).await.unwrap(), want);
-                }
-            }
-        }
+    // Encrypted with single DES: the error says that the file (not the passphrase) is the
+    // problem, nobody is asked for a passphrase that cannot help, and the advice works.
+    let id = r.dir.path().join("des");
+    openssh::keygen(&id, KeyType::Rsa3072, KeyFormat::Pem, "").unwrap();
+    let out = r.dir.path().join("des.p8");
+    let made = std::process::Command::new("/usr/bin/openssl")
+        .args(["pkcs8", "-topk8", "-v1", "PBE-MD5-DES", "-passout"])
+        .arg(format!("pass:{PASS}"))
+        .arg("-in")
+        .arg(&id)
+        .arg("-out")
+        .arg(&out)
+        .output();
+    if made.is_ok_and(|o| o.status.success()) {
+        std::fs::write(&id, std::fs::read(&out).unwrap()).unwrap();
+        let e = format!("{:#}", login_with(&r, &id, PASS).await.unwrap_err());
+        assert!(
+            e.contains("the file's encryption is not supported; `ssh-keygen -p -f`"),
+            "{e}"
+        );
+        openssh::convert_key(&id, PASS).unwrap();
+        assert_eq!(login_with(&r, &id, PASS).await.unwrap(), 2);
+    } else {
+        println!("SKIP: this openssl cannot encrypt with single DES");
     }
     // Not a key at all.
     let id = r.dir.path().join("text");

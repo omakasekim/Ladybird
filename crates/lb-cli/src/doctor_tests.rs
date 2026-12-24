@@ -1,10 +1,7 @@
 use super::*;
 
-fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("lb-doctor-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp(tag: &str) -> lb_common::testdir::TestDir {
+    lb_common::testdir::TestDir::new(&format!("doctor-{tag}"))
 }
 
 #[test]
@@ -19,7 +16,6 @@ fn empty_home_is_healthy_enough() {
         human(&r)
     );
     assert!(human(&r).contains("Ladybird doctor"));
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 /// redteam: `--fix` never follows a symlink out of the home (chmod, log trim, temp
@@ -85,7 +81,6 @@ fn fix_never_follows_symlinks_out_of_home() {
         Level::Ok
     );
     let _ = std::fs::remove_dir_all(&h);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// redteam: a home owned by another uid (e.g. pre-created under /tmp) is a failure and
@@ -144,7 +139,6 @@ fn fixes_permissions_stale_files_and_big_logs() {
         std::fs::metadata(h.join("server.log.old")).unwrap().len(),
         SERVER_LOG_KEEP
     );
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 #[test]
@@ -173,7 +167,6 @@ fn journal_and_crash_reports_are_reported() {
     assert_eq!(crashes.len(), 1);
     assert_eq!(crashes[0].panic, "boom");
     assert_eq!(check_crashes(&h, &crashes).level, Level::Warn);
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 #[test]

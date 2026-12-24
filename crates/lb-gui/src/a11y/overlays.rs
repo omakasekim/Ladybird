@@ -130,7 +130,10 @@ pub(super) fn fleet(out: &mut Out, s: &fleet::Snap, scale: f32) -> (Node, NodeId
     dialog.set_bounds(ax_rect(s.panel, scale));
     let mut focus = super::tree::OVERLAY;
     let mut list = Node::new(Role::ListBox);
-    list.set_label(i18n::t(K::FlAttempts));
+    list.set_label(s.list);
+    if s.checked.is_some() {
+        list.set_multiselectable();
+    }
     for (i, (id, label)) in s.items.iter().enumerate() {
         let node = id_of(&["fleet", "item", id]);
         let mut o = Node::new(Role::ListBoxOption);
@@ -140,8 +143,12 @@ pub(super) fn fleet(out: &mut Out, s: &fleet::Snap, scale: f32) -> (Node, NodeId
         o.set_selected(i == s.selected);
         o.add_action(Action::Click);
         o.add_action(Action::Focus);
-        out.targets
-            .insert(node, Target::Fleet(fleet::Ask::Select(i)));
+        let mut ask = fleet::Ask::Select(i);
+        if let Some(on) = s.checked.as_ref().and_then(|c| c.get(i)) {
+            o.set_toggled((*on).into());
+            ask = fleet::Ask::Toggle(i);
+        }
+        out.targets.insert(node, Target::Fleet(ask));
         if i == s.selected {
             focus = node;
         }

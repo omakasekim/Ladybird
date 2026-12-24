@@ -1449,6 +1449,65 @@ mod tests {
         assert_eq!(wait_exit_code(&json!({"status": {"state": "done"}})), 0);
     }
 
+    /// Every `lb` line in a shell block of the README and docs is one this program understands.
+    /// Lines that describe syntax (`[--x]`, `a|b`, `...`) are not commands.
+    #[test]
+    fn commands_in_the_docs_parse() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = vec![
+            root.join("README.md"),
+            root.join("skills/ladybird/SKILL.md"),
+        ];
+        for e in std::fs::read_dir(root.join("docs")).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // Generated from this program; the campaign files are plans, not manuals.
+            if name.ends_with(".md") && name != "cli.md" && !name.starts_with("CAMPAIGN") {
+                files.push(e.path());
+            }
+        }
+        let (mut seen, mut bad) = (0, Vec::new());
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let (mut inside, mut shell) = (false, false);
+            for line in text.replace("\\\n", " ").lines() {
+                if let Some(tag) = line.trim_start().strip_prefix("```") {
+                    inside = !inside;
+                    shell = inside && matches!(tag.trim(), "" | "sh" | "bash" | "zsh" | "console");
+                    continue;
+                }
+                let line = line.trim_start().trim_start_matches("$ ");
+                if !shell || !line.starts_with("lb ") {
+                    continue;
+                }
+                let mut words = lb_common::open::split_shell_words(line);
+                if let Some(n) = words.iter().position(|w| w.starts_with('#')) {
+                    words.truncate(n);
+                }
+                if words.iter().any(|w| {
+                    w.starts_with('[')
+                        || w.ends_with("...")
+                        || (w.contains('|') && w.len() > 1 && !w.contains(' '))
+                }) {
+                    continue;
+                }
+                for cmd in words.split(|w| matches!(w.as_str(), "&&" | "|" | ";")) {
+                    if cmd.first().map(String::as_str) != Some("lb") {
+                        continue;
+                    }
+                    seen += 1;
+                    let cmd = cmd.iter().map(|w| if w == "ID" { "1" } else { w });
+                    if let Err(e) = Cli::try_parse_from(cmd)
+                        && e.use_stderr()
+                    {
+                        bad.push(format!("{}: {line}\n{e}", f.display()));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        assert!(seen > 80, "only {seen} commands found");
+    }
+
     #[test]
     fn cli_parses() {
         use clap::CommandFactory;

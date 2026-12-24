@@ -159,7 +159,6 @@ mod tests {
         load_or_create(&d, "0.0.0.0").unwrap();
         let m = std::fs::metadata(d.join("tls").join(KEY)).unwrap();
         assert_eq!(m.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -169,15 +168,7 @@ mod tests {
         assert!(!alt_names("0.0.0.0").contains(&"0.0.0.0".to_string()));
     }
 
-    fn tempfile_dir() -> std::path::PathBuf {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let d = std::path::PathBuf::from(format!(
-            "/tmp/lbtls-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tempfile_dir() -> lb_common::testdir::TestDir {
+        lb_common::testdir::TestDir::new("tls")
     }
 }

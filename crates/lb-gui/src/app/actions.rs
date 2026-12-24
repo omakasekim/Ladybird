@@ -341,6 +341,7 @@ impl App {
                     for i in self.chrome.review.a11y_act(a, &self.state) {
                         self.intent(i);
                     }
+                    self.review_requests();
                 }
             }
             "sidebar.toggle" => self.state.sidebar_open = !self.state.sidebar_open,
@@ -523,12 +524,15 @@ impl App {
             return;
         }
         self.state.overlays.review = true;
+        let remote = self.fleet_to_review(args);
         let target = args
             .get("target")
             .and_then(Value::as_str)
             .map(String::from)
             .or_else(|| {
-                let f = self.state.focus.as_ref()?;
+                // A path on another machine names nothing here.
+                let f = self.state.focus.as_ref();
+                let f = f.filter(|f| f.server == super::LOCAL)?;
                 let p = self.state.servers.get(&f.server)?.panes.get(&f.pane)?;
                 p.lineage
                     .as_ref()?
@@ -543,7 +547,11 @@ impl App {
                 let _ = proxy.send_event(super::UserEvent::Review);
             }),
         );
-        self.chrome.review.open(target);
+        match remote {
+            Some((fleet, attempt)) => self.chrome.review.open_from(Some(fleet), Some(attempt)),
+            None => self.chrome.review.open(target),
+        }
+        self.review_requests();
     }
 
     /// Ask the focused pane's server for recent unique commands (history finder).

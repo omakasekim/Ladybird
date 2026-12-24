@@ -216,8 +216,7 @@ mod tests {
 
     #[test]
     fn stamp_sees_changes() {
-        let d = std::env::temp_dir().join(format!("lb-watch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = lb_common::testdir::TestDir::new("watch");
         std::fs::create_dir_all(d.join("lua/sub")).unwrap();
         std::fs::write(d.join("init.lua"), "-- a").unwrap();
         std::fs::write(d.join("lua/sub/m.lua"), "return 1").unwrap();
@@ -231,6 +230,5 @@ mod tests {
         assert!(!changed_since_loaded(&d));
         std::fs::write(d.join("state.json"), "{\"x\":1}").unwrap();
         assert!(!changed_since_loaded(&d));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

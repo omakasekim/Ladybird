@@ -486,6 +486,12 @@ pub fn http_head(data: &[u8]) {
                 "suspicious allowed host {host:?}"
             );
         }
+        // A name for the proxy list is stored as browsers write it: parsing it again changes
+        // nothing, and it never names this machine.
+        if let Some(Ok(name)) = h.header("host").map(lb_server::hosts::parse) {
+            assert_eq!(lb_server::hosts::parse(&name).as_deref(), Ok(name.as_str()));
+            assert!(!host_allowed(Some(&name), true), "loopback {name:?}");
+        }
         let o = h.header("origin");
         assert!(origin_allowed(o, "") == o.is_none(), "origin {o:?}");
         let _ = token_ok(&h.query, "0123456789abcdef");

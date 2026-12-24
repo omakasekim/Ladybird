@@ -217,3 +217,32 @@ fn websocket_takes_the_same_origin_and_a_subprotocol_token() {
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     assert!(header(&head, "sec-websocket-protocol").is_none());
 }
+
+/// `conn.binary {"deflate": true}`: the same snapshot, compressed.
+#[test]
+fn attach_snapshots_compress() {
+    let home = Home::new("webz");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let cmd = ["sh", "-c", "seq 1 5000; echo end-of-output; sleep 600"];
+    let r = c.call("run", json!({ "command": cmd, "label": "z" }));
+    let pane = r["pane"]["id"].as_str().unwrap().to_string();
+    let t = std::time::Instant::now();
+    loop {
+        let s = c.call("pane.capture", json!({ "target": pane }));
+        if s.to_string().contains("end-of-output") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{s}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let plain = c.call("pane.attach", json!({ "target": pane }));
+    let plain = common::unb64(plain["snapshot_b64"].as_str().unwrap());
+    let mut c = srv.client();
+    c.call("conn.binary", json!({ "deflate": true }));
+    let r = c.call("pane.attach", json!({ "target": pane }));
+    assert!(r.get("snapshot_b64").is_none());
+    let z = common::unb64(r["snapshot_z_b64"].as_str().unwrap());
+    assert!(z.len() * 2 < plain.len(), "{} of {}", z.len(), plain.len());
+    assert_eq!(miniz_oxide::inflate::decompress_to_vec(&z).unwrap(), plain);
+}

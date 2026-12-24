@@ -24,13 +24,7 @@ pub fn cases() -> Vec<Case> {
         case!(Colors, Pass, change_color_hash6),
         case!(Colors, Pass, change_color_hash9),
         case!(Colors, Pass, change_color_hash12),
-        case!(
-            Colors,
-            KnownFail(
-                "rgbi: specs are not parsed (xparse_color in vt/ansi.rs knows only rgb: and #)"
-            ),
-            change_color_rgbi
-        ),
+        case!(Colors, Pass, change_color_rgbi),
         case!(
             Colors,
             Unsupported(
@@ -56,13 +50,7 @@ pub fn cases() -> Vec<Case> {
         case!(Colors, Pass, change_color_override_is_visible),
         case!(Colors, Pass, change_color_odd_param_count_ignored),
         case!(Colors, Pass, change_color_unparsable_spec_ignored),
-        case!(
-            Colors,
-            KnownFail(
-                "#-specs whose length is not a multiple of 3, or with over 4 digits a channel, are accepted (parse_legacy_color in vt/ansi.rs does not check the length); XParseColor rejects them"
-            ),
-            change_color_hash_bad_length_rejected
-        ),
+        case!(Colors, Pass, change_color_hash_bad_length_rejected),
         case!(Colors, Pass, change_color_bad_pair_does_not_stop_the_rest),
         case!(
             Colors,
@@ -75,13 +63,7 @@ pub fn cases() -> Vec<Case> {
         case!(Colors, Pass, change_color_attacker_spec_not_echoed),
         case!(Colors, Pass, change_color_reply_never_echoes_title),
         case!(Colors, Pass, change_color_every_index_answered_safely),
-        case!(
-            Colors,
-            KnownFail(
-                "an OSC 4 with 8 or more index;spec pairs is dropped whole: the parser keeps only MAX_OSC_PARAMS = 16 params (vt/parser.rs), and osc_dispatch's '4' arm in vt/ansi.rs then sees an even count and ignores everything"
-            ),
-            change_color_many_pairs_in_one_osc
-        ),
+        case!(Colors, Pass, change_color_many_pairs_in_one_osc),
         case!(
             Colors,
             Policy(
@@ -98,13 +80,7 @@ pub fn cases() -> Vec<Case> {
         case!(Colors, Pass, change_dynamic_color_hash6),
         case!(Colors, Pass, change_dynamic_color_hash9),
         case!(Colors, Pass, change_dynamic_color_hash12),
-        case!(
-            Colors,
-            KnownFail(
-                "rgbi: specs are not parsed (xparse_color in vt/ansi.rs knows only rgb: and #)"
-            ),
-            change_dynamic_color_rgbi
-        ),
+        case!(Colors, Pass, change_dynamic_color_rgbi),
         case!(
             Colors,
             Unsupported("device-independent X colour specs are ignored"),

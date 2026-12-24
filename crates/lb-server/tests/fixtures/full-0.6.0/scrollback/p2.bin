@@ -1,0 +1,4 @@
+demo /private/tmp/lbfix/work/repo $ echo MARK-HISTORY
+MARK-HISTORY
+demo /private/tmp/lbfix/work/repo $ false
+demo /private/tmp/lbfix/work/repo $[4;37H[?2004h[?1042h

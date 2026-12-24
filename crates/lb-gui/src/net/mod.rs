@@ -48,8 +48,8 @@ pub enum Endpoint {
         home: std::path::PathBuf,
         spawn: bool,
     },
-    /// Remote WebSocket server: url like "ws://host:7711/ws" or "wss://host:7711/ws"; connect to
-    /// "<url>?token=<token>" (url-encode the token). Text frames = JSON control messages, binary frames =
+    /// Remote WebSocket server: url like "ws://host:7711/ws" or "wss://host:7711/ws"; the token
+    /// goes in the Authorization header. Text frames = JSON control messages, binary frames =
     /// lb_proto::frame data payloads. wss:// pins the certificate in `home`/known_servers.json (trust on
     /// first use, refused on mismatch) or checks `fingerprint` when given. A token is never sent over
     /// plain ws:// to a non-loopback host.

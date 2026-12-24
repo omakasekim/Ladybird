@@ -973,11 +973,14 @@ fn errors_from_lb_are_shown() {
 fn stale_diff_answers_are_dropped() {
     let (mut v, _) = view(0);
     let g = v.generation;
-    v.tx.send(Done::Diff {
-        generation: g - 1,
-        name: "old".into(),
-        result: Ok(Diff::default()),
-    })
+    v.tx.send((
+        v.epoch,
+        Done::Diff {
+            generation: g - 1,
+            name: "old".into(),
+            result: Ok(Diff::default()),
+        },
+    ))
     .unwrap();
     v.poll();
     assert_eq!(
@@ -996,7 +999,7 @@ fn truncated_diff_shows_a_notice() {
     });
     let v = ReviewView {
         worktrees: vec![wt("a", 0)],
-        diff: Some(parse_diff(&json.to_string()).unwrap()),
+        diff: Some(source::parse_diff(json).unwrap()),
         ..Default::default()
     };
     let mut c = chrome_with(v);
@@ -1190,4 +1193,333 @@ fn agents_row_and_palette_open_review() {
     );
     assert_eq!(i18n::action("review.open"), Some("Review agent worktrees"));
     assert!(lb_config::is_builtin("review.open"));
+}
+
+// ------------------------------------------------------------------ a fleet on another server
+
+fn devbox() -> source::Remote {
+    source::Remote {
+        server: "devbox".into(),
+        name: "devbox".into(),
+        fleet: "f2".into(),
+    }
+}
+
+fn compared() -> serde_json::Value {
+    let a = |id: &str, state: &str, pane: Option<&str>| {
+        serde_json::json!({
+            "id": id, "state": state, "pane": pane, "cleaned": false,
+            "worktree": { "name": id, "branch": format!("lb/f2-{id}"), "path": format!("/w/{id}") },
+            "work": { "commits": 2, "files": 4, "insertions": 4, "deletions": 2, "uncommitted": 1 },
+        })
+    };
+    let mut gone = a("claude-3", "done", None);
+    gone["cleaned"] = true.into();
+    let mut none = a("codex-2", "stopped", None);
+    none["worktree"] = serde_json::Value::Null;
+    serde_json::json!({ "fleet": {
+        "id": "f2", "repo": "/repo", "into": "main", "compared_with": "main",
+        "attempts": [
+            a("claude-1", "done", Some("p9")), a("claude-2", "failed", None), gone,
+            a("codex-1", "queued", None), none,
+        ],
+    } })
+}
+
+fn sent(v: &mut ReviewView) -> source::Request {
+    let mut l = v.take_requests();
+    assert_eq!(l.len(), 1, "{l:?}");
+    let r = l.remove(0);
+    assert_eq!(r.server, "devbox");
+    r
+}
+
+fn answered(v: &mut ReviewView, r: &source::Request, a: serde_json::Value) {
+    v.answer(r.id, Ok(a));
+    v.poll();
+}
+
+/// The review of `claude-2` of a fleet on devbox, with nothing under way.
+fn remote_view() -> ReviewView {
+    let mut v = ReviewView {
+        inline: true,
+        ..Default::default()
+    };
+    let forbidden: Runner = Arc::new(|a: &[String]| panic!("lb {a:?} runs on this machine"));
+    v.set_runner(forbidden, Arc::new(|| {}));
+    v.open_from(Some(devbox()), Some("claude-2".into()));
+    let r = sent(&mut v);
+    assert_eq!(
+        (r.method, &r.params),
+        ("fleet.compare", &serde_json::json!({ "fleet": "f2" }))
+    );
+    answered(&mut v, &r, compared());
+    let r = sent(&mut v);
+    assert_eq!(r.method, "fleet.diff");
+    assert_eq!(r.params["attempt"], "claude-2");
+    answered(
+        &mut v,
+        &r,
+        serde_json::json!({ "diff": DIFF, "bytes": DIFF.len() }),
+    );
+    v
+}
+
+#[test]
+fn a_remote_fleet_is_read_through_its_server() {
+    i18n::set(Locale::En);
+    let mut v = remote_view();
+    let names: Vec<_> = v.worktrees.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["claude-1", "claude-2"],
+        "only what can be looked at"
+    );
+    assert_eq!(v.current().unwrap().name, "claude-2");
+    assert_eq!(v.files()[1].display(), "docs/old.md → docs/new.md");
+    // More context is one file, asked for by both of its names when it has two.
+    v.more_context(true);
+    let r = sent(&mut v);
+    assert_eq!(r.method, "fleet.diff");
+    assert_eq!(r.params["files"], serde_json::json!(["src/main.rs"]));
+    assert_eq!(r.params["context"], CONTEXT[3]);
+    assert!(r.params["max_bytes"].as_u64().unwrap() <= source::REMOTE_BYTES);
+    answered(&mut v, &r, serde_json::json!({ "diff": DIFF, "bytes": 1 }));
+    assert!(v.message.is_none(), "{:?}", v.message);
+
+    let mut c = chrome_with(v);
+    let (p, _) = frame(&mut c, &state(), Input::default());
+    let all = p.texts();
+    let at = |s: &str| all.iter().position(|t| t.starts_with(s));
+    assert!(
+        at("on devbox").is_some_and(|i| Some(i) < at("lb/f2-claude-2")),
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_remote_merge_is_asked_and_done_there() {
+    i18n::set(Locale::En);
+    let mut v = remote_view();
+    v.ask(Confirm::Approve);
+    assert!(v.take_requests().is_empty(), "nothing before the answer");
+    let (title, body) = v.confirm_text(&Confirm::Approve);
+    assert_eq!(title, "Merge lb/f2-claude-2 into main?");
+    assert!(body.ends_with("This happens on devbox."), "{body}");
+    v.confirm(&mut Vec::new());
+    assert_eq!(v.mode, Mode::Busy);
+    let r = sent(&mut v);
+    assert_eq!(r.method, "fleet.pick");
+    let want =
+        serde_json::json!({ "fleet": "f2", "attempt": "claude-2", "merge": true, "commit": "" });
+    assert_eq!(r.params, want);
+    // A conflict is an answer like any other, and nothing was merged.
+    let c = serde_json::json!({
+        "merged": false, "into": "main", "conflicts": [{ "path": "a\u{1b}[2J", "kind": "contents" }],
+    });
+    answered(&mut v, &r, c);
+    let (m, bad) = v.message.clone().unwrap();
+    assert!(
+        bad && m.contains("main is unchanged") && !m.contains('\u{1b}'),
+        "{m}"
+    );
+    assert_eq!(v.mode, Mode::Browse);
+
+    v.ask(Confirm::Approve);
+    v.confirm(&mut Vec::new());
+    let r = sent(&mut v);
+    answered(
+        &mut v,
+        &r,
+        serde_json::json!({ "merged": true, "into": "main" }),
+    );
+    assert_eq!(v.message, Some(("Merged claude-2".into(), false)));
+    assert_eq!(sent(&mut v).method, "fleet.compare", "looked up again");
+}
+
+#[test]
+fn a_remote_discard_and_a_lost_connection() {
+    i18n::set(Locale::En);
+    let mut v = remote_view();
+    v.ask(Confirm::Discard);
+    v.confirm(&mut Vec::new());
+    let r = sent(&mut v);
+    assert_eq!(r.method, "fleet.clean");
+    let want = serde_json::json!({ "fleet": "f2", "attempts": ["claude-2"], "force": true });
+    assert_eq!(r.params, want);
+    v.answer(r.id, Err("Not connected\u{1b}[2J".into()));
+    v.poll();
+    let (m, bad) = v.message.clone().unwrap();
+    assert!(bad && !m.contains('\u{1b}'), "{m:?}");
+    assert_eq!(v.mode, Mode::Browse, "not stuck");
+    // The same answer twice, or one to nothing, does nothing.
+    v.answer(r.id, Ok(serde_json::json!({})));
+    v.answer(999, Ok(serde_json::json!({})));
+    assert!(!v.poll());
+}
+
+/// Two machines can have the same paths and pane numbers.
+#[test]
+fn a_message_only_goes_to_the_server_the_work_is_on() {
+    let v = remote_view();
+    let mut st = state();
+    // p1 on this machine has a worktree with exactly this path.
+    let mut here = st.servers["local"].panes["p1"].clone();
+    let w = here.lineage.as_mut().unwrap().worktree.as_mut().unwrap();
+    w.path = "/w/claude-2".into();
+    let sv = st.servers.get_mut("local").unwrap();
+    sv.panes.insert("p1".into(), here.clone());
+    assert_eq!(v.agent_pane(&st), None);
+
+    // And the reverse: another server says that its pane has a worktree of this machine.
+    let (mut v, _) = view(0);
+    v.worktrees[0].pane = None;
+    let w = here.lineage.as_mut().unwrap().worktree.as_mut().unwrap();
+    w.path = v.worktrees[0].path.clone();
+    let other = st.servers.values_mut().find(|s| s.id != "local").unwrap();
+    other.panes.insert("p1".into(), here);
+    assert_eq!(v.agent_pane(&st), None);
+}
+
+#[test]
+fn answers_of_the_source_before_are_dropped() {
+    let (mut v, _) = view(0);
+    // An answer of `lb` that comes in after the switch.
+    v.tx.send((v.epoch, Done::List(Ok(vec![wt("late", 0)]))))
+        .unwrap();
+    v.open_from(Some(devbox()), Some("claude-1".into()));
+    assert!(
+        v.worktrees.is_empty() && v.diff.is_none(),
+        "nothing of the old source stays"
+    );
+    let late = sent(&mut v);
+    v.poll();
+    assert!(v.worktrees.is_empty() && v.listing);
+    // Back to this machine: the server's answer comes too late.
+    v.open(Some("fix-b".into()));
+    v.answer(late.id, Ok(compared()));
+    v.poll();
+    v.poll();
+    assert_eq!(v.current().unwrap().name, "fix-b");
+    assert!(v.take_requests().is_empty());
+}
+
+/// Everything a server says is data: names are cleaned, ids that are none are left out, and
+/// nothing makes the view panic.
+#[test]
+fn a_hostile_server_changes_nothing_here() {
+    i18n::set(Locale::En);
+    let w = serde_json::json!({ "branch": "lb/x\u{1b}[2J\u{202e}", "path": "/w\n" });
+    let bad = serde_json::json!({ "fleet": {
+        "repo": 7, "compared_with": "ma\u{7}in", "attempts": [
+            { "id": "a; rm -rf ~", "worktree": w }, { "id": "", "worktree": w },
+            { "id": "x".repeat(65), "worktree": w }, { "id": "--force\n", "worktree": w }, null, 3,
+            { "id": "claude-1", "state": 5, "worktree": w, "work": {
+                "commits": u64::MAX, "files": -1, "insertions": "many", "error": "no\u{1b}c" } },
+        ],
+    } });
+    let l = source::attempts(&bad);
+    assert_eq!(l.len(), 1);
+    assert_eq!(
+        (l[0].name.as_str(), l[0].into.as_str()),
+        ("claude-1", "ma\u{fffd}in")
+    );
+    assert_eq!(l[0].branch, "lb/x\u{fffd}[2J\u{fffd}");
+    assert_eq!(l[0].error.as_deref(), Some("no\u{fffd}c"));
+    let many: Vec<_> = (0..500)
+        .map(|i| serde_json::json!({ "id": format!("a-{i}"), "worktree": {} }))
+        .collect();
+    let l = source::attempts(&serde_json::json!({ "fleet": { "attempts": many } }));
+    assert!(l.len() <= 64);
+
+    let mut v = ReviewView {
+        inline: true,
+        ..Default::default()
+    };
+    v.open_from(Some(devbox()), None);
+    let r = sent(&mut v);
+    answered(&mut v, &r, bad);
+    let r = sent(&mut v);
+    let diff = "diff --git a/../../etc/passwd b/../../etc/passwd\n--- a/../../etc/passwd\n\
+                +++ b/../../etc/passwd\n@@ -4294967295,4294967295 +4294967295,4294967295 @@\n\
+                \x20a\n-b\n-b\n+c\x1b]52;c;eA==\x07\n+c\n d\n\
+                @@ -1,2 +4294967290,9 @@ f\n x\n-y\n@@ nonsense\n";
+    answered(
+        &mut v,
+        &r,
+        serde_json::json!({ "diff": diff, "truncated": true, "bytes": u64::MAX }),
+    );
+    assert!(v.files()[0].unsafe_path);
+    v.more_context(true);
+    assert!(
+        v.take_requests().is_empty(),
+        "never asks for a path that leaves the worktree"
+    );
+    let mut c = chrome_with(v);
+    for split in [false, true] {
+        c.review.layout = Some(split);
+        let (p, _) = frame(&mut c, &state(), Input::default());
+        let hidden = |t: &&str| t.chars().any(|c| c.is_control() || c == '\u{202e}');
+        assert!(!p.texts().iter().any(hidden), "{:?}", p.texts());
+    }
+    // Answers that are no diff at all are errors.
+    for a in [
+        serde_json::json!(null),
+        serde_json::json!({ "diff": 5 }),
+        serde_json::json!([]),
+    ] {
+        c.review.reload();
+        let r = sent(&mut c.review);
+        answered(&mut c.review, &r, compared());
+        let r = sent(&mut c.review);
+        answered(&mut c.review, &r, a);
+        assert!(c.review.diff_error.is_some());
+    }
+}
+
+/// Answers of a real `ladybirdd` over a real repository (written by `lb-cli/tests/fleets.rs` with
+/// `LB_WRITE_FIXTURES=file`).
+#[test]
+fn what_a_real_server_answers_is_understood() {
+    i18n::set(Locale::En);
+    let real: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/fleet.json")).unwrap();
+    let mut v = ReviewView {
+        inline: true,
+        ..Default::default()
+    };
+    v.open_from(Some(devbox()), Some("claude-1".into()));
+    let r = sent(&mut v);
+    answered(&mut v, &r, real["compare"].clone());
+    let r = sent(&mut v);
+    assert_eq!(r.params["attempt"], "claude-1");
+    answered(&mut v, &r, real["diff"].clone());
+    let names: Vec<String> = v.files().iter().map(|f| f.display()).collect();
+    assert_eq!(names, ["a.txt", "old.txt → new.txt", "새 파일"]);
+    let w = v.current().unwrap();
+    assert_eq!((w.into.as_str(), w.dirty), ("main", 2));
+
+    // The panel reads the same answer.
+    let mut fl = crate::chrome::fleet::Fleets::default();
+    fl.listed(
+        "devbox",
+        &serde_json::json!({ "fleets": [real["compare"]["fleet"]] }),
+        1,
+    );
+    fl.compared("devbox", &real["compare"], 1);
+    let (_, a) = fl.of_pane("devbox", "p2").unwrap();
+    let files: Vec<_> = a
+        .files()
+        .iter()
+        .map(|f| (f.path.as_str(), f.from.as_deref()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("a.txt", None),
+            ("new.txt", Some("old.txt")),
+            ("새 파일", None)
+        ]
+    );
+    assert!(fl.of_pane("local", "p2").is_none());
 }

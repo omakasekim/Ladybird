@@ -14,6 +14,7 @@ type LocalStream = std::os::unix::net::UnixStream;
 type LocalStream = std::fs::File;
 use std::path::Path;
 use std::time::Duration;
+use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
 /// Underlying byte stream for WebSocket connections (plain TCP or pinned TLS).
@@ -211,8 +212,12 @@ impl Conn {
         } else {
             NetStream::Plain(tcp_connect(&hostport)?)
         };
-        let full = u.with_token(token);
-        let (ws, _resp) = tungstenite::client(full.as_str(), stream).map_err(|e| match e {
+        let mut req = u.full().into_client_request()?;
+        if let Some(t) = token {
+            let v = lb_remote::url::bearer(t)?;
+            req.headers_mut().insert("authorization", v.parse()?);
+        }
+        let (ws, _resp) = tungstenite::client(req, stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
                 if r.status() == 401 =>
             {

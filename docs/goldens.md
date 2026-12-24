@@ -32,6 +32,8 @@ The scenes are in `goldens/scenes.rs`:
 | `copymode`, `hints` | copy mode with a visual selection, quick-select labels |
 | `attention`, `agents` | attention badges in the sidebar and on background tabs, the agents overview |
 | `fleet`, `fleet-ko` | the fleet panel: finished, failed and running attempts, buttons (`fleet-ko` light only) |
+| `ui-fleet-files*`, `ui-fleet-leave`, `ui-fleet-left` | picking single files, also with files the server did not list; the question after a conflict; a merge that waits |
+| `review-remote*` | the review of a fleet on another server, and its question before merging |
 | `ssh`, `ssh-changed` | SSH prompt overlay: unknown host key (dark), masked passphrase (light), changed host key |
 | `narrow-*` | a 440x300 window: overflowing tabs, the AI and review overlays squeezed |
 | `*-ko` | Korean UI strings |
@@ -65,9 +67,14 @@ Look at them before regenerating: a golden should change only when the change is
 - It also fails when more than 8 pixels differ within one 16x16 square (`MAX_TILE_DIFF`, squares every
   8 px), because a small control is lost in the share of the whole window. The smallest ones, a
   one-digit badge or an icon, are 19 pixels or more. `a_missing_control_is_noticed` leaves out each
-  text and icon of the `chrome` scene in turn and expects the comparison to fail.
+  rectangle, border, text and icon of the `chrome` scene in turn and expects the comparison to fail.
+- And it fails when the average colour of an 8x8 square is more than one level off (`MEAN_TOL`). Those
+  averages are stored exactly, one pixel per square, in `means/` next to the goldens. The rules above
+  cannot see a faint fill (the active tab's background is five levels from the bar's), a hairline or a
+  dot. A one pixel border five levels from what is behind it still goes unnoticed.
+  `LB_GOLDENS=update` writes both files.
 - Stored goldens are quantized to 17 levels per channel (error at most 8, `QUANT_ERR`) and saved
-  as indexed PNGs when they have at most 256 colours, so the goldens take about 1.2 MB in all.
+  as indexed PNGs when they have at most 256 colours, so the goldens and their averages take about 2 MB in all.
 
 `rendering_is_deterministic` renders the same scene twice and requires identical pixels.
 

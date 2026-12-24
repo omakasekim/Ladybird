@@ -23,6 +23,7 @@
 
 pub use russh;
 
+use crate::keyfile::{self, KeyFileError};
 use crate::known_hosts::{self, HostKeyStatus};
 use crate::release::Release;
 use crate::ssh::{Bootstrap, parse_bootstrap, script_with};
@@ -1174,36 +1175,18 @@ enum KeyFile {
     Unusable(String),
 }
 
-/// Older private key files this client cannot read (OpenSSH can). `ssh-keygen -p` rewrites a
-/// key in the current format in place.
-const OLD_FORMAT: &str = "key file format not supported; `ssh-keygen -p -f` on it converts it";
-
 fn load_key(f: &Path) -> KeyFile {
     let text = match std::fs::read_to_string(f) {
         Ok(t) => zeroize::Zeroizing::new(t),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return KeyFile::Unusable(KeyFileError::NotAKey.to_string());
+        }
         Err(e) => return KeyFile::Unusable(format!("unreadable: {e}")),
     };
-    let has = |l: &str| text.lines().any(|x| x.trim_end() == l);
-    if has("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
-        // PKCS#8. Which cipher and key derivation it uses shows before the passphrase matters
-        // (LibreSSL's ssh-keygen, so macOS's, derives with SHA-1, which russh leaves out).
-        return match russh::keys::decode_secret_key(&text, Some("")) {
-            Err(e) if format!("{e:?}").contains("UnsupportedAlgorithm") => {
-                KeyFile::Unusable(OLD_FORMAT.into())
-            }
-            _ => KeyFile::Encrypted,
-        };
-    }
-    // Encrypted "EC PRIVATE KEY" files: russh decrypts this PEM variant for RSA only, and would
-    // call every passphrase wrong.
-    if has("-----BEGIN EC PRIVATE KEY-----") && text.contains("Proc-Type: 4,ENCRYPTED") {
-        return KeyFile::Unusable(OLD_FORMAT.into());
-    }
-    match russh::keys::decode_secret_key(&text, None) {
+    match keyfile::read(&text, None) {
         Ok(k) => KeyFile::Ready(Arc::new(k)),
-        Err(russh::keys::Error::KeyIsEncrypted) => KeyFile::Encrypted,
-        Err(_) if text.contains("PRIVATE KEY-----") => KeyFile::Unusable(OLD_FORMAT.into()),
-        Err(_) => KeyFile::Unusable("not a private key file".into()),
+        Err(KeyFileError::Encrypted) => KeyFile::Encrypted,
+        Err(e) => KeyFile::Unusable(e.to_string()),
     }
 }
 
@@ -1227,12 +1210,26 @@ async fn unlock(
             tried.push(format!("{name} (encrypted, skipped)"));
             return None;
         };
-        let res = russh::keys::load_secret_key(f, Some(&pass));
+        let res = match std::fs::read_to_string(f).map(zeroize::Zeroizing::new) {
+            Ok(text) => keyfile::read(&text, Some(&pass)).map_err(|e| match e {
+                KeyFileError::WrongPassphrase => None,
+                e => Some(e.to_string()),
+            }),
+            Err(e) => Err(Some(format!("unreadable: {e}"))),
+        };
         pass.zeroize();
-        if let Ok(k) = res {
-            let k = Arc::new(k);
-            opts.keys.put(f, k.clone());
-            return Some(k);
+        match res {
+            Ok(k) => {
+                let k = Arc::new(k);
+                opts.keys.put(f, k.clone());
+                return Some(k);
+            }
+            // Another try would not help.
+            Err(Some(why)) => {
+                tried.push(format!("{name} ({why})"));
+                return None;
+            }
+            Err(None) => {}
         }
     }
     tried.push(format!("{name} (wrong passphrase)"));

@@ -17,6 +17,16 @@ body {
 }
 body:has(#keys:not([hidden])), body.kb { padding-bottom: 0; }
 [hidden] { display: none !important; }
+/* For assistive tech only; `.peek` shows up when the keyboard gets to it. */
+.sr, .peek:not(:focus) {
+  position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: pre; border: 0;
+}
+#skip:focus {
+  position: fixed; z-index: 20; left: 8px; top: 4px; height: 24px; padding: 0 10px;
+  border-radius: 6px; background: var(--bar); border: 1px solid var(--accent);
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
 
 #bar {
@@ -67,6 +77,7 @@ button.pill:hover { color: var(--fg); }
   border-radius: 6px; height: 28px; padding: 0 8px;
 }
 #menu .row span { display: flex; gap: 4px; }
+#menu b { font-weight: inherit; }
 #menu p { margin: 0; color: var(--muted); }
 #clip {
   left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom));
@@ -90,7 +101,21 @@ button.pill:hover { color: var(--fg); }
   content: ""; position: absolute; left: 0; top: 0; width: 100%; height: 2px;
   background: var(--accent); opacity: .55; pointer-events: none;
 }
-.pane canvas { display: block; margin: 4px; touch-action: none; cursor: text; }
+.pane canvas {
+  display: block; margin: 4px; touch-action: none; cursor: text; transition: opacity .3s;
+  -webkit-touch-callout: none; user-select: none; -webkit-user-select: none;
+}
+body.stale .pane canvas { opacity: .55; transition-delay: 1s; }
+#tail {
+  position: absolute; z-index: 3; right: 14px; bottom: 14px; width: 36px; height: 36px;
+  border-radius: 50%; background: var(--bar); border: 1px solid var(--border); font-size: 16px;
+}
+#selbar {
+  position: absolute; z-index: 6; left: 50%; bottom: 10px; transform: translateX(-50%);
+  display: flex; border-radius: 10px; background: var(--bar); border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .35); max-width: calc(100% - 16px);
+}
+#selbar button { height: 40px; min-width: 40px; padding: 0 12px; white-space: nowrap; }
 .pane .gone {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
   color: var(--muted);
@@ -102,21 +127,24 @@ button.pill:hover { color: var(--fg); }
 }
 .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); }
 
-#keys {
+.keys {
   flex: none; display: flex; gap: 3px; padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
   background: var(--bar); border-top: 1px solid var(--border); overflow-x: auto; user-select: none;
   -webkit-user-select: none; scrollbar-width: none;
 }
 body.kb #keys { padding-bottom: 4px; }
-#keys::-webkit-scrollbar { display: none; }
+#keys2 { padding-bottom: 0; }
+.keys::-webkit-scrollbar { display: none; }
 /* Eleven keys share the row: they shrink to fit a 360 px phone instead of pushing the last
    ones off screen (the row still scrolls below 28 px a key). */
-#keys button {
+.keys button {
   flex: 1 1 0; min-width: 28px; height: 32px; padding: 0 1px; border-radius: 6px;
   border: 1px solid var(--border); color: var(--fg); font: 12px ui-monospace, Menlo, monospace;
 }
-@media (max-width: 380px) { #keys button { font-size: 11px; } }
-#keys button.on { border-color: var(--accent); color: var(--accent); }
+#keys2 button { flex: none; min-width: 40px; }
+#keys2 button.wide { padding: 0 10px; }
+@media (max-width: 380px) { .keys button { font-size: 11px; } }
+.keys button.on { border-color: var(--accent); color: var(--accent); }
 
 #login {
   margin: auto; width: min(360px, calc(100% - 32px)); display: flex; flex-direction: column;
@@ -129,6 +157,12 @@ body.kb #keys { padding-bottom: 4px; }
   background: var(--bar); color: var(--fg); font: 13px ui-monospace, Menlo, monospace; outline: 0;
 }
 #login input:focus { border-color: var(--accent); }
+/* iOS zooms the page when a field below 16 px gets the focus, and stays zoomed. */
+@media (pointer: coarse) {
+  #login input, #menu select { font-size: 16px; }
+  #menu .row button, #menu select, #m-install, #clip button { height: 36px; }
+  #menu input[type=checkbox], #login .remember input { width: 22px; height: 22px; }
+}
 #login .remember { color: var(--muted); display: flex; gap: 6px; align-items: center; justify-content: center; }
 #login button { height: 36px; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
 .mark { width: 40px; height: 40px; margin: 0 auto 6px; border-radius: 50%; background: var(--accent); }

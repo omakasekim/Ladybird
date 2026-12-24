@@ -8,7 +8,7 @@ pub(crate) mod blocks;
 mod close;
 mod domains;
 mod events;
-mod fleet;
+pub(crate) mod fleet;
 mod ime;
 mod keyboard;
 mod layouts;
@@ -115,6 +115,8 @@ pub(crate) enum Pending {
     Fleets,
     FleetCompare,
     Fleet(fleet::Request),
+    /// A request of the review overlay to a remote server; its number there.
+    Review(u64),
     /// `server.info` after connecting: says so when the server is another version.
     Info,
     /// `config.reload` asked for by the user: answered with a word.
@@ -1217,6 +1219,7 @@ impl App {
         for i in intents {
             self.intent(i);
         }
+        self.review_requests();
         if had {
             self.redraw();
         }

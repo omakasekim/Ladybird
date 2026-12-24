@@ -340,11 +340,9 @@ mod tests {
     async fn refused_and_rejected() {
         let conn = ConnQueue::new(1);
         let (mux, _out) = TcpMux::new();
-        // A port nobody listens on (bind then drop).
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        // A port nobody listens on. One that was free a moment ago may be another program's by now;
+        // the system never hands out this one.
+        let port = 1;
         mux.request(
             &conn,
             1,

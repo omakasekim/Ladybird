@@ -3,6 +3,7 @@
 use super::sched::stop_pane;
 use super::{Attempt, Fleet, Merged, State, flag, git_err, now_ms, strings, text, view};
 use crate::server::{ApiErr, ApiResult, Server};
+use lb_common::worktree::patch::{self, PatchOptions};
 use lb_common::worktree::{
     self as wt, Change, Commit, MergeOutcome, OnConflict, Repo, WorkState, Worktree,
 };
@@ -212,6 +213,118 @@ pub fn compare(srv: &Arc<Server>, id: &str) -> ApiResult<Value> {
     Ok(json!({ "fleet": out }))
 }
 
+// ------------------------------------------------------------------ diff
+
+/// Largest diff sent. In JSON it can grow several times over, see [`fit`].
+const MAX_DIFF: u64 = 8 * 1024 * 1024;
+/// Largest JSON string a diff becomes: a message holds 16 MiB.
+const MAX_DIFF_JSON: usize = 12 * 1024 * 1024;
+/// Most files one request names.
+const MAX_NAMED: usize = 1000;
+
+/// An optional whole number in `range`.
+fn number(p: &Value, k: &str, range: std::ops::RangeInclusive<u64>) -> ApiResult<Option<u64>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| range.contains(n))
+            .map(Some)
+            .ok_or_else(|| {
+                ApiErr::bad(format!(
+                    "{k} must be a whole number from {} to {}",
+                    range.start(),
+                    range.end()
+                ))
+            }),
+    }
+}
+
+/// `s` cut at the end of a line so that it is at most `max` bytes as a JSON string.
+fn fit(mut s: String, max: usize, total: u64) -> (String, bool) {
+    let mut size = 0;
+    let mut cut = 0;
+    for l in s.split_inclusive('\n') {
+        size += l
+            .bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+                0..0x20 => 6,
+                _ => 1,
+            })
+            .sum::<usize>();
+        if size > max {
+            s.truncate(cut);
+            s.push_str(&patch::cut_notice(cut, total));
+            return (s, true);
+        }
+        cut += l.len();
+    }
+    (s, false)
+}
+
+/// The text of what an attempt changed: the same files as `compare` counts.
+pub fn diff(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
+    let which = text(p, "attempt")?.ok_or_else(|| ApiErr::bad("missing `attempt`"))?;
+    let files = strings(p, "files")?;
+    if files.len() > MAX_NAMED {
+        return Err(ApiErr::bad(format!("at most {MAX_NAMED} files at once")));
+    }
+    patch::check_files(&files).map_err(|e| ApiErr::bad(e.0))?;
+    let context = number(p, "context", 0..=u64::from(patch::MAX_CONTEXT))?;
+    let o = PatchOptions {
+        files: &files,
+        context: context.and_then(|n| u32::try_from(n).ok()),
+        max_bytes: number(p, "max_bytes", 1..=MAX_DIFF)?.unwrap_or(MAX_DIFF),
+    };
+    let f = srv.fleets.get(id)?;
+    let a = f.find(which)?;
+    if a.cleaned {
+        return Err(gone(a));
+    }
+    let Some(w) = a.worktree.as_ref().filter(|_| a.state != State::Starting) else {
+        return Err(no_worktree(a));
+    };
+    check_config(&f, w).map_err(conflict)?;
+    let repo = Path::new(&w.repo);
+    let d = if std::fs::symlink_metadata(&w.path).is_ok() {
+        wt::patch::patch(w, &f.base, o)
+    } else if let Some(tip) = wt::branch_tip(repo, &w.branch) {
+        // Deleted by hand: what was committed is still on the branch.
+        wt::patch::patch_between(repo, &f.base, &tip, o)
+    } else {
+        return Err(conflict(format!(
+            "the worktree and the branch of {} are gone",
+            a.id
+        )));
+    }
+    .map_err(git_err)?;
+    let (text, cut) = fit(
+        String::from_utf8_lossy(&d.bytes).into_owned(),
+        MAX_DIFF_JSON,
+        d.total,
+    );
+    Ok(json!({
+        "fleet": f.id,
+        "attempt": a.id,
+        "base": f.base,
+        "diff": text,
+        "truncated": d.truncated || cut,
+        "bytes": d.total,
+    }))
+}
+
+fn gone(a: &Attempt) -> ApiErr {
+    conflict(format!(
+        "{} was cleaned up: its worktree and branch are gone",
+        a.id
+    ))
+}
+
+fn no_worktree(a: &Attempt) -> ApiErr {
+    conflict(format!("{} is {} and has no worktree", a.id, word(a.state)))
+}
+
 // ------------------------------------------------------------------ pick
 
 fn word(s: State) -> &'static str {
@@ -254,17 +367,10 @@ pub fn pick(srv: &Arc<Server>, id: &str, p: &Value) -> ApiResult<Value> {
     let f = srv.fleets.get(id)?;
     let a = f.find(which)?;
     if a.cleaned {
-        return Err(conflict(format!(
-            "{} was cleaned up: its worktree and branch are gone",
-            a.id
-        )));
+        return Err(gone(a));
     }
     let Some(w) = &a.worktree else {
-        return Err(conflict(format!(
-            "{} is {} and has no worktree",
-            a.id,
-            word(a.state)
-        )));
+        return Err(no_worktree(a));
     };
     let mut out = json!({ "attempt": a.id, "worktree": w.path, "name": w.name });
     if merge || !files.is_empty() {
@@ -610,4 +716,25 @@ fn clean_one(
         out["snapshot_error"] = json!(d.snapshot_error);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_diff_fits_into_one_message() {
+        let same = "+a \"b\" \\ 한\n-\u{1}\t\n".to_string();
+        let len = serde_json::to_string(&same).unwrap().len() - 2;
+        assert_eq!(fit(same.clone(), len, 9), (same.clone(), false));
+        let (cut, was) = fit(same, len - 1, 99);
+        assert!(was);
+        assert_eq!(
+            cut,
+            "+a \"b\" \\ 한\n# lb review: diff truncated at 13 bytes (99 bytes in all)\n"
+        );
+        // One line that is too long leaves the notice.
+        let (cut, was) = fit("\u{1}".repeat(100), 599, 100);
+        assert!(was && cut.starts_with("# lb review: diff truncated at 0 bytes"));
+    }
 }

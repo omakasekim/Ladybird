@@ -255,6 +255,8 @@ pub struct Server {
     pub socket: PathBuf,
     pub token: String,
     pub started_at: u64,
+    /// The same moment on the clock nobody can set.
+    started_up_ms: u64,
     pub hostname: String,
     pub port: std::sync::atomic::AtomicU32,
     pub model: Mutex<Model>,
@@ -281,6 +283,8 @@ pub struct Server {
     pub history: OnceLock<Arc<crate::history::History>>,
     /// Share tokens, presence and input taps (share.rs).
     pub shares: crate::share::Shares,
+    /// Names of a reverse proxy that may ask for the web client (hosts.rs, v0.8).
+    pub hosts: crate::hosts::Hosts,
     pub shutting: AtomicBool,
     pub shutdown: Notify,
     pub rt: tokio::runtime::Handle,
@@ -298,6 +302,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// How long this server runs, whatever happened to the computer's clock.
+    pub fn uptime_s(&self) -> u64 {
+        let now = crate::shareclock::now().up_ms;
+        now.saturating_sub(self.started_up_ms) / 1000
+    }
+
     pub fn new(home: PathBuf, token: String, rt: tokio::runtime::Handle) -> Server {
         let journal = Arc::new(crate::journal::Journal::new(&home));
         Server {
@@ -307,10 +317,12 @@ impl Server {
             socket: std::path::PathBuf::from(crate::windows::pipe_name(&home)),
             uploads: upload::Uploads::new(home.join("uploads")),
             shares: crate::share::Shares::load(&home),
+            hosts: crate::hosts::Hosts::load(&home),
             fleets: crate::fleet::Fleets::load(&home),
             home,
             token,
             started_at: now_s(),
+            started_up_ms: crate::shareclock::now().up_ms,
             hostname: procinfo::hostname(),
             port: std::sync::atomic::AtomicU32::new(0),
             model: Mutex::new(Model {
@@ -1268,11 +1280,7 @@ impl Server {
                 continue;
             }
             let t = Instant::now();
-            let snap = rt.snapshot_all();
-            let data = trim_snapshot(&snap);
-            let r = crate::make_private_dir(&dir)
-                .and_then(|_| write_atomic(&dir.join(format!("{}.bin", rt.id)), data, 0o600));
-            drop(snap);
+            let r = self.save_scrollback(&dir, &rt);
             rt.flushed(t.elapsed());
             if r.is_err() {
                 rt.dirty.store(true, Ordering::Relaxed);
@@ -1286,6 +1294,19 @@ impl Server {
             self.note_save(crate::journal::Saved::Scrollback, r);
         }
         deferred
+    }
+
+    fn save_scrollback(&self, dir: &Path, rt: &PaneRt) -> std::io::Result<()> {
+        let file = dir.join(format!("{}.bin", rt.id));
+        let snap = rt.snapshot_all();
+        crate::make_private_dir(dir)?;
+        write_atomic(&file, trim_snapshot(&snap), 0o600)?;
+        // Closed in the meantime: `close_pane` takes it off the list first and deletes the file
+        // then, which may have been before this one was written.
+        if !self.panes.lock().contains_key(&rt.num) {
+            let _ = std::fs::remove_file(&file);
+        }
+        Ok(())
     }
 
     /// Compress the old scrollback of quiet panes, and give free memory back to the system
@@ -2037,11 +2058,17 @@ mod publish_tests {
     use lb_proto::model::Need;
 
     /// A bare server with one pane that runs a command.
-    fn pane(tag: &str) -> (tokio::runtime::Runtime, Server, Arc<PaneRt>, PathBuf) {
-        let home = std::env::temp_dir().join(format!("lb-publish-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
+    fn pane(
+        tag: &str,
+    ) -> (
+        tokio::runtime::Runtime,
+        Server,
+        Arc<PaneRt>,
+        lb_common::testdir::TestDir,
+    ) {
+        let home = lb_common::testdir::TestDir::new(&format!("publish-{tag}"));
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let srv = Server::new(home.clone(), "t".into(), rt.handle().clone());
+        let srv = Server::new(home.to_path_buf(), "t".into(), rt.handle().clone());
         let spec = NewPane {
             cwd: None,
             command: Some(vec!["make".into()]),
@@ -2054,6 +2081,21 @@ mod publish_tests {
         let p = PaneRt::new(1, 80, 24, false);
         srv.panes.lock().insert(1, p.clone());
         (rt, srv, p, home)
+    }
+
+    /// What a closed pane printed must not stay on the disk, whichever comes first: the flusher
+    /// had taken its list of panes when one of them was closed.
+    #[test]
+    fn a_pane_closed_while_it_is_saved_leaves_no_file() {
+        let (_rt, srv, p, home) = pane("closing");
+        let dir = home.join("scrollback");
+        srv.save_scrollback(&dir, &p).unwrap();
+        let file = dir.join("p1.bin");
+        assert!(file.exists());
+        srv.close_pane(1);
+        assert!(!file.exists());
+        srv.save_scrollback(&dir, &p).unwrap();
+        assert!(!file.exists());
     }
 
     /// What a parse of `out` finds, not published yet.
@@ -2098,7 +2140,7 @@ mod publish_tests {
         let w = p.wait_tx.borrow().clone();
         assert_eq!((w.exit_code, w.state), (Some(3), StatusState::Failed));
         assert_eq!((w.need, w.ends), (None, 1));
-        let _ = std::fs::remove_dir_all(home);
+        drop(home);
     }
 
     /// The same between any two threads: what was found last stays, whoever publishes first.
@@ -2122,6 +2164,6 @@ mod publish_tests {
         assert_eq!(x.attention.finished, Some(1));
         assert_eq!(p.wait_tx.borrow().ends, 1);
         assert_eq!(p.wait_tx.borrow().need, Some(Need::Prompt));
-        let _ = std::fs::remove_dir_all(home);
+        drop(home);
     }
 }

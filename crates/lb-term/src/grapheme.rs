@@ -93,7 +93,7 @@ fn damage_line_span(term: &mut Term<Listener>, line: Line, left: usize, right: u
 }
 
 /// What [`join`] did with a char.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Joined {
     /// Not part of the previous cluster: print it.
     No,
@@ -102,16 +102,34 @@ pub(crate) enum Joined {
     /// Added, and the cluster (now wide) moved from the last column to the next line, which may
     /// have scrolled the screen.
     Wrapped,
+    /// Added, but the cluster (now wide) no longer fits before the right margin: its cell was
+    /// blanked, and the caller wraps and writes it there.
+    Carried(Box<Cell>),
+}
+
+/// Columns the cursor's text is confined to, while there are margins (`margins.rs`).
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds {
+    /// The left margin: nothing joins across it.
+    pub left: usize,
+    /// The column after the last one.
+    pub end: usize,
+}
+
+/// The second half of a wide cluster.
+pub(crate) fn spacer_of(cluster: &Cell) -> Cell {
+    let flags = (cluster.flags & !CLUSTER_CLEAR_FLAGS) | Flags::WIDE_CHAR_SPACER;
+    template_spacer(cluster, flags)
 }
 
 /// Widen a narrow cell at `(line, x)` to 2 columns, updating neighbouring wide-char spacers,
 /// cursor position, wrap state and damage. Returns true when it wrapped to the next line.
-fn widen(term: &mut Term<Listener>, line: Line, x: usize) -> bool {
+fn widen(term: &mut Term<Listener>, line: Line, x: usize, end: usize) -> bool {
     let cols = term.columns();
     if cols < 2 {
         return false;
     }
-    if x + 1 < cols {
+    if x + 1 < end {
         let mut clear_prev_leading = false;
         let mut damage_right = x + 1;
         {
@@ -142,11 +160,11 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize) -> bool {
             damage_line_span(term, prev_line, cols - 1, cols - 1);
         }
         let cursor = &mut term.grid_mut().cursor;
-        if x + 2 < cols {
+        if x + 2 < end {
             cursor.point.column = Column(x + 2);
             cursor.input_needs_wrap = false;
         } else {
-            cursor.point.column = Column(cols - 1);
+            cursor.point.column = Column(end - 1);
             cursor.input_needs_wrap = true;
         }
         damage_line_span(term, line, x, damage_right);
@@ -205,9 +223,19 @@ fn widen(term: &mut Term<Listener>, line: Line, x: usize) -> bool {
 /// Called before `Term::input(c)`: add `c` to the previous cell's cluster when it belongs there
 /// (it must not be printed on its own then).
 #[inline]
-pub(crate) fn join(term: &mut Term<Listener>, c: char) -> Joined {
+pub(crate) fn join(term: &mut Term<Listener>, c: char, bounds: Option<Bounds>) -> Joined {
     let Some(prev_col) = prev_cell_col(term) else {
         return Joined::No;
+    };
+    let end = match bounds {
+        Some(b) => {
+            let cursor = &term.grid().cursor;
+            if cursor.point.column.0 == b.left && !cursor.input_needs_wrap {
+                return Joined::No;
+            }
+            b.end
+        }
+        None => term.columns(),
     };
     let line = term.grid().cursor.point.line;
     let (base, is_wide, zw_empty, zw_last) = {
@@ -227,7 +255,18 @@ pub(crate) fn join(term: &mut Term<Listener>, c: char) -> Joined {
 
     term.grid_mut()[line][Column(prev_col)].push_zerowidth(c);
     if should_widen {
-        if widen(term, line, prev_col) {
+        if bounds.is_some() && prev_col + 1 >= end {
+            if !term.mode().contains(TermMode::LINE_WRAP) {
+                return Joined::InPlace;
+            }
+            let cell = &mut term.grid_mut()[line][Column(prev_col)];
+            let blank = template_spacer(cell, cell.flags & !CLUSTER_CLEAR_FLAGS);
+            let mut cluster = std::mem::replace(cell, blank);
+            cluster.flags.remove(CLUSTER_CLEAR_FLAGS);
+            cluster.flags.insert(Flags::WIDE_CHAR);
+            return Joined::Carried(Box::new(cluster));
+        }
+        if widen(term, line, prev_col, end) {
             return Joined::Wrapped;
         }
     } else {

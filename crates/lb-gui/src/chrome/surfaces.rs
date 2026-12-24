@@ -2,6 +2,7 @@
 //! label cut) and the translation test (tests only).
 
 use super::Chrome;
+use super::fleet::{Ask as FleetAsk, Btn as FleetBtn};
 use super::testing::{fixture, fleets, layouts};
 use crate::i18n::{self, K};
 use crate::model::{
@@ -80,6 +81,18 @@ fn with_fleets(name: &'static str) -> Surface {
         st.overlays.fleet = true;
     })
     .with(|c| c.fleet.ask(super::fleet::Ask::Select(2)))
+}
+
+/// The page with the files of `claude-2`, two of them marked.
+fn pick_files(c: &mut Chrome) {
+    for a in [
+        FleetAsk::Select(1),
+        FleetAsk::Press(FleetBtn::Files),
+        FleetAsk::Toggle(1),
+        FleetAsk::Toggle(3),
+    ] {
+        c.fleet.ask(a);
+    }
 }
 
 fn set(st: &mut AppState, key: &str, v: serde_json::Value) {
@@ -223,6 +236,36 @@ pub fn all() -> Vec<Surface> {
             st.fleets.problem = Some(i18n::f(
                 K::FlConflict,
                 &["claude-2", "main", "src/import.rs, src/lib.rs"],
+            ));
+            st.overlays.fleet = true;
+        }),
+        with_fleets("fleet-files").with(pick_files).key(Key::Down),
+        with_fleets("fleet-files-many").with(|c| {
+            pick_files(c);
+            c.fleet.ask(FleetAsk::Press(FleetBtn::All));
+        }),
+        surface("fleet-files-unlisted", |st| {
+            st.fleets = fleets();
+            st.fleets.unlisted(240);
+            st.overlays.fleet = true;
+        })
+        .with(pick_files),
+        surface("fleet-leave", |st| {
+            st.fleets = fleets();
+            st.overlays.fleet = true;
+            st.confirm = Some(crate::app::fleet::question_for_test());
+        }),
+        surface("fleet-left", |st| {
+            st.fleets = fleets();
+            let undo = "git -C /work/importer merge --abort";
+            st.fleets.problem = Some(i18n::f(
+                K::FlLeft,
+                &[
+                    "claude-2",
+                    "/work/importer",
+                    "src/import.rs, src/lib.rs",
+                    undo,
+                ],
             ));
             st.overlays.fleet = true;
         }),

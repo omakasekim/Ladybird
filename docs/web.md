@@ -20,6 +20,55 @@ Send the `browser:` link. To open your own sessions with the owner token, use
 `http://127.0.0.1:<port>/app#token=<token from server.json>`, or paste that token into the
 form `/app` shows when the link has none.
 
+On a phone the certificate warning of `--tls` is a nuisance, and some features (the clipboard,
+installing the app) need https. A reverse proxy with a real certificate solves both.
+
+## Behind a reverse proxy
+
+The server listens on this computer only and refuses every `Host` that is not this computer, so
+nothing in front of it works until you allow its name:
+
+```sh
+lb share host add mac.tail1234.ts.net     # exactly this https name
+lb share host ls
+lb share host rm mac.tail1234.ts.net      # and disconnect whoever came in by it
+```
+
+Then let the proxy forward that name to `http://127.0.0.1:7711`, for example with
+`tailscale serve --bg 7711`, or in Caddy `reverse_proxy 127.0.0.1:7711`. From then on
+`lb share create --web` prints links with the proxied name.
+
+What the proxy has to do:
+
+- **Serve https.** The client is only accepted from `https://<name>`.
+- **Keep `Host`.** `tailscale serve` and Caddy do. nginx needs `proxy_set_header Host $host;` (and
+  `$http_host` when the port is not 443), and for WebSockets `proxy_http_version 1.1;` with the
+  `Upgrade` and `Connection` headers.
+- **Forward the whole name**, not a path below it.
+- Give the port too when it is not 443: `lb share host add mac.tail1234.ts.net:8443`.
+
+How it stays safe:
+
+- **Closed by default.** The list is empty, at most 16 names long, and only the owner can change
+  it. Names are exact: no wildcards, no `http`, no addresses of this computer. It is kept in
+  `$LADYBIRD_HOME/web-hosts.json` (0600); a damaged file means an empty list.
+- **Forwarding headers are never trusted.** `X-Forwarded-*`, `Forwarded` and the like can only make
+  the server refuse: a proxied request that arrives under a local name is one whose proxy hides the
+  real name, and gets 403. They never set an address, a scheme or an identity. The
+  `Tailscale-User-*` headers are ignored: whoever comes in needs a token as anywhere else.
+- **DNS rebinding and `Origin`** are checked as without a proxy: a name that is not on the list gets
+  403 on every path, and `/ws` takes only the origin `https://<name>` that belongs to the request's
+  own `Host`.
+- **No token in a proxy's log.** The client sends it in a header, and `?token=` is refused on a
+  proxied name. There are no cookies, so there is nothing another site could use.
+- The proxy itself sees everything in clear text, tokens included. `tailscale serve` runs on this
+  computer; do not put a proxy of somebody else in front. `tailscale funnel` would put the server on
+  the public internet: a share token is then all that protects it.
+
+The desktop app and `lb --server` can use the proxied name as well, with the port written out
+(`wss://mac.tail1234.ts.net:443`). They pin the certificate they saw first, so they ask again
+when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
+
 ## What it does
 
 - **Panes.** It shows the tab's split layout as the desktop app has it, read-only. On a
@@ -34,13 +83,19 @@ form `/app` shows when the link has none.
     end the bracket early.
   - Copy is cmd+c on macOS or ctrl+shift+c elsewhere, or the Copy button. With no selection it
     copies the visible screen.
+  - What you type while there is no connection is dropped, and the page says so once. Sending it
+    later could answer a question that is no longer on the screen.
+- **Selecting and links.** Drag; double-click takes a word, a path or an address, triple-click a
+  line. A selection stays on its text while output scrolls. Cmd+click (macOS) or ctrl+click opens
+  an http(s) address in a new tab (ctrl+shift+click while a program tracks the mouse).
 - **Mouse.** Programs that turn on mouse reporting (htop, vim with `mouse=a`, tmux) get clicks,
   drags, motion and the wheel, encoded exactly as `lb_term::input` does it: X10/normal
   (1000/1002/1003), SGR (1006) and SGR-pixels (1016, pixel positions in the server's cell
   size). Shift+click and shift+drag stay local (selection), as in xterm. Right-click goes to
   the program while it tracks the mouse. On a touch screen a tap is a click and a drag sends
   wheel events.
-- **Scrolling.** The wheel or a touch drag scrolls 5,000 lines of local history. A program that
+- **Scrolling.** The wheel or a touch drag scrolls 5,000 lines of local history; a round button leads
+  back to the live end. A program that
   tracks the mouse gets wheel events (buttons 64/65, 66/67 for horizontal) instead. On the
   alternate screen without mouse reporting (vim, less) it sends arrow keys, as terminals do
   (DEC 1007).
@@ -48,8 +103,11 @@ form `/app` shows when the link has none.
   the cells the server's terminal gave them, under the text for `z < 0`. See "Images" below.
 - **Phones and tablets.**
   - A compact key row above the soft keyboard: esc, tab, sticky ctrl and alt, arrows, `|`,
-    `~` and `/`. The eleven keys shrink to fit a 360 px wide phone. The tab bar scrolls
+    `/` and ⋯. Held arrows repeat. ⋯ opens a second row: Paste, `~`, home, end, page up and down,
+    ins, del and F1 to F12. The eleven keys shrink to fit a 360 px wide phone. The tab bar scrolls
     sideways and keeps the current tab in view. Sticky alt sends ESC first (xterm's metaSendsEscape); ctrl and alt combine.
+  - Press and hold selects the word or address under the finger; drag on to extend. A bar offers
+    Copy, Open link and Paste. Scrolling never brings up the keyboard, only a tap does.
   - IME: Hangul, kana and Han compose in an overlay at the cursor and are sent once committed
     (a Korean IME's Enter commits the syllable and is sent too). Latin words that a touch
     keyboard composes (Gboard, SwiftKey) are sent as they are typed: when the keyboard corrects
@@ -73,11 +131,28 @@ form `/app` shows when the link has none.
 - **Presence.** The client reports the name `web` (`localStorage["lb.name"]` overrides it).
   The desktop app shows it like any other client.
 - **Reconnecting.** A dropped connection retries with exponential backoff (0.5 s doubling to
-  15 s, with jitter) and shows a **Reconnecting in N s** pill; a click on it, the browser coming
-  back online, or the tab becoming visible again retries at once. Every pane re-attaches from
-  a fresh snapshot. The client tells an unreachable server (it keeps retrying for good) from a
-  refused token: after a failed connect it requests `/app/ping`; only when the server answers
-  do three failures in a row show the token form (wrong, expired or revoked token).
+  15 s, with jitter; a minute while the page is hidden) and shows a **Reconnecting in N s** pill; a
+  click on it, the browser coming back online, or the tab becoming visible again retries at once.
+  Old content is dimmed meanwhile. Every pane re-attaches from a fresh snapshot.
+  - **After sleep** a connection can look open and be dead. The client asks the server for a sign of
+    life when the page is shown again, when the clock has jumped, and after 25 quiet seconds, and
+    replaces a connection that does not answer (4 s after waking, 12 s otherwise, longer on a link
+    that proved slow).
+  - **Why it failed.** After a failed connect it asks `/ws` over plain HTTP. Only the server's own
+    words count: "unauthorized" shows the token form at once and forgets the token; "forbidden
+    host" says which `lb share host add` is missing; a proxy that lets HTTP through but not
+    WebSockets is named. Anything else, a proxy's 502 too, means "not there yet": the client keeps
+    trying and keeps the token.
+- **Slow links.** Snapshots come compressed (raw deflate). A pane has at most 128 KiB of output on
+  the way, so after ctrl+c the screen does not have to show megabytes first. When the page itself
+  does not load within 4 s, the cached app starts.
+- **Screen readers.** The canvas is hidden from them. Instead every pane is a region with its
+  screen as text, and new output is announced politely, without the echo of what you type; long
+  output is summed up. Turn that off in the ⋯ menu. Tabs and chips say their state, and messages
+  about the connection are announced.
+- **Keyboard only.** Every key goes to the terminal, Tab included; **Ctrl+Shift+F6** leaves it for
+  the tab bar. The first Tab stop of the page leads back.
+- **Language.** English or Korean: the owner's `locale` setting, else the browser's language.
 - **Program clipboard writes (OSC 52).** Owner only, and only by the user's choice: see
   Security.
 
@@ -126,8 +201,8 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   built as exactly `http(s)://<Host>`, with the scheme matching the connection (TLS or
   not). A page on another site sends its own origin and gets 403 before the token is
   checked. DNS rebinding is stopped before that: on a loopback listener a `Host` other than
-  localhost or 127.0.0.1 gets 403 on every path, `/app` included (`net::host_allowed`,
-  unchanged). `LADYBIRD_WS_ORIGINS` still adds exact extra origins.
+  localhost or 127.0.0.1 gets 403 on every path, `/app` included (`net::host_allowed`),
+  unless the owner allowed that name (see "Behind a reverse proxy"). `LADYBIRD_WS_ORIGINS` still adds exact extra origins.
 - **CSP.** Every `/app` response sends:
   `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self';
   manifest-src 'self'; worker-src 'self'; connect-src 'self' ws(s)://<host>; base-uri 'none';
@@ -169,6 +244,12 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
   - The oracle test (below) keeps the two from drifting: change lb_term's grid and it fails
     with a minimal reproducer. The kitty keyboard stack (`CSI = u`, `>u`, `<u`) changes how
     keys are encoded, not the grid, and the browser sends legacy xterm keys (see Limits).
+- **What it leaves to the server** (`src/ext.rs`). lb_term has functions the browser does not
+  mirror: left and right margins, protected cells, rectangles, inserting and deleting columns,
+  national character sets, reverse wraparound, saved modes, soft reset (DECSTR), LNM, SS2/SS3 and
+  LS2/LS3, and the colour specs vte reads differently. The client finds them in the stream and,
+  when one could change the picture, re-attaches for a snapshot, at most every 0.6 s. A mode that
+  is on without effect costs nothing.
 - **Images** (`src/gfx.rs`). The WASM grid runs the kitty graphics protocol itself, mirrored
   from `lb-term/src/graphics/{mod,kitty}.rs`: transmit, place, delete (every `d=` kind),
   placement ids, image numbers, chunking, `C=1`, the cursor after a placement, scrolling into
@@ -196,7 +277,7 @@ The server enforces these rules (`share.rs`). The UI only hides what a role can'
     shared across panes by content hash and capped at 96 MiB on touch devices and 256 MiB
     elsewhere, least recently drawn first; an evicted one is decoded again when it comes back
     into view.
-- `crates/lb-web/web/` holds the client by hand: `app.js` (about 1,600 lines, no framework),
+- `crates/lb-web/web/` holds the client by hand: `app.js` (about 2,000 lines, no framework),
   `app.css`, `index.html`, `sw.js` (the service worker) and the manifest and icons. It draws each pane on a Canvas2D through a monospace **glyph
   atlas**:
   - One 2048² atlas per font size and DPR, keyed by text, style and colour.
@@ -220,16 +301,15 @@ Measured from `build.sh`, gzip -9. The budget is 250 KB (256,000 B) gzipped for 
 
 | file | raw | gzipped |
 |---|---:|---:|
-| lb_web_bg.wasm | 235,158 B | 75,451 B |
-| lb_web.js (wasm-bindgen glue) | 19,975 B | 4,803 B |
-| app.js | 64,798 B | 21,703 B |
-| app.css + index.html | 11,179 B | 3,597 B |
-| sw.js + manifest.json + icon.svg | 2,704 B | 1,372 B |
+| lb_web_bg.wasm | 269,762 B | 88,940 B |
+| lb_web.js (wasm-bindgen glue) | 22,691 B | 5,251 B |
+| app.js | 87,307 B | 29,519 B |
+| app.css + index.html | 16,304 B | 4,678 B |
+| sw.js + manifest.json + icon.svg | 3,565 B | 1,712 B |
 | icon-192.png + icon-512.png | 7,389 B | 6,196 B |
-| **total** | 341,203 B | **113,122 B** |
+| **total** | 407,018 B | **136,296 B** |
 
-That is 44 % of the budget (v0.4.0: 75,071 B). The wasm grew by the kitty mirror and the mouse
-encoder. wasm-opt was not available, so it was not run; `build.sh` runs it when it is
+That is 53 % of the budget (v0.7: 113,122 B). wasm-opt was not available, so it was not run; `build.sh` runs it when it is
 installed. `build.sh` remaps the checkout and home directory out of the wasm's panic strings
 (no `/Users/…` path ships).
 
@@ -255,7 +335,9 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
 ```
 
 - `tests/oracle.rs` feeds the same bytes to lb_term and to lb-web's grid and compares every
-  viewport cell (character, colours, flags), the cursor and all of history. It also replays
+  viewport cell (character, colours, flags), the cursor and all of history. A second fuzz test mixes
+  in what `ext.rs` names: after every sequence the client shows what lb_term shows, or it asks for a
+  snapshot that does. It also replays
   lb_term's `snapshot()` (what `pane.attach` sends) into a fresh grid. Its fuzz test runs 300
   random cases by default. Its token set includes every sequence the xterm fixes touch;
   200,000 cases passed. v0.5 adds kitty placements (cursor moves, scrolling, deletes) and
@@ -291,7 +373,7 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   - Screenshots land in `.scratch/webe2e/out/*.png` (controller, viewer and owner pages, splits,
     colours, images, iTerm2, scrollback, IME, a resized guest, and phones in portrait, small and
     landscape).
-  - 90 checks; a full run takes about 4 minutes. It checks:
+  - 149 checks; a full run takes about 4 minutes. It checks:
   - the `--web` link, that the token leaves the address bar and never appears in a request URL;
   - rendering, typing, Hangul IME composition (CDP `Input.imeSetComposition`), paste;
   - viewer read-only, tabs and splits, owner Fit plus re-attach;
@@ -309,6 +391,15 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
     drag-select plus Copy to the real clipboard; a revoked share ends at the token form; and
     the phone layout in portrait (390x844), small (360x740) and landscape (844x390): all
     eleven keys on screen, the current tab visible, bar, panes and key row without overlap.
+  - v0.8 (`e2e/v8.mjs`, `LB_E2E_ONLY=v8`), through `e2e/proxy.mjs`, a small https reverse proxy with
+    its own certificate and the name `mac.tail1234.ts.net` (no DNS, nothing leaves the machine): closed until
+    the name is allowed; the page, typing, CSP and the service worker through it; no token in its
+    log and no cookies; a page on another site refused with the right token, under its own name too;
+    502 keeps the remembered link; blocked WebSockets; a removed name and a revoked link; a
+    connection that silently died, a connection attempt that hangs, ctrl+c out of a flood at
+    100 KB/s, a reload on a dead link; the accessibility tree, announcements, focus and Escape;
+    Korean; word, line and link clicks; and on a 360x740 touch screen: scrolling without the
+    keyboard, press and hold, the selection bar, the second key row, Paste and repeating arrows.
 
 ## Limits
 
@@ -321,9 +412,13 @@ JSDOM=<some node_modules>/jsdom/lib/api.js node crates/lb-web/e2e/smoke.mjs <rep
   cursor is where it was before the image. The same holds for a kitty image when the desktop
   app changed the cell size after this client attached.
 - Focus reports (DEC 1004) are not sent: several clients share a pane.
-- DECSTR (`CSI ! p`), LNM (`CSI 20 h`) and single shifts (SS2/SS3) differ from lb_term until
-  the next snapshot. lb_term uses a forked parser for these; lb-web uses upstream `vte`.
+- Output that uses what `ext.rs` names (left and right margins above all) is right only after the
+  snapshot, 0.2 to 0.6 s later. A program that keeps margins set redraws at that pace.
+  A national character set that only a saved cursor holds is not known after a re-attach.
+- A phone that vanished without closing its connection stays in the presence list until the
+  server's system notices.
+- Checked in headless Chrome, with Chrome's touch emulation and accessibility tree. Not checked: Safari
+  and a real iPhone, Firefox, VoiceOver, TalkBack and NVDA themselves, and the real `tailscale serve`.
 - The kitty keyboard protocol is not encoded. Keys use the legacy xterm encoding.
-- A self-signed certificate means a browser warning. A reverse proxy with a real certificate
-  (`tailscale serve`) is not supported yet: the loopback Host check refuses the proxied
-  name.
+- A self-signed certificate means a browser warning, once per browser; a reverse proxy avoids it.
+- Behind a proxy the client must own the whole host name: a path prefix does not work.

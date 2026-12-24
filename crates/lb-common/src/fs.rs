@@ -60,9 +60,7 @@ mod tests {
 
     #[test]
     fn private_mode_even_over_a_stale_world_readable_file() {
-        let dir = std::env::temp_dir().join(format!("lb-common-wa-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("common-wa");
         let p = dir.join("server.json");
         std::fs::write(&p, b"old").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -73,19 +71,15 @@ mod tests {
         // No temp files left behind; a failing write (missing dir) cleans up too.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(write_atomic(&dir.join("nope/x"), b"x", 0o600).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn private_dir_tightens_an_existing_dir() {
-        let dir = std::env::temp_dir().join(format!("lb-common-pd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testdir::TestDir::new("common-pd");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         make_private_dir(&dir.join("a/b")).unwrap();
         make_private_dir(&dir).unwrap();
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -447,6 +447,50 @@ fn review_of(name: &str, th: Th, scale: f32, diff: &'static str) -> Scene {
     sc
 }
 
+/// An attempt of a fleet on another server, answered as `fleet.compare` and `fleet.diff` do.
+fn review_remote(th: Th, locale: Locale, ask: bool) -> Scene {
+    use crate::review::source::Remote;
+    let prev = crate::i18n::current();
+    crate::i18n::set(locale);
+    let attempt = |id: &str, dirty: u64| {
+        serde_json::json!({
+            "id": id, "state": "done", "cleaned": false,
+            "worktree": { "branch": format!("lb/import-{id}"), "path": format!("/w/import-{id}") },
+            "work": { "commits": 2, "files": 3, "insertions": 9, "deletions": 5, "uncommitted": dirty },
+        })
+    };
+    let list = serde_json::json!({ "fleet": {
+        "id": "import", "repo": "/work/importer", "compared_with": "main",
+        "attempts": [attempt("claude-1", 1), attempt("claude-2", 0), attempt("codex-1", 0)],
+    } });
+    let diff = serde_json::json!({ "diff": REVIEW_CODE, "bytes": REVIEW_CODE.len() });
+    let mut sc = single("review-remote", th, 1.0, PROMPT.into());
+    sc.state.overlays.review = true;
+    let v = &mut sc.chrome.review;
+    v.inline = true;
+    let fleet = Remote {
+        server: "devbox".into(),
+        name: "devbox".into(),
+        fleet: "import".into(),
+    };
+    v.open_from(Some(fleet), Some("claude-1".into()));
+    for answer in [list, diff] {
+        for r in v.take_requests() {
+            v.answer(r.id, Ok(answer.clone()));
+        }
+        v.poll();
+    }
+    if ask {
+        v.ask(crate::review::Confirm::Approve);
+    }
+    crate::i18n::set(prev);
+    let ko = if locale == Locale::Ko { "-ko" } else { "" };
+    let what = if ask { "-merge" } else { "" };
+    sc.name = format!("review-remote{what}{ko}-{}", th.tag());
+    sc.locale = locale;
+    sc
+}
+
 fn runbook(th: Th) -> Scene {
     use lb_common::runbook::{self as rb, Sidecar, StepState};
     const SRC: &str = "# Deploy\n\n## Build\n```bash\ncargo build\n```\n\n## Test\n```sh\ncargo test\n```\n\n## Migrate\n```bash\n./migrate\n```\n\n## Ship\n```bash\n./ship\n```\n\n## Notes\n```bash {skip}\necho never\n```\n";
@@ -857,6 +901,13 @@ pub fn all() -> Vec<Scene> {
         ("settings-servers", Th::Dark, Locale::En, SIZE),
         ("settings-broken", Th::Light, Locale::En, SIZE),
         ("settings", Th::Dark, Locale::Ko, NARROW),
+        ("fleet-files", Th::Dark, Locale::En, SIZE),
+        ("fleet-files", Th::Light, Locale::Ko, SIZE),
+        ("fleet-files-unlisted", Th::Dark, Locale::Ko, NARROW),
+        ("fleet-files-many", Th::Light, Locale::En, SIZE),
+        ("fleet-leave", Th::Dark, Locale::En, SIZE),
+        ("fleet-leave", Th::Light, Locale::Ko, SIZE),
+        ("fleet-left", Th::Light, Locale::En, SIZE),
         ("layouts", Th::Dark, Locale::En, SIZE),
         ("layouts-quiet", Th::Light, Locale::Ko, SIZE),
         ("layouts-delete", Th::Light, Locale::En, NARROW),
@@ -879,6 +930,10 @@ pub fn all() -> Vec<Scene> {
     v.push(styles(Th::Light, 2.0));
     v.push(review_code(Th::Dark, 1.5));
     v.push(review_code(Th::Light, 2.0));
+    v.push(review_remote(Th::Dark, Locale::En, false));
+    v.push(review_remote(Th::Light, Locale::Ko, false));
+    v.push(review_remote(Th::Light, Locale::En, true));
+    v.push(review_remote(Th::Dark, Locale::Ko, true));
     v.push(korean("palette"));
     v.push(korean("review"));
     v.push(narrow("chrome"));
@@ -911,9 +966,10 @@ fn rendering_is_deterministic() {
     assert_eq!(d.pixels, 0, "{d:?}");
 }
 
-/// A control that is not drawn fails the comparison, however small it is. The badge counts and
+/// Whatever is not drawn fails the comparison, however small or faint it is. The badge counts and
 /// icons of the sidebar are some twenty pixels, far below `MAX_DIFF_FRACTION` of the window: a
-/// golden without the sidebar's "Overview" button went unnoticed that way.
+/// golden without the sidebar's "Overview" button went unnoticed that way, and later one without
+/// the active tab's background, five levels from the bar's.
 #[test]
 fn a_missing_control_is_noticed() {
     use crate::chrome::testing::{Op, Recorder};
@@ -923,16 +979,19 @@ fn a_missing_control_is_noticed() {
             println!("SKIP: no GPU adapter");
             return;
         };
-        let golden = full.quantized();
+        let (golden, means) = (full.quantized(), full.means());
         let mut rec = Recorder::default();
         let cl = sc
             .chrome
             .layout(Rect::new(0.0, 0.0, sc.size.0, sc.size.1), &sc.state);
         sc.chrome.draw(&mut rec, &super::still()[0], &sc.state, &cl);
+        // The operations that `Scene::omit` counts, in the same order.
         let drawn: Vec<String> = rec
             .ops
             .iter()
             .filter_map(|o| match o {
+                Op::Rect(r, ..) => Some(format!("rectangle {r:?}")),
+                Op::Border(r, ..) => Some(format!("border {r:?}")),
                 Op::Text(_, _, t, ..) => Some(t.clone()),
                 Op::Icon(_, i, _) => Some(format!("{i:?}")),
                 _ => None,
@@ -940,17 +999,42 @@ fn a_missing_control_is_noticed() {
             .collect();
         assert!(drawn.iter().any(|t| t == "Overview"), "{drawn:?}");
         for (nth, what) in drawn.iter().enumerate() {
-            // The dots between two words of the status bar are not controls.
-            if what.trim() == "·" {
-                continue;
-            }
             let mut sc = chrome(th, 1.0);
             sc.omit = Some(nth);
             let img = super::render(&mut sc).expect("rendered before");
             let (d, _) = super::compare(&img, &golden).expect("same size");
-            assert!(!d.ok(), "{} without {what:?}: {d:?}", sc.name);
+            // What something else covers, or has the colour of what is behind it, cannot be seen.
+            let step = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+            let seen = img.rgb.iter().zip(&full.rgb).map(step).max() > Some(2);
+            assert!(
+                !seen || !d.ok() || super::compare_means(&img, &means).is_some(),
+                "{} without {what:?}: {d:?}",
+                sc.name
+            );
         }
     }
+}
+
+#[test]
+fn faint_and_tiny_differences_show_in_the_averages() {
+    let grey = |c: u8| super::Image {
+        w: 20,
+        h: 12,
+        rgb: vec![c; 20 * 12 * 3],
+    };
+    let a = grey(100);
+    let m = a.means();
+    assert_eq!((m.w, m.h), (3, 2), "the squares at the edges are smaller");
+    assert!(m.rgb.iter().all(|&c| c == 100));
+    assert_eq!(super::compare_means(&a, &m), None);
+    assert_eq!(super::compare_means(&grey(101), &m), None);
+    assert_eq!(super::compare_means(&grey(102), &m), Some(((0, 0), 2, 6)));
+    // Two pixels of the last square but one in the first row.
+    let mut b = grey(100);
+    for x in [12, 13] {
+        b.rgb[x * 3] = 200;
+    }
+    assert_eq!(super::compare_means(&b, &m), Some(((8, 0), 3, 1)));
 }
 
 #[test]

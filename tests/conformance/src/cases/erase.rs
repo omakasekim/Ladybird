@@ -40,13 +40,7 @@ pub fn cases() -> Vec<Case> {
             ),
             ed_2_saves_screen_to_scrollback
         ),
-        case!(
-            EraseInsert,
-            KnownFail(
-                "ISO protected areas (SPA/EPA, ESC V / ESC W) are not implemented: ED erases protected cells"
-            ),
-            ed_respects_iso_protection
-        ),
+        case!(EraseInsert, Pass, ed_respects_iso_protection),
         // EL
         case!(EraseInsert, Pass, el_default),
         case!(EraseInsert, Pass, el_0),
@@ -58,13 +52,7 @@ pub fn cases() -> Vec<Case> {
         case!(EraseInsert, Pass, el_0_at_last_column_with_pending_wrap),
         case!(EraseInsert, Pass, el_1_at_last_column_clears_line),
         case!(EraseInsert, Pass, el_unknown_param_is_ignored),
-        case!(
-            EraseInsert,
-            KnownFail(
-                "ISO protected areas (SPA/EPA, ESC V / ESC W) are not implemented: EL erases protected cells"
-            ),
-            el_respects_iso_protection
-        ),
+        case!(EraseInsert, Pass, el_respects_iso_protection),
         // ECH
         case!(EraseInsert, Pass, ech_default_param),
         case!(EraseInsert, Pass, ech_explicit_param),
@@ -74,13 +62,7 @@ pub fn cases() -> Vec<Case> {
         case!(EraseInsert, Pass, ech_stops_at_right_edge),
         case!(EraseInsert, Pass, ech_does_not_move_cursor),
         case!(EraseInsert, Pass, ech_does_not_shift_text),
-        case!(
-            EraseInsert,
-            KnownFail(
-                "ISO protected areas (SPA/EPA, ESC V / ESC W) are not implemented: ECH erases protected cells"
-            ),
-            ech_respects_iso_protection
-        ),
+        case!(EraseInsert, Pass, ech_respects_iso_protection),
         // ICH
         case!(EraseInsert, Pass, ich_default_param),
         case!(EraseInsert, Pass, ich_explicit_param),
@@ -170,75 +152,17 @@ pub fn cases() -> Vec<Case> {
         case!(EraseInsert, Pass, el_0_on_right_half_of_wide_char),
         case!(EraseInsert, Pass, el_1_on_left_half_of_wide_char),
         // DEC rectangle / selective operations: not implemented.
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECSCA (character protection) is not implemented: CSI 1 \" q is ignored and later erases clear everything"
-            ),
-            decsca_is_ignored
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECSED (selective erase in display) is not implemented: CSI ? Ps J is ignored"
-            ),
-            decsed_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECSEL (selective erase in line) is not implemented: CSI ? Ps K is ignored"
-            ),
-            decsel_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECSERA (selective erase rectangular area) is not implemented: CSI ... $ { is ignored"
-            ),
-            decsera_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECERA (erase rectangular area) is not implemented: CSI ... $ z is ignored"
-            ),
-            decera_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECFRA (fill rectangular area) is not implemented: CSI ... $ x is ignored"
-            ),
-            decfra_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported(
-                "DECCRA (copy rectangular area) is not implemented: CSI ... $ v is ignored"
-            ),
-            deccra_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported("DECIC (insert column) is not implemented: CSI Pn ' } is ignored"),
-            decic_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported("DECDC (delete column) is not implemented: CSI Pn ' ~ is ignored"),
-            decdc_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported("DECBI (back index) is not implemented: ESC 6 is ignored"),
-            decbi_is_noop
-        ),
-        case!(
-            EraseInsert,
-            Unsupported("DECFI (forward index) is not implemented: ESC 9 is ignored"),
-            decfi_is_noop
-        ),
+        case!(EraseInsert, Pass, decsca_protects_from_selective_erase_only),
+        case!(EraseInsert, Pass, decsed),
+        case!(EraseInsert, Pass, decsel),
+        case!(EraseInsert, Pass, decsera),
+        case!(EraseInsert, Pass, decera),
+        case!(EraseInsert, Pass, decfra),
+        case!(EraseInsert, Pass, deccra),
+        case!(EraseInsert, Pass, decic),
+        case!(EraseInsert, Pass, decdc),
+        case!(EraseInsert, Pass, decbi),
+        case!(EraseInsert, Pass, decfi),
     ]
 }
 
@@ -314,26 +238,6 @@ fn assert_no_split_wide(t: &Vt, y: usize) {
 /// Text of row `y` with wide spacers dropped and trailing blanks trimmed.
 fn text(t: &Vt, y: usize) -> String {
     t.line(y).trim_end().to_owned()
-}
-
-/// Writes text, sends `seq`, and checks screen and cursor did not change.
-#[track_caller]
-fn assert_noop(seq: &str) {
-    let mut t = Vt::new();
-    prep_five(&mut t);
-    t.w(cup(2, 3));
-    let before = t.screen();
-    t.w(seq);
-    assert_eq!(
-        t.screen(),
-        before,
-        "screen changed by {seq:?}\n{}",
-        t.dump()
-    );
-    t.assert_cursor(2, 3);
-    // The parser is back in ground state: plain text prints where expected.
-    t.w("Z");
-    t.assert_rect(1, 3, 5, 3, &["kZmno"]);
 }
 
 // ---- ED ---------------------------------------------------------------------------------
@@ -1295,54 +1199,110 @@ fn el_1_on_left_half_of_wide_char() {
 
 // ---- unsupported DEC operations ---------------------------------------------------------
 
-fn decsca_is_ignored() {
+fn decsca_protects_from_selective_erase_only() {
     let mut t = Vt::new();
     t.w("ab").w("\x1b[1\"q").w("c").w("\x1b[0\"q");
-    t.assert_rect(1, 1, 3, 1, &["abc"]);
     t.assert_cursor(4, 1);
+    t.w("\x1b[?2K");
+    t.assert_rect(1, 1, 3, 1, &["  c"]);
     t.w(cup(1, 1)).w(ech(3));
     t.assert_rect(1, 1, 3, 1, &["   "]);
 }
 
-fn decsed_is_noop() {
-    assert_noop("\x1b[?0J");
-    assert_noop("\x1b[?1J");
-    assert_noop("\x1b[?2J");
+fn decsed() {
+    for (ps, want) in [
+        (0, ["abcde", "fghij", "k   *", "     ", "     "]),
+        (1, ["     ", "     ", "  mn*", "pqrst", "uvwxy"]),
+        (2, ["     ", "     ", "    *", "     ", "     "]),
+    ] {
+        let mut t = Vt::new();
+        prep_five(&mut t);
+        t.w(cup(5, 3)).w("\x1b[1\"q*\x1b[\"q");
+        t.w(cup(2, 3)).w(format!("\x1b[?{ps}J"));
+        t.assert_rect(1, 1, 5, 5, &want);
+        t.assert_cursor(2, 3);
+        assert_eq!(t.t.history_size(), 0, "DECSED {ps} fed the scrollback");
+    }
 }
 
-fn decsel_is_noop() {
-    assert_noop("\x1b[?0K");
-    assert_noop("\x1b[?2K");
+fn decsel() {
+    for (ps, want) in [(0, "k   *"), (1, "  mn*"), (2, "    *")] {
+        let mut t = Vt::new();
+        prep_five(&mut t);
+        t.w(cup(5, 3)).w("\x1b[1\"q*\x1b[\"q");
+        t.w(cup(2, 3)).w(format!("\x1b[?{ps}K"));
+        t.assert_rect(1, 2, 5, 4, &["fghij", want, "pqrst"]);
+        t.assert_cursor(2, 3);
+    }
 }
 
-fn decsera_is_noop() {
-    assert_noop("\x1b[1;1;5;5${");
+fn decsera() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(3, 3)).w("\x1b[1\"q*\x1b[\"q").w(cup(2, 3));
+    t.w("\x1b[2;2;4;4${");
+    t.assert_rect(1, 1, 5, 5, &["abcde", "f   j", "k * o", "p   t", "uvwxy"]);
+    t.assert_cursor(2, 3);
 }
 
-fn decera_is_noop() {
-    assert_noop("\x1b[1;1;5;5$z");
+fn decera() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b[2;2;4;4$z");
+    t.assert_rect(1, 1, 5, 5, &["abcde", "f   j", "k   o", "p   t", "uvwxy"]);
+    t.assert_cursor(2, 3);
 }
 
-fn decfra_is_noop() {
-    assert_noop("\x1b[88;1;1;5;5$x");
+fn decfra() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b[88;2;2;4;4$x");
+    t.assert_rect(1, 1, 5, 5, &["abcde", "fXXXj", "kXXXo", "pXXXt", "uvwxy"]);
+    t.assert_cursor(2, 3);
 }
 
-fn deccra_is_noop() {
-    assert_noop("\x1b[1;1;2;5;1;4;1;1$v");
+fn deccra() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b[1;1;2;2;1;4;3;1$v");
+    t.assert_rect(1, 1, 5, 5, &["abcde", "fghij", "klmno", "pqabt", "uvfgy"]);
+    t.assert_cursor(2, 3);
 }
 
-fn decic_is_noop() {
-    assert_noop("\x1b[2'}");
+fn decic() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b[2'}");
+    t.assert_rect(1, 1, 5, 5, &["a  bc", "f  gh", "k  lm", "p  qr", "u  vw"]);
+    t.assert_cursor(2, 3);
 }
 
-fn decdc_is_noop() {
-    assert_noop("\x1b[2'~");
+fn decdc() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b[2'~");
+    t.assert_rect(1, 1, 5, 5, &["ade  ", "fij  ", "kno  ", "pst  ", "uxy  "]);
+    t.assert_cursor(2, 3);
 }
 
-fn decbi_is_noop() {
-    assert_noop("\x1b6");
+fn decbi() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(2, 3)).w("\x1b6");
+    t.assert_cursor(1, 3);
+    t.assert_rect(1, 1, 5, 1, &["abcde"]);
+    t.w("\x1b6");
+    t.assert_cursor(1, 3);
+    t.assert_rect(1, 1, 5, 5, &[" abcd", " fghi", " klmn", " pqrs", " uvwx"]);
 }
 
-fn decfi_is_noop() {
-    assert_noop("\x1b9");
+fn decfi() {
+    let mut t = Vt::new();
+    prep_five(&mut t);
+    t.w(cup(79, 3)).w("\x1b9");
+    t.assert_cursor(80, 3);
+    t.assert_rect(1, 1, 5, 1, &["abcde"]);
+    t.w("\x1b9");
+    t.assert_cursor(80, 3);
+    t.assert_rect(1, 1, 5, 5, &["bcde ", "ghij ", "lmno ", "qrst ", "vwxy "]);
 }

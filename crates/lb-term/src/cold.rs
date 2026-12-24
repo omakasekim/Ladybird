@@ -571,7 +571,7 @@ pub(crate) fn decode_row(
                     b.get(pos + 1).copied().unwrap_or(0),
                 ]);
                 pos += 2;
-                cur.flags = Flags::from_bits_truncate(bits);
+                cur.flags = Flags::from_bits_retain(bits);
             }
             if mask & M_NO_EXTRA != 0 {
                 cur.extra = None;

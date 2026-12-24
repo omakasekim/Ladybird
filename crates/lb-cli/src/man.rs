@@ -223,10 +223,8 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lb-man-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    fn tmp(tag: &str) -> lb_common::testdir::TestDir {
+        lb_common::testdir::TestDir::new(&format!("man-{tag}"))
     }
 
     #[test]
@@ -269,7 +267,6 @@ mod tests {
         assert!(run.contains("\\-\\-label") || run.contains("--label"));
         let daemon = std::fs::read_to_string(d.join("ladybirdd.1")).unwrap_or_default();
         assert!(daemon.contains("no\\-restore") || daemon.contains("no-restore"));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The hand-written pages list exactly the flags the binaries' own help texts mention.

@@ -63,10 +63,10 @@ A server allows only so many keys per login (`MaxAuthTries`, 6 by default). With
 in your agent the login fails with "too many keys were offered": name the right one with
 `IdentityFile` and set `IdentitiesOnly yes` for that host.
 
-Key files: OpenSSH's own format (Ed25519, ECDSA, RSA; encrypted or not) and older RSA PEM files.
-Encrypted ECDSA PEM files are not supported, nor are the encrypted and the ECDSA PKCS#8 files that
-macOS's `ssh-keygen -m PKCS8` writes. The error says so, and `ssh-keygen -p -f KEY` converts the
-file in place.
+Key files: OpenSSH's own format (Ed25519, ECDSA, RSA) and the older PEM and PKCS#8 files for RSA and
+ECDSA, encrypted or not, including what macOS's `ssh-keygen -m PEM` and `-m PKCS8` write. Encrypted
+PEM files may use AES or triple DES. Files with single DES and other old ciphers are not read: the error
+says so, and `ssh-keygen -p -f KEY` converts the file in place.
 
 `LANG`, `LC_ALL` and `LC_CTYPE` are sent, as ssh does with the usual `SendEnv LANG LC_*`; the
 server decides whether it takes them.

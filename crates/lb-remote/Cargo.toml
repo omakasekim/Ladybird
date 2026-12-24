@@ -11,7 +11,7 @@ default = []
 # Async TLS connect helper for tokio clients (the GUI).
 tokio = ["dep:tokio", "dep:tokio-rustls", "dep:lb_proto", "dep:tokio-tungstenite", "dep:futures-util"]
 # Native SSH client (russh): `lb ssh`, SSH domains in the GUI.
-ssh = ["tokio", "dep:russh", "dep:zeroize"]
+ssh = ["tokio", "dep:russh", "dep:zeroize", "dep:pkcs8", "dep:aes", "dep:cbc", "dep:des", "dep:md5"]
 # The in-process russh test server (lb_remote::testing), for other crates' loopback tests.
 test-server = ["ssh"]
 
@@ -29,6 +29,12 @@ lb_proto = { path = "../lb-proto", optional = true }
 tokio-tungstenite = { version = "0.29", optional = true, default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["sink", "std"] }
 russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"], optional = true }
+# Private key files russh cannot read (keyfile.rs). russh uses the same crates, except `des`.
+pkcs8 = { version = "0.11", features = ["encryption", "3des", "sha1-insecure"], optional = true }
+aes = { version = "0.9", optional = true }
+cbc = { version = "0.2", features = ["block-padding"], optional = true }
+des = { version = "0.9", optional = true }
+md5 = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

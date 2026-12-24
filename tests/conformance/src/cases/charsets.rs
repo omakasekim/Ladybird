@@ -46,28 +46,17 @@ pub fn cases() -> Vec<Case> {
             scs_gr_shifts_leave_gl_alone
         ),
         case!(Charsets, Pass, scs_multibyte_designation_ignored),
-        // ---- unsupported sets --------------------------------------------------------------
+        // ---- other sets ---------------------------------------------------------------------
+        case!(Charsets, Pass, scs_uk_nrcs),
+        case!(Charsets, Pass, scs_national_sets_need_decnrcm),
         case!(
             Charsets,
             Unsupported(
-                "the UK national set (ESC ( A, '#' -> '£') is not implemented: the designation is ignored"
+                "the Hebrew, Greek, Turkish, Russian and SCS national sets are not implemented: designations are ignored"
             ),
-            scs_uk_nrcs
+            scs_other_scripts_are_ignored
         ),
-        case!(
-            Charsets,
-            Unsupported(
-                "national replacement sets (Dutch, Finnish, French, French Canadian, German, Italian, Norwegian/Danish, Portuguese, Spanish, Swedish, Swiss) are not implemented: designations are ignored"
-            ),
-            scs_national_sets_fall_back_to_ascii
-        ),
-        case!(
-            Charsets,
-            Unsupported(
-                "national replacement sets are not implemented even with DECNRCM (CSI ? 42 h)"
-            ),
-            scs_national_sets_with_decnrcm
-        ),
+        case!(Charsets, Pass, scs_national_sets_with_decnrcm),
         case!(
             Charsets,
             Unsupported(
@@ -327,24 +316,33 @@ fn scs_multibyte_designation_ignored() {
     t.assert_cursor(4, 1);
 }
 
-// ---- unsupported sets -----------------------------------------------------------------------
+// ---- other sets ------------------------------------------------------------------------------
 
 fn scs_uk_nrcs() {
-    assert_eq!(printed("\x1b(A", "#q£"), "#q£");
-    assert_eq!(printed("\x1b)A\x0e", "#"), "#");
+    assert_eq!(printed("\x1b(A", "#q£"), "£q£");
+    assert_eq!(printed("\x1b)A\x0e", "#"), "£");
 }
 
 /// The NRCS finals xterm accepts (VT220+): 4 Dutch, 5/C Finnish, R/f French, Q/9 French
 /// Canadian, K German, Y Italian, `/E/6 Norwegian/Danish, %6 Portuguese, Z Spanish, 7/H
 /// Swedish, = Swiss.
-const NRCS: [&str; 18] = [
-    "4", "5", "C", "R", "f", "Q", "9", "K", "Y", "`", "E", "6", "%6", "Z", "7", "H", "=", "%=",
+const NRCS: [&str; 17] = [
+    "4", "5", "C", "R", "f", "Q", "9", "K", "Y", "`", "E", "6", "%6", "Z", "7", "H", "=",
 ];
 
 /// Characters an NRCS would replace.
 const NRCS_POSITIONS: &str = "#@[\\]^_`{|}~";
 
-fn scs_national_sets_fall_back_to_ascii() {
+fn scs_other_scripts_are_ignored() {
+    for f in ["%=", "\">", "%2", "&5", "%3"] {
+        let mut t = Vt::new();
+        t.w(decset(42)).w(format!("\x1b({f}")).w("a[~");
+        t.assert_rect(1, 1, 3, 1, &["a[~"]);
+    }
+}
+
+/// Without DECNRCM (mode 42) they are ASCII.
+fn scs_national_sets_need_decnrcm() {
     for f in NRCS {
         for g in ["(", ")", "*", "+"] {
             let mut t = Vt::new();
@@ -364,12 +362,27 @@ fn scs_national_sets_fall_back_to_ascii() {
     }
 }
 
+/// The tables of the VT220 and VT320 manuals, in the order of [`NRCS_POSITIONS`].
 fn scs_national_sets_with_decnrcm() {
-    for f in NRCS {
-        let mut t = Vt::new();
-        t.w(decset(42)).w(format!("\x1b({f}")).w(NRCS_POSITIONS);
-        let n = NRCS_POSITIONS.len();
-        assert_eq!(t.rect(1, 1, n, 1).remove(0), NRCS_POSITIONS, "ESC ( {f}");
+    for (finals, want) in [
+        (&["4"][..], "£¾ĳ½|^_`¨ƒ¼´"),
+        (&["5", "C"], "#@ÄÖÅÜ_éäöåü"),
+        (&["R", "f"], "£à°ç§^_`éùè¨"),
+        (&["Q", "9"], "#àâçêî_ôéùèû"),
+        (&["K"], "#§ÄÖÜ^_`äöüß"),
+        (&["Y"], "£§°çé^_ùàòèì"),
+        (&["`", "E", "6"], "#ÄÆØÅÜ_äæøåü"),
+        (&["%6"], "#@ÃÇÕ^_`ãçõ~"),
+        (&["Z"], "£§¡Ñ¿^_`°ñç~"),
+        (&["7", "H"], "#ÉÄÖÅÜ_éäöåü"),
+        (&["="], "ùàéçêîèôäöüû"),
+    ] {
+        for f in finals {
+            let mut t = Vt::new();
+            t.w(decset(42)).w(format!("\x1b({f}")).w(NRCS_POSITIONS);
+            let n = NRCS_POSITIONS.len();
+            assert_eq!(t.rect(1, 1, n, 1).remove(0), want, "ESC ( {f}");
+        }
     }
 }
 

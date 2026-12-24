@@ -2,10 +2,11 @@
 //! ladybirdd (sessions, tabs, layouts, labels, ui prompts). No server, no PTYs, no real agents.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use lb_common::testdir::TestDir;
 use serde_json::{Map, Value, json};
 
 use crate::*;
@@ -377,10 +378,8 @@ impl Fake {
 
 // ---------- harness ----------
 
-fn home(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lb-recipe-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+fn home(name: &str, files: &[(&str, &str)]) -> TestDir {
+    let dir = TestDir::new(&format!("recipe-test-{name}"));
     for (f, src) in files {
         write(&dir.join(f), src);
     }
@@ -408,7 +407,7 @@ fn repo(home: &Path, name: &str) -> String {
 struct T {
     h: LuaHandle,
     fake: Arc<Fake>,
-    home: PathBuf,
+    home: Arc<TestDir>,
     cfg: Config,
 }
 
@@ -416,7 +415,8 @@ fn boot(name: &str, init: &str) -> T {
     boot_in(home(name, &[]), init)
 }
 
-fn boot_in(home: PathBuf, init: &str) -> T {
+fn boot_in(home: impl Into<Arc<TestDir>>, init: &str) -> T {
+    let home = home.into();
     write(&home.join("init.lua"), init);
     let fake = Arc::new(Fake::default());
     let (h, cfg, err) = Lua::spawn_for(&home, fake.clone(), Platform::Mac);
@@ -1510,7 +1510,7 @@ fn example_init_lua_loads_on_both_platforms_without_taking_default_keys() {
 
 #[test]
 fn example_project_files_parse() {
-    let h = home("example-project", &[]);
+    let h = Arc::new(home("example-project", &[]));
     let r = repo(&h, "shop");
     for (name, src) in [
         (

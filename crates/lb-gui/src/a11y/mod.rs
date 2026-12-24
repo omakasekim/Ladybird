@@ -66,6 +66,10 @@ pub fn effect(target: &Target, req: &ActionRequest) -> Effect {
         (Target::Fleet(a @ crate::chrome::fleet::Ask::Select(_)), Action::Focus) => {
             e.fleet = Some(*a);
         }
+        // Moving to a file does not mark it.
+        (Target::Fleet(crate::chrome::fleet::Ask::Toggle(i)), Action::Focus) => {
+            e.fleet = Some(crate::chrome::fleet::Ask::Select(*i));
+        }
         (Target::LayoutsField, _) => e.layouts_text = overlays::field_text(req),
         (Target::Action(name), Action::Click) => e.intents.push(Intent::Action {
             name: (*name).into(),

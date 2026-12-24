@@ -1,9 +1,12 @@
 //! Fleets (v0.7, docs/fleet.md): one task given to several agents. The panel (`fleet.open`)
-//! shows what every attempt did and lets the user look at one, merge it, stop it or clean up.
+//! shows what every attempt did and lets the user look at one, merge it or some of its files
+//! (`fleet/files.rs`), stop it or clean up.
 //! Nothing of this is on screen before a fleet exists.
 //!
 //! Keyboard: up/down pick an attempt, left/right another fleet, Tab a button, Enter does the
 //! last button (look at the work, or go to the pane while it runs), Escape closes.
+
+mod files;
 
 use super::agents::pill;
 use super::style::*;
@@ -100,12 +103,15 @@ pub struct Work {
     insertions: u64,
     deletions: u64,
     pub uncommitted: u64,
+    /// The changed files; the server names 500 at most.
+    list: Vec<files::File>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 struct Shared {
     path: String,
+    attempts: Vec<String>,
 }
 
 impl Work {
@@ -121,6 +127,23 @@ impl Attempt {
             self.state.as_str(),
             "queued" | "starting" | "running" | "checking"
         )
+    }
+
+    /// Its work, or a part of it, can still be merged.
+    fn mergeable(&self) -> bool {
+        !self.active()
+            && !self.cleaned
+            && self.merged.as_ref().is_none_or(|m| !m.files.is_empty())
+            && !self.work.as_ref().is_some_and(Work::nothing)
+    }
+
+    pub fn files(&self) -> &[files::File] {
+        self.work.as_ref().map_or(&[], |w| &w.list)
+    }
+
+    /// There are single files to choose from.
+    fn pickable(&self) -> bool {
+        self.mergeable() && !self.files().is_empty()
     }
 
     fn word(&self) -> &'static str {
@@ -281,6 +304,13 @@ impl Fleets {
         self.list.iter().find(|f| f.server == server && f.id == id)
     }
 
+    /// The attempt that a pane belongs to.
+    pub fn of_pane(&self, server: &str, pane: &str) -> Option<(&Fleet, &Attempt)> {
+        let on = self.list.iter().filter(|f| f.server == server);
+        on.flat_map(|f| f.attempts.iter().map(move |a| (f, a)))
+            .find(|(_, a)| a.pane.as_deref() == Some(pane))
+    }
+
     /// `fleet.list` of one server.
     pub fn listed(&mut self, server: &str, v: &Value, now: u64) {
         let mut old: Vec<Fleet> = Vec::new();
@@ -343,15 +373,23 @@ pub enum Btn {
     Next,
     Clean,
     Stop,
+    /// Choose single files of the attempt.
+    Files,
     Merge,
     Go,
     Review,
+    /// On the page with the files: all or none, back, and merge the marked ones.
+    All,
+    Back,
+    Take,
 }
 
 /// What assistive tech asks the panel to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
     Select(usize),
+    /// Mark a file, or unmark it.
+    Toggle(usize),
     Press(Btn),
 }
 
@@ -361,8 +399,12 @@ pub struct Snap {
     pub title: String,
     pub status: String,
     pub panel: Rect,
-    /// (attempt id, everything its row says)
+    /// What the list is called.
+    pub list: &'static str,
+    /// (id, everything its row says)
     pub items: Vec<(String, String)>,
+    /// For a list whose rows are marked: which ones are.
+    pub checked: Option<Vec<bool>>,
     pub selected: usize,
     pub buttons: Vec<(&'static str, Btn)>,
     /// The button that has the keyboard, else the selected row has it.
@@ -376,6 +418,8 @@ pub struct FleetView {
     list: ListState,
     /// The footer button that has the keyboard.
     on: Option<usize>,
+    /// The page that picks single files of an attempt, instead of the attempts.
+    files: Option<files::Page>,
     panel: Rect,
     asked: Vec<Ask>,
 }
@@ -385,7 +429,13 @@ impl FleetView {
     pub fn show(&mut self, server: &str, id: &str) {
         self.at = Some((server.to_owned(), id.to_owned()));
         self.list.reset();
+        self.home();
+    }
+
+    /// Back to the attempts: the panel was opened, or files were merged.
+    pub fn home(&mut self) {
         self.on = None;
+        self.files = None;
     }
 
     pub fn ask(&mut self, a: Ask) {
@@ -417,14 +467,13 @@ impl FleetView {
         let ran = !a.cleaned && !matches!(a.state.as_str(), "queued" | "starting");
         if a.active() {
             out.push((Btn::Stop, K::FlStop));
-        } else if ran
-            && a.merged.as_ref().is_none_or(|m| !m.files.is_empty())
-            && !a.work.as_ref().is_some_and(Work::nothing)
-        {
+        } else if a.mergeable() {
+            if a.pickable() {
+                out.push((Btn::Files, K::FlPick));
+            }
             out.push((Btn::Merge, K::FlMerge));
         }
-        // The review reads the worktree on this machine.
-        let review = ran && f.server == crate::app::LOCAL && a.worktree.is_some();
+        let review = ran && a.worktree.is_some();
         if review && a.active() {
             out.push((Btn::Review, K::RvTitle));
         }
@@ -449,7 +498,7 @@ impl FleetView {
             };
             if let Some(f) = st.fleets.list.get(to).filter(|_| to != i) {
                 self.show(&f.server, &f.id);
-                cx.out.push(refresh());
+                cx.out.push(switched());
             }
             return;
         }
@@ -467,6 +516,10 @@ impl FleetView {
             (Btn::Clean, _) => cx.out.push(ask("clean")),
             (Btn::Stop, Some(_)) => cx.out.push(ask("stop")),
             (Btn::Merge, Some(_)) => cx.out.push(ask("merge")),
+            (Btn::Files, Some(a)) => {
+                self.files = Some(files::Page::new(f, a));
+                cx.want_redraw_in(0.0);
+            }
             (Btn::Go, Some(a)) => {
                 if let Some(to) = focus_of(st, f, a) {
                     cx.out.push(Intent::Focus(to));
@@ -475,7 +528,12 @@ impl FleetView {
             }
             (Btn::Review, Some(a)) => cx.out.push(Intent::Action {
                 name: "review.open".into(),
-                args: json!({ "target": a.worktree.as_ref().map(|w| &w.path) }),
+                args: if f.server == crate::app::LOCAL {
+                    json!({ "target": a.worktree.as_ref().map(|w| &w.path) })
+                } else {
+                    // Its worktree is over there.
+                    json!({ "server": f.server, "fleet": f.id, "target": a.id })
+                },
             }),
             _ => {}
         }
@@ -509,16 +567,9 @@ impl FleetView {
         };
         for k in &cx.input.keys {
             match (k, self.on) {
-                (Key::Tab, at) => {
-                    self.on = match (at, shift) {
-                        (None, false) => (n > 0).then_some(0),
-                        (None, true) => n.checked_sub(1),
-                        (Some(i), false) => (i + 1 < n).then_some(i + 1),
-                        (Some(i), true) => i.checked_sub(1),
-                    };
+                (Key::Tab, _) | (Key::Left | Key::Right, Some(_)) => {
+                    self.on = step(self.on, k, shift, n);
                 }
-                (Key::Left, Some(i)) => self.on = Some(i.saturating_sub(1)),
-                (Key::Right, Some(i)) => self.on = Some((i + 1).min(n.saturating_sub(1))),
                 (Key::Left, None) => return self.press(cx, Btn::Prev),
                 (Key::Right, None) => return self.press(cx, Btn::Next),
                 (Key::Enter, at) => {
@@ -545,9 +596,17 @@ impl FleetView {
             cx.out.push(refresh());
         }
         for a in std::mem::take(&mut self.asked) {
-            match a {
-                Ask::Select(i) => self.list.selected = i,
-                Ask::Press(b) => self.press(cx, b),
+            match (a, &mut self.files) {
+                (Ask::Select(i), None) => self.list.selected = i,
+                (Ask::Press(b), None) => self.press(cx, b),
+                (Ask::Toggle(_), None) => {}
+                (Ask::Select(i), Some(p)) => p.list.selected = i,
+                (Ask::Toggle(i), Some(p)) => p.toggle(cx.state, i),
+                (Ask::Press(b), Some(p)) => {
+                    if p.press(cx, b) {
+                        self.files = None;
+                    }
+                }
             }
         }
         let win = cx.window;
@@ -555,6 +614,21 @@ impl FleetView {
         let w = W.min(win.w - 48.0).max(200.0).round();
         let top = (win.y + (win.h * 0.12).clamp(44.0, 100.0)).round();
         let room = win.bottom() - top - 12.0;
+        let x = (win.x + (win.w - w) * 0.5).round();
+        let mut keys = true;
+        if let Some(p) = &mut self.files {
+            let end = p.draw(cx, Rect::new(x, top, w, room), &mut self.panel);
+            if end == files::End::Stay {
+                return;
+            }
+            // This frame's keys and clicks were for the page.
+            keys = false;
+            self.files = None;
+            cx.want_redraw_in(0.0);
+            if end == files::End::BackNext {
+                return;
+            }
+        }
         let n = self.shown(st).map_or(0, |f| f.attempts.len());
         // Before the keys, with the buttons of the attempt that was selected.
         let rows = |foot: f32| {
@@ -562,7 +636,9 @@ impl FleetView {
             ((h / ROW).floor() as usize).clamp(1, n.clamp(1, MAX_ROWS))
         };
         let foot = self.foot(cx, w).height;
-        self.keys(cx, rows(foot));
+        if keys {
+            self.keys(cx, rows(foot));
+        }
         let foot = self.foot(cx, w);
         let rows = rows(foot.height);
         self.list.clamp(n, rows);
@@ -571,12 +647,7 @@ impl FleetView {
         } else {
             rows as f32 * ROW + 8.0
         };
-        let r = Rect::new(
-            (win.x + (win.w - w) * 0.5).round(),
-            top,
-            w,
-            HEADER_H + 2.0 * HAIRLINE + body + foot.height,
-        );
+        let r = Rect::new(x, top, w, HEADER_H + 2.0 * HAIRLINE + body + foot.height);
         self.panel = r;
         let t = cx.t;
         widgets::panel(cx.p, r, t);
@@ -602,8 +673,10 @@ impl FleetView {
         }
         let (line, rest) = rest.take_top(HAIRLINE);
         cx.p.rect(line, 0.0, t.hairline);
-        pressed = pressed.or(self.draw_foot(cx, rest, &foot));
-        if let Some(b) = pressed {
+        pressed = pressed.or(foot.draw(cx, rest, self.on));
+        if !keys {
+            // As above.
+        } else if let Some(b) = pressed {
             self.press(cx, b);
         } else if cx.input.clicked && !r.contains(cx.input.mouse) {
             cx.close(Overlay::Fleet);
@@ -829,86 +902,17 @@ impl FleetView {
         let buttons = f.map_or_else(Vec::new, |f| {
             Self::buttons(st, f, f.attempts.get(self.list.selected))
         });
-        let max = w - 2.0 * PAD;
-        let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
-        let mut x = f32::MAX;
-        for (i, (_, k)) in buttons.iter().enumerate() {
-            let bw = cx.m.width(cx.p, i18n::t(*k), FONT, Weight::Medium) + 24.0;
-            let bw = bw.round().min(max);
-            if x + 8.0 + bw > max {
-                lines.push(Vec::new());
-                x = -8.0;
-            }
-            x += 8.0 + bw;
-            if let Some(l) = lines.last_mut() {
-                l.push((i, bw));
-            }
-        }
-        let n = if problem { 4 } else { 1 };
-        let wrapped = cx.m.wrap(cx.p, &text, FONT_SM, Weight::Regular, max, n);
-        let mut height = 12.0;
-        if !wrapped.is_empty() {
-            height += wrapped.len() as f32 * LINE + 8.0;
-        }
-        height += lines.len() as f32 * (BTN_H + 8.0) + if lines.is_empty() { 0.0 } else { 4.0 };
-        Foot {
-            text,
-            problem,
-            wrapped,
-            buttons,
-            lines,
-            height,
-        }
-    }
-
-    fn draw_foot(&mut self, cx: &mut Ctx, r: Rect, foot: &Foot) -> Option<Btn> {
-        let t = cx.t;
-        let mut y = r.y + 12.0;
-        for (a, b) in &foot.wrapped {
-            cx.m.draw_fit(
-                cx.p,
-                r.x + PAD,
-                y,
-                &foot.text[*a..*b],
-                FONT_SM,
-                Weight::Regular,
-                if foot.problem { t.failed } else { t.text_muted },
-                r.w - 2.0 * PAD,
-            );
-            y += LINE;
-        }
-        if !foot.wrapped.is_empty() {
-            y += 8.0;
-        }
-        let last = foot.buttons.len().saturating_sub(1);
-        let mut out = None;
-        for line in &foot.lines {
-            let total: f32 = line.iter().map(|(_, w)| w + 8.0).sum::<f32>() - 8.0;
-            let mut x = r.right() - PAD - total;
-            for (i, w) in line {
-                let (b, k) = foot.buttons[*i];
-                // Cleaning up is about the fleet, not about the selected attempt.
-                let at = if b == Btn::Clean { r.x + PAD - 12.0 } else { x };
-                let br = Rect::new(at.round(), y, *w, BTN_H);
-                let kind = match b {
-                    Btn::Clean => ButtonKind::Ghost,
-                    _ if *i == last => ButtonKind::Primary,
-                    _ => ButtonKind::Secondary,
-                };
-                if widgets::button(cx.p, cx.m, cx.input, br, i18n::t(k), kind, t) {
-                    out = Some(b);
-                }
-                if self.on == Some(*i) {
-                    widgets::focus_ring(cx.p, br, RADIUS_SM, t);
-                }
-                x += w + 8.0;
-            }
-            y += BTN_H + 8.0;
-        }
-        out
+        Foot::new(cx, w, text, problem, buttons)
     }
 
     pub fn a11y_view(&self, st: &AppState) -> Snap {
+        if let Some(s) = self
+            .files
+            .as_ref()
+            .and_then(|p| p.a11y_view(st, self.panel))
+        {
+            return s;
+        }
         let Some(f) = self.shown(st) else {
             return Snap {
                 title: i18n::t(K::ActFleet).into(),
@@ -929,6 +933,8 @@ impl FleetView {
         }
         let more = st.fleets.problem.clone().or_else(|| f.shared_line());
         Snap {
+            list: i18n::t(K::FlAttempts),
+            checked: None,
             title: i18n::f(K::FlTitle, &[&f.id]),
             status: [Some(status(f)), Some(f.title.clone()), more]
                 .into_iter()
@@ -958,6 +964,101 @@ struct Foot {
     height: f32,
 }
 
+impl Foot {
+    /// What went wrong gets four lines, and any other text one.
+    fn new(cx: &mut Ctx, w: f32, text: String, problem: bool, buttons: Vec<(Btn, K)>) -> Foot {
+        Foot::with_lines(cx, w, text, problem, buttons, if problem { 4 } else { 1 })
+    }
+
+    fn with_lines(
+        cx: &mut Ctx,
+        w: f32,
+        text: String,
+        problem: bool,
+        buttons: Vec<(Btn, K)>,
+        n: usize,
+    ) -> Foot {
+        let max = w - 2.0 * PAD;
+        let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
+        let mut x = f32::MAX;
+        for (i, (_, k)) in buttons.iter().enumerate() {
+            let bw = cx.m.width(cx.p, i18n::t(*k), FONT, Weight::Medium) + 24.0;
+            let bw = bw.round().min(max);
+            if x + 8.0 + bw > max {
+                lines.push(Vec::new());
+                x = -8.0;
+            }
+            x += 8.0 + bw;
+            if let Some(l) = lines.last_mut() {
+                l.push((i, bw));
+            }
+        }
+        let wrapped = cx.m.wrap(cx.p, &text, FONT_SM, Weight::Regular, max, n);
+        let mut height = 12.0;
+        if !wrapped.is_empty() {
+            height += wrapped.len() as f32 * LINE + 8.0;
+        }
+        height += lines.len() as f32 * (BTN_H + 8.0) + if lines.is_empty() { 0.0 } else { 4.0 };
+        Foot {
+            text,
+            problem,
+            wrapped,
+            buttons,
+            lines,
+            height,
+        }
+    }
+
+    fn draw(&self, cx: &mut Ctx, r: Rect, on: Option<usize>) -> Option<Btn> {
+        let t = cx.t;
+        let mut y = r.y + 12.0;
+        for (a, b) in &self.wrapped {
+            cx.m.draw_fit(
+                cx.p,
+                r.x + PAD,
+                y,
+                &self.text[*a..*b],
+                FONT_SM,
+                Weight::Regular,
+                if self.problem { t.failed } else { t.text_muted },
+                r.w - 2.0 * PAD,
+            );
+            y += LINE;
+        }
+        if !self.wrapped.is_empty() {
+            y += 8.0;
+        }
+        let last = self.buttons.len().saturating_sub(1);
+        let mut out = None;
+        for line in &self.lines {
+            let total: f32 = line.iter().map(|(_, w)| w + 8.0).sum::<f32>() - 8.0;
+            let mut x = r.right() - PAD - total;
+            for (i, w) in line {
+                let (b, k) = self.buttons[*i];
+                // Cleaning up is about the fleet, not about the selected attempt. The same for
+                // marking all files.
+                let aside = matches!(b, Btn::Clean | Btn::All);
+                let at = if aside { r.x + PAD - 12.0 } else { x };
+                let br = Rect::new(at.round(), y, *w, BTN_H);
+                let kind = match b {
+                    _ if aside => ButtonKind::Ghost,
+                    _ if *i == last => ButtonKind::Primary,
+                    _ => ButtonKind::Secondary,
+                };
+                if widgets::button(cx.p, cx.m, cx.input, br, i18n::t(k), kind, t) {
+                    out = Some(b);
+                }
+                if on == Some(*i) {
+                    widgets::focus_ring(cx.p, br, RADIUS_SM, t);
+                }
+                x += w + 8.0;
+            }
+            y += BTN_H + 8.0;
+        }
+        out
+    }
+}
+
 /// "2/3 done · into main".
 fn status(f: &Fleet) -> String {
     let done = f.attempts.iter().filter(|a| a.state == "done").count();
@@ -972,6 +1073,20 @@ fn status(f: &Fleet) -> String {
     s
 }
 
+/// The button that has the keyboard after Tab, left or right; `None`: the list.
+fn step(on: Option<usize>, k: &Key, shift: bool, n: usize) -> Option<usize> {
+    match (on, k) {
+        (Some(i), Key::Left) => Some(i.saturating_sub(1)),
+        (Some(i), Key::Right) => Some((i + 1).min(n.saturating_sub(1))),
+        (None, Key::Left | Key::Right) => None,
+        (None, _) if shift => n.checked_sub(1),
+        (None, _) => (n > 0).then_some(0),
+        (Some(i), _) if shift => i.checked_sub(1),
+        (Some(i), _) => (i + 1 < n).then_some(i + 1),
+    }
+}
+
+/// Look the work up. What went wrong last stays on screen.
 fn refresh() -> Intent {
     Intent::Action {
         name: DO.into(),
@@ -979,8 +1094,28 @@ fn refresh() -> Intent {
     }
 }
 
+/// The same for another fleet, which what went wrong is not about.
+fn switched() -> Intent {
+    Intent::Action {
+        name: DO.into(),
+        args: json!({ "op": "refresh", "clear": true }),
+    }
+}
+
 fn focus_of(st: &AppState, f: &Fleet, a: &Attempt) -> Option<crate::model::Focus> {
     data::focus_pane(st.servers.get(&f.server)?, a.pane.as_deref()?)
+}
+
+#[cfg(test)]
+impl Fleets {
+    /// As if the attempts had changed `n` files more than the server lists.
+    pub fn unlisted(&mut self, n: u64) {
+        for a in self.list.iter_mut().flat_map(|f| &mut f.attempts) {
+            if let Some(w) = &mut a.work {
+                w.files += n;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

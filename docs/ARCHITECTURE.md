@@ -42,6 +42,10 @@ Never edit another owner's files. Ask through a note in `docs/CONTRACT-CHANGES.m
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
   - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401. (v0.4) The token may also come as
     `Authorization: Bearer` or, for browsers, as the subprotocol `lb.token.<token>` next to `ladybird`.
+    (v0.8) Our own clients send `Authorization: Bearer`; `?token=` is refused on a proxied name.
+  - (v0.8) On loopback, `Host` is this computer or an https name of a reverse proxy the owner allowed:
+    `share.hosts`, `share.host_add { host }`, `share.host_remove { host }` (owner only; `web-hosts.json`, 0600).
+    Forwarding headers are only ever a reason to refuse. docs/web.md "Behind a reverse proxy".
   - (v0.4) `GET /app`, `/app/<asset>`: the embedded web client (docs/web.md), strict CSP, cargo feature `web`.
   - `GET /health` → `{"ok":true,"version":"0.4.0"}` (no token).
   - `--listen 0.0.0.0` is opt-in (for phones on the LAN / Tailscale); token always required.
@@ -69,6 +73,9 @@ Two kinds of frames share one connection:
   Acks for unknown panes or beyond what is in flight are clamped. Clients that never call `conn.flow` see no
   change. The GUI acks when a pane's parser has consumed the bytes (`LB_FLOW=0` turns it off,
   `LB_FLOW_WINDOW` sets the window).
+- Compressed snapshots (optional, additive, v0.8): after `conn.binary {"deflate": true}` snapshots from 4 KiB
+  on come as raw deflate: resyncs as binary kind 6 (`u8 6, u32 LE pane, deflate`) instead of kind 3, and
+  `pane.attach` answers `snapshot_z_b64` instead of `snapshot_b64`. Acks count the compressed bytes.
 
 Request: `{"id": 7, "method": "pane.split", "params": {...}}`
 Response: `{"id": 7, "result": {...}}` or `{"id": 7, "error": {"code": "not_found", "message": "..."}}`
@@ -220,6 +227,8 @@ Added in v0.7
   the `fleet_*` MCP tools and the panel (`chrome/fleet.rs`, `app/fleet.rs`) are clients of these.
 - Git worktrees: `lb_common::worktree` is the one place that runs git for `lb agent spawn|finish`, plans, `lb review` and
   fleets.
+- (v0.8) `fleet.diff { fleet?, attempt, files?, context?, max_bytes? }` answers `{ fleet, attempt, base, diff, truncated,
+  bytes }`: what an attempt changed, for the review of a fleet on another machine (`review/source.rs`).
 - Undo of a close (`closed.rs`): `pane.close`, `tab.close` and `session.kill` take `undo_s` and answer `{ undo, undo_s }`;
   `close.undo { undo? }` brings the panes back. `layout.rename { name, to }`.
 - Errors that last: `server.info` has `save_error` while the disk refuses writes. `server.json` has `listen`, the address

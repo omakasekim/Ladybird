@@ -257,7 +257,7 @@ fn offline_call_and_backoff() {
 #[test]
 fn websocket() {
     let (net, _) = start();
-    let mock = Mock::ws("s3cret/+ x");
+    let mock = Mock::ws("s3cret/+x");
     net.connect(
         "s".into(),
         Endpoint::Remote {
@@ -286,7 +286,7 @@ fn websocket() {
         "s".into(),
         Endpoint::Remote {
             url: mock.url.clone(),
-            token: "s3cret/+ x".into(),
+            token: "s3cret/+x".into(),
             home: PathBuf::from("/nonexistent-lb-home"),
             fingerprint: None,
         },
@@ -425,12 +425,6 @@ fn replace_and_disconnect() {
     // Connecting again works.
     connect_local(&net, dir.path());
     exercise(&net, &mock, 2);
-}
-
-#[test]
-fn url_encoding() {
-    assert_eq!(conn::url_encode("aZ09-._~"), "aZ09-._~");
-    assert_eq!(conn::url_encode("a b/+&="), "a%20b%2F%2B%26%3D");
 }
 
 // ---------------------------------------------------------------- real servers (headless ladybirdd)

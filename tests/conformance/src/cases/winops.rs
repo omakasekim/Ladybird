@@ -193,20 +193,8 @@ pub fn cases() -> Vec<Case> {
             sm_title_set_hex_query_hex
         ),
         // ---- XTSAVE / XTRESTORE (CSI ? Pm s / CSI ? Pm r) ----------------------------------
-        case!(
-            Winops,
-            KnownFail(
-                "XTSAVE/XTRESTORE (CSI ? Pm s / CSI ? Pm r) are not implemented: csi_dispatch in vt/ansi.rs has no ('s', [b'?']) / ('r', [b'?']) arms"
-            ),
-            xterm_save_save_set_state
-        ),
-        case!(
-            Winops,
-            KnownFail(
-                "XTSAVE/XTRESTORE are not implemented (no ('s'|'r', [b'?']) arm in vt/ansi.rs csi_dispatch)"
-            ),
-            xterm_save_save_reset_state
-        ),
+        case!(Winops, Pass, xterm_save_save_set_state),
+        case!(Winops, Pass, xterm_save_save_reset_state),
         case!(Winops, Pass, xterm_save_restore_is_not_decstbm),
     ]
 }

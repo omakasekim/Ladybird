@@ -13,6 +13,9 @@ pub const KIND_TCP: u8 = 4;
 /// number of output bytes of that pane the client has consumed (the payloads of Output and
 /// Snapshot frames after their 5-byte header). Servers without flow control ignore it.
 pub const KIND_ACK: u8 = 5;
+/// Server → client: [`KIND_SNAPSHOT`] with its bytes compressed (raw deflate). Only after
+/// `conn.binary {"deflate": true}`; acks count the compressed bytes.
+pub const KIND_SNAPSHOT_Z: u8 = 6;
 /// Smallest and largest window a server grants for `conn.flow`.
 pub const FLOW_WINDOW_MIN: u32 = 64 * 1024;
 pub const FLOW_WINDOW_MAX: u32 = 16 * 1024 * 1024;

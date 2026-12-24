@@ -394,7 +394,9 @@ impl History {
         let path = h.path.clone();
         match std::thread::Builder::new()
             .name("lb-history".into())
-            .stack_size(512 * 1024)
+            // Full-text search nests SQLite deeply: an unoptimized Linux build needs more than
+            // 512 KiB, and an overflow ends the whole server. Only what is used takes memory.
+            .stack_size(2 << 20)
             .spawn(move || {
                 let mut early = VecDeque::new();
                 let db = match opened {
@@ -1351,11 +1353,8 @@ fn stats(db: &Connection, path: &Path) -> anyhow::Result<Value> {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lbh-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp(name: &str) -> lb_common::testdir::TestDir {
+        lb_common::testdir::TestDir::new(&format!("h-{name}"))
     }
 
     fn rec(cmd: &str, cwd: &str, exit: i32, start_ms: i64) -> Record {
@@ -1512,7 +1511,6 @@ mod tests {
         assert!(h.get(id).is_err());
         assert!(entries(&h.search(q("status")).unwrap()).is_empty());
         h.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1577,7 +1575,6 @@ mod tests {
             2
         );
         h.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// redteam: FTS5 query syntax in user queries is matched literally, never parsed.
@@ -1618,7 +1615,6 @@ mod tests {
         }
         assert_eq!(h.stats().unwrap()["count"], 2);
         h.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// redteam: commonly typed secret forms the default patterns used to miss.
@@ -1735,7 +1731,6 @@ mod tests {
         assert_eq!(newest["entries"][0]["command"], "cmd number 2999");
         assert!(st["count"].as_i64().unwrap() < 3000);
         h.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Insert/search cost; numbers recorded in docs/agents/history-v3.md.
@@ -1854,6 +1849,5 @@ mod tests {
             );
         }
         h.close();
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -1,9 +1,11 @@
 // Ladybird web client service worker: the offline app shell. See docs/web.md.
 // It caches only the fixed static files below. Terminal data never passes through here: the
 // WebSocket is not a fetch, and every other request (including anything not in SHELL) goes to
-// the network untouched. Network first, so a new ladybirdd's client is picked up at once;
-// the cache answers only when the server can't be reached.
-const CACHE = 'lb-shell-v1';
+// the network untouched. Network first, so a new ladybirdd's client is picked up at once; the
+// cache answers when the server can't be reached: no network, a proxy that says 502, or a link so
+// bad that the page has not come after SLOW ms.
+const CACHE = 'lb-shell-v2';
+const SLOW = 4000;
 const SHELL = ['/app/', '/app/app.js', '/app/app.css', '/app/lb_web.js', '/app/lb_web_bg.wasm',
   '/app/icon.svg', '/app/icon-192.png', '/app/icon-512.png', '/app/manifest.json'];
 
@@ -25,17 +27,42 @@ self.addEventListener('fetch', (e) => {
   // `/app` and `/app/index.html` are the same page as `/app/`.
   const path = url.pathname === '/app' || url.pathname === '/app/index.html' ? '/app/' : url.pathname;
   if (!SHELL.includes(path) || url.search) return;
-  e.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    try {
-      // By path, not by `req`: a navigation request can't be re-issued with options.
-      const res = await fetch(path, { cache: 'no-store', credentials: 'omit' });
-      if (res.ok && res.type === 'basic') cache.put(path, res.clone());
-      return res;
-    } catch (err) {
-      const hit = await cache.match(path);
-      if (hit) return hit;
-      throw err;
-    }
-  })());
+  const nav = req.mode === 'navigate';
+  e.respondWith(answer(path, nav, nav ? e.resultingClientId : e.clientId));
 });
+
+// Pages that came from the cache take their other files from it too: one version, and no waiting.
+const cached = new Set();
+
+async function answer(path, nav, client) {
+  const cache = await caches.open(CACHE);
+  const hit = async () => {
+    const h = await cache.match(path);
+    if (h && nav) cached.add(client);
+    return h;
+  };
+  if (!nav && cached.has(client)) {
+    const h = await hit();
+    if (h) return h;
+  }
+  let gaveUp = false;
+  // By path, not by the request: a navigation request can't be re-issued with options.
+  const net = fetch(path, { cache: 'no-store' }).then((res) => {
+    if (!gaveUp && res.ok && res.type === 'basic' && !res.redirected) cache.put(path, res.clone());
+    return res;
+  });
+  let res;
+  try {
+    res = await (nav ? Promise.race([net, new Promise((r) => setTimeout(r, SLOW))]) : net);
+  } catch (err) {
+    const h = await hit();
+    if (h) return h;
+    throw err;
+  }
+  if (res && res.status < 500) return res;
+  const h = await hit();
+  if (!h) return res || net;
+  gaveUp = true;
+  net.catch(() => { /* answered from the cache */ });
+  return h;
+}

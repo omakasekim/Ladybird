@@ -10,6 +10,7 @@ pub mod crash;
 pub mod fleet;
 pub mod git;
 pub mod history;
+pub mod hosts;
 pub mod journal;
 pub mod layout;
 mod limits;

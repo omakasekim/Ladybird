@@ -590,9 +590,7 @@ mod tests {
 
     #[test]
     fn lua_layouts_load_from_init_lua() {
-        let dir = std::env::temp_dir().join(format!("lb-config-layout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = lb_common::testdir::TestDir::new("config-layout");
         std::fs::write(
             dir.join("init.lua"),
             r#"
@@ -638,6 +636,5 @@ ladybird.layout("dev", {
                 .unwrap_or_default()
                 .contains("bad name")
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

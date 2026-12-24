@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "id": "kept-plan",
+  "name": "kept-plan",
+  "file": "plan.toml",
+  "state": "succeeded",
+  "created_at": 1798074208.779941,
+  "finished_at": 1798074209.20008,
+  "server": "92806:1798074206",
+  "max_parallel": 8,
+  "split": "tab",
+  "close_on_success": false,
+  "hooks": {},
+  "tasks": [
+    {
+      "id": "a",
+      "label": "kept-plan.a",
+      "command": "echo a",
+      "args": [],
+      "cwd": "/private/tmp/lbfix/work",
+      "env": {},
+      "depends_on": [],
+      "retries": 0,
+      "success": {
+        "exit_code": [
+          0
+        ]
+      },
+      "state": "succeeded",
+      "attempt": 1,
+      "pane": "p6",
+      "started_at": 1798074208.786206,
+      "finished_at": 1798074208.989691,
+      "exit_code": 0,
+      "reason": "exit 0"
+    },
+    {
+      "id": "b",
+      "label": "kept-plan.b",
+      "command": "echo b",
+      "args": [],
+      "cwd": "/private/tmp/lbfix/work",
+      "env": {},
+      "depends_on": [
+        "a"
+      ],
+      "retries": 0,
+      "success": {
+        "exit_code": [
+          0
+        ]
+      },
+      "state": "succeeded",
+      "attempt": 1,
+      "pane": "p7",
+      "started_at": 1798074208.992965,
+      "finished_at": 1798074209.200059,
+      "exit_code": 0,
+      "reason": "exit 0"
+    }
+  ]
+}

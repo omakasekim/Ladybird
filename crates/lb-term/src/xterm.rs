@@ -26,7 +26,10 @@ use alacritty_terminal::vte::ansi::{
     LineClearMode, NamedColor, NamedPrivateMode, PrivateMode, StandardCharset, TabulationClearMode,
 };
 
+use crate::charset::National;
 use crate::counting::Counting;
+use crate::margins;
+use crate::rect::{self, PROTECTED};
 
 /// State alacritty has no place for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,10 +56,93 @@ pub(crate) struct State {
     pub irm_busy: bool,
     /// BDSM (ANSI mode 8), SCP, DECSET 2500/2501 (bidi.rs; bidi agent).
     pub bidi: crate::bidi::BidiMode,
+    /// DECLRMM (mode 69): `CSI s` sets the left and right margins (`margins.rs`).
+    pub lrmm: bool,
+    /// Those margins (0-based, inclusive) while they are narrower than the screen.
+    pub lr: Option<(u16, u16)>,
+    /// Screen rows that wrapped at the right margin (empty: none).
+    pub wrapped: Vec<bool>,
+    /// Reverse wraparound (mode 45) and the extended one (mode 1045).
+    pub rev_wrap: bool,
+    pub rev_wrap_ext: bool,
+    /// Protection was last used the ISO way (SPA), not DEC's (DECSCA); see `rect.rs`.
+    pub iso: bool,
+    /// DECNRCM (mode 42): the national sets designated into G0-G3 apply.
+    pub nrc: bool,
+    /// National sets in G0-G3 (`charset.rs`); alacritty has ASCII there.
+    pub national: [National; 4],
+    /// The same, saved by DECSC, per screen.
+    pub saved_national: [[National; 4]; 2],
+    /// Private modes saved by XTSAVE (`CSI ? Pm s`).
+    pub saved_modes: Vec<(u16, bool)>,
+    /// Some char may need translating: a national set applies. Follows from the above
+    /// ([`State::update`]).
+    pub translate: bool,
+    /// A printed char cannot go straight to alacritty: `translate`, or there are margins.
+    pub special: bool,
+}
+
+impl State {
+    /// Margins or reverse wraparound change what CUB and BS do.
+    #[inline]
+    pub fn moves_back_specially(&self) -> bool {
+        self.lr.is_some() || self.rev_wrap || self.rev_wrap_ext
+    }
+
+    /// The set in a slot, if it applies.
+    fn national(&self, slot: CharsetIndex) -> National {
+        match self.national[slot as usize] {
+            National::Uk => National::Uk,
+            n if self.nrc => n,
+            _ => National::None,
+        }
+    }
+
+    /// After a change of the margins, the national sets or DECNRCM.
+    pub fn update(&mut self) {
+        self.translate = SLOTS.iter().any(|&s| self.national(s) != National::None);
+        self.special = self.translate || self.lr.is_some();
+    }
+}
+
+pub(crate) const SLOTS: [CharsetIndex; 4] = [
+    CharsetIndex::G0,
+    CharsetIndex::G1,
+    CharsetIndex::G2,
+    CharsetIndex::G3,
+];
+
+/// `c` through the national set in GL.
+#[inline]
+pub(crate) fn translate(h: &Counting<'_>, c: char) -> char {
+    if h.mode.xt.translate {
+        h.mode.xt.national(h.mode.active_charset).map(c)
+    } else {
+        c
+    }
+}
+
+/// Print a char while [`State::special`] is on.
+#[cold]
+pub(crate) fn special_input(h: &mut Counting<'_>, c: char) {
+    let c = translate(h, c);
+    if h.mode.xt.lr.is_some() {
+        return crate::margins::input(h, c);
+    }
+    h.mode.xt.special = false;
+    h.input(c);
+    h.mode.xt.special = true;
+}
+
+/// SCS with a national set.
+pub(crate) fn designate(h: &mut Counting<'_>, slot: CharsetIndex, set: National) {
+    h.term.configure_charset(slot, StandardCharset::Ascii);
+    h.mode.xt.national[slot as usize] = set;
+    h.mode.xt.update();
 }
 
 #[inline]
-fn origin(h: &Counting<'_>) -> bool {
+pub(crate) fn origin(h: &Counting<'_>) -> bool {
     h.term.mode().contains(TermMode::ORIGIN)
 }
 
@@ -85,18 +171,71 @@ pub(crate) fn vertical(h: &mut Counting<'_>, up: bool, n: usize, cr: bool) {
         cur.saturating_add(n).min(hi)
     };
     g.cursor.point.line = Line(new as i32);
-    if cr {
-        g.cursor.point.column = Column(0);
-    }
     g.cursor.input_needs_wrap = false;
+    if cr {
+        let c = margins::return_col(h);
+        margins::set_col(h, c);
+    }
 }
 
 /// CHA/HPA: column only (alacritty's `goto_col` re-applies the DECOM row offset).
 pub(crate) fn goto_col(h: &mut Counting<'_>, col: usize) {
-    let last = h.term.columns() - 1;
+    let (col, last) = origin_col(h, col);
     let g = h.term.grid_mut();
     g.cursor.point.column = Column(col.min(last));
     g.cursor.input_needs_wrap = false;
+}
+
+/// A 0-based column as sent, and the last one it may be: in DECOM they are the margins'.
+fn origin_col(h: &Counting<'_>, col: usize) -> (usize, usize) {
+    if origin(h) {
+        let (l, r) = margins::columns(h);
+        (l.saturating_add(col), r)
+    } else {
+        (col, h.term.columns() - 1)
+    }
+}
+
+/// CUP/HVP.
+pub(crate) fn goto(h: &mut Counting<'_>, line: i32, col: usize) {
+    let (col, last) = origin_col(h, col);
+    h.term.goto(line, col.min(last));
+}
+
+/// VPA: in DECOM the cursor comes back between the left and right margins too.
+pub(crate) fn goto_line(h: &mut Counting<'_>, line: i32) {
+    h.term.goto_line(line);
+    if h.mode.xt.lr.is_some() && origin(h) {
+        let (l, r) = margins::columns(h);
+        let c = cursor_col(h).clamp(l, r);
+        margins::set_col(h, c);
+    }
+}
+
+/// HPR (`CSI a`): unlike CUF it is not held back by the right margin, except in DECOM.
+pub(crate) fn column_relative(h: &mut Counting<'_>, n: usize) {
+    let last = origin_col(h, 0).1;
+    let c = cursor_col(h);
+    h.term.move_forward(n.max(1).min(last.saturating_sub(c)));
+}
+
+/// VPR (`CSI e`): unlike CUD it is not held back by the bottom margin, except in DECOM.
+pub(crate) fn row_relative(h: &mut Counting<'_>, n: usize) {
+    if origin(h) {
+        return vertical(h, false, n, false);
+    }
+    let last = h.term.screen_lines() - 1;
+    let c = &mut h.term.grid_mut().cursor;
+    let y = (c.point.line.0.max(0) as usize).saturating_add(n.max(1));
+    c.point.line = Line(y.min(last) as i32);
+    c.input_needs_wrap = false;
+    margins::damage_row(h);
+}
+
+/// The cursor's column as reports count it.
+fn report_col(h: &Counting<'_>) -> usize {
+    let left = if origin(h) { margins::columns(h).0 } else { 0 };
+    (cursor_col(h) + 1).saturating_sub(left).max(1)
 }
 
 /// DSR. Returns false when alacritty should answer.
@@ -106,13 +245,13 @@ pub(crate) fn device_status(h: &mut Counting<'_>, arg: usize) -> bool {
     }
     let p = h.term.grid().cursor.point;
     let row = p.line.0 - h.mode.scroll_region.start as i32 + 1;
-    h.gfx
-        .reply(format!("\x1b[{};{}R", row.max(1), p.column.0 + 1));
+    let col = report_col(h);
+    h.gfx.reply(format!("\x1b[{};{col}R", row.max(1)));
     true
 }
 
 /// `CSI ? Ps n`: DECXCPR and the DEC status reports xterm answers with fixed text.
-pub(crate) fn dec_device_status(h: &mut Counting<'_>, arg: u16) {
+pub(crate) fn dec_device_status(h: &mut Counting<'_>, arg: u16, id: u16) {
     let r = match arg {
         6 => {
             let p = h.term.grid().cursor.point;
@@ -121,11 +260,7 @@ pub(crate) fn dec_device_status(h: &mut Counting<'_>, arg: u16) {
             } else {
                 0
             };
-            format!(
-                "\x1b[?{};{};1R",
-                (p.line.0 - top + 1).max(1),
-                p.column.0 + 1
-            )
+            format!("\x1b[?{};{};1R", (p.line.0 - top + 1).max(1), report_col(h))
         }
         // Printer: none.
         15 => "\x1b[?13n".to_owned(),
@@ -139,7 +274,7 @@ pub(crate) fn dec_device_status(h: &mut Counting<'_>, arg: u16) {
         // Macro space: 0 bytes.
         62 => "\x1b[0*{".to_owned(),
         // Memory checksum of macro space (DECCKSR), with the request id.
-        63 => "\x1bP1!~0000\x1b\\".to_owned(),
+        63 => format!("\x1bP{id}!~0000\x1b\\"),
         // Data integrity: no errors.
         75 => "\x1b[?70n".to_owned(),
         // Multiple sessions: not configured.
@@ -154,6 +289,7 @@ pub(crate) fn save_cursor(h: &mut Counting<'_>) {
     let s = screen(h);
     h.mode.xt.saved_origin[s] = origin(h);
     h.mode.xt.saved_gl[s] = h.mode.active_charset;
+    h.mode.xt.saved_national[s] = h.mode.xt.national;
     h.mode.xt.alt_decsc |= s == 1;
     h.term.save_cursor_position();
 }
@@ -165,6 +301,13 @@ pub(crate) fn restore_cursor(h: &mut Counting<'_>) {
     h.term.restore_cursor_position();
     let gl = h.mode.xt.saved_gl[screen(h)];
     h.set_active_charset(gl);
+    restore_national(h);
+    margins::fix_pending_wrap(h);
+}
+
+fn restore_national(h: &mut Counting<'_>) {
+    h.mode.xt.national = h.mode.xt.saved_national[screen(h)];
+    h.mode.xt.update();
 }
 
 fn set_origin(h: &mut Counting<'_>, on: bool) {
@@ -203,6 +346,29 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
         }
         PrivateMode::Unknown(47 | 1047) => {
             alt_screen_no_save(h, on);
+            true
+        }
+        PrivateMode::Unknown(42) => {
+            h.mode.xt.nrc = on;
+            h.mode.xt.update();
+            true
+        }
+        PrivateMode::Unknown(45) => {
+            h.mode.xt.rev_wrap = on;
+            true
+        }
+        PrivateMode::Unknown(1045) => {
+            h.mode.xt.rev_wrap_ext = on;
+            true
+        }
+        PrivateMode::Unknown(69) => {
+            margins::set_mode(h, on);
+            true
+        }
+        // DECOM set homes the cursor: to the left margin too.
+        PrivateMode::Named(NamedPrivateMode::Origin) if on && h.mode.xt.lr.is_some() => {
+            h.term.set_private_mode(*mode);
+            margins::home(h);
             true
         }
         // DECSDM: sixel display mode (graphics2; docs/graphics.md).
@@ -258,6 +424,8 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
             if on && !alt {
                 // 1049 saves the cursor as DECSC does, DECOM included.
                 h.mode.xt.saved_origin[0] = origin(h);
+                h.mode.xt.saved_national[0] = h.mode.xt.national;
+                h.mode.xt.wrapped = Vec::new();
                 h.mode.xt.alt_saved = None;
             } else if !on && alt {
                 if h.mode.xt.alt_saved.is_some() {
@@ -270,6 +438,9 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
                 let p = h.term.grid().cursor.point;
                 set_origin(h, want);
                 h.term.grid_mut().cursor.point = p;
+                restore_national(h);
+                h.mode.xt.wrapped = Vec::new();
+                margins::fix_pending_wrap(h);
                 return true;
             }
             false
@@ -282,11 +453,13 @@ pub(crate) fn private_mode(h: &mut Counting<'_>, mode: &PrivateMode, on: bool) -
 /// is shared between the screens, as in xterm, and the primary screen's DECSC slot survives.
 fn alt_screen_no_save(h: &mut Counting<'_>, on: bool) {
     let alt = screen(h) == 1;
+    h.mode.xt.wrapped = Vec::new();
     if on && !alt {
         let saved = h.term.grid().saved_cursor.clone();
         h.term.swap_alt();
         h.mode.xt.alt_saved = Some(saved);
         h.mode.xt.saved_origin[1] = false;
+        h.mode.xt.saved_national[1] = Default::default();
     } else if !on && alt {
         let cursor = h.term.grid().cursor.clone();
         h.term.swap_alt();
@@ -305,6 +478,10 @@ pub(crate) fn report_private_mode(h: &Counting<'_>, mode: &PrivateMode) -> Optio
     Some(match mode {
         PrivateMode::Unknown(47 | 1047) => set(screen(h) == 1),
         PrivateMode::Unknown(1048) => 2,
+        PrivateMode::Unknown(42) => set(h.mode.xt.nrc),
+        PrivateMode::Unknown(45) => set(h.mode.xt.rev_wrap),
+        PrivateMode::Unknown(69) => set(h.mode.xt.lrmm),
+        PrivateMode::Unknown(1045) => set(h.mode.xt.rev_wrap_ext),
         PrivateMode::Unknown(80) => set(h.gfx.sixel_display),
         PrivateMode::Unknown(1016) => set(h.mode.xt.sgr_pixels),
         PrivateMode::Unknown(2500) => set(h.mode.xt.bidi.box_mirror),
@@ -313,6 +490,81 @@ pub(crate) fn report_private_mode(h: &Counting<'_>, mode: &PrivateMode) -> Optio
         PrivateMode::Named(NamedPrivateMode::ColumnMode) => 4,
         _ => return None,
     })
+}
+
+/// Is a private mode on? `None` for the ones XTSAVE does not know.
+fn private_mode_on(h: &Counting<'_>, mode: &PrivateMode) -> Option<bool> {
+    use NamedPrivateMode as N;
+    if let Some(ps) = report_private_mode(h, mode) {
+        return (ps < 3).then_some(ps == 1);
+    }
+    let PrivateMode::Named(n) = mode else {
+        return None;
+    };
+    let flag = match n {
+        N::CursorKeys => TermMode::APP_CURSOR,
+        N::Origin => TermMode::ORIGIN,
+        N::LineWrap => TermMode::LINE_WRAP,
+        N::ShowCursor => TermMode::SHOW_CURSOR,
+        N::ReportMouseClicks => TermMode::MOUSE_REPORT_CLICK,
+        N::ReportCellMouseMotion => TermMode::MOUSE_DRAG,
+        N::ReportAllMouseMotion => TermMode::MOUSE_MOTION,
+        N::ReportFocusInOut => TermMode::FOCUS_IN_OUT,
+        N::Utf8Mouse => TermMode::UTF8_MOUSE,
+        N::SgrMouse => TermMode::SGR_MOUSE,
+        N::AlternateScroll => TermMode::ALTERNATE_SCROLL,
+        N::UrgencyHints => TermMode::URGENCY_HINTS,
+        N::SwapScreenAndSetRestoreCursor => TermMode::ALT_SCREEN,
+        N::BracketedPaste => TermMode::BRACKETED_PASTE,
+        N::BlinkingCursor => return Some(h.term.cursor_style().blinking),
+        N::ColumnMode | N::SyncUpdate => return None,
+    };
+    Some(h.term.mode().contains(flag))
+}
+
+/// XTSAVE (`CSI ? Pm s`). For 1048 that is DECSC, as in xterm.
+pub(crate) fn save_mode(h: &mut Counting<'_>, mode: PrivateMode) {
+    let n = mode.raw();
+    if n == 1048 {
+        return save_cursor(h);
+    }
+    if let Some(on) = private_mode_on(h, &mode) {
+        let saved = &mut h.mode.xt.saved_modes;
+        match saved.iter_mut().find(|(m, _)| *m == n) {
+            Some(s) => s.1 = on,
+            None => saved.push((n, on)),
+        }
+    }
+}
+
+/// XTRESTORE (`CSI ? Pm r`). A mode that was never saved, or has the saved value, is left
+/// alone; DECOM and DECLRMM come back without moving the cursor.
+pub(crate) fn restore_mode(h: &mut Counting<'_>, mode: PrivateMode) {
+    let n = mode.raw();
+    if n == 1048 {
+        return restore_cursor(h);
+    }
+    let Some(&(_, on)) = h.mode.xt.saved_modes.iter().find(|(m, _)| *m == n) else {
+        return;
+    };
+    if private_mode_on(h, &mode) == Some(on) {
+        return;
+    }
+    let cursor = matches!(n, 6 | 69).then(|| {
+        let c = &h.term.grid().cursor;
+        (c.point, c.input_needs_wrap)
+    });
+    if on {
+        h.set_private_mode(mode);
+    } else {
+        h.unset_private_mode(mode);
+    }
+    if let Some((point, wrap)) = cursor {
+        let c = &mut h.term.grid_mut().cursor;
+        c.point = point;
+        c.input_needs_wrap = wrap;
+        margins::fix_pending_wrap(h);
+    }
 }
 
 /// ANSI modes handled here: BDSM (mode 8; set = implicit bidi, the default; reset = explicit).
@@ -369,13 +621,14 @@ pub(crate) fn soft_reset(h: &mut Counting<'_>) {
     let g = h.term.grid_mut();
     g.cursor.point = p;
     g.cursor.input_needs_wrap = wrap;
+    h.mode.xt.lrmm = false;
+    margins::set_margins(h, None);
+    h.mode.xt.rev_wrap = false;
+    h.mode.xt.rev_wrap_ext = false;
+    h.mode.xt.iso = false;
+    h.mode.xt.nrc = false;
     // Charsets: G0-G3 ASCII, G0 in GL.
-    for i in [
-        CharsetIndex::G0,
-        CharsetIndex::G1,
-        CharsetIndex::G2,
-        CharsetIndex::G3,
-    ] {
+    for i in SLOTS {
         h.configure_charset(i, StandardCharset::Ascii);
     }
     h.set_active_charset(CharsetIndex::G0);
@@ -386,6 +639,7 @@ pub(crate) fn soft_reset(h: &mut Counting<'_>) {
     h.mode.xt.saved_origin[s] = false;
     h.term.grid_mut().saved_cursor = Default::default();
     h.mode.xt.saved_gl = Default::default();
+    h.mode.xt.saved_national[s] = Default::default();
 }
 
 /// XTVERSION: name and version, fixed text.
@@ -408,15 +662,15 @@ pub(crate) fn shifted_input(h: &mut Counting<'_>, c: char) {
         return h.input(c);
     };
     let prev = h.mode.active_charset;
-    h.term.set_active_charset(idx);
+    h.set_active_charset(idx);
     h.input(c);
-    h.term.set_active_charset(prev);
+    h.set_active_charset(prev);
 }
 
 // ---- erase / insert / delete and tabs ---------------------------------------------------
 
 /// The pen's background, for erased cells (BCE).
-fn blank(h: &Counting<'_>) -> Cell {
+pub(crate) fn blank(h: &Counting<'_>) -> Cell {
     h.term.grid().cursor.template.bg.into()
 }
 
@@ -424,10 +678,15 @@ fn blank(h: &Counting<'_>) -> Cell {
 /// without its wide char, as xterm clears a glyph an edit cuts in half. alacritty left the
 /// halves, which then drew as half a glyph or shifted later text.
 pub(crate) fn repair_wide(h: &mut Counting<'_>) {
+    let line = h.term.grid().cursor.point.line;
+    repair_row(h, line.0.max(0) as usize);
+}
+
+/// [`repair_wide`] for screen row `y`.
+pub(crate) fn repair_row(h: &mut Counting<'_>, y: usize) {
     let bg = blank(h);
     let cols = h.term.columns();
-    let line = h.term.grid().cursor.point.line;
-    let row = &mut h.term.grid_mut()[line];
+    let row = &mut h.term.grid_mut()[Line(y as i32)];
     let mut prev_wide = false;
     for i in 0..cols {
         let f = row[Column(i)].flags;
@@ -467,13 +726,18 @@ pub(crate) fn insert_input(h: &mut Counting<'_>, c: char) {
 /// after-pass (`repair_wide`) alone could pair a surviving wide char with an unrelated spacer
 /// shifted next to it.
 fn split_at(h: &mut Counting<'_>, x: usize) {
+    let line = h.term.grid().cursor.point.line;
+    split_row(h, line.0.max(0) as usize, x);
+}
+
+/// [`split_at`] for screen row `y`.
+pub(crate) fn split_row(h: &mut Counting<'_>, y: usize, x: usize) {
     let cols = h.term.columns();
     if x == 0 || x >= cols {
         return;
     }
     let bg = blank(h);
-    let line = h.term.grid().cursor.point.line;
-    let row = &mut h.term.grid_mut()[line];
+    let row = &mut h.term.grid_mut()[Line(y as i32)];
     if row[Column(x)].flags.contains(Flags::WIDE_CHAR_SPACER)
         && row[Column(x - 1)].flags.contains(Flags::WIDE_CHAR)
     {
@@ -490,6 +754,9 @@ fn cursor_col(h: &Counting<'_>) -> usize {
 /// DCH: at most the cells right of the cursor (alacritty clamped to the line width and then
 /// cleared from `columns - count`, wiping text left of the cursor).
 pub(crate) fn delete_chars(h: &mut Counting<'_>, n: usize) {
+    if h.mode.xt.lr.is_some() {
+        return margins::shift_chars(h, n, false);
+    }
     let c = cursor_col(h);
     let n = n.max(1).min(h.term.columns() - c);
     split_at(h, c);
@@ -500,6 +767,9 @@ pub(crate) fn delete_chars(h: &mut Counting<'_>, n: usize) {
 
 /// ICH.
 pub(crate) fn insert_blank(h: &mut Counting<'_>, n: usize) {
+    if h.mode.xt.lr.is_some() {
+        return margins::shift_chars(h, n, true);
+    }
     let c = cursor_col(h);
     let cols = h.term.columns();
     split_at(h, c);
@@ -513,6 +783,9 @@ pub(crate) fn insert_blank(h: &mut Counting<'_>, n: usize) {
 
 /// ECH.
 pub(crate) fn erase_chars(h: &mut Counting<'_>, n: usize) {
+    if rect::guarded(h) {
+        return rect::erase_chars(h, n);
+    }
     let c = cursor_col(h);
     split_at(h, c);
     split_at(h, c.saturating_add(n.max(1)));
@@ -523,6 +796,13 @@ pub(crate) fn erase_chars(h: &mut Counting<'_>, n: usize) {
 /// EL. EL 0 with a pending wrap erases the last column (alacritty skipped it) and every EL
 /// resets the last-column flag (DEC STD 070).
 pub(crate) fn clear_line(h: &mut Counting<'_>, mode: LineClearMode) {
+    if rect::guarded(h) {
+        return rect::erase_line(h, &mode);
+    }
+    if !matches!(mode, LineClearMode::Left) {
+        let y = margins::pos(h).0;
+        margins::forget_wrapped(h, y..y + 1);
+    }
     h.term.grid_mut().cursor.input_needs_wrap = false;
     let c = cursor_col(h);
     match mode {
@@ -570,8 +850,17 @@ pub(crate) fn to_left_margin(h: &mut Counting<'_>) {
 /// (xterm); alacritty made it a line break.
 pub(crate) fn put_tab(h: &mut Counting<'_>, n: u16) {
     if !h.term.grid().cursor.input_needs_wrap {
+        let from = cursor_col(h);
         h.term.put_tab(n);
+        margins::stop_tab(h, from);
     }
+}
+
+/// CHT.
+pub(crate) fn forward_tabs(h: &mut Counting<'_>, n: u16) {
+    let from = cursor_col(h);
+    h.term.move_forward_tabs(n);
+    margins::stop_tab(h, from);
 }
 
 /// CBT: with no stop to the left the cursor goes to column 1, and the pending wrap is
@@ -714,8 +1003,15 @@ pub(crate) fn rqss_unhook(h: &mut Counting<'_>) -> bool {
         }
         // Conformance level: VT500 family, 7-bit controls.
         b"\"p" => Some("65;1\"p".to_owned()),
-        // Character protection (DECSCA): never set, not supported.
-        b"\"q" => Some("0\"q".to_owned()),
+        // DECSCA. Protection of the ISO kind (SPA) is not reported, as in xterm.
+        b"\"q" => {
+            let on = !h.mode.xt.iso && h.term.grid().cursor.template.flags.contains(PROTECTED);
+            Some(format!("{}\"q", u8::from(on)))
+        }
+        b"s" => {
+            let (l, r) = margins::columns(h);
+            Some(format!("{};{}s", l + 1, r + 1))
+        }
         b"t" => Some(format!("{}t", h.term.screen_lines())),
         b"*|" => Some(format!("{}*|", h.term.screen_lines())),
         b"$|" => Some(format!("{}$|", h.term.columns())),
@@ -796,9 +1092,11 @@ fn sgr_report(t: &Cell) -> String {
 
 /// Does `input` reach a sequence the forked parser dispatches differently from upstream vte
 /// (see `vt/ansi.rs`)? LNM set (`CSI 20 h`: LF then also returns), DECSTR (`CSI ! p`),
-/// SS2/SS3/LS2/LS3 (`ESC N`/`O`/`n`/`o`). Differential tests that compare against upstream vte
-/// only check such inputs for panics. Replies (XTVERSION, DEC DSR) don't change the grid and
-/// are not counted.
+/// SS2/SS3/LS2/LS3 (`ESC N`/`O`/`n`/`o`), left and right margins, protection, rectangles,
+/// column functions, reverse wraparound, saved modes, VPR, national sets and the colour specs
+/// vte reads differently. An OSC that `input` leaves unfinished counts as if it ended there.
+/// Differential tests that compare against upstream vte only check such inputs for panics.
+/// Replies (XTVERSION, DEC DSR) don't change the grid and are not counted.
 #[doc(hidden)]
 pub fn fork_semantics(input: &[u8]) -> bool {
     use alacritty_terminal::vte::{Params, Parser, Perform};
@@ -815,6 +1113,22 @@ pub fn fork_semantics(input: &[u8]) -> bool {
                     }
                 }
                 ('p', [b'!']) => self.0 = true,
+                // Reverse wraparound, national sets, left and right margins (alone they only
+                // move the cursor), saved modes.
+                ('h' | 'l', [b'?']) => {
+                    if params
+                        .iter()
+                        .any(|p| matches!(p.first(), Some(42 | 45 | 69 | 1045)))
+                    {
+                        self.0 = true;
+                    }
+                }
+                ('s' | 'r', [b'?'])
+                | ('J' | 'K', [b'?'])
+                | ('q', [b'"'])
+                | ('v' | 'x' | 'z' | '{', [b'$'])
+                | ('}' | '~', [b'\''])
+                | ('e', []) => self.0 = true,
                 ('t', []) => {
                     let mut it = params.iter().map(|p| p.first().copied().unwrap_or(0));
                     match (it.next(), it.next()) {
@@ -826,12 +1140,28 @@ pub fn fork_semantics(input: &[u8]) -> bool {
             }
         }
         fn esc_dispatch(&mut self, inter: &[u8], _ignore: bool, byte: u8) {
-            if inter.is_empty() && matches!(byte, b'N' | b'O' | b'n' | b'o') {
+            if inter.is_empty()
+                && matches!(byte, b'N' | b'O' | b'n' | b'o' | b'6' | b'9' | b'V' | b'W')
+            {
                 self.0 = true;
+            }
+            if let [b'('..=b'+', rest @ ..] = inter
+                && National::from_designator(rest.first().copied(), byte).is_some()
+            {
+                self.0 = true;
+            }
+        }
+        fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
+            // vte drops the parameters after the sixteenth.
+            self.0 |= params.len() >= 16;
+            if matches!(params.first(), Some(&(b"4" | b"10" | b"11" | b"12"))) {
+                self.0 |= crate::vt::ansi::colours_differ(params);
             }
         }
     }
     let mut d = Detect(false);
-    Parser::new().advance(&mut d, input);
+    let mut parser: Parser = Parser::new();
+    parser.advance(&mut d, input);
+    parser.advance(&mut d, b"\x1b\\");
     d.0
 }

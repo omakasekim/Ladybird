@@ -186,7 +186,7 @@ pub fn merge_files(
 
 /// After `git merge` / `git cherry-pick` ran: its outcome, with a stopped operation undone unless
 /// the user wants it left. `check_main` ran before, so an unfinished one is ours.
-fn settle(
+pub(super) fn settle(
     dir: &Path,
     r: Result<String>,
     marker: &str,
@@ -208,6 +208,12 @@ fn settle(
         let named = found.map(|t| t.conflicts).filter(|c| !c.is_empty());
         return Ok(MergeOutcome::Left(named.unwrap_or(unmerged)));
     }
+    // A pick of what is there already stops too, with nothing staged. `trial` notices that before,
+    // but not with a git older than 2.40.
+    let empty = op == "cherry-pick"
+        && started
+        && unmerged.is_empty()
+        && git_read(dir, &["diff", "--cached", "--quiet", "HEAD", "--"]).is_ok();
     if started || !unmerged.is_empty() {
         git(dir, &[op, "--abort"]).map_err(|a| {
             Error(format!(
@@ -217,6 +223,9 @@ fn settle(
     }
     if !unmerged.is_empty() {
         return Ok(MergeOutcome::Conflicts(unmerged));
+    }
+    if empty {
+        return Ok(MergeOutcome::Nothing);
     }
     // Not a conflict: untracked files in the way, a failing hook, no user name, signing.
     fail!("the {op} failed and changed nothing: {e}")
@@ -240,7 +249,7 @@ fn unmerged(dir: &Path) -> Result<Vec<Conflict>> {
         .collect())
 }
 
-struct Trial {
+pub(super) struct Trial {
     tree: String,
     conflicts: Vec<Conflict>,
 }
@@ -393,6 +402,22 @@ fn partial_commit(
         // `MODE TYPE OID\tPATH`, which `--index-info` reads as it is.
         let all = git_read_bytes(dir, &["ls-tree", "-r", "-z", "--full-tree", tip])?;
         let wanted: HashSet<&[u8]> = files.iter().map(|f| f.as_bytes()).collect();
+        // Names come from git as text. One that is not UTF-8 was changed on the way, and taking
+        // it would silently take nothing.
+        for f in files.iter().filter(|f| f.contains('\u{fffd}')) {
+            let there = |tree: &[u8]| {
+                tree.split(|&c| c == 0)
+                    .any(|l| l.splitn(2, |&c| c == b'\t').nth(1) == Some(f.as_bytes()))
+            };
+            if !there(&all)
+                && !there(&git_read_bytes(
+                    dir,
+                    &["ls-tree", "-r", "-z", "--full-tree", base],
+                )?)
+            {
+                fail!("{f:?} has a name that is not UTF-8: take it with git, or merge everything");
+            }
+        }
         for l in all.split(|&c| c == 0) {
             if l.splitn(2, |&c| c == b'\t')
                 .nth(1)

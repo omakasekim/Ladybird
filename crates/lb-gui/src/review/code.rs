@@ -286,7 +286,10 @@ impl Metrics {
         let max = f
             .into_iter()
             .flat_map(|f| f.hunks.last())
-            .map(|h| (h.old_start + h.old_len).max(h.new_start + h.new_len))
+            .map(|h| {
+                let end = |a: u32, n: u32| a.saturating_add(n);
+                end(h.old_start, h.old_len).max(end(h.new_start, h.new_len))
+            })
             .max()
             .unwrap_or(1);
         Metrics {
@@ -529,7 +532,7 @@ impl ReviewView {
             let start = hi
                 .checked_sub(1)
                 .and_then(|p| file.hunks.get(p))
-                .map_or(1, |p| p.new_start + p.new_len);
+                .map_or(1, |p| p.new_start.saturating_add(p.new_len));
             let hidden = h.new_start.saturating_sub(start);
             let s = if self.context_loading == Some(self.file) {
                 i18n::t(K::RvLoading).to_string()
@@ -666,7 +669,7 @@ fn note(cx: &mut Ctx, rr: Rect, y: f32, s: &str, w: Weight, c: Rgba) {
 }
 
 /// `path` in at most `cols` columns: the front goes first, because the file name is at the end.
-pub(super) fn fit_path(path: &str, cols: usize) -> String {
+pub(crate) fn fit_path(path: &str, cols: usize) -> String {
     let all = mono::cells(path);
     if all <= cols {
         return path.to_string();

@@ -53,6 +53,13 @@ the token, but the server now refuses browsers outright, as a second layer:
   `/health` included. A rebound `evil.example → 127.0.0.1` still sends `Host: evil.example`.
   Non-loopback listeners (`--listen 0.0.0.0` for phones and Tailscale names) skip this check and
   rely on the token and TLS. Code: `net::host_allowed`.
+  - **v0.8 (reverse proxy):** the owner can allow exact https names of a proxy in front
+    (`lb share host add NAME`; empty by default; `hosts.rs`). Nothing else opens the guard. A request that
+    carries forwarding headers under a local name is refused, since its proxy hides the real one, and
+    those headers are never believed for anything. On a proxied name `Origin` must be `https://<name>`,
+    `?token=` is refused (proxies log URLs), and a request with two `Host`, `Origin`, `Authorization` or
+    `Sec-WebSocket-Protocol` headers gets 400 everywhere. Removing a name closes the connections that came
+    in by it. Tests: `lb-server/tests/proxy.rs`, `lb-web/e2e/v8.mjs`.
 - **Cross-site WebSocket hijacking (new).** `/ws` with any `Origin` header gets **403**. Browsers
   always send `Origin` on WebSocket handshakes; native clients (the GUI, `lb`, tungstenite) never
   do. The `Origin` check runs before the token check. `Origin: null` is never allowed. A future
@@ -119,7 +126,7 @@ an answer that echoes attacker text is command injection (the classic title-repo
 | `OSC 52 ; c ; ?` (clipboard read) | **Refused.** No reply and no event: OSC 52 is write-only. |
 | `OSC 52` write | Becomes a `clipboard` event. **New:** writes over 1 MiB of decoded text (`lb_term::MAX_CLIPBOARD_WRITE`) are dropped, so a pane cannot flood every client's clipboard. The web client (v0.5) asks the owner before writing it, unless the owner chose Allow; guests never get it. |
 | `XTVERSION` (`CSI > q`) | **New** [conformance]: the fixed text `DCS >\|Ladybird(<crate version>) ST`. |
-| `DECRQSS` (`DCS $ q`) | **New** [conformance]: numbers only (SGR, DECSTBM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
+| `DECRQSS` (`DCS $ q`) | **New** [conformance]: numbers only (SGR, DECSTBM, DECSLRM, DECSCUSR, DECSCL, DECSCA, DECSLPP, DECSNLS, DECSCPP). A request over 4 bytes or of an unknown setting gets `DCS 0 $ r ST`. |
 | DEC DSRs `CSI ? 6/15/25/26/53/55/56/62/63/75/85 n` | **New** [conformance]: fixed numeric answers. |
 | `XTGETTCAP` (`DCS + q`), ENQ answerback, `OSC l/L` | Not implemented, so there is no reply. |
 | DA1/DA2, DSR 5/6, DECRQM, `CSI ? u`, `CSI > 4 m` (modifyOtherKeys), `CSI 14/16/18 t` | Fixed numeric formats only. |
@@ -531,11 +538,11 @@ Every saved input replays in `fuzz/tests/corpus.rs` (plan: `plan_fuzz_corpus_and
 ## Fuzzing
 No nightly toolchain is installed, so `cargo-fuzz`/libFuzzer can't run here. Instead, `fuzz/`
 (crate `lb_fuzz`) has:
-- **19 targets**: 10 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
+- **20 targets**: 10 in `fuzz/src/targets.rs` (`proto_frame`, `proto_json`, `term_feed`,
   `snapshot`, `graphics`, `kitty_keys`, `links`, `lua_config`, `upload_name`, `http_head`), `cold` in
   `fuzz/src/scrollback.rs`, 5 from the v0.4.0 red-team pass in `fuzz/src/redteam.rs` (`journal`,
-  `feed_split`, `cast_feed`, `attach_filter`, `history_secrets`; see "Red team v0.4.0") and 3 in
-  `fuzz/src/v6.rs` (`bidi_rows`, `runbook`, `ssh_config`). The plan TOML/DAG target lives in
+  `feed_split`, `cast_feed`, `attach_filter`, `history_secrets`; see "Red team v0.4.0") and 4 in
+  `fuzz/src/v6.rs` (`bidi_rows`, `runbook`, `ssh_config`, `key_file`). The plan TOML/DAG target lives in
   lb-cli (`src/fuzz_targets.rs`), which has no library target.
   - `term_feed` is **differential**. lb_term's forked vte parser, its bulk-print fast path and its
     OSC pre-scan must leave exactly the grid, cursor, pending wrap, saved cursor, modes and
@@ -756,14 +763,35 @@ five minutes since the last save.
   program has. That is the same as running `cargo test` in the worktree yourself. Without `--check`
   nothing in a worktree is run.
 - An agent can write to the repository's `.git/config`. If that gains something that runs programs
-  (filters, fsmonitor, hooks path) after the fleet started, `compare` and `pick` refuse until you have
+  (filters, fsmonitor, hooks path) after the fleet started, `compare`, `diff` and `pick` refuse until you have
   looked at it. `lb review` refuses such a repository always.
 - Paths, commit subjects, reasons and check output come from agents: `lb fleet` and the panel show them
   without control characters.
+- The window treats a remote server's answers as data. A path from there is only shown or sent back, never
+  opened here; names lose control and bidi characters; ids that are not plain words are dropped; a message
+  goes only to a pane of the same server. Commands to undo or recover something are built on this side: from
+  the server come only the repository and the attempt as quoted words, and a commit id if it is hexadecimal
+  (`review/tests.rs::a_hostile_server_changes_nothing_here`, `app/fleet.rs::commands_hold_nothing_a_server_made_up`).
+- `fleet.diff` takes only paths inside the worktree and answers with 8 MiB at most.
 - Worktrees come from lb's own records only, as for `lb agent finish`. A worktree root that goes through a
   symlink in the repository is refused.
 
+## Review for v0.8
+
+- **Older private key files** (`lb-remote/src/keyfile.rs`): encrypted PEM and PKCS#8 files are now read.
+  MD5, SHA-1 and triple DES are used only to open such a file, because its format asks for them, never
+  on the network. The file is the user's own, but the parser is a fuzz target (`key_file`) and gives an
+  error for anything it does not know. These formats protect a passphrase badly compared with
+  OpenSSH's own (PEM derives the key with a single round of MD5): `ssh-keygen -p -f KEY` converts a file.
+- **A closed pane's text stayed on the disk.** When a pane was closed while its scrollback was being
+  saved, the file could be written again after it was deleted, and stayed until the next start of the
+  server. Fixed, with a test.
+- **A changed clock** no longer ends a plan's task early or keeps it past its time limit, and the time a
+  fleet attempt worked is right. Tested by moving the clock of one process
+  (`crates/lb-server/tests/fixtures/clock.c`).
+
 ## Dependencies
+- (v0.8) No new crates. `lb-remote` now names `pkcs8`, `aes`, `cbc`, `des` and `md5` itself, for key files.
 - (v0.5) `russh` 0.66 (with `ssh-key` 0.7, `rsa` 0.10, RustCrypto ciphers/curves) for the native
   SSH client: `default-features = false`, `ring` backend, AES-GCM/CTR, ChaCha20-Poly1305,
   curve25519 and NIST ECDH, Ed25519/ECDSA/RSA keys, encrypted key files. No `aws-lc-rs`, no

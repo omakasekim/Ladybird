@@ -11,9 +11,12 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use crate::Listener;
+use crate::charset::National;
 use crate::cold::Cold;
 use crate::compact::Rows;
 use crate::modestate::ModeState;
+use crate::rect::PROTECTED;
+use crate::xterm::SLOTS;
 
 /// Graphics placement hooks invoked by [`snapshot`].
 pub(crate) struct GfxHooks<'a> {
@@ -192,6 +195,19 @@ fn replays(row: &[Cell], after_wrap: bool, next: Option<&Cell>) -> bool {
     true
 }
 
+/// A narrow cell with a cluster that is two columns wide when it is printed: written where there
+/// was no room for it (the last column or the right margin, with autowrap off) and, perhaps,
+/// moved since.
+fn squeezed(c: &Cell) -> bool {
+    let zw = c.zerowidth().unwrap_or(&[]);
+    !c.flags.contains(Flags::WIDE_CHAR)
+        && crate::fast::char_width(c.c) == Some(1)
+        && zw.iter().enumerate().any(|(k, &z)| {
+            let before = k.checked_sub(1).map(|k| zw[k]);
+            crate::emoji::join_rule(c.c, false, k == 0, before, z) == Some(true)
+        })
+}
+
 /// Printing the chars of `c` one after another makes this one cell.
 fn cluster_replays(c: &Cell, last: bool) -> bool {
     let mut wide = match crate::fast::char_width(c.c) {
@@ -333,7 +349,8 @@ const ATTR_FLAGS: Flags = Flags::BOLD
     .union(Flags::ALL_UNDERLINES)
     .union(Flags::INVERSE)
     .union(Flags::HIDDEN)
-    .union(Flags::STRIKEOUT);
+    .union(Flags::STRIKEOUT)
+    .union(PROTECTED);
 
 impl Pen {
     fn default_pen() -> Pen {
@@ -415,6 +432,12 @@ fn underline_code(f: Flags) -> Option<&'static [u8]> {
 
 /// Emit the SGR that moves `cur` to `want`.
 fn set_pen(out: &mut Vec<u8>, cur: &mut Pen, want: &Pen) {
+    if (cur.flags ^ want.flags).contains(PROTECTED) {
+        // DECSCA is not a graphic rendition: SGR 0 leaves it.
+        let on = want.flags.contains(PROTECTED);
+        let _ = write!(out, "\x1b[{}\"q", u8::from(on));
+        cur.flags.set(PROTECTED, on);
+    }
     if cur == want {
         return;
     }
@@ -427,11 +450,14 @@ fn set_pen(out: &mut Vec<u8>, cur: &mut Pen, want: &Pen) {
         first = false;
     };
     let removed = cur.flags & !want.flags;
+    let protected = want.flags & PROTECTED;
     let reset = !removed.is_empty() || (cur.ul.is_some() && want.ul.is_none());
     let mut base = if reset {
         sep(out);
         out.push(b'0');
-        Pen::default_pen()
+        let mut p = Pen::default_pen();
+        p.flags |= protected;
+        p
     } else {
         cur.clone()
     };
@@ -486,6 +512,8 @@ struct Emitter {
     pen: Pen,
     link: Option<(String, String)>,
     charsets: Charsets,
+    /// National sets in the slots (`charset.rs`), where `charsets` has ASCII.
+    national: [National; 4],
     active_charset: CharsetIndex,
     /// A soft-wrapped row ends in a tab-marked cell: the mark is put back (see
     /// [`Emitter::put_carried_tab`]) once the next row's first write has set the row's WRAPLINE.
@@ -519,18 +547,19 @@ impl Emitter {
         self.link = want;
     }
 
-    fn set_charsets(&mut self, want: Charsets) {
-        for idx in [
-            CharsetIndex::G0,
-            CharsetIndex::G1,
-            CharsetIndex::G2,
-            CharsetIndex::G3,
-        ] {
-            if self.charsets[idx] != want[idx] {
-                emit_charset_designation(&mut self.out, idx, want[idx]);
+    fn set_charsets(&mut self, want: Charsets, national: [National; 4]) {
+        for (i, idx) in SLOTS.into_iter().enumerate() {
+            if self.charsets[idx] != want[idx] || self.national[i] != national[i] {
+                emit_charset_designation(&mut self.out, idx, want[idx], national[i]);
                 self.charsets[idx] = want[idx];
+                self.national[i] = national[i];
             }
         }
+    }
+
+    fn is_ascii(&self, idx: CharsetIndex) -> bool {
+        self.charsets[idx] == StandardCharset::Ascii
+            && self.national[idx as usize] == National::None
     }
 
     fn set_active_charset(&mut self, want: CharsetIndex) {
@@ -542,13 +571,19 @@ impl Emitter {
 
     /// Ensure the active charset maps ASCII bytes literally before writing cell text.
     fn ensure_ascii_active(&mut self) {
-        if self.charsets[self.active_charset] != StandardCharset::Ascii {
-            if self.charsets[CharsetIndex::G0] == StandardCharset::Ascii {
+        if !self.is_ascii(self.active_charset) {
+            if self.is_ascii(CharsetIndex::G0) {
                 self.set_active_charset(CharsetIndex::G0);
             } else {
                 self.set_active_charset(CharsetIndex::G0);
-                emit_charset_designation(&mut self.out, CharsetIndex::G0, StandardCharset::Ascii);
+                emit_charset_designation(
+                    &mut self.out,
+                    CharsetIndex::G0,
+                    StandardCharset::Ascii,
+                    National::None,
+                );
                 self.charsets[CharsetIndex::G0] = StandardCharset::Ascii;
+                self.national[0] = National::None;
             }
         }
     }
@@ -607,6 +642,18 @@ impl Emitter {
         }
     }
 
+    /// Write the cluster in column `i` where it cannot widen or join its left neighbour: at the
+    /// end of the row with autowrap off, from where deleting the blanks before it moves it into
+    /// place. Nothing right of `i` is written yet, and there is a blank left of the end.
+    fn put_by_shifting(&mut self, c: &Cell, i: usize, cols: usize) {
+        let at = cols - 1 - usize::from(c.flags.contains(Flags::WIDE_CHAR));
+        let _ = write!(self.out, "\x1b[{}G\x1b[?7l", at + 1);
+        self.put_cell(c);
+        set_pen(&mut self.out, &mut self.pen, &Pen::default_pen());
+        self.set_link(None);
+        let _ = write!(self.out, "\x1b[?7h\x1b[{}G\x1b[{}P", i + 1, at - i);
+    }
+
     /// Emit one grid row. `pending`: the previous row soft-wrapped into this one, so the first
     /// character must be written at column 0 without moving the cursor (that write performs the
     /// wrap). `next`: first cell of the row below (a wide char there explains a leading spacer).
@@ -641,10 +688,12 @@ impl Emitter {
             if pending
                 && i == 0
                 && cols > 1
-                && (carry.as_ref().is_some_and(|a| joins(a, c)) || joined_next(row, 0).is_some())
+                && (carry.as_ref().is_some_and(|a| joins(a, c))
+                    || joined_next(row, 0).is_some()
+                    || squeezed(c))
             {
                 // The wrap is pending on a cluster this one would join across the rows, or it
-                // would join the one after it. A default blank performs the wrap; the row is then
+                // would join the one after it, or it would widen. A default blank performs the wrap; the row is then
                 // written like any other, from column 0, where nothing precedes it.
                 if parked {
                     // Only a wide char wraps from here, and leaves its colours in the spacer.
@@ -706,6 +755,21 @@ impl Emitter {
                     last = n;
                 }
                 let end = cluster_end(row, last);
+                let tight = run.iter().any(|&j| j + 1 < cols && squeezed(&row[j]));
+                if tight && (end < cols || last + 1 == cols) {
+                    // One of them has to be shifted into place, so all are, left to right.
+                    for &j in &run {
+                        if j + 1 == cols {
+                            let _ = write!(self.out, "\x1b[{cols}G");
+                            self.put_last_cell(row, j);
+                        } else {
+                            self.put_by_shifting(&row[j], j, cols);
+                        }
+                    }
+                    col = usize::MAX;
+                    i = end;
+                    continue;
+                }
                 let _ = write!(self.out, "\x1b[{}G", last + 1);
                 if last + 1 == cols {
                     self.put_last_cell(row, last);
@@ -754,6 +818,9 @@ impl Emitter {
                 col = usize::MAX;
             } else if orphan_wide && i + 1 == cols && !wrapped && Self::wide_at_end_ok(row) {
                 self.wide_at_end(row);
+                col = usize::MAX;
+            } else if i + 1 < cols && !first_after_wrap && squeezed(c) {
+                self.put_by_shifting(c, i, cols);
                 col = usize::MAX;
             } else if c.flags.intersects(SPACERS) || (orphan_wide && i + 1 == cols) {
                 // Unrepresentable leftovers (orphan spacers, or a wide char pushed into the last
@@ -945,7 +1012,12 @@ fn pending_wrap_cell(row: &[Cell]) -> Option<usize> {
     ok.then_some(wide_at)
 }
 
-fn emit_charset_designation(out: &mut Vec<u8>, idx: CharsetIndex, cs: StandardCharset) {
+fn emit_charset_designation(
+    out: &mut Vec<u8>,
+    idx: CharsetIndex,
+    cs: StandardCharset,
+    national: National,
+) {
     let slot = match idx {
         CharsetIndex::G0 => b'(',
         CharsetIndex::G1 => b')',
@@ -953,10 +1025,11 @@ fn emit_charset_designation(out: &mut Vec<u8>, idx: CharsetIndex, cs: StandardCh
         CharsetIndex::G3 => b'+',
     };
     let code = match cs {
-        StandardCharset::Ascii => b'B',
-        StandardCharset::SpecialCharacterAndLineDrawing => b'0',
+        StandardCharset::Ascii => national.designator(),
+        StandardCharset::SpecialCharacterAndLineDrawing => "0",
     };
-    out.extend_from_slice(&[0x1b, slot, code]);
+    out.extend_from_slice(&[0x1b, slot]);
+    out.extend_from_slice(code.as_bytes());
 }
 
 fn emit_active_charset(out: &mut Vec<u8>, idx: CharsetIndex) {
@@ -993,6 +1066,16 @@ fn emit_scroll_region(out: &mut Vec<u8>, mode: &ModeState) {
     // A region of one row or none comes from margins below the screen, which alacritty clamps.
     let bot = mode.scroll_region.end.max(top + 1);
     let _ = write!(out, "\x1b[{top};{bot}r");
+}
+
+/// DECLRMM and DECSLRM. Both home the cursor.
+fn emit_left_right(out: &mut Vec<u8>, xt: &crate::xterm::State) {
+    if xt.lrmm {
+        out.extend_from_slice(b"\x1b[?69h");
+    }
+    if let Some((l, r)) = xt.lr {
+        let _ = write!(out, "\x1b[{};{}s", l + 1, r + 1);
+    }
 }
 
 fn cursor_is_default(c: &Cursor<Cell>) -> bool {
@@ -1162,13 +1245,17 @@ fn pending_wrap_via_steps(
     None
 }
 
+/// `origin`: DECOM is on, and CUP counts from this row and column.
 fn emit_cursor_state(
     e: &mut Emitter,
     grid: &Grid<Cell>,
     cursor: &Cursor<Cell>,
-    origin_start: Option<usize>,
+    national: [National; 4],
+    origin: Option<(usize, usize)>,
     region: &std::ops::Range<usize>,
 ) -> bool {
+    let origin_start = origin.map(|o| o.0);
+    let left = origin.map_or(0, |o| o.1);
     let p = cursor.point;
     let cols = grid.columns();
     let rows = grid.screen_lines();
@@ -1176,6 +1263,7 @@ fn emit_cursor_state(
     e.unsure |= cursor.input_needs_wrap
         || !(0..rows as i32).contains(&p.line.0)
         || p.column.0 >= cols
+        || p.column.0 < left
         || origin_start.is_some_and(|_| !region.contains(&(p.line.0.max(0) as usize)));
     let cup_row = if let Some(region_start) = origin_start {
         (p.line.0.max(0) as usize).saturating_sub(region_start) + 1
@@ -1194,7 +1282,11 @@ fn emit_cursor_state(
         let row = &grid[Line(k as i32)][..];
         e.ensure_ascii_active();
         let k_row = (cup_row as isize + steps) as usize;
-        let _ = write!(e.out, "\x1b[{k_row};{}H", wide_at + 1);
+        let _ = write!(
+            e.out,
+            "\x1b[{k_row};{}H",
+            (wide_at + 1).saturating_sub(left)
+        );
         e.put_last_cell(row, wide_at);
         let step: &[u8] = if steps > 0 { b"\x1bM" } else { b"\n" };
         for _ in 0..steps.unsigned_abs() {
@@ -1203,7 +1295,7 @@ fn emit_cursor_state(
         // The row keeps its WRAPLINE: no WRAPLINE fix-up is needed by the caller.
         set_pen(&mut e.out, &mut e.pen, &Pen::of(tpl));
         e.set_link(Emitter::cell_link(tpl));
-        e.set_charsets(cursor.charsets);
+        e.set_charsets(cursor.charsets, national);
         return false;
     }
     if cursor.input_needs_wrap
@@ -1214,17 +1306,19 @@ fn emit_cursor_state(
         let row = &grid[p.line][..];
         if let Some(wide_at) = pending_wrap_cell(row) {
             e.ensure_ascii_active();
-            let _ = write!(e.out, "\x1b[{cup_row};{}H", wide_at + 1);
+            let col = (wide_at + 1).saturating_sub(left);
+            let _ = write!(e.out, "\x1b[{cup_row};{col}H");
             e.put_last_cell(row, wide_at);
             done = true;
         }
     }
     if !done {
-        let _ = write!(e.out, "\x1b[{cup_row};{}H", p.column.0 + 1);
+        let col = (p.column.0 + 1).saturating_sub(left);
+        let _ = write!(e.out, "\x1b[{cup_row};{col}H");
     }
     set_pen(&mut e.out, &mut e.pen, &Pen::of(tpl));
     e.set_link(Emitter::cell_link(tpl));
-    e.set_charsets(cursor.charsets);
+    e.set_charsets(cursor.charsets, national);
     done
 }
 
@@ -1235,7 +1329,8 @@ fn emit_cursor_outside_region(
     e: &mut Emitter,
     grid: &Grid<Cell>,
     cursor: &Cursor<Cell>,
-    saved_gl: CharsetIndex,
+    xt: &crate::xterm::State,
+    screen: usize,
 ) {
     e.unsure = true;
     let saved = &grid.saved_cursor;
@@ -1245,7 +1340,8 @@ fn emit_cursor_outside_region(
     e.pen = Pen::of(&saved.template);
     e.link = Emitter::cell_link(&saved.template);
     e.charsets = saved.charsets;
-    e.active_charset = saved_gl;
+    e.national = xt.saved_national[screen];
+    e.active_charset = xt.saved_gl[screen];
     if cur_line > saved_line {
         for _ in 0..(cur_line - saved_line) {
             e.out.push(b'\n');
@@ -1278,22 +1374,25 @@ fn emit_cursor_outside_region(
     }
     set_pen(&mut e.out, &mut e.pen, &Pen::of(&cursor.template));
     e.set_link(Emitter::cell_link(&cursor.template));
-    e.set_charsets(cursor.charsets);
+    e.set_charsets(cursor.charsets, xt.national);
 }
 
-/// `saved_origin`, `saved_gl`: DECSC also saved DECOM and the charset in GL (xterm; `xterm.rs`).
+/// `xt`, of `screen`: DECSC also saved DECOM and the charset in GL (xterm; `xterm.rs`).
 /// The replay's region is still the full screen here, so with DECOM on CUP stays absolute.
 fn emit_saved_cursor(
     e: &mut Emitter,
     grid: &Grid<Cell>,
     saved: &Cursor<Cell>,
-    saved_origin: bool,
-    saved_gl: CharsetIndex,
+    xt: &crate::xterm::State,
+    screen: usize,
 ) {
+    let (saved_origin, saved_gl) = (xt.saved_origin[screen], xt.saved_gl[screen]);
+    let national = xt.saved_national[screen];
     if cursor_is_default(saved)
         && !e.saved_clobbered
         && !saved_origin
         && saved_gl == CharsetIndex::G0
+        && national == <[National; 4]>::default()
     {
         return;
     }
@@ -1302,13 +1401,10 @@ fn emit_saved_cursor(
     if saved_origin {
         e.out.extend_from_slice(b"\x1b[?6h");
     }
-    let origin_start = saved_origin.then_some(0);
-    let rewrote_wrap = emit_cursor_state(e, grid, saved, origin_start, &full);
+    let origin = saved_origin.then_some((0, 0));
+    let rewrote_wrap = emit_cursor_state(e, grid, saved, national, origin, &full);
     e.set_active_charset(saved_gl);
     e.out.extend_from_slice(b"\x1b7");
-    if saved_origin {
-        e.out.extend_from_slice(b"\x1b[?6l");
-    }
     // Rewriting row[last] to set input_needs_wrap clears WRAPLINE; restore it if the row wrapped.
     if rewrote_wrap {
         let p = saved.point;
@@ -1333,6 +1429,10 @@ fn emit_saved_cursor(
                 }
             }
         }
+    }
+    // Last: it homes the cursor.
+    if saved_origin {
+        e.out.extend_from_slice(b"\x1b[?6l");
     }
 }
 
@@ -1410,6 +1510,7 @@ pub(crate) fn snapshot(
         pen: Pen::default_pen(),
         link: None,
         charsets: Charsets::default(),
+        national: Default::default(),
         active_charset: CharsetIndex::G0,
         deferred_tab: false,
         carry: None,
@@ -1430,6 +1531,8 @@ pub(crate) fn snapshot(
     e.unsure |= xt.alt_decsc && !alt;
     e.unsure |= alt && (xt.saved_origin[0] || xt.saved_gl[0] != CharsetIndex::G0);
     e.unsure |= !alt && (xt.saved_origin[1] || xt.saved_gl[1] != CharsetIndex::G0);
+    let national = |s: usize| xt.saved_national[s] != <[National; 4]>::default();
+    e.unsure |= national(usize::from(!alt));
     // Program colour overrides.
     {
         let colors = term.colors();
@@ -1481,12 +1584,22 @@ pub(crate) fn snapshot(
         emit_flow(&mut e, &mut Rows::new(term, Some(cold)), gfx);
         if let Some(saved) = &xt.alt_saved {
             // Entered with mode 47: the primary screen keeps what DECSC saved there.
-            let (origin, gl) = (xt.saved_origin[0], xt.saved_gl[0]);
-            emit_saved_cursor(&mut e, term.grid(), saved, origin, gl);
+            emit_saved_cursor(&mut e, term.grid(), saved, xt, 0);
         }
         // 1049h saves the primary cursor (point, wrap, pen, charsets) into primary.saved_cursor.
         let full = 0..term.screen_lines();
-        emit_cursor_state(&mut e, term.grid(), &term.grid().cursor, None, &full);
+        let national = match xt.alt_saved {
+            Some(_) => xt.national,
+            None => xt.saved_national[0],
+        };
+        emit_cursor_state(
+            &mut e,
+            term.grid(),
+            &term.grid().cursor,
+            national,
+            None,
+            &full,
+        );
         term.swap_alt();
         *term.grid_mut() = alt_grid;
         term.selection = selection;
@@ -1511,10 +1624,15 @@ pub(crate) fn snapshot(
     let saved_origin = xt.saved_origin[usize::from(alt)];
     let saved_gl = xt.saved_gl[usize::from(alt)];
     let saved = &term.grid().saved_cursor;
-    emit_saved_cursor(&mut e, term.grid(), saved, saved_origin, saved_gl);
+    emit_saved_cursor(&mut e, term.grid(), saved, xt, usize::from(alt));
     emit_scroll_region(&mut e.out, mode);
+    emit_left_right(&mut e.out, xt);
     let origin = term.mode().contains(TermMode::ORIGIN);
     if origin {
+        // CUP cannot reach the columns right of the margin.
+        e.unsure |= xt
+            .lr
+            .is_some_and(|(_, r)| term.grid().cursor.point.column.0 > usize::from(r));
         e.out.extend_from_slice(b"\x1b[?6h");
         let cur_line = term.grid().cursor.point.line.0.max(0) as usize;
         let saved_line = term.grid().saved_cursor.point.line.0.max(0) as usize;
@@ -1523,13 +1641,23 @@ pub(crate) fn snapshot(
             || (cur_line >= mode.scroll_region.end && saved_line >= mode.scroll_region.end);
         // ESC 8 restores DECOM too, so it only helps when DECSC saved it on.
         if !mode.scroll_region.contains(&cur_line) && same_side && saved_origin {
-            emit_cursor_outside_region(&mut e, term.grid(), &term.grid().cursor, saved_gl);
+            emit_cursor_outside_region(
+                &mut e,
+                term.grid(),
+                &term.grid().cursor,
+                xt,
+                usize::from(alt),
+            );
         } else {
             emit_cursor_state(
                 &mut e,
                 term.grid(),
                 &term.grid().cursor,
-                Some(mode.scroll_region.start),
+                xt.national,
+                Some((
+                    mode.scroll_region.start,
+                    xt.lr.map_or(0, |(l, _)| usize::from(l)),
+                )),
                 &mode.scroll_region,
             );
         }
@@ -1546,15 +1674,17 @@ pub(crate) fn snapshot(
         e.pen = Pen::of(&saved.template);
         e.link = Emitter::cell_link(&saved.template);
         e.charsets = saved.charsets;
+        e.national = xt.saved_national[usize::from(alt)];
         e.active_charset = saved_gl;
         set_pen(&mut e.out, &mut e.pen, &Pen::of(&cur.template));
         e.set_link(Emitter::cell_link(&cur.template));
-        e.set_charsets(cur.charsets);
+        e.set_charsets(cur.charsets, xt.national);
     } else {
         emit_cursor_state(
             &mut e,
             term.grid(),
             &term.grid().cursor,
+            xt.national,
             None,
             &mode.scroll_region,
         );
@@ -1577,6 +1707,18 @@ pub(crate) fn snapshot(
     // SGR-pixel mouse (DEC 1016, xterm.rs): not a TermMode bit, so emit_modes can't see it.
     if mode.xt.sgr_pixels {
         e.out.extend_from_slice(b"\x1b[?1016h");
+    }
+    for (on, n) in [(xt.nrc, 42), (xt.rev_wrap, 45), (xt.rev_wrap_ext, 1045)] {
+        if on {
+            let _ = write!(e.out, "\x1b[?{n}h");
+        }
+    }
+    if xt.iso {
+        // SPA, and EPA unless the pen is protected.
+        e.out.extend_from_slice(b"\x1bV");
+        if !term.grid().cursor.template.flags.contains(PROTECTED) {
+            e.out.extend_from_slice(b"\x1bW");
+        }
     }
     // Bidi modes (bidi.rs): BDSM, SCP, DECSET 2500/2501.
     let bidi = mode.xt.bidi;

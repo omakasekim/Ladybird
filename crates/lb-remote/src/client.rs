@@ -20,6 +20,8 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// Bounded queue depth for both incoming and outgoing frames.
@@ -132,7 +134,11 @@ pub async fn connect(ep: &Endpoint) -> Result<(FrameTx, FrameRx)> {
                 .with_context(|| format!("connecting to {hp}"))?;
             let _ = tcp.set_nodelay(true);
 
-            let full = url.with_token(token.as_deref());
+            let mut full = url.full().into_client_request()?;
+            if let Some(t) = &token {
+                let v = url::bearer(t)?;
+                full.headers_mut().insert("authorization", v.parse()?);
+            }
             let mut cfg = WebSocketConfig::default();
             cfg.max_message_size = Some(WS_MAX_SIZE);
             cfg.max_frame_size = Some(WS_MAX_SIZE);
@@ -153,7 +159,7 @@ pub async fn connect(ep: &Endpoint) -> Result<(FrameTx, FrameRx)> {
 }
 
 async fn ws_handshake<S>(
-    full_url: String,
+    request: Request,
     stream: S,
     cfg: WebSocketConfig,
     host_port: &str,
@@ -163,7 +169,7 @@ where
 {
     let res = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::client_async_with_config(full_url, stream, Some(cfg)),
+        tokio_tungstenite::client_async_with_config(request, stream, Some(cfg)),
     )
     .await
     .map_err(|_| anyhow!("WebSocket handshake with {host_port} timed out"))?;

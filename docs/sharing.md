@@ -20,6 +20,15 @@ The token (`lbs_…`) is printed once. The server keeps only its SHA-256, in
 Add `--web` to also print a browser link (`https://host:port/app#token=…`, see docs/web.md): a
 guest needs nothing installed, a phone works too.
 
+To hand out links under a name with a real certificate, put a reverse proxy such as
+`tailscale serve` in front and allow its name (docs/web.md, "Behind a reverse proxy"):
+
+```sh
+lb share host add mac.tail1234.ts.net
+lb share create --session main --read-only --web   # https://mac.tail1234.ts.net/app#token=…
+lb share host rm mac.tail1234.ts.net               # closes it and disconnects who came in by it
+```
+
 Guests connect with the normal `lb` remote flags:
 
 ```sh

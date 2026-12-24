@@ -697,7 +697,43 @@ pub async fn call(
             let mut v = share_json(srv, &rec);
             v["token"] = json!(token);
             v["port"] = json!(srv.port.load(Ordering::Relaxed));
+            v["web_hosts"] = json!(srv.hosts.list());
             Ok(v)
+        }
+        "share.hosts" => Ok(json!({
+            "hosts": srv.hosts.list(),
+            "port": srv.port.load(Ordering::Relaxed),
+        })),
+        "share.host_add" => {
+            let given = p
+                .get("host")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiErr::bad("missing `host`"))?;
+            let host = srv.hosts.add(given).map_err(|e| match e {
+                crate::hosts::AddError::Bad(m) => ApiErr::bad(m),
+                crate::hosts::AddError::Io(e) => ApiErr::internal(format!("web-hosts.json: {e}")),
+            })?;
+            crate::log(&format!("web: allowed the proxy name {host}"));
+            Ok(json!({ "host": host, "hosts": srv.hosts.list() }))
+        }
+        "share.host_remove" => {
+            let given = p
+                .get("host")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiErr::bad("missing `host`"))?;
+            let (host, saved) = srv
+                .hosts
+                .remove(given)
+                .ok_or_else(|| ApiErr::not_found(format!("{given} is not on the list")))?;
+            let closed = close_gone_hosts(srv);
+            crate::log(&format!("web: removed the proxy name {host}"));
+            saved.map_err(|e| {
+                ApiErr::internal(format!(
+                    "{host} is refused now, but the list could not be saved ({e}): it comes back \
+                     when the server restarts"
+                ))
+            })?;
+            Ok(json!({ "host": host, "hosts": srv.hosts.list(), "closed": closed }))
         }
         "share.list" => {
             let list: Vec<Value> = srv
@@ -969,6 +1005,25 @@ pub fn close_dead(srv: &Server) -> usize {
     dead.len()
 }
 
+/// Close connections that came in by a proxy name that is no longer allowed.
+pub fn close_gone_hosts(srv: &Server) -> usize {
+    let gone: Vec<Arc<ConnQueue>> = srv
+        .conns
+        .lock()
+        .iter()
+        .filter(|c| {
+            c.via
+                .get()
+                .is_some_and(|h| srv.hosts.find(Some(h)).is_none())
+        })
+        .cloned()
+        .collect();
+    for c in &gone {
+        srv.drop_conn(c);
+    }
+    gone.len()
+}
+
 /// Every second: cut off expired shares.
 pub async fn reaper(srv: Arc<Server>) {
     loop {
@@ -1039,8 +1094,7 @@ mod tests {
 
     #[test]
     fn store_roundtrip_expiry_and_revoke() {
-        let dir = std::env::temp_dir().join(format!("lb-share-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = lb_common::testdir::TestDir::new("share");
         let s = Shares::load(&dir);
         let (rec, tok) = s
             .create(
@@ -1114,6 +1168,5 @@ mod tests {
         // Revoke by label.
         assert_eq!(s.revoke("alice").unwrap(), vec![rec.id.clone()]);
         assert!(s.check(&tok).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

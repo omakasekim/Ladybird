@@ -1,0 +1,10 @@
+{
+  "name": "race-claude-1",
+  "path": "/private/tmp/lbfix/work/repo/.ladybird/worktrees/race-claude-1",
+  "branch": "lb/race-claude-1",
+  "repo": "/private/tmp/lbfix/work/repo",
+  "base": "56ef74975f2847ebf0df7ac8aa03dcbbc18c62e1",
+  "pane": "p9",
+  "label": "race.claude-1",
+  "fleet": "race/claude-1"
+}

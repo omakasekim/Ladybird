@@ -654,6 +654,28 @@ fn selected_files_are_merged_three_way() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Git before 2.40 cannot try a pick in memory (Debian 12 has 2.39): the pick itself then finds
+/// that there is nothing to take, and stops.
+#[test]
+fn a_pick_of_what_is_there_already_is_not_a_failure() {
+    let t = Tmp::new("empty-pick");
+    let r = t.repo("r");
+    g(&r, &["checkout", "-q", "-b", "side"]);
+    commit(&r, "f", "same\n");
+    let part = g(&r, &["rev-parse", "HEAD"]);
+    g(&r, &["checkout", "-q", "main"]);
+    commit(&r, "f", "same\n");
+    let head = g(&r, &["rev-parse", "HEAD"]);
+    for on in [OnConflict::Stop, OnConflict::Leave] {
+        let e = git(&r, &["cherry-pick", &part]);
+        assert!(e.is_err());
+        let got = super::merge::settle(&r, e, "CHERRY_PICK_HEAD", "cherry-pick", None, on);
+        assert_eq!(got.unwrap(), MergeOutcome::Nothing);
+        assert_eq!(g(&r, &["rev-parse", "HEAD"]), head);
+        assert!(!r.join(".git/CHERRY_PICK_HEAD").exists());
+    }
+}
+
 #[test]
 fn records_round_trip() {
     let t = Tmp::new("records");
@@ -791,4 +813,140 @@ fn git_errors_fit_in_a_sentence() {
     let e = "fatal: cannot create directory at 'x': No space left on device\n";
     assert_eq!(one_line(e), e.trim());
     assert_eq!(one_line("\n"), "");
+}
+
+#[test]
+fn a_patch_shows_what_changes_counts_whatever_the_config_says() {
+    let t = Tmp::new("patch");
+    let r = t.repo("r");
+    commit(&r, "w/keep", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    let base = commit(&r, "old name", "a\nb\nc\nd\n");
+    // What the user may have in ~/.gitconfig: paths must still be told from prefixes.
+    for (k, v) in [
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.noprefix", "true"),
+        ("diff.renames", "false"),
+        ("color.ui", "always"),
+    ] {
+        g(&r, &["config", k, v]);
+    }
+    let w = create(&r, "p", None, None).unwrap();
+    let d = Path::new(&w.path);
+    g(d, &["mv", "old name", "new name"]);
+    commit(d, "w/keep", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n");
+    write(d, "새/untracked *.txt", "x\n");
+    write(d, ".gitignore", "ignored\n");
+    write(d, "ignored", "no\n");
+    let index = std::fs::read(git_read(d, &["rev-parse", "--git-path", "index"]).unwrap());
+    let all = patch::PatchOptions {
+        files: &[],
+        context: None,
+        max_bytes: 1 << 20,
+    };
+    let text = |p: &patch::Patch| String::from_utf8(p.bytes.clone()).unwrap();
+    let p = patch::patch(&w, &base, all).unwrap();
+    let s = text(&p);
+    assert!(!p.truncated && p.total == s.len() as u64);
+    for l in [
+        "diff --git a/w/keep b/w/keep\n",
+        "--- a/w/keep\n+++ b/w/keep\n@@ -2,7 +2,7 @@",
+        "rename from old name\nrename to new name\n",
+        "+++ b/새/untracked *.txt\t\n",
+        "+++ b/.gitignore\n",
+    ] {
+        assert!(s.contains(l), "{l:?} in {s}");
+    }
+    assert!(!s.contains("+no") && !s.contains('\u{1b}'), "{s}");
+    let n = changes(&w, &base).unwrap().files.len();
+    assert_eq!(s.matches("diff --git ").count(), n);
+    assert_eq!(
+        std::fs::read(git_read(d, &["rev-parse", "--git-path", "index"]).unwrap()).ok(),
+        index.ok(),
+        "the agent's index is not touched"
+    );
+
+    // One file, with all of its lines; the star is no pattern.
+    let one = |f: &str, context| {
+        let files = [f.to_string()];
+        let o = patch::PatchOptions {
+            files: &files,
+            context,
+            ..all
+        };
+        patch::patch(&w, &base, o).map(|p| text(&p))
+    };
+    let s = one("w/keep", Some(100)).unwrap();
+    assert!(s.contains("@@ -1,9 +1,9 @@") && s.matches("diff --git").count() == 1);
+    assert_eq!(one("새/*", None).unwrap(), "");
+    for bad in ["../r/README", "/etc/passwd", "a\0b", ""] {
+        assert!(one(bad, None).unwrap_err().0.contains("not a path inside"));
+    }
+    // Cut at a line.
+    let p = patch::patch(
+        &w,
+        &base,
+        patch::PatchOptions {
+            max_bytes: 30,
+            ..all
+        },
+    )
+    .unwrap();
+    assert!(p.truncated && text(&p).starts_with("# lb review: diff truncated at 0 bytes"));
+
+    // The directory is gone, the commit is not.
+    let tip = branch_tip(&r, &w.branch).unwrap();
+    let s = text(&patch::patch_between(&r, &base, &tip, all).unwrap());
+    assert!(s.contains("+five\n") && !s.contains("untracked"), "{s}");
+}
+
+/// Git stores any bytes as a name. Taking such a file used to report "nothing to merge".
+#[test]
+fn a_name_that_is_not_utf8_is_refused_when_taken_alone() {
+    let t = Tmp::new("bytes");
+    let r = t.repo("r");
+    let w = create(&r, "b", None, None).unwrap();
+    let repo = Repo::of(&r).unwrap();
+    let blob = g(&r, &["hash-object", "-w", "README"]);
+    // Made in the object store: not every disk can hold such a name.
+    let index = t.0.join("index");
+    let with = |args: &[&str], input: &[u8]| {
+        use std::io::Write as _;
+        let mut c = command(&r);
+        c.env("GIT_INDEX_FILE", &index).args(args);
+        let mut c = c
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(input).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        text(out.stdout)
+    };
+    with(&["read-tree", "HEAD"], b"");
+    let mut info = format!("100644 {blob}\td/\u{fffd}ok\0100644 {blob}\td/caf").into_bytes();
+    info.extend_from_slice(b"\xe9\0");
+    with(&["update-index", "--add", "-z", "--index-info"], &info);
+    let tree = with(&["write-tree"], b"");
+    let tip = g(&r, &["commit-tree", &tree, "-p", "HEAD", "-m", "x"]);
+    g(&r, &["update-ref", &w.branch_ref(), &tip]);
+    let head = g(&r, &["rev-parse", "HEAD"]);
+    let trial_only = |p: &str| {
+        merge_files(
+            &repo,
+            &w,
+            "main",
+            &[p.to_string()],
+            "take",
+            OnConflict::Stop,
+        )
+    };
+    for p in ["d/caf\u{fffd}", "d"] {
+        let e = trial_only(p).unwrap_err().0;
+        assert!(e.contains("not UTF-8"), "{e}");
+    }
+    assert_eq!(g(&r, &["rev-parse", "HEAD"]), head);
+    // A name that really has this character is an ordinary one.
+    let got = trial_only("d/\u{fffd}ok").unwrap();
+    assert!(matches!(got, MergeOutcome::Merged(_)), "{got:?}");
 }

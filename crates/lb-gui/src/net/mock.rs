@@ -160,12 +160,12 @@ impl Mock {
                 let current = current.clone();
                 let got = got.clone();
                 tokio::spawn(async move {
-                    let want = format!("token={}", super::conn::url_encode(&token));
+                    let want = format!("Bearer {token}");
                     let check = move |req: &server::Request, resp: server::Response| {
-                        let ok = req
-                            .uri()
-                            .query()
-                            .is_some_and(|q| q.split('&').any(|kv| kv == want));
+                        let given = req.headers().get("authorization");
+                        // Never in the URL: proxies log those.
+                        let ok = given.is_some_and(|v| v == want.as_str())
+                            && req.uri().query().is_none();
                         if ok {
                             Ok(resp)
                         } else {

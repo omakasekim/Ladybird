@@ -624,3 +624,33 @@ fn unpaired_regional_indicators_at_a_wrapped_row_end() {
     assert!(wraps(&a.term().grid()[Line(0)][..]), "setup");
     assert_same_screen(&a, &b, "RI pair + wrap");
 }
+
+/// A flag or a keycap written into the last column (or at the right margin) with autowrap off
+/// keeps one column. Moved into the row by DCH it was written as a wide one, over its neighbour.
+#[test]
+fn a_cluster_without_room_keeps_its_neighbours() {
+    for input in [
+        "\x1b[?7l01234567 🇰🇷\x1b[3G\x1b[4P\x1b[7Gcde",
+        "\x1b[?69h\x1b[1;4s\x1b[?7labc🇰🇷\x1b[?69l\x1b[1;5Hdefghi",
+        "\x1b[?7l\x1b[44m012345678❤\u{FE0F}\x1b[0m\x1b[1G\x1b[9P\x1b[2Gbc",
+        // Side by side, where one would join the next.
+        "\x1b[?7l\x1b[10G🇷\x1b9\x1b[10G🇰🇷\x1b9\x1b[10G🇰\x1b9\x1b[1Ga",
+        "0123456789a\x1b[?7l\x1b[2;10H🇰🇷\x1b[2;1H\x1b[9P\x1b[2;2Hbc",
+    ] {
+        let (a, b) = round_trip(10, 3, 5, input.as_bytes());
+        assert_same_screen(&a, &b, input);
+        assert_eq!(a.text(true, None), b.text(true, None), "{input:?}");
+    }
+}
+
+/// A cursor saved with DECOM on and a wrap pending: the char that brings the wrap back was
+/// printed after DECOM was reset, which homes the cursor.
+#[test]
+fn saved_pending_wrap_in_origin_mode() {
+    let (a, b) = round_trip(3, 3, 3, b"\x1b[?6h \"F[3D\x1b7S\t\t");
+    assert_same_screen(&a, &b, "saved with DECOM");
+    assert_eq!(
+        a.term().grid().saved_cursor.point,
+        b.term().grid().saved_cursor.point
+    );
+}

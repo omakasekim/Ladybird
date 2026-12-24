@@ -83,6 +83,10 @@ impl ModeState {
         }
         self.rows = rows;
         self.scroll_region = 0..rows;
+        // The left and right margins go too; DECLRMM stays on.
+        self.xt.lr = None;
+        self.xt.wrapped = Vec::new();
+        self.xt.update();
     }
 
     /// Match `Term::set_scrolling_region` (DECSTBM).

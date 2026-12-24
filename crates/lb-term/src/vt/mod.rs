@@ -2,10 +2,10 @@
 
 // Upstream vte style, kept as is to ease diffing against the original.
 #[allow(clippy::manual_is_multiple_of, clippy::collapsible_if)]
-mod ansi;
+pub(crate) mod ansi;
 mod params;
 mod parser;
 
-pub(crate) use ansi::{Processor, RunHandler};
+pub(crate) use ansi::{Ext, Processor, RunHandler};
 
 impl RunHandler for alacritty_terminal::Term<crate::Listener> {}

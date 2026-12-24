@@ -1,8 +1,6 @@
 //! Margins and scrolling: DECSTBM, SU, SD, origin mode (DECOM) and scrolling inside the margins
-//! with text checks (esctest decstbm, su, sd). Left/right margins (DECLRMM, mode 69, and
-//! DECSLRM) are not supported: the cases at the end check xterm's fallback with DECLRMM off,
-//! where `CSI Pl ; Pr s` is SCOSC. esctest variants that only test left/right margins are
-//! covered by those cases.
+//! with text checks (esctest decstbm, su, sd), and left and right margins (DECLRMM, mode 69, and
+//! DECSLRM) with everything that respects them.
 
 use crate::case;
 use crate::esc::*;
@@ -91,48 +89,12 @@ pub fn cases() -> Vec<Case> {
         case!(Margins, Pass, decom_decrqm),
         case!(Margins, Pass, decom_ed_ignores_region),
         // DECLRMM / DECSLRM: not supported.
-        case!(
-            Margins,
-            Unsupported(
-                "left/right margins (DECLRMM, mode 69) are not implemented: DECRQM ?69 answers 0 (not recognized)"
-            ),
-            declrmm_decrqm_not_recognized
-        ),
-        case!(
-            Margins,
-            Unsupported(
-                "left/right margins (DECLRMM, mode 69) are not implemented: CSI ? 69 h is ignored"
-            ),
-            declrmm_set_has_no_effect
-        ),
-        case!(
-            Margins,
-            Unsupported(
-                "DECSLRM is not implemented: with DECLRMM off, CSI Pl ; Pr s is SCOSC as in xterm"
-            ),
-            decslrm_acts_as_scosc
-        ),
-        case!(
-            Margins,
-            Unsupported(
-                "DECSLRM is not implemented: even after CSI ? 69 h, CSI Pl ; Pr s saves the cursor and sets no margins"
-            ),
-            decslrm_after_declrmm_is_still_scosc
-        ),
-        case!(
-            Margins,
-            Unsupported(
-                "left/right margins are not implemented: after CSI ? 69 h and CSI 2;4 s, DCH/ICH/IL/DL/SU still act on full lines"
-            ),
-            decslrm_does_not_limit_editing
-        ),
-        case!(
-            Margins,
-            Unsupported(
-                "left/right margins are not implemented: text written after CSI ? 69 h and CSI 5;10 s wraps at the screen edge"
-            ),
-            decslrm_does_not_limit_wrapping
-        ),
+        case!(Margins, Pass, declrmm_decrqm),
+        case!(Margins, Pass, declrmm_homes_the_cursor),
+        case!(Margins, Pass, decslrm_acts_as_scosc),
+        case!(Margins, Pass, decslrm_after_declrmm_sets_margins),
+        case!(Margins, Pass, decslrm_limits_editing),
+        case!(Margins, Pass, decslrm_limits_wrapping),
     ]
 }
 
@@ -654,27 +616,24 @@ fn decom_ed_ignores_region() {
 
 // ---- DECLRMM / DECSLRM (not supported) --------------------------------------------------
 
-fn declrmm_decrqm_not_recognized() {
+fn declrmm_decrqm() {
     let mut t = Vt::new();
-    assert_eq!(t.decrqm(DECLRMM, true), 0, "DECRQM ?69 says not recognized");
+    assert_eq!(t.decrqm(DECLRMM, true), 2);
+    t.w(decset(DECLRMM));
+    assert_eq!(t.decrqm(DECLRMM, true), 1);
+    t.w(decreset(DECLRMM));
+    assert_eq!(t.decrqm(DECLRMM, true), 2);
 }
 
-fn declrmm_set_has_no_effect() {
+fn declrmm_homes_the_cursor() {
     let mut t = Vt::new();
     prep_five(&mut t);
-    t.w(cup(3, 2));
     let before = t.screen();
-    t.w(decset(DECLRMM));
-    assert_eq!(t.screen(), before);
-    t.assert_cursor(3, 2);
-    assert_eq!(
-        t.decrqm(DECLRMM, true),
-        0,
-        "still not recognized after CSI ? 69 h"
-    );
-    t.w(decreset(DECLRMM));
-    assert_eq!(t.screen(), before);
-    t.assert_cursor(3, 2);
+    for mode in [decset(DECLRMM), decreset(DECLRMM)] {
+        t.w(cup(3, 2)).w(mode);
+        assert_eq!(t.screen(), before);
+        t.assert_cursor(1, 1);
+    }
 }
 
 /// xterm with DECLRMM off: `CSI Pl ; Pr s` is SCOSC (the parameters are ignored).
@@ -686,36 +645,37 @@ fn decslrm_acts_as_scosc() {
     t.assert_cursor(7, 3);
 }
 
-fn decslrm_after_declrmm_is_still_scosc() {
+fn decslrm_after_declrmm_sets_margins() {
     let mut t = Vt::new();
     t.w(decset(DECLRMM)).w(cup(4, 4)).w("\x1b[2;6s");
-    t.assert_cursor(4, 4);
-    t.w(cup(20, 10)).w(SCORC);
-    t.assert_cursor(4, 4);
-    t.w(decreset(DECLRMM));
+    t.assert_cursor(1, 1);
+    t.w(cup(4, 4)).w(cuf(99));
+    t.assert_cursor(6, 4);
+    t.w(CR);
+    t.assert_cursor(2, 4);
+    // Turning the mode off drops them.
+    t.w(decreset(DECLRMM)).w(cup(4, 4)).w(cuf(99));
+    t.assert_cursor(80, 4);
 }
 
-fn decslrm_does_not_limit_editing() {
+fn decslrm_limits_editing() {
     let mut t = Vt::new();
     prep_five(&mut t);
     t.w(decset(DECLRMM)).w("\x1b[2;4s");
     t.w(cup(3, 1)).w(dch(1));
     t.w(cup(3, 2)).w(ich(1));
-    t.w(cup(1, 3)).w(dl(1));
+    t.w(cup(2, 3)).w(dl(1));
     t.w(decreset(DECLRMM));
-    t.assert_rect(1, 1, 6, 4, &["abde  ", "fg hij", "pqrst ", "uvwxy "]);
+    t.assert_rect(1, 1, 5, 5, &["abd e", "fg hj", "kqrso", "pvwxt", "u   y"]);
 }
 
-fn decslrm_does_not_limit_wrapping() {
+fn decslrm_limits_wrapping() {
     let mut t = Vt::new();
     t.w(decset(DECLRMM))
         .w("\x1b[5;10s")
         .w(cup(8, 1))
         .w("abcdef");
     t.w(decreset(DECLRMM));
-    t.assert_rect(8, 1, 13, 1, &["abcdef"]);
-    t.assert_rect(1, 2, 5, 2, &["     "]);
-    t.w(cup(78, 3)).w("wxyz");
-    t.assert_rect(78, 3, 80, 3, &["wxy"]);
-    t.assert_rect(1, 4, 1, 4, &["z"]);
+    t.assert_rect(8, 1, 13, 1, &["abc   "]);
+    t.assert_rect(1, 2, 8, 2, &["    def "]);
 }

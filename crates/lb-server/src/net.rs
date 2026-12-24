@@ -12,7 +12,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
 use lb_proto::frame::{
-    self, FRAME_BINARY, FRAME_JSON, KIND_ACK, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT, KIND_TCP,
+    self, FRAME_BINARY, FRAME_JSON, KIND_ACK, KIND_INPUT, KIND_OUTPUT, KIND_SNAPSHOT,
+    KIND_SNAPSHOT_Z, KIND_TCP,
 };
 use lb_proto::{ErrorCode, Request, RpcError};
 use serde_json::json;
@@ -338,6 +339,11 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
                         );
                     }
                 }
+                Out::SnapshotZ(pane, z) => {
+                    let mut p = Vec::with_capacity(z.len() + 5);
+                    frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut p);
+                    frame::encode_frame(FRAME_BINARY, &p, &mut buf);
+                }
                 Out::Snapshot(pane, s) => {
                     if binary {
                         // Snapshots can be megabytes: write them straight from their buffer.
@@ -444,6 +450,17 @@ impl Head {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+
+    /// Is a header that decides who may connect there twice? Which one counts is anyone's guess
+    /// (a proxy may have checked the other), so such a request is refused.
+    fn ambiguous(&self) -> bool {
+        ["host", "origin", "authorization", "sec-websocket-protocol"]
+            .iter()
+            .any(|n| {
+                let same = |h: &&(String, String)| h.0.eq_ignore_ascii_case(n);
+                self.headers.iter().filter(same).count() > 1
+            })
+    }
 }
 
 async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Head> {
@@ -478,12 +495,17 @@ pub fn parse_head(buf: &[u8], end: usize) -> Option<Head> {
     }
     let target = first.next()?;
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let headers = lines
-        .filter_map(|l| {
-            l.split_once(':')
-                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        })
-        .collect();
+    let mut headers = Vec::new();
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        // `Host : x`, ` Host: x` (a folded line): a proxy may read these another way than we do.
+        if k.is_empty() || k.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return None;
+        }
+        headers.push((k.to_string(), v.trim().to_string()));
+    }
     Some(Head {
         path: path.to_string(),
         query: query.to_string(),
@@ -574,18 +596,39 @@ where
         .await;
         return;
     };
-    if !host_allowed(head.header("host"), loopback) {
+    if head.ambiguous() {
         reply(
             &mut stream,
-            "403 Forbidden",
+            "400 Bad Request",
             "text/plain",
-            "forbidden host\n",
+            "bad request: a header is there twice\n",
         )
         .await;
         return;
     }
+    // A reverse proxy on this machine reaches the loopback listener with the public name in
+    // `Host`. Only the owner's own list says which names those are, and that they are https
+    // (hosts.rs); what the request says about itself is never evidence.
+    let proxied = loopback
+        .then(|| srv.hosts.find(head.header("host")))
+        .flatten();
+    let hidden = loopback && crate::hosts::forwarded(&head.headers);
+    if proxied.is_none() && (hidden || !host_allowed(head.header("host"), loopback)) {
+        reply(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain",
+            "forbidden host\nBehind a reverse proxy? Run `lb share host` on this computer.\n",
+        )
+        .await;
+        return;
+    }
+    // The origin the browser sees: the proxy's, always https, or this listener's own.
+    let (host, secure) = match &proxied {
+        Some(h) => (Some(h.as_str()), true),
+        None => (head.header("host"), secure),
+    };
     if crate::web::is_app_path(&head.path) && crate::web::enabled() {
-        let host = head.header("host");
         let resp = if may_auth {
             let gz = crate::web::accepts_gzip(head.header("accept-encoding"));
             crate::web::response(&head.path, host, secure, gz)
@@ -623,7 +666,7 @@ where
             // The web client at /app is same-origin with this listener (web.rs).
             let web_origin = origin.is_some()
                 && crate::web::enabled()
-                && crate::web::same_origin(origin, head.header("host"), secure);
+                && crate::web::same_origin(origin, host, secure);
             if !web_origin && !origin_allowed(origin, &origins) {
                 reply(
                     &mut stream,
@@ -638,6 +681,17 @@ where
             // subprotocol (`ladybird, lb.token.<token>`), so it never appears in a URL.
             let (proto_token, proto_offered) =
                 crate::web::protocol_token(head.header("sec-websocket-protocol"));
+            // A proxy writes the URLs it is asked for into its log.
+            if proxied.is_some() && query_param(&head.query, "token").is_some() {
+                reply(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"token_in_url","message":"send the token in the Authorization header, not in the URL"}"#,
+                )
+                .await;
+                return;
+            }
             let token = query_param(&head.query, "token")
                 .or(bearer)
                 .or(proto_token)
@@ -690,7 +744,7 @@ where
             let ws =
                 WebSocketStream::from_partially_read(stream, head.rest, Role::Server, Some(cfg))
                     .await;
-            ws_conn(srv, ws, grant).await;
+            ws_conn(srv, ws, grant, proxied).await;
         }
         _ => reply(&mut stream, "404 Not Found", "text/plain", "not found\n").await,
     }
@@ -713,6 +767,11 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
                 Message::text(output_json(pane, &data))
             }
         }
+        Out::SnapshotZ(pane, z) => {
+            let mut payload = Vec::with_capacity(z.len() + 5);
+            frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut payload);
+            Message::binary(payload)
+        }
         Out::Snapshot(pane, s) => {
             if binary {
                 let mut payload = Vec::with_capacity(s.len() + 5);
@@ -725,8 +784,12 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
     }
 }
 
-async fn ws_conn<S>(srv: Arc<Server>, ws: WebSocketStream<S>, grant: Option<crate::share::Grant>)
-where
+async fn ws_conn<S>(
+    srv: Arc<Server>,
+    ws: WebSocketStream<S>,
+    grant: Option<crate::share::Grant>,
+    via: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let conn = srv.new_conn();
@@ -734,9 +797,14 @@ where
         let _ = conn.grant.set(g);
         srv.shares.reaper_kick.notify_one();
     }
+    if let Some(h) = via {
+        let _ = conn.via.set(h);
+        // Removed between the handshake and here: `share.host_remove` did not see this one.
+        crate::share::close_gone_hosts(&srv);
+    }
     let (mux, mut tcp_rx) = TcpMux::new();
     let (mut sink, mut stream) = ws.split();
-    let writer = {
+    let mut writer = {
         let srv = srv.clone();
         let conn = conn.clone();
         tokio::spawn(async move {
@@ -780,7 +848,15 @@ where
             let _ = sink.close().await;
         })
     };
-    while let Some(msg) = stream.next().await {
+    // A connection the server closes (revoked, expired, its proxy name removed) is read no more:
+    // a client that ignores the close frame must not go on giving orders.
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = conn.gone() => break,
+            m = stream.next() => m,
+        };
+        let Some(msg) = msg else { break };
         match msg {
             Ok(Message::Text(t)) => handle_text(&srv, &conn, &mux, t.as_bytes()).await,
             Ok(Message::Binary(b)) => handle_binary(&srv, &conn, &mux, &b).await,
@@ -790,7 +866,13 @@ where
     }
     mux.shutdown();
     srv.drop_conn(&conn);
-    let _ = writer.await;
+    // The close frame goes out if the other side still takes anything.
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 #[cfg(test)]

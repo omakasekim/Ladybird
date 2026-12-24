@@ -21,9 +21,11 @@ use alacritty_terminal::vte::ansi::{CharsetIndex, StandardCharset};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 
+use crate::charset::National;
 use crate::cold::{decode_row, encode_row, get_len, put_len};
 use crate::compact::{Rows, on_primary};
 use crate::graphics::Placement;
+use crate::xterm::SLOTS;
 use crate::{TermEvent, Terminal};
 
 /// Start of the exact part.
@@ -34,13 +36,6 @@ const MAX_RAW: usize = 64 << 20;
 const MAX_CELLS: usize = 16 << 20;
 /// Bound of image positions, far above any scrollback.
 const LINES: i64 = 1 << 30;
-
-const SLOTS: [CharsetIndex; 4] = [
-    CharsetIndex::G0,
-    CharsetIndex::G1,
-    CharsetIndex::G2,
-    CharsetIndex::G3,
-];
 
 /// Same content for every reader (`extra` may be allocated and empty).
 pub(crate) fn cell_eq(a: &Cell, b: &Cell) -> bool {
@@ -128,6 +123,11 @@ pub(crate) struct Patch {
     images: Vec<Placement>,
     /// Kitty image numbers (`I=`): (image id, number), oldest first.
     numbers: Vec<(u32, u32)>,
+    /// `saved_national`, `wrapped` and `saved_modes` (`xterm.rs`). A reader of an older version
+    /// stops before these.
+    national: Option<[[National; 4]; 2]>,
+    wrapped: Vec<usize>,
+    modes: Vec<(u16, bool)>,
 }
 
 impl Patch {
@@ -139,6 +139,9 @@ impl Patch {
             && self.repeat.is_none()
             && self.images.is_empty()
             && self.numbers.is_empty()
+            && self.national.is_none()
+            && self.wrapped.is_empty()
+            && self.modes.is_empty()
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -202,6 +205,18 @@ impl Patch {
         for (id, number) in &self.numbers {
             put_len(&mut o, *id as usize);
             put_len(&mut o, *number as usize);
+        }
+        put_len(&mut o, usize::from(self.national.is_some()));
+        for set in self.national.iter().flatten().flatten() {
+            put_len(&mut o, *set as usize);
+        }
+        put_len(&mut o, self.wrapped.len());
+        for y in &self.wrapped {
+            put_len(&mut o, *y);
+        }
+        put_len(&mut o, self.modes.len());
+        for (mode, on) in &self.modes {
+            put_len(&mut o, usize::from(*mode) << 1 | usize::from(*on));
         }
         o
     }
@@ -296,6 +311,23 @@ impl Patch {
             let mut n = || u32::try_from(get_len(b, pos)).ok();
             p.numbers.push((n()?, n()?));
         }
+        // Nothing more from an older version: every length is then 0.
+        if get_len(b, pos) != 0 {
+            let mut sets = [[National::None; 4]; 2];
+            for set in sets.iter_mut().flatten() {
+                *set = National::from_number(u8::try_from(get_len(b, pos)).ok()?);
+            }
+            p.national = Some(sets);
+        }
+        for _ in 0..get_len(b, pos) {
+            b.get(*pos)?;
+            p.wrapped.push(get_len(b, pos));
+        }
+        for _ in 0..get_len(b, pos) {
+            b.get(*pos)?;
+            let n = get_len(b, pos);
+            p.modes.push((u16::try_from(n >> 1).ok()?, n & 1 != 0));
+        }
         Some(p)
     }
 
@@ -366,6 +398,19 @@ impl Patch {
             t.mode_state.xt.saved_origin = origin;
             t.mode_state.xt.saved_gl = gl;
         }
+        if let Some(national) = self.national {
+            t.mode_state.xt.saved_national = national;
+        }
+        if !self.wrapped.is_empty() && t.mode_state.xt.lr.is_some() {
+            let mut rows = vec![false; self.rows];
+            for y in self.wrapped {
+                if let Some(w) = rows.get_mut(y) {
+                    *w = true;
+                }
+            }
+            t.mode_state.xt.wrapped = rows;
+        }
+        t.mode_state.xt.saved_modes = self.modes;
         if let Some(c) = self.repeat {
             t.parser.set_repeatable(c);
         }
@@ -489,7 +534,16 @@ pub(crate) fn diff(a: &mut Terminal, b: &mut Terminal) -> Patch {
     if saved(a) != saved(b) {
         p.saved = Some(saved(a));
     }
+    if a.mode_state.xt.saved_national != b.mode_state.xt.saved_national {
+        p.national = Some(a.mode_state.xt.saved_national);
+    }
     p
+}
+
+/// Screen rows that wrapped at the right margin.
+fn wrapped_rows(t: &Terminal) -> Vec<usize> {
+    let w = t.mode_state.xt.wrapped.iter().enumerate();
+    w.filter_map(|(y, w)| w.then_some(y)).collect()
 }
 
 /// The exact part for `output` (the bytes that rebuild `t`), empty when they do it all.
@@ -522,6 +576,8 @@ pub(crate) fn header(t: &mut Terminal, drawing: &[&[u8]], len: usize, check: boo
     p.repeat = t.parser.repeatable();
     p.images = t.gfx.unanchored(t.first_stored_line(), t.top_abs(), p.rows);
     p.numbers = t.gfx.numbers();
+    p.wrapped = wrapped_rows(t);
+    p.modes = t.mode_state.xt.saved_modes.clone();
     if p.is_empty() {
         return Vec::new();
     }
@@ -656,6 +712,18 @@ impl Terminal {
         same!("charset in GL", t => t.mode_state.active_charset);
         same!("SGR pixels", t => t.mode_state.xt.sgr_pixels);
         same!("bidi modes", t => t.mode_state.xt.bidi);
+        same!("left and right margins", t => (t.mode_state.xt.lrmm, t.mode_state.xt.lr));
+        same!("rows wrapped at a margin", t => wrapped_rows(t));
+        same!("reverse wraparound", t => {
+            let xt = &t.mode_state.xt;
+            (xt.rev_wrap, xt.rev_wrap_ext)
+        });
+        same!("ISO protection", t => t.mode_state.xt.iso);
+        same!("national sets", t => {
+            let xt = &t.mode_state.xt;
+            (xt.nrc, xt.national, xt.translate, xt.special)
+        });
+        same!("saved modes", t => t.mode_state.xt.saved_modes.clone());
         same!("single shift", t => t.mode_state.xt.single_shift);
         same!("keyboard stacks", t => t.mode_state.xt.kbd.clone());
         same!("sixel display", t => t.gfx.sixel_display);
@@ -684,6 +752,9 @@ impl Terminal {
         }
         if let Some(s) = p.saved {
             return Some(format!("saved origin and charset should be {s:?}"));
+        }
+        if let Some(s) = p.national {
+            return Some(format!("saved national sets should be {s:?}"));
         }
         if numbers {
             same!("line numbers", t => (t.first_abs_line(), t.top_abs(), t.first_stored_line()));

@@ -13,17 +13,8 @@ const SRC: &str = "# Deploy\n\n## Build\n```bash\ncargo build\n```\n\n## Test\n`
 const WIN: Rect = Rect::new(0.0, 0.0, 1200.0, 800.0);
 
 /// A fresh temp dir for one test.
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "lb-gui-runbook-{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp(name: &str) -> lb_common::testdir::TestDir {
+    lb_common::testdir::TestDir::new(&format!("gui-runbook-{name}"))
 }
 
 fn book() -> Runbook {
@@ -308,7 +299,6 @@ fn polls_the_sidecar_only_while_open() {
     c.runbook.close();
     frame(&mut c, &st, &at(30.0));
     assert_eq!(c.runbook.polls, polls);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -453,7 +443,6 @@ fn finds_runnable_runbooks_near_the_pane() {
         "release.md · docs/runbooks/release.md"
     );
     assert!(find(&dir.join("missing")).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

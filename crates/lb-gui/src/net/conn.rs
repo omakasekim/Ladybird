@@ -8,6 +8,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON, KIND_OUTPUT};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message, protocol::WebSocketConfig};
 
 use super::{Endpoint, NetEvent, Outgoing, Shared};
@@ -594,20 +595,6 @@ fn encode_framed(m: Outgoing, out: &mut Vec<u8>) {
 
 // ---------------------------------------------------------------- WebSocket
 
-/// Percent-encode everything but RFC 3986 unreserved characters (the mock server checks tokens with it).
-#[cfg(test)]
-pub(crate) fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 async fn connect_ws(
     url: &str,
     token: &str,
@@ -648,7 +635,13 @@ async fn connect_ws(
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(limit))
         .max_frame_size(Some(limit));
-    let fut = tokio_tungstenite::client_async_with_config(u.with_token(token), io, Some(cfg));
+    let mut req = u.full().into_client_request().map_err(|e| e.to_string())?;
+    if let Some(t) = token {
+        let v = lb_remote::url::bearer(t).map_err(|e| e.to_string())?;
+        let v = v.parse().map_err(|_| "bad token".to_string())?;
+        req.headers_mut().insert("authorization", v);
+    }
+    let fut = tokio_tungstenite::client_async_with_config(req, io, Some(cfg));
     match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
         Err(_) => Err("websocket handshake timed out".into()),
         Ok(Err(tungstenite::Error::Http(resp))) if resp.status() == 401 => {

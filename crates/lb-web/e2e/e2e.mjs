@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { deflateSync } from 'node:zlib';
 import { launch } from './cdp.mjs';
+import { v8 } from './v8.mjs';
 
 const [chrome, root, out] = process.argv.slice(2);
 const bin = (n) => join(root, 'target', 'debug', n);
@@ -32,7 +33,7 @@ const extra = []; // more servers (the reconnect check)
 function hardStop(why) {
   console.log(`FAIL e2e stopped: ${why}`);
   try { browser?.proc.kill('SIGKILL'); } catch { /* gone */ }
-  for (const p of [server, ...extra]) { try { p.kill('SIGTERM'); } catch { /* gone */ } }
+  for (const p of [server, ...extra]) { try { p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM'); } catch { /* gone */ } }
   setTimeout(() => { rmSync(home, { recursive: true, force: true }); process.exit(2); }, 300);
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => hardStop(sig));
@@ -102,6 +103,8 @@ main: try {
   const capture = () => lb('capture', 'demo');
   // LB_E2E_ONLY=v6 runs only the v0.6 checks (quicker while working on them).
   if (process.env.LB_E2E_ONLY === 'v6') { await v6(base, sf, open); break main; }
+  const ctx = { ok, bin, tmp, env, out, chrome, freePort, extra };
+  if (process.env.LB_E2E_ONLY === 'v8') { await v8(ctx); break main; }
 
   // ---- controller (share token) --------------------------------------------------------
   const p = await open(shareUrl);
@@ -210,6 +213,7 @@ main: try {
 
   await v5(base, sf, open);
   await v6(base, sf, open);
+  await v8(ctx);
 
   // ---- TLS: https page, wss socket, same-origin check on the secure scheme ---------------
   {
@@ -245,7 +249,7 @@ main: try {
 } catch (e) {
   ok('e2e ran to the end', false, String(e && e.stack || e));
 } finally {
-  for (const p of extra) p.kill('SIGTERM');
+  for (const p of extra) p.kill(p.spawnfile === chrome ? 'SIGKILL' : 'SIGTERM');
   rmSync(dumps, { recursive: true, force: true });
   await browser?.close().catch(() => {});
   server.kill('SIGTERM');
@@ -384,10 +388,11 @@ async function v5(base, sf, open) {
     await pg.evaluate(() => [...document.querySelectorAll('#tabs .tab')].find((b) => b.textContent.includes('phone'))?.click());
     await pg.waitForFunction(() => window.__lb.ready(), { timeout: 5000 }).catch(() => {});
     await sleep(300);
-    ok('mobile: the key toolbar shows on a touch screen', await pg.$eval('#keys', (e) => !e.hidden && [...e.querySelectorAll('button')].map((b) => b.dataset.k).join(',') === 'Escape,Tab,ctrl,alt,ArrowLeft,ArrowDown,ArrowUp,ArrowRight,|,~,/'));
+    ok('mobile: the key toolbar shows on a touch screen', await pg.$eval('#keys', (e) => !e.hidden && [...e.querySelectorAll('button')].map((b) => b.dataset.k).join(',') === 'Escape,Tab,ctrl,alt,ArrowLeft,ArrowDown,ArrowUp,ArrowRight,|,/,more'));
     const tapKey = (k) => pg.$eval(`#keys button[data-k="${k}"]`, (b) => {
       const r = b.getBoundingClientRect();
       b.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch', clientX: r.left + 2, clientY: r.top + 2 }));
+      b.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerType: 'touch' }));
     });
     const n0 = at('phone');
     await tapKey('Escape'); await tapKey('alt'); await tapKey('|'); await tapKey('ctrl'); await tapKey('ArrowUp');

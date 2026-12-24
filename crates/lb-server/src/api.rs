@@ -25,8 +25,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ("state.get", "All sessions, tabs, layouts and panes", "{}"),
     (
         "conn.binary",
-        "Switch this connection to binary terminal frames",
-        "{}",
+        "Switch this connection to binary terminal frames; `deflate`: snapshots come compressed (`snapshot_z_b64`, binary kind 6)",
+        r#"{"deflate?":"bool (default false)"}"#,
     ),
     (
         "conn.flow",
@@ -265,6 +265,21 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "share.revoke",
         "Delete a share token and close its connections",
         r#"{"id":"share id or label"}"#,
+    ),
+    (
+        "share.hosts",
+        "Names of a reverse proxy the web client may be asked for by (empty: loopback only)",
+        "{}",
+    ),
+    (
+        "share.host_add",
+        "Allow one exact https name of a reverse proxy in front of the loopback listener",
+        r#"{"host":"name[:port]"}"#,
+    ),
+    (
+        "share.host_remove",
+        "Refuse that name again and close the connections that came in by it",
+        r#"{"host":"name[:port]"}"#,
     ),
     (
         "pane.tap",
@@ -536,9 +551,13 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
         // Command blocks ride along (the snapshot has no OSC 133 marks), with the lines that
         // let the client move them into its own line space.
         let blocks: Vec<&lb_term::Block> = term.blocks_iter().rev().take(500).collect();
+        let (key, data) = match conn.deflated(&snap) {
+            Some(z) => ("snapshot_z_b64", B64.encode(z)),
+            None => ("snapshot_b64", B64.encode(&snap)),
+        };
         let msg = json!({ "id": id, "result": {
             "pane": pane,
-            "snapshot_b64": B64.encode(&snap),
+            key: data,
             "blocks": blocks,
             "blocks_first_line": term.first_abs_line(),
             "blocks_bottom_line": term.viewport_to_abs(usize::from(term.rows()).saturating_sub(1)),
@@ -584,7 +603,9 @@ pub async fn call(
             data_call(srv, conn, method, p).await
         }
         "presence.set" | "presence.list" | "share.create" | "share.list" | "share.revoke"
-        | "pane.tap" | "pane.feed" => crate::share::call(srv, conn, method, &p).await,
+        | "share.hosts" | "share.host_add" | "share.host_remove" | "pane.tap" | "pane.feed" => {
+            crate::share::call(srv, conn, method, &p).await
+        }
         "close.undo" => crate::closed::call(srv, method, &p),
         m if m.starts_with("layout.") && crate::workspace::METHODS.iter().any(|x| x.0 == m) => {
             let (srv, m) = (srv.clone(), m.to_string());
@@ -622,7 +643,7 @@ async fn server_call(
             hostname: srv.hostname.clone(),
             home: srv.home.to_string_lossy().into_owned(),
             started_at: srv.started_at,
-            uptime_s: now_s().saturating_sub(srv.started_at),
+            uptime_s: srv.uptime_s(),
             save_error: srv.save.error(),
         })),
         "server.stop" => {
@@ -633,6 +654,9 @@ async fn server_call(
         "conn.binary" => {
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
             c.binary.store(true, Ordering::Relaxed);
+            if let Some(z) = p.get("deflate").and_then(Value::as_bool) {
+                c.deflate.store(z, Ordering::Relaxed);
+            }
             Ok(json!({}))
         }
         "conn.flow" => {

@@ -239,11 +239,18 @@ impl ReviewView {
         x += GRID * 3.0;
         let mut s = String::new();
         let _ = write!(s, "{} → {}", w.branch, w.into);
+        // Not on this machine: said before what may be cut.
+        let on = self.remote.as_ref();
+        let on = on.map_or(String::new(), |r| i18n::f(K::RvOn, &[&r.name]));
         let mut room = right - x - GRID * 2.0;
         for (text, size, weight, color) in [
             (w.title(), FONT, Weight::Medium, t.text),
+            (on.as_str(), FONT_SM, Weight::Regular, t.text),
             (s.as_str(), FONT_SM, Weight::Mono, t.text_muted),
         ] {
+            if text.is_empty() {
+                continue;
+            }
             let lh = cx.m.line_h(cx.p, size, weight);
             let y = r.center_v(lh);
             let w = cx.m.draw_fit(cx.p, x, y, text, size, weight, color, room);
@@ -497,10 +504,13 @@ impl ReviewView {
     fn confirm_dialog(&mut self, cx: &mut Ctx, panel: Rect, c: &Confirm) {
         let t = cx.t;
         cx.p.rect(panel, RADIUS_LG, t.scrim);
-        let d = Self::dialog_rect(panel, 150.0);
+        let (title, body) = self.confirm_text(c);
+        let room = 460.0f32.min(panel.w - 32.0) - 40.0;
+        let lines = cx.m.wrap(cx.p, &body, FONT_SM, Weight::Regular, room, 4);
+        let extra = lines.len().saturating_sub(1) as f32 * 16.0;
+        let d = Self::dialog_rect(panel, 150.0 + extra);
         cx.p.rect(d, RADIUS_LG, t.surface);
         cx.p.border(d, RADIUS_LG, HAIRLINE, t.hairline);
-        let (title, body) = self.confirm_text(c);
         let lh = cx.m.line_h(cx.p, FONT_LG, Weight::Bold);
         cx.m.draw_fit(
             cx.p,
@@ -512,16 +522,18 @@ impl ReviewView {
             t.text,
             d.w - 40.0,
         );
-        cx.m.draw_fit(
-            cx.p,
-            d.x + 20.0,
-            d.y + 22.0 + lh,
-            &body,
-            FONT_SM,
-            Weight::Regular,
-            t.text_muted,
-            d.w - 40.0,
-        );
+        for (i, (a, b)) in lines.iter().enumerate() {
+            cx.m.draw_fit(
+                cx.p,
+                d.x + 20.0,
+                d.y + 22.0 + lh + i as f32 * 16.0,
+                &body[*a..*b],
+                FONT_SM,
+                Weight::Regular,
+                t.text_muted,
+                d.w - 40.0,
+            );
+        }
         let bh = 30.0;
         let ok_label = i18n::t(match c {
             Confirm::Approve => K::RvApprove,
@@ -554,6 +566,15 @@ impl ReviewView {
         }
     }
 
+    /// Says that something happens on another machine, when it does.
+    fn there(&self, mut body: String) -> String {
+        if let Some(r) = &self.remote {
+            body.push(' ');
+            i18n::fmt_into(&mut body, K::RvThere, &[&r.name]);
+        }
+        body
+    }
+
     /// Title and body of the confirmation for `c`.
     pub fn confirm_text(&self, c: &Confirm) -> (String, String) {
         let Some(w) = self.current() else {
@@ -570,14 +591,14 @@ impl ReviewView {
                     body.push(' ');
                     body.push_str(&i18n::f(K::RvConfirmCommit, &[&w.dirty.to_string()]));
                 }
-                (title, body)
+                (title, self.there(body))
             }
             Confirm::Discard => (
                 i18n::f(K::RvConfirmDiscard, &[w.title()]),
-                i18n::f(
+                self.there(i18n::f(
                     K::RvConfirmDiscardBody,
                     &[&w.branch, &w.ahead.to_string(), &w.dirty.to_string()],
-                ),
+                )),
             ),
             Confirm::Send { text, .. } => {
                 (i18n::f(K::RvConfirmSend, &[w.title()]), format!("“{text}”"))

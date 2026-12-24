@@ -80,8 +80,8 @@ dependable way to read such figures from their screens, and it does not estimate
 
 ## Picking
 
-`lb fleet pick ATTEMPT` opens its diff in the review pager. The review overlay in the GUI shows fleet
-worktrees too.
+`lb fleet pick ATTEMPT` opens its diff in the review pager; with `--server` it prints it. The window
+picks, merges and reviews too, see below.
 
 - `--merge` merges its branch into the branch your main checkout was on when the fleet started
   (`--into` for another one), with a merge commit.
@@ -136,13 +136,38 @@ there while a fleet exists.
 | ↑ ↓ | Attempt |
 | ← → | Newer or older fleet |
 | Enter | Review the attempt, or go to its pane while it runs |
-| Tab | The buttons: Clean up, Stop, Merge, Go to pane, Review |
+| Tab | The buttons: Clean up, Stop, Pick files, Merge, Go to pane, Review |
 | Esc | Close |
 
 Merge, stop and clean up ask first. When cleaning up kept something, a second question says what would
-be lost; afterwards the activity list has the command that brings it back. Picking single files and
-`--conflicts leave` are only in the command line. Review reads the worktree on this machine, so it is
-not offered for a fleet on a remote server.
+be lost; afterwards the activity list has the command that brings it back.
+
+**Pick files…** lists what a finished attempt changed. A file that other attempts changed too says so, and
+so does one that is merged already.
+
+| Key | |
+|---|---|
+| ↑ ↓ | File |
+| Space, or a click | Pick it, or not |
+| Enter | Merge the picked files, after a question |
+| Tab | The buttons: Pick all, Back, Merge picked |
+| Esc | Back to the attempts |
+
+They become one commit, as with `--file`. A renamed file counts as one: the old name goes and the new one
+comes. The server names at most 500 files of an attempt; with more, the panel says how many are missing
+and which command takes them.
+
+**Conflicts.** When files conflict nothing is merged, and the panel asks whether to start the merge and
+leave the conflicts to you, as `--conflicts leave` does. The keyboard starts on *Cancel*. If you start it,
+the panel and the activity list say where the merge waits, which files to resolve and how to undo it. The
+attempt is not marked as merged when you then finish it by hand with single files, so *Clean up* keeps it
+and says why.
+
+**Fleets on another server** are reviewed like those on this machine: the overlay says which server it is,
+and approving, asking for changes and discarding happen there. It uses the connection that is open and
+needs no `lb` or git here. The server needs Ladybird 0.8; an older one is named as too old. A diff is cut
+after 2 MiB, and says so. Only attempts of the fleet are listed, not other worktrees of that machine.
+Conflicts can be left from the panel, not from the review.
 
 ## Exit codes
 
@@ -158,7 +183,7 @@ All of them take `--json`.
 ## For agents and scripts
 
 MCP tools: `fleet_run`, `fleet_list`, `fleet_show`, `fleet_compare`, `fleet_pick`, `fleet_stop`,
-`fleet_clean` (docs/mcp.md). Server methods: `fleet.run|list|get|compare|pick|stop|clean`, and the event
+`fleet_clean` (docs/mcp.md). Server methods: `fleet.run|list|get|compare|diff|pick|stop|clean`, and the event
 `fleet.changed {fleet}`. All of them need full access; guests and read-only clients cannot use them.
 
 Tested with real git and small scripts in place of the agent programs, not with the programs

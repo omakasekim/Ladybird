@@ -702,9 +702,7 @@ mod security_tests {
 
     #[test]
     fn planted_repo_config_never_runs_programs() {
-        let dir = std::env::temp_dir().join(format!("lb-gitsec-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = lb_common::testdir::TestDir::new("gitsec");
         if !git(&dir, &["init", "-q", "-b", "main"]) {
             return; // no git on this machine
         }
@@ -748,6 +746,5 @@ mod security_tests {
         // A plain repo is fine.
         assert!(git(&dir, &["config", "--unset", "core.fsmonitor"]));
         assert!(!repo_config_is_risky(&dir));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

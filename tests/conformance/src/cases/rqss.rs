@@ -19,11 +19,7 @@ pub fn cases() -> Vec<Case> {
         case!(Reports, Pass, decrqss_decsca),
         case!(Reports, Pass, decrqss_decslpp_and_decsnls),
         case!(Reports, Pass, decrqss_decscpp),
-        case!(
-            Reports,
-            Unsupported("DECSLRM is not supported: DECRQSS for it is answered as invalid"),
-            decrqss_decslrm_invalid
-        ),
+        case!(Reports, Pass, decrqss_decslrm),
         case!(Reports, Pass, decrqss_unknown_is_invalid),
         case!(Reports, Pass, decrqss_long_request_is_invalid),
         case!(Reports, Pass, decrqss_does_not_disturb_screen),
@@ -111,6 +107,10 @@ fn decrqss_decscl() {
 fn decrqss_decsca() {
     let mut t = Vt::new();
     assert_eq!(rq(&mut t, "\"q"), ok("0\"q"));
+    t.w("\x1b[1\"q");
+    assert_eq!(rq(&mut t, "\"q"), ok("1\"q"));
+    t.w("\x1b[2\"q");
+    assert_eq!(rq(&mut t, "\"q"), ok("0\"q"));
 }
 
 fn decrqss_decslpp_and_decsnls() {
@@ -124,9 +124,11 @@ fn decrqss_decscpp() {
     assert_eq!(rq(&mut t, "$|"), ok("100$|"));
 }
 
-fn decrqss_decslrm_invalid() {
+fn decrqss_decslrm() {
     let mut t = Vt::new();
-    assert_eq!(rq(&mut t, "s"), "\x1bP0$r\x1b\\");
+    assert_eq!(rq(&mut t, "s"), ok("1;80s"));
+    t.w("\x1b[?69h\x1b[5;10s");
+    assert_eq!(rq(&mut t, "s"), ok("5;10s"));
 }
 
 fn decrqss_unknown_is_invalid() {

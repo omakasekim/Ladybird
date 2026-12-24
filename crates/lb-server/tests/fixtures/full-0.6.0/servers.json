@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "servers": [
+    {
+      "name": "far",
+      "transport": "ws",
+      "url": "ws://127.0.0.1:65007/ws",
+      "token": "0aca52200d583deb82e0dd27cf8c4b545c72a72d74f522f832b960b5b05a01c6",
+      "added_at": 1798074196
+    }
+  ]
+}

@@ -181,8 +181,7 @@ mod tests {
 
     #[test]
     fn writes_private_files_and_prunes() {
-        let home = std::env::temp_dir().join(format!("lb-common-crash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::testdir::TestDir::new("common-crash");
         let p = write_report(&home, "ladybird", "r").unwrap();
         assert!(
             p.file_name()
@@ -200,6 +199,5 @@ mod tests {
             write_report(&home, "t", &format!("r{i}")).unwrap();
         }
         assert_eq!(std::fs::read_dir(home.join(DIR)).unwrap().count(), KEEP);
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

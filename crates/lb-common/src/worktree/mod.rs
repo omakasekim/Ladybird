@@ -16,6 +16,7 @@
 
 mod changes;
 mod merge;
+pub mod patch;
 #[cfg(test)]
 mod tests;
 

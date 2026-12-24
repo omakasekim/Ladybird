@@ -6,12 +6,14 @@
 //! See docs/web.md.
 
 pub mod emu;
+pub mod ext;
 pub mod gfx;
 // The emoji grapheme rules and tables, shared with lb_term (which cannot build for wasm).
 #[path = "../../lb-term/src/emoji.rs"]
 mod emoji;
 pub mod keys;
 pub mod mouse;
+pub mod pick;
 
 use emu::Emu;
 use vte::ansi::{Processor, Timeout};
@@ -33,6 +35,9 @@ impl Timeout for SyncFlag {
         self.0
     }
 }
+
+/// Largest snapshot [`WebTerm::feed_deflated`] unpacks (images included).
+const MAX_SNAPSHOT: usize = 256 << 20;
 
 /// One pane's terminal.
 #[wasm_bindgen]
@@ -66,19 +71,53 @@ impl WebTerm {
         // command runs once the parser has caught up to the string's end (the cursor is then
         // where lb_term's is when it runs the same command).
         let mut rest = bytes;
-        while let Some(at) = self.tap.scan(rest, &mut self.emu.gfx.resync) {
-            self.parser.advance(&mut self.emu, &rest[..=at]);
-            let apc = self.tap.take_apc();
-            gfx::apc(&mut self.emu, &apc);
+        while let Some(hit) = self.tap.scan(rest, &mut self.emu.gfx.resync) {
+            let at = match hit {
+                gfx::Hit::Apc(at) => {
+                    self.parser.advance(&mut self.emu, &rest[..=at]);
+                    let apc = self.tap.take_apc();
+                    gfx::apc(&mut self.emu, &apc);
+                    at
+                }
+                // The function's own meaning first, then its final byte for the parser.
+                gfx::Hit::Csi(at) | gfx::Hit::Esc(at) | gfx::Hit::National(at) => {
+                    self.parser.advance(&mut self.emu, &rest[..at]);
+                    // In a synchronized update the parser holds the bytes back.
+                    self.emu.gfx.resync |= self.parser.sync_timeout().pending_timeout();
+                    match hit {
+                        gfx::Hit::Csi(_) => ext::csi(&mut self.emu, self.tap.head(), rest[at]),
+                        gfx::Hit::Esc(_) => ext::esc(&mut self.emu, rest[at]),
+                        _ => self.emu.ext.national = true,
+                    }
+                    self.parser.advance(&mut self.emu, &rest[at..=at]);
+                    self.emu.ext.vpr = false;
+                    self.emu.ext.slrm = false;
+                    at
+                }
+            };
             rest = &rest[at + 1..];
         }
         self.parser.advance(&mut self.emu, rest);
+        let ext = self.emu.ext;
+        self.emu.gfx.resync |= !bytes.is_empty() && (ext.margins.is_some() || ext.lnm);
         if !self.emu.gfx.placements.is_empty() {
             let (first, alt) = (self.emu.first_abs_line(), self.emu.alt_active());
             self.emu.gfx.prune(first, alt);
         }
         if follow {
             self.emu.scroll_to_bottom();
+        }
+    }
+
+    /// Feed a compressed snapshot (raw deflate: `snapshot_z_b64`, binary kind 6). False when it
+    /// is damaged; nothing is fed then.
+    pub fn feed_deflated(&mut self, z: &[u8]) -> bool {
+        match miniz_oxide::inflate::decompress_to_vec_with_limit(z, MAX_SNAPSHOT) {
+            Ok(b) => {
+                self.feed(&b);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -101,7 +140,7 @@ impl WebTerm {
     }
 
     /// True once after a sequence only the server can resolve (sixel, iTerm2, kitty animation
-    /// or relative placements): re-attach the pane for a fresh snapshot.
+    /// or relative placements, and what [`ext`] names): re-attach the pane for a fresh snapshot.
     pub fn gfx_resync(&mut self) -> bool {
         std::mem::take(&mut self.emu.gfx.resync)
     }
@@ -301,6 +340,47 @@ impl WebTerm {
     /// Text of a viewport range (selection copy).
     pub fn text(&self, r0: u16, c0: u16, r1: u16, c1: u16) -> String {
         self.emu.text(r0.into(), c0.into(), r1.into(), c1.into())
+    }
+
+    // Absolute lines (pick.rs) are f64 here: exact up to 2^53, and no BigInt in JavaScript.
+
+    /// Absolute line of viewport row 0.
+    pub fn view_top(&self) -> f64 {
+        let off = if self.emu.alt_active() {
+            0
+        } else {
+            self.emu.display_offset()
+        };
+        (self.emu.screen_top() - off as i64) as f64
+    }
+    /// Absolute line of the cursor.
+    pub fn cursor_line(&self) -> f64 {
+        self.emu.cursor_anchor().0 as f64
+    }
+    /// Text between two absolute positions (end exclusive), wrapped lines joined.
+    pub fn text_abs(&self, l0: f64, c0: u16, l1: f64, c1: u16) -> String {
+        self.emu
+            .text_abs((l0 as i64, c0.into()), (l1 as i64, c1.into()))
+    }
+    /// The address or word at a cell: `[line, col, line, col, is address]`, empty on blanks.
+    pub fn word_at(&self, line: f64, col: u16) -> Vec<f64> {
+        self.emu
+            .word_at(line as i64, col.into())
+            .map_or(Vec::new(), |(a, b, url)| {
+                vec![
+                    a.0 as f64,
+                    a.1 as f64,
+                    b.0 as f64,
+                    b.1 as f64,
+                    f64::from(u8::from(url)),
+                ]
+            })
+    }
+    /// The whole wrapped line at `line`: `[line, col, line, col]`.
+    pub fn line_at(&self, line: f64) -> Vec<f64> {
+        self.emu.line_at(line as i64).map_or(Vec::new(), |(a, b)| {
+            vec![a.0 as f64, a.1 as f64, b.0 as f64, b.1 as f64]
+        })
     }
 }
 

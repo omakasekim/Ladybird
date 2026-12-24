@@ -15,6 +15,7 @@
 //! terminal calls `set_replies(false)` (or ignores them), or the program sees every answer twice.
 
 pub mod bidi;
+mod charset;
 mod cold;
 mod compact;
 mod counting;
@@ -25,10 +26,12 @@ mod grapheme;
 pub mod graphics;
 pub mod input;
 pub mod links;
+mod margins;
 mod modestate;
 mod osc;
 pub mod palette;
 pub mod process;
+mod rect;
 pub mod search;
 mod snapshot;
 pub mod status;

@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -7,10 +6,8 @@ use serde_json::{Value, json};
 use crate::*;
 
 /// Temp LADYBIRD_HOME with the given files.
-fn home(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lb-config-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+fn home(name: &str, files: &[(&str, &str)]) -> lb_common::testdir::TestDir {
+    let dir = lb_common::testdir::TestDir::new(&format!("config-test-{name}"));
     for (f, src) in files {
         let p = dir.join(f);
         if let Some(parent) = p.parent() {

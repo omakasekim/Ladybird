@@ -60,16 +60,11 @@ impl WsUrl {
         }
     }
 
-    /// Full URL with the token appended as a query parameter (percent-encoded).
-    pub fn with_token(&self, token: Option<&str>) -> String {
+    /// The full URL. Never with the token in it: URLs end up in the logs of proxies. The token
+    /// goes in the `Authorization` header ([`bearer`]).
+    pub fn full(&self) -> String {
         let scheme = if self.tls { "wss" } else { "ws" };
-        let mut s = format!("{scheme}://{}{}", self.host_port(), self.path);
-        if let Some(t) = token {
-            s.push(if s.contains('?') { '&' } else { '?' });
-            s.push_str("token=");
-            s.push_str(&percent_encode(t));
-        }
-        s
+        format!("{scheme}://{}{}", self.host_port(), self.path)
     }
 
     /// The rule every client follows: a token never goes over plain ws:// to a non-loopback host.
@@ -126,16 +121,13 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-pub fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
+/// The `Authorization` header value that carries a token. `Err` for one that cannot be in a
+/// header (no token of ours is like that: a typo, or a pasted line break).
+pub fn bearer(token: &str) -> Result<String> {
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("the token has characters no token has");
     }
-    out
+    Ok(format!("Bearer {token}"))
 }
 
 #[cfg(test)]
@@ -157,10 +149,9 @@ mod tests {
             ("::1", 7, "/ws?x=1")
         );
         assert_eq!(u.host_port(), "[::1]:7");
-        assert_eq!(
-            u.with_token(Some("a b")),
-            "wss://[::1]:7/ws?x=1&token=a%20b"
-        );
+        assert_eq!(u.full(), "wss://[::1]:7/ws?x=1");
+        assert_eq!(bearer("lbs_ab").unwrap(), "Bearer lbs_ab");
+        assert!(bearer("a b").is_err() && bearer("a\r\nX: y").is_err() && bearer("").is_err());
         assert!(WsUrl::parse("ftp://x", 1).is_err());
         assert!(WsUrl::parse("ws://h:99999", 1).is_err());
         assert!(WsUrl::parse("ws://:1", 1).is_err());

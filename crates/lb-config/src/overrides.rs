@@ -456,12 +456,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn temp_home(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lb-config-overrides-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_home(name: &str) -> lb_common::testdir::TestDir {
+        lb_common::testdir::TestDir::new(&format!("config-overrides-{name}"))
     }
 
     #[test]
@@ -483,8 +479,6 @@ mod tests {
         // Infinite loop stopped by watchdog.
         fs::write(h.join(FILENAME), "while true do end").unwrap();
         assert!(read(&h).is_empty());
-
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -503,7 +497,6 @@ mod tests {
         // Removing a key is a write too.
         assert!(set(&h, "theme", Value::Null).is_err());
         assert_eq!(fs::read_to_string(h.join(FILENAME)).unwrap(), broken);
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -516,7 +509,6 @@ mod tests {
             }
         });
         assert_eq!(read(&h).len(), 16);
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[cfg(unix)]
@@ -539,7 +531,6 @@ mod tests {
                 .contains("Ladybird Day")
         );
         let _ = fs::remove_dir_all(&h);
-        let _ = fs::remove_dir_all(&dot);
     }
 
     #[test]
@@ -603,7 +594,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&h);
-        let _ = fs::remove_dir_all(&h2);
     }
 
     #[test]
@@ -629,8 +619,6 @@ mod tests {
         assert_eq!(m["weird-key"], json!(tricky));
         assert_eq!(m["local"], json!("keyword key"));
         assert_eq!(m["123"], json!("digit key"));
-
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -647,8 +635,6 @@ mod tests {
         assert_eq!(after.as_slice(), orig);
         // init.lua and settings.lua, no temp file left behind.
         assert_eq!(fs::read_dir(&h).unwrap().count(), 2);
-
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -661,6 +647,5 @@ mod tests {
         .unwrap();
         let m = read(&h);
         assert_eq!(m["font"], json!({ "size": 14, "ligatures": true }));
-        let _ = fs::remove_dir_all(&h);
     }
 }

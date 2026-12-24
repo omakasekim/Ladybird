@@ -5,7 +5,7 @@
 //! - [`ssh`]: the ssh command lines that start or find `ladybirdd` remotely and forward its socket.
 //! - [`url`]: ws:// and wss:// endpoint parsing, and the "never send a token in clear text" rule.
 //! - [`native`] (feature `ssh`): the native russh client behind `lb ssh` and SSH domains, with
-//!   [`ssh_config`], [`known_hosts`] (strict) and [`release`] (local tarballs for remote installs).
+//!   [`ssh_config`], [`keyfile`], [`known_hosts`] (strict) and [`release`] (local tarballs for remote installs).
 //!
 //! The OpenSSH path ([`ssh`]) leaves auth to ssh. The native path reads identity files and talks
 //! to ssh-agent, and never logs or prints key material.
@@ -14,6 +14,8 @@
 pub mod client;
 #[cfg(feature = "tokio")]
 pub mod forward;
+#[cfg(feature = "ssh")]
+pub mod keyfile;
 pub mod known_hosts;
 #[cfg(feature = "ssh")]
 pub mod native;

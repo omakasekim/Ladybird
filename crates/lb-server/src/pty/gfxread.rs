@@ -301,8 +301,7 @@ mod tests {
 
     #[test]
     fn file_transmission_then_text_stays_in_order() {
-        let dir = std::env::temp_dir().join(format!("lb-gfxread-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = lb_common::testdir::TestDir::new("gfxread");
         let file = dir.join("img.png");
         let png = tiny_png();
         std::fs::write(&file, &png).unwrap();
@@ -334,7 +333,6 @@ mod tests {
         assert!(!rt.push_pty(Bytes::from_static(b"E"), 7));
         got(&c, &mut acc);
         assert!(acc.ends_with(b"BCDE"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

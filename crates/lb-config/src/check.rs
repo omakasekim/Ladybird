@@ -368,11 +368,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_home(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lb-config-check-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+    fn temp_home(name: &str, files: &[(&str, &str)]) -> lb_common::testdir::TestDir {
+        let dir = lb_common::testdir::TestDir::new(&format!("config-check-{name}"));
         for (f, src) in files {
             fs::write(dir.join(f), src).unwrap();
         }
@@ -386,7 +383,6 @@ mod tests {
         assert!(r.ok(), "{r:?}");
         assert!(r.errors.is_empty());
         assert!(r.warnings.is_empty());
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -461,7 +457,6 @@ mod tests {
         );
         // Deterministic across runs.
         assert_eq!(r, check(&h));
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -513,7 +508,6 @@ mod tests {
                 .any(|w| w.contains("\"j\" (tab.next) has no cmd/ctrl/alt")),
             "{r:?}"
         );
-        let _ = fs::remove_dir_all(&h);
     }
 
     #[test]
@@ -533,15 +527,12 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("settings.lua:1: settings boom"))
         );
-        let _ = fs::remove_dir_all(&h);
     }
 
     /// Mistakes that load fine and do nothing.
     #[test]
     fn silent_mistakes_are_reported() {
-        let dir = std::env::temp_dir().join(format!("lb-check-silent-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = lb_common::testdir::TestDir::new("check-silent");
         let run = |src: &str| {
             std::fs::write(dir.join("init.lua"), src).unwrap();
             check(&dir)
@@ -575,6 +566,5 @@ mod tests {
         let good = r#"ladybird.set { font = { weight = 300, size = 14 }, text = { bidi = "off" } }
             for _, e in ipairs { "*", "notify", "pane.attention" } do ladybird.on(e, function() end) end"#;
         assert_eq!(run(good).warnings, Vec::<String>::new());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

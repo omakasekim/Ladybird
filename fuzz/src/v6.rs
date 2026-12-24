@@ -151,3 +151,41 @@ pub fn ssh_config(data: &[u8]) {
     let _ = lb_remote::known_hosts::blob_algorithm(data);
     let _ = lb_remote::known_hosts::fingerprint(data);
 }
+
+/// Private key files (lb-remote `keyfile`, v0.8). The first byte picks the kind of file, the second
+/// the cipher named in it; the rest is the DER inside, or the whole text. Oracles: no panic, and an
+/// answer that needs no passphrase is the same twice.
+pub fn key_file(data: &[u8]) {
+    use base64::Engine as _;
+    use lb_remote::keyfile::{KeyFileError, read};
+    let mut b = crate::Bytes::new(data);
+    let (kind, cipher) = (b.u8(), b.u8());
+    let rest = data.get(2..).unwrap_or_default();
+    // Nobody waits for the key derivation of these two: how long it takes is up to the file.
+    let (label, slow) = match kind % 6 {
+        0 => ("PRIVATE KEY", false),
+        1 => ("EC PRIVATE KEY", false),
+        2 => ("RSA PRIVATE KEY", false),
+        3 => ("ENCRYPTED PRIVATE KEY", true),
+        4 => ("OPENSSH PRIVATE KEY", true),
+        _ => ("", true),
+    };
+    let text = if label.is_empty() {
+        String::from_utf8_lossy(rest).into_owned()
+    } else {
+        let head = match cipher % 6 {
+            0 => "DEK-Info: AES-128-CBC,00112233445566778899aabbccddeeff\n",
+            1 => "DEK-Info: AES-192-CBC,00112233445566778899aabbccddeeff\n",
+            2 => "DEK-Info: AES-256-CBC,00112233445566778899aabbccddeeff\n",
+            3 => "DEK-Info: DES-EDE3-CBC,0011223344556677\n",
+            _ => "",
+        };
+        let body = base64::engine::general_purpose::STANDARD.encode(rest);
+        format!("-----BEGIN {label}-----\n{head}{body}\n-----END {label}-----\n")
+    };
+    let show = |r: Result<_, KeyFileError>| r.map(|_| ()).map_err(|e| e.to_string());
+    assert_eq!(show(read(&text, None)), show(read(&text, None)));
+    if !slow {
+        let _ = read(&text, Some("passphrase"));
+    }
+}

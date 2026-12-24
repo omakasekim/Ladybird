@@ -369,7 +369,7 @@ fn resume(a: &mut Attempt) {
     a.state = State::Running;
     a.reason = None;
     a.finished_at = None;
-    a.since_ms = Some(now_ms());
+    a.begin();
 }
 
 fn begin_check(fleet: &str, a: &mut Attempt) -> Job {
@@ -439,7 +439,7 @@ fn launch(srv: &Arc<Server>, fleet: &str, attempt: &str) {
                 a.started_at = Some(now_ms() / 1000);
                 if a.state == State::Starting {
                     a.state = State::Running;
-                    a.since_ms = Some(now_ms());
+                    a.begin();
                     a.live.deadline = limit.map(|t| Instant::now() + Duration::from_secs_f64(t));
                 } else {
                     // Stopped in the meantime.

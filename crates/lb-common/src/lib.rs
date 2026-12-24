@@ -12,6 +12,8 @@ pub mod hash;
 pub mod open;
 pub mod runbook;
 pub mod settings;
+#[doc(hidden)]
+pub mod testdir;
 pub mod time;
 pub mod worktree;
 

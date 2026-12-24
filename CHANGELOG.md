@@ -2,6 +2,69 @@
 
 All notable changes to Ladybird. Versioning: 0.0.X for fixes, 0.X.0 for features.
 
+## 0.8.0 (2026-12-24)
+
+### Browser and sharing
+- **Behind a reverse proxy.** `lb share host add mac.tail1234.ts.net` lets a proxy with a real certificate,
+  such as `tailscale serve`, stand in front of the server. Closed by default, exact https names only.
+  `lb share create --web` then prints links with that name.
+- **On a phone**: press and hold to select, with Copy, Open link and Paste; a second key row with Paste, home,
+  end, page keys and F1 to F12; repeating arrows; a button back to the live end; scrolling no longer brings up
+  the keyboard.
+- **For screen readers and the keyboard**: the screen as text, new output announced, tabs that say their state,
+  and Ctrl+Shift+F6 to leave the terminal.
+- **After sleep and on bad links**: a connection that died silently is replaced within seconds, snapshots are
+  compressed, a flood no longer delays ctrl+c by megabytes, and the cached app starts when the page does not load.
+- Double-click selects a word, triple-click a line, and cmd or ctrl+click opens a link. A selection stays on its
+  text while output scrolls. The page is in Korean or English.
+- `lb`, the window and the browser no longer put tokens in URLs, where a proxy would log them.
+- Fixed: a server restarting behind a proxy (502) made the browser forget a remembered link.
+- Fixed: a connection closed by the server, after a share was revoked, was still read if the client ignored it.
+- Fixed: soft reset, LNM and shifts of G2 and G3 looked wrong in the browser until the next snapshot.
+
+### Fleets
+- **Pick single files in the window.** *Pick files…* in the fleet panel lists what an attempt changed, says
+  which files other attempts changed too, and merges the ones you mark as one commit. It was only
+  `lb fleet pick --file`.
+- **Leave conflicts in the window.** When a merge conflicts, the panel offers to start it and leave the
+  conflicts to you, and says where it waits and how to undo it.
+- **Review attempts on a remote server.** The review overlay reads, merges and discards them there, over the
+  open connection. Needs 0.8 on the server. New method `fleet.diff`; `lb --server … fleet pick` prints the
+  diff too.
+- Fixed: git settings such as `diff.noprefix` or `diff.mnemonicPrefix` broke the paths in reviews.
+- Fixed: picking a file whose name is not UTF-8 said that there was nothing to merge. It is refused with the
+  reason now.
+- Fixed: a diff with absurd line numbers could overflow the line counters of the review.
+
+### Terminal
+- **Left and right margins** (DECLRMM/DECSLRM). Everything that scrolls, wraps, edits or moves the cursor
+  respects them, so a program can scroll one of two side-by-side windows without redrawing it.
+- **Protected cells and rectangles**: DECSCA, SPA/EPA, selective erase, and erase, fill and copy of a
+  rectangle; insert and delete column, back and forward index.
+- Reverse wraparound (modes 45 and 1045), saving and restoring private modes, the UK and eleven national
+  character sets. All of it survives detaching, restarts and compressed scrollback.
+- `lb attach` puts margins, protection and character sets of the outer terminal back when it ends.
+- Fixed: clearing the screen with a full scrollback left images on its first rows.
+- Fixed: a flag or keycap without room for two columns could overwrite its neighbour when a pane was attached.
+- Fixed: a cursor saved in origin mode at the end of a wrapped line could leave a stray character at the top left
+  of an attached terminal.
+- Fixed: `#` colours of a wrong length were accepted, an OSC 4 with eight or more colours was dropped, and
+  `rgbi:` colours were ignored.
+
+### Reliability
+- `lb ssh` reads encrypted ECDSA and RSA keys in the older PEM and PKCS#8 formats, as written by macOS's
+  `ssh-keygen -m PEM` and `-m PKCS8`. They had to be converted first.
+- Fixed: when the computer's clock was changed, a running plan task could fail with "timed out" or lose its
+  time limit, and fleets showed a wrong working time.
+- Fixed: `lb history --here` found nothing in a directory reached through a symlink, such as `/tmp` on a
+  Mac, and `--cwd .` looked in the server's directory instead of yours.
+- Fixed: with a git older than 2.40, as on Debian 12, taking a file of an attempt that was there already said
+  that the cherry-pick failed.
+- Fixed: the saved text of a pane that was closed while it was being saved could stay on the disk until the
+  next start of the server.
+- Tested with homes written by the real 0.6.0, 0.7.0 and 0.7.1, with 1000 simulated days on one server and
+  with 300 panes.
+
 ## 0.7.1 (2026-12-23)
 
 - Fixed: a share with an end could last longer when the computer's clock was set back while no server

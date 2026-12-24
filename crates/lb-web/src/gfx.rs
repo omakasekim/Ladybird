@@ -1017,7 +1017,27 @@ enum TapState {
     DcsHead,
     DcsBody,
     Osc,
+    /// After `ESC [`, until the final byte.
+    Csi,
+    /// After `ESC (` to `ESC +`, until the final byte.
+    Scs,
 }
+
+/// Where [`Tap::scan`] stopped, as an index into its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// The byte that ends an APC string (the ESC); see [`Tap::take_apc`].
+    Apc(usize),
+    /// The final byte of a CSI for `ext::csi`; what came before it is [`Tap::head`].
+    Csi(usize),
+    /// The final byte of an escape for `ext::esc`.
+    Esc(usize),
+    /// The final byte of an SCS with a national set.
+    National(usize),
+}
+
+/// Longest CSI kept; the functions looked for are shorter.
+const MAX_CSI: usize = 128;
 
 /// Follows `vte`'s view of string boundaries closely enough to find APC strings (kitty), DCS
 /// `q` (sixel) and OSC 1337 (iTerm2) in the stream; the bytes still all go to `vte`, which
@@ -1031,10 +1051,10 @@ pub struct Tap {
 }
 
 impl Tap {
-    /// Scan `bytes`; returns the index of the byte that ends an APC string (the ESC, CAN or
-    /// SUB), so the caller can let the parser catch up to it and then run the command. Call
-    /// again with the rest. `resync` is set for sixel and iTerm2 sequences.
-    pub fn scan(&mut self, bytes: &[u8], resync: &mut bool) -> Option<usize> {
+    /// Scan `bytes` up to the next thing the caller has to run itself, once the parser has
+    /// caught up to it. Call again with the rest. `resync` is set for sixel and iTerm2
+    /// sequences, and for colours vte reads differently from lb_term.
+    pub fn scan(&mut self, bytes: &[u8], resync: &mut bool) -> Option<Hit> {
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
@@ -1059,12 +1079,69 @@ impl Tap {
                         self.state = TapState::Osc;
                         self.head.clear();
                     }
+                    b'[' => {
+                        self.state = TapState::Csi;
+                        self.head.clear();
+                    }
+                    b'('..=b'+' => {
+                        self.state = TapState::Scs;
+                        self.head.clear();
+                    }
+                    b'6' | b'9' | b'N' | b'O' | b'V' | b'W' | b'n' | b'o' => {
+                        self.state = TapState::Ground;
+                        return Some(Hit::Esc(i));
+                    }
                     0x1b => {}
                     0x18 | 0x1a => self.state = TapState::Ground,
                     // C0 controls execute without leaving the escape state (vte).
                     0x00..=0x1f => {}
                     // Intermediates, then a final byte: an ordinary escape, never a string.
                     _ => self.state = TapState::Ground,
+                },
+                TapState::Csi => {
+                    let rest = &bytes[i..];
+                    let end = rest
+                        .iter()
+                        .position(|&b| matches!(b, 0x40..=0x7e | 0x1b | 0x18 | 0x1a));
+                    let part = &rest[..end.unwrap_or(rest.len())];
+                    let Some(k) = end else {
+                        let room = MAX_CSI.saturating_sub(self.head.len());
+                        self.head.extend_from_slice(&part[..part.len().min(room)]);
+                        return None;
+                    };
+                    i += k;
+                    let last = bytes[i];
+                    self.state = if last == 0x1b {
+                        TapState::Esc
+                    } else {
+                        TapState::Ground
+                    };
+                    // Nearly always the whole CSI is here and is nothing special: no copy.
+                    if last >= 0x40
+                        && if self.head.is_empty() {
+                            crate::ext::wants_csi(part, last)
+                        } else {
+                            self.head.extend_from_slice(part);
+                            crate::ext::wants_csi(&self.head, last)
+                        }
+                    {
+                        if self.head.is_empty() {
+                            self.head.extend_from_slice(part);
+                        }
+                        return Some(Hit::Csi(i));
+                    }
+                }
+                TapState::Scs => match b {
+                    0x1b => self.state = TapState::Esc,
+                    0x18 | 0x1a => self.state = TapState::Ground,
+                    0x20..=0x2f => self.head.push(b),
+                    0x30..=0x7e => {
+                        self.state = TapState::Ground;
+                        if !self.head.is_empty() || !matches!(b, b'B' | b'0') {
+                            return Some(Hit::National(i));
+                        }
+                    }
+                    _ => {}
                 },
                 TapState::Apc => {
                     let rest = &bytes[i..];
@@ -1087,7 +1164,7 @@ impl Tap {
                         TapState::Ground
                     };
                     if term == 0x1b && !self.apc_overflow {
-                        return Some(at);
+                        return Some(Hit::Apc(at));
                     }
                     self.apc.clear();
                     i = at;
@@ -1119,10 +1196,16 @@ impl Tap {
                     }
                 },
                 TapState::Osc => match b {
-                    0x07 | 0x18 | 0x1a => self.state = TapState::Ground,
-                    0x1b => self.state = TapState::Esc,
+                    0x07 | 0x18 | 0x1a | 0x1b => {
+                        *resync |= colour_differs(&self.head);
+                        self.state = if b == 0x1b {
+                            TapState::Esc
+                        } else {
+                            TapState::Ground
+                        };
+                    }
                     _ => {
-                        if self.head.len() < 6 {
+                        if self.head.len() < 64 {
                             self.head.push(b);
                             // `1337;F…` (File=, FilePart=, FileEnd) and `1337;MultipartFile=`.
                             if self.head.len() == 6
@@ -1140,10 +1223,31 @@ impl Tap {
         None
     }
 
+    /// The CSI that `scan` just reported, without its introducer and final byte.
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
     /// The APC string that `scan` just reported.
     pub fn take_apc(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.apc)
     }
+}
+
+/// Does an OSC 4/10/11/12 set a colour that lb_term reads differently from vte: `rgbi:`, or `#`
+/// and `rgb:` with a bad length or sign?
+fn colour_differs(osc: &[u8]) -> bool {
+    let mut parts = osc.split(|b| *b == b';');
+    matches!(parts.next(), Some(b"4" | b"10" | b"11" | b"12"))
+        && parts.any(|p| match p {
+            [b'#', hex @ ..] => {
+                !matches!(hex.len(), 3 | 6 | 9 | 12) || !hex.iter().all(u8::is_ascii_hexdigit)
+            }
+            _ => {
+                p.starts_with(b"rgbi:")
+                    || (p.starts_with(b"rgb:") && p.iter().any(|b| b"+-".contains(b)))
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1172,7 +1276,7 @@ mod tests {
         let mut rs = false;
         assert_eq!(t.scan(b"hi\x1b_Ga=t;AA", &mut rs), None);
         let at = t.scan(b"AA\x1b\\x", &mut rs).unwrap();
-        assert_eq!(at, 2);
+        assert_eq!(at, Hit::Apc(2));
         assert_eq!(t.take_apc(), b"Ga=t;AAAA");
         // The rest after the ESC continues in Esc state.
         assert_eq!(t.scan(b"\\x", &mut rs), None);

@@ -752,6 +752,9 @@ pub fn read_only(method: &str) -> bool {
             | "presence.set"
             | "presence.list"
             | "share.create"
+            | "share.hosts"
+            | "share.host_add"
+            | "share.host_remove"
             | "share.ls"
             | "share.revoke"
             | "pane.resize"
@@ -1034,11 +1037,8 @@ mod tests {
         }
     }
 
-    fn tmp_home(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("lb-journal-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp_home(tag: &str) -> lb_common::testdir::TestDir {
+        lb_common::testdir::TestDir::new(&format!("journal-{tag}"))
     }
 
     #[test]
@@ -1078,7 +1078,6 @@ mod tests {
         std::fs::write(&jp, &bytes).unwrap();
         let l = load(&home).unwrap();
         assert_eq!(l.replayed, 0);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -1152,6 +1151,5 @@ mod tests {
         assert!(!home.join(SNAPSHOT).exists() && !home.join(JOURNAL).exists());
         // No state at all: a first start.
         assert!(load(&home).is_none());
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

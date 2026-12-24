@@ -203,6 +203,8 @@ impl App {
                 history_failed(&mut self.state.history, &e.message);
                 self.redraw();
             }
+        } else if let Pending::Review(id) = pending {
+            self.review_refused(server, id, e.message);
         } else if matches!(pending, Pending::Fleets) {
             // Servers before 0.7 have none ("unknown method").
             self.fleets_listed(server, None);
@@ -498,6 +500,7 @@ impl App {
             Pending::AgentLines => self.agent_lines(server, &v),
             Pending::Fleets => self.fleets_listed(server, Some(&v)),
             Pending::FleetCompare => self.fleet_compared(server, &v),
+            Pending::Review(id) => self.review_answered(server, id, v),
             Pending::Fleet(r) => self.fleet_done(r, &v),
             Pending::Close(name) => self.closed(server, &name, &v),
             Pending::Undo => self.reopened(server, &v),

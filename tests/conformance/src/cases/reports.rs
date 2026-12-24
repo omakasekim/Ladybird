@@ -59,13 +59,7 @@ pub fn cases() -> Vec<Case> {
         case!(Reports, Pass, decdsr_xterm_locator_status),
         case!(Reports, Pass, decdsr_locator_type),
         case!(Reports, Pass, decdsr_decmsr),
-        case!(
-            Reports,
-            KnownFail(
-                "DECCKSR answers with Pid 1 whatever was asked: the ('n', [b'?']) arm in crates/lb-term/src/vt/ansi.rs passes only the first parameter to dec_device_status, and xterm.rs hard-codes DCS 1 ! ~ 0000 ST; xterm echoes the request id"
-            ),
-            decdsr_deccksr
-        ),
+        case!(Reports, Pass, decdsr_deccksr),
         case!(Reports, Pass, decdsr_data_integrity),
         case!(Reports, Pass, decdsr_multiple_session_status),
         case!(

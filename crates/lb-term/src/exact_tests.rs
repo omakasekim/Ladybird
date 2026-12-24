@@ -363,3 +363,194 @@ fn a_client_with_less_scrollback_shows_the_same_screen() {
         assert_eq!(a.cursor(), b.cursor(), "limit {limit}");
     }
 }
+
+/// The state of a VT420 and xterm: margins, protection, national sets, saved modes.
+#[test]
+fn margins_protection_and_sets() {
+    let m = "\x1b[?69h\x1b[3;7s";
+    for (input, then) in [
+        (format!("text{m}\x1b[2;3Habcdefg"), "hij\n\n\n\n"),
+        (format!("{m}\x1b[2;3Habcde"), "f"),
+        (format!("{m}\x1b[2;4r\x1b[?6h\x1b[2;2Hx"), "\x1b[Hy\x1b[6n"),
+        // Left and right of the margins in DECOM, where CUP does not reach.
+        (
+            format!("\x1b[2;2H\x1b7{m}\x1b[?6h\x1b8\x1b[?6h\x1b[?6l"),
+            "z",
+        ),
+        (format!("\x1b[?6h\x1b[2;9H\x1b7{m}\x1b8"), "z\x1b[6n"),
+        (
+            format!("{m}\x1b[?45h\x1b[1;3Habcdefgh\x1b[2;3H"),
+            "\x08X\x1b[?69l",
+        ),
+        (
+            "\x1b[1\"qab\x1b[31mcd\x1b[\"qef".to_owned(),
+            "g\x1b[?2J\x1b[31mh",
+        ),
+        ("\x1b[1\"qab \x1b[m".to_owned(), "g\x1b[\"q \x1b[?2J"),
+        ("a\x1bVb".to_owned(), "c\x1bWd\x1b[2K"),
+        ("a\x1bVb\x1bWc".to_owned(), "\x1b[2J"),
+        ("\x1b[1\"qa\x1b7\x1b[\"qb".to_owned(), "\x1b8c\x1b[?2K"),
+        ("\x1b(A#\x1b)K\x1b[?42h\x0e".to_owned(), "#[\x0f#["),
+        (
+            "\x1b(K\x1b[?42h[\x1b7\x1b(B[".to_owned(),
+            "[\x1b8[\x1b[?42l[",
+        ),
+        (
+            "\x1b(R\x1b[?42h\x1b7\x1b(Z\x1b[?1049h\x1b(A\x1b7\x1b(=".to_owned(),
+            "#\x1b8#\x1b[?1049l#\x1b8#",
+        ),
+        (
+            "\x1b[?47h\x1b(A\x1b7\x1b(B\x1b[?47l".to_owned(),
+            "\x1b[?47h\x1b8#",
+        ),
+        (
+            "\x1b[?7l\x1b[?7;25;1000s\x1b[?7h\x1b[?25l\x1b[?1000h".to_owned(),
+            "\x1b[?7;25;1000r",
+        ),
+    ] {
+        copy_then(10, 6, input.as_bytes(), then.as_bytes());
+    }
+    // The bytes alone do it for a program that was only inside margins.
+    let mut t = Terminal::new(10, 6, 50);
+    t.feed(format!("text{m}\x1b[2;4r\x1b[2;3H\x1b[1\"qab\x1b(A\x1b[?42;45h").as_bytes());
+    let s = t.snapshot();
+    assert!(!s.starts_with(HEAD), "{}", escape(&s));
+    // An exact part from before this state existed.
+    let old = Patch {
+        cols: 10,
+        rows: 6,
+        repeat: Some('x'),
+        ..Patch::default()
+    };
+    let raw = old.encode();
+    let old = Patch::decode(&raw[..raw.len() - 3]).expect("a shorter exact part");
+    assert!(old.national.is_none() && old.wrapped.is_empty() && old.modes.is_empty());
+    assert_eq!(old.repeat, Some('x'));
+}
+
+/// Random programs that use all of it, cut anywhere: the copy is the same and stays so.
+#[test]
+fn random_programs_with_margins_and_rectangles() {
+    const PARTS: &[&str] = &[
+        "abc",
+        "한",
+        "x y",
+        "❤\u{FE0F}",
+        "🇰",
+        "\r\n",
+        "\n",
+        "\t",
+        "\x08",
+        "\r",
+        "#[~",
+        "\x1b[?69h",
+        "\x1b[?69l",
+        "\x1b[2;5s",
+        "\x1b[3;8s",
+        "\x1b[4s",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[2;4r",
+        "\x1b[r",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[1\"q",
+        "\x1b[\"q",
+        "\x1bV",
+        "\x1bW",
+        "\x1b[?J",
+        "\x1b[?1J",
+        "\x1b[?2J",
+        "\x1b[?K",
+        "\x1b[?1K",
+        "\x1b[J",
+        "\x1b[2J",
+        "\x1b[K",
+        "\x1b[2X",
+        "\x1b[1;2;3;5$z",
+        "\x1b[2;2;3;6${",
+        "\x1b[42;2;2;3;4$x",
+        "\x1b[1;1;2;4;1;2;3$v",
+        "\x1b[2;3;4;9;1;1;2$v",
+        "\x1b['}",
+        "\x1b[2'~",
+        "\x1b6",
+        "\x1b9",
+        "\x1b[?45h",
+        "\x1b[?45l",
+        "\x1b[?1045h",
+        "\x1b[?1045l",
+        "\x1b[3D",
+        "\x1b[2C",
+        "\x1b[3a",
+        "\x1b[2e",
+        "\x1b[A",
+        "\x1b[?6;7;69s",
+        "\x1b[?6;7;69r",
+        "\x1b(A",
+        "\x1b(K",
+        "\x1b)R",
+        "\x1b(B",
+        "\x1b(0",
+        "\x0e",
+        "\x0f",
+        "\x1b[?42h",
+        "\x1b[?42l",
+        "\x1b[H",
+        "\x1b[3;4H",
+        "\x1b[5;9H",
+        "\x1b[2G",
+        "\x1b[S",
+        "\x1b[T",
+        "\x1b[L",
+        "\x1b[M",
+        "\x1b[2@",
+        "\x1b[P",
+        "\x1bM",
+        "\x1bD",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[41m",
+        "\x1b[m",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[?47h",
+        "\x1b[?47l",
+        "\x1b[!p",
+        "\x1b[3b",
+    ];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for case in 0..4000 {
+        let mut program =
+            |n: usize| -> String { (0..n).map(|_| PARTS[below(PARTS.len())]).collect() };
+        let (input, then) = (program(4 + case % 40), program(12));
+        let mut end = below(input.len() + 1);
+        if case % 3 != 0 {
+            end = input.len();
+        }
+        let (cols, rows) = (2 + below(9) as u16, 1 + below(6) as u16);
+        let input = &input.as_bytes()[..end];
+        let (mut a, mut b) = copy(cols, rows, 50, input);
+        a.forget_stale_repeat();
+        b.forget_stale_repeat();
+        a.feed(then.as_bytes());
+        b.feed(then.as_bytes());
+        if let Some(d) = a.difference(&mut b, false) {
+            panic!(
+                "{d}\ninput {} then {}",
+                escape(input),
+                escape(then.as_bytes())
+            );
+        }
+    }
+}

@@ -1,13 +1,10 @@
 //! `lb config check` runs offline: it never starts or contacts a server.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-fn home(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("lb-cfgcmd-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn home(name: &str) -> lb_common::testdir::TestDir {
+    lb_common::testdir::TestDir::new(&format!("cfgcmd-{name}"))
 }
 
 fn lb(home: &Path, args: &[&str]) -> (i32, String) {
@@ -40,7 +37,6 @@ fn check_clean_home_is_ok() {
     assert!(out.contains("init.lua: ok"), "{out}");
     assert!(out.contains("0 errors, 0 warnings"), "{out}");
     no_server_started(&h);
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 #[test]
@@ -59,7 +55,6 @@ fn check_broken_init_fails_with_line() {
     let v: serde_json::Value = serde_json::from_str(json.trim()).unwrap();
     assert_eq!(v["ok"], false);
     no_server_started(&h);
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 #[test]
@@ -70,7 +65,6 @@ fn check_unknown_setting_suggests() {
     assert_eq!(code, 0, "warnings alone are not errors: {out}");
     assert!(out.contains("did you mean \"padding\""), "{out}");
     no_server_started(&h);
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 #[test]
@@ -86,7 +80,6 @@ fn path_and_docs_offline() {
     assert_eq!(code, 0);
     assert!(out.starts_with("# Configuration"), "{out}");
     no_server_started(&h);
-    let _ = std::fs::remove_dir_all(&h);
 }
 
 /// `lb ... | grep -q` closes stdout early: lb must exit 0 without "Broken pipe" on stderr.

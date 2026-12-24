@@ -4,7 +4,7 @@ members = ["crates/lb-common", "crates/lb-proto", "crates/lb-term", "crates/lb-c
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 license = "LicenseRef-MITNC-1.0" # LICENSE: MIT + No Claude
 publish = false

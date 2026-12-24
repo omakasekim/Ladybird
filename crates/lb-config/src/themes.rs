@@ -141,8 +141,7 @@ mod tests {
 
     #[test]
     fn user_theme_overrides_and_errors() {
-        let dir = std::env::temp_dir().join(format!("lb-config-themes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = lb_common::testdir::TestDir::new("config-themes");
         std::fs::create_dir_all(dir.join("themes")).unwrap_or_else(|e| panic!("{e}"));
         let mut t: Theme = serde_json::from_str(BUILTIN_JSON[0]).unwrap_or_else(|e| panic!("{e}"));
         t.background = "#000000".into();
@@ -158,6 +157,5 @@ mod tests {
             find(&all, "ladybird night").map(|t| t.background),
             Some("#000000".into())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

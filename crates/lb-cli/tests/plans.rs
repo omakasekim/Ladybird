@@ -518,11 +518,12 @@ fn a_runner_killed_while_starting_makes_no_doubles() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(&hook, "#!/bin/sh\nsleep 0.4\n").unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The agents work longer than all the kills below take, or there is no runner left to kill.
     let bin = srv.script("fake-agent", FAKE_AGENT_DONE);
     let mine = srv.call("run", json!({ "command": ["sleep", "600"] }));
     let task_toml = |id: &str| {
         format!(
-            "[[task]]\nid = \"{id}\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\nworktree = true\ncwd = \"{}\"\nenv = {{ FAKE_WORK = \"2\" }}\n",
+            "[[task]]\nid = \"{id}\"\nagent = \"claude\"\nbin = \"{}\"\nprompt = \"go\"\nworktree = true\ncwd = \"{}\"\nenv = {{ FAKE_WORK = \"6\" }}\n",
             bin.display(),
             repo.display()
         )

@@ -20,18 +20,18 @@ use crate::Ctx;
 use crate::worktree::{self, Worktree};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
+use lb_common::worktree::patch::{
+    Collect, MAX_CONTEXT, PATCH_FLAGS, Patch, check_files, inside, stream,
+};
 use lb_common::worktree::{config_is_risky, read_command};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::io::{IsTerminal, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 /// Default `--max-bytes`: 8 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Largest `--context`: every line of any file `--max-bytes` lets through.
-pub const MAX_CONTEXT: u32 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ColorArg {
@@ -94,9 +94,6 @@ impl ReviewArgs {
 }
 
 // ------------------------------------------------------------------ git
-
-/// Flags of every `git diff` call.
-const DIFF_FLAGS: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
 fn git_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S], ok_codes: &[i32]) -> Result<Vec<u8>> {
     let out = read_command(dir)
@@ -202,14 +199,6 @@ pub(crate) fn count_status(b: &[u8]) -> u64 {
     n
 }
 
-/// An untracked name from `git ls-files` that is safe to hand to git: relative, no `..`.
-pub(crate) fn safe_untracked(name: &Path) -> bool {
-    !name.as_os_str().is_empty()
-        && name
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-}
-
 #[cfg(unix)]
 fn path_from_bytes(b: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -282,7 +271,7 @@ fn facts(w: &Worktree, into: Option<&str>, f: &mut Facts) -> Result<()> {
         &[],
     )?);
     let mut args: Vec<&str> = vec!["diff", "--numstat", "-z"];
-    args.extend_from_slice(DIFF_FLAGS);
+    args.extend_from_slice(PATCH_FLAGS);
     args.extend([mb.as_str(), "--"]);
     f.stats = parse_numstat(&git_bytes(wt, &args, &[])?);
     f.untracked = untracked(wt)?;
@@ -340,122 +329,30 @@ fn list_entry(w: &Worktree, into: Option<&str>) -> Value {
 
 // ------------------------------------------------------------------ diff
 
-/// Keeps the first `cap` bytes of everything pushed and counts the rest.
-pub(crate) struct Collect {
-    pub buf: Vec<u8>,
-    cap: usize,
-    pub total: u64,
-}
-
-impl Collect {
-    pub fn new(cap: u64) -> Collect {
-        Collect {
-            buf: Vec::new(),
-            cap: usize::try_from(cap).unwrap_or(usize::MAX),
-            total: 0,
-        }
-    }
-
-    pub fn push(&mut self, b: &[u8]) {
-        self.total += b.len() as u64;
-        let room = self.cap.saturating_sub(self.buf.len());
-        self.buf.extend_from_slice(&b[..b.len().min(room)]);
-    }
-
-    /// The kept bytes, cut at the last line boundary and with a notice line when something was
-    /// dropped; and whether it was.
-    pub fn finish(mut self) -> (Vec<u8>, bool, u64) {
-        if self.total <= self.buf.len() as u64 {
-            return (self.buf, false, self.total);
-        }
-        let cut = self
-            .buf
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |i| i + 1);
-        self.buf.truncate(cut);
-        self.buf.extend_from_slice(
-            format!(
-                "# lb review: diff truncated at {cut} bytes ({} bytes in all)\n",
-                self.total
-            )
-            .as_bytes(),
-        );
-        (self.buf, true, self.total)
-    }
-}
-
-/// Run a git diff and stream its stdout into `col` (never all of a huge diff in memory).
-fn stream_git<S: AsRef<OsStr>>(
-    dir: &Path,
-    args: &[S],
-    ok_codes: &[i32],
-    col: &mut Collect,
-) -> Result<()> {
-    let mut child = read_command(dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running git (is git installed?)")?;
-    let mut err = child.stderr.take().expect("piped stderr");
-    let errs = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = err.read_to_end(&mut v);
-        v
-    });
-    let mut out = child.stdout.take().expect("piped stdout");
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        match out.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => col.push(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e).context("reading git diff"),
-        }
-    }
-    let status = child.wait()?;
-    let stderr = errs.join().unwrap_or_default();
-    if !(status.success() || status.code().is_some_and(|c| ok_codes.contains(&c))) {
-        bail!("git diff: {}", String::from_utf8_lossy(&stderr).trim());
-    }
-    Ok(())
-}
-
 fn notice(col: &mut Collect, msg: &str) {
     col.push(format!("# lb review: {}\n", sanitize_line(msg)).as_bytes());
 }
 
-/// `--file` paths: relative, inside the worktree.
-fn check_files(files: &[String]) -> Result<()> {
-    for f in files {
-        if !safe_untracked(Path::new(f)) || f.contains('\0') {
-            bail!("--file {f:?} is not a path inside the worktree");
-        }
-    }
-    Ok(())
-}
-
 /// The diff of a verified worktree: commits and uncommitted changes since the merge base, then
 /// each untracked file as a new file. Limited to `--file` paths when there are any.
-fn diff(w: &Worktree, f: &Facts, a: &ReviewArgs) -> Result<(Vec<u8>, bool, u64)> {
+fn diff(w: &Worktree, f: &Facts, a: &ReviewArgs) -> Result<Patch> {
     check_files(&a.files)?;
     let wt = Path::new(&w.path);
     let mb = f.merge_base.as_deref().unwrap_or_default();
     let mut col = Collect::new(a.max_bytes);
     let mut args: Vec<String> = vec!["diff".into()];
-    args.extend(DIFF_FLAGS.iter().map(|s| (*s).to_string()));
+    args.extend(PATCH_FLAGS.iter().map(|s| (*s).to_string()));
     if let Some(n) = a.context {
         args.push(format!("-U{n}"));
     }
     args.extend([mb.to_string(), "--".into()]);
     // Literal: `*` or `:(top)` in a file name is never a pattern.
     args.extend(a.files.iter().map(|p| format!(":(literal){p}")));
-    stream_git(wt, &args, &[], &mut col)?;
+    stream(read_command(wt), &args, &[], &mut col)?;
     let wanted = |name: &Path| a.files.is_empty() || a.files.iter().any(|p| Path::new(p) == name);
     for name in f.untracked.iter().filter(|n| wanted(n)) {
         let shown = name.to_string_lossy();
-        if !safe_untracked(name) {
+        if !inside(name) {
             notice(
                 &mut col,
                 &format!("skipped untracked file {shown:?}: unsafe name"),
@@ -473,7 +370,7 @@ fn diff(w: &Worktree, f: &Facts, a: &ReviewArgs) -> Result<(Vec<u8>, bool, u64)>
             continue;
         }
         let mut a: Vec<&OsStr> = vec![OsStr::new("diff")];
-        a.extend(DIFF_FLAGS.iter().map(OsStr::new));
+        a.extend(PATCH_FLAGS.iter().map(OsStr::new));
         a.extend([
             OsStr::new("--no-index"),
             OsStr::new("--"),
@@ -481,7 +378,7 @@ fn diff(w: &Worktree, f: &Facts, a: &ReviewArgs) -> Result<(Vec<u8>, bool, u64)>
             name.as_os_str(),
         ]);
         // --no-index exits 1 when the files differ, which they always do here.
-        stream_git(wt, &a, &[1], &mut col)?;
+        stream(read_command(wt), &a, &[1], &mut col)?;
     }
     Ok(col.finish())
 }
@@ -713,30 +610,37 @@ pub fn run(ctx: &Ctx, a: ReviewArgs) -> Result<i32> {
         ctx.out(&res, || id)?;
         return Ok(0);
     }
-    let (bytes, truncated, total) = diff(&w, &f, &a)?;
+    let d = diff(&w, &f, &a)?;
     if ctx.json_mode() {
         let v = json!({
             "worktree": entry(&w, pane.as_deref(), &f, None),
-            "diff": String::from_utf8_lossy(&bytes),
-            "truncated": truncated,
-            "bytes": total,
+            "diff": String::from_utf8_lossy(&d.bytes),
+            "truncated": d.truncated,
+            "bytes": d.total,
         });
         return ctx.out(&v, String::new).map(|()| 0);
     }
-    let mut o = std::io::stdout().lock();
     if a.raw {
-        o.write_all(&bytes)?;
+        let mut o = std::io::stdout().lock();
+        o.write_all(&d.bytes)?;
+        o.flush()?;
     } else {
-        let tty = std::io::stdout().is_terminal();
-        let color = match a.color {
-            ColorArg::Always => true,
-            ColorArg::Never => false,
-            ColorArg::Auto => tty && std::env::var_os("NO_COLOR").is_none(),
-        };
-        o.write_all(render(&bytes, color).as_bytes())?;
+        print(&d.bytes, a.color)?;
     }
-    o.flush()?;
     Ok(0)
+}
+
+/// Writes a diff to stdout, made safe for a terminal.
+pub(crate) fn print(diff: &[u8], color: ColorArg) -> Result<()> {
+    let mut o = std::io::stdout().lock();
+    let color = match color {
+        ColorArg::Always => true,
+        ColorArg::Never => false,
+        ColorArg::Auto => o.is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+    };
+    o.write_all(render(diff, color).as_bytes())?;
+    o.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -774,7 +678,11 @@ mod tests {
     fn truncation_cuts_at_a_line_boundary() {
         let mut c = Collect::new(10);
         c.push(b"line1\nline2\nline3\n");
-        let (b, t, total) = c.finish();
+        let Patch {
+            bytes: b,
+            truncated: t,
+            total,
+        } = c.finish();
         assert!(t);
         assert_eq!(total, 18);
         assert_eq!(
@@ -784,25 +692,33 @@ mod tests {
         let mut c = Collect::new(18);
         c.push(b"line1\nline2\n");
         c.push(b"line3\n");
-        let (b, t, total) = c.finish();
+        let Patch {
+            bytes: b,
+            truncated: t,
+            total,
+        } = c.finish();
         assert!(!t);
         assert_eq!((b.len(), total), (18, 18));
         let mut c = Collect::new(3);
         c.push(b"abcdef\n");
-        let (b, t, _) = c.finish();
+        let Patch {
+            bytes: b,
+            truncated: t,
+            ..
+        } = c.finish();
         assert!(t);
         assert!(b.starts_with(b"# lb review: diff truncated at 0 bytes"));
     }
 
     #[test]
     fn untracked_names_are_filtered() {
-        assert!(safe_untracked(Path::new("a/b.txt")));
-        assert!(safe_untracked(Path::new("한글.txt")));
-        assert!(safe_untracked(Path::new("-rf")));
-        assert!(!safe_untracked(Path::new("/etc/passwd")));
-        assert!(!safe_untracked(Path::new("../x")));
-        assert!(!safe_untracked(Path::new("a/../../x")));
-        assert!(!safe_untracked(Path::new("")));
+        assert!(inside(Path::new("a/b.txt")));
+        assert!(inside(Path::new("한글.txt")));
+        assert!(inside(Path::new("-rf")));
+        assert!(!inside(Path::new("/etc/passwd")));
+        assert!(!inside(Path::new("../x")));
+        assert!(!inside(Path::new("a/../../x")));
+        assert!(!inside(Path::new("")));
     }
 
     #[test]

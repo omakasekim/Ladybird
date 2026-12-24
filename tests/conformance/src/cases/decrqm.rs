@@ -136,18 +136,8 @@ pub fn cases() -> Vec<Case> {
             decrqm_dec_decpex
         ),
         case!(Decrqm, Pass, decrqm_dec_dectcem),
-        case!(
-            Decrqm,
-            Unsupported(
-                "national replacement charsets (DECNRCM) are not implemented; DECRQM says 0"
-            ),
-            decrqm_dec_decnrcm
-        ),
-        case!(
-            Decrqm,
-            Unsupported("reverse wraparound (?45) is not implemented; DECRQM says 0"),
-            decrqm_dec_reverse_wraparound
-        ),
+        case!(Decrqm, Pass, decrqm_dec_decnrcm),
+        case!(Decrqm, Pass, decrqm_dec_reverse_wraparound),
         case!(Decrqm, Pass, decrqm_dec_altbuf),
         case!(
             Decrqm,
@@ -166,11 +156,7 @@ pub fn cases() -> Vec<Case> {
             Unsupported("DECBKM (?67, backspace sends BS) is not implemented; DECRQM says 0"),
             decrqm_dec_decbkm
         ),
-        case!(
-            Decrqm,
-            Unsupported("left/right margins (DECLRMM ?69) are not implemented; DECRQM says 0"),
-            decrqm_dec_declrmm
-        ),
+        case!(Decrqm, Pass, decrqm_dec_declrmm),
         case!(
             Decrqm,
             Unsupported("DECNCSM (?95) is meaningless without 132-column mode; DECRQM says 0"),
@@ -418,10 +404,10 @@ fn decrqm_dec_dectcem() {
     round_trip(DECTCEM, true);
 }
 fn decrqm_dec_decnrcm() {
-    not_recognized(42, true, None);
+    round_trip(42, true);
 }
 fn decrqm_dec_reverse_wraparound() {
-    not_recognized(REVERSE_WRAP, true, None);
+    round_trip(REVERSE_WRAP, true);
 }
 fn decrqm_dec_altbuf() {
     round_trip(47, true);
@@ -436,7 +422,7 @@ fn decrqm_dec_decbkm() {
     not_recognized(67, true, None);
 }
 fn decrqm_dec_declrmm() {
-    not_recognized(DECLRMM, true, None);
+    round_trip(DECLRMM, true);
 }
 fn decrqm_dec_decncsm() {
     not_recognized(95, true, None);

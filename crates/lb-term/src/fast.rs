@@ -23,7 +23,7 @@ use alacritty_terminal::vte::ansi::{C0, CharsetIndex, Handler, StandardCharset};
 use unicode_width::UnicodeWidthChar;
 
 use crate::counting::Counting;
-use crate::vt::RunHandler;
+use crate::vt::{Ext, RunHandler};
 
 /// Cell flags that make `Term::write_at_cursor` touch neighbouring cells.
 const WIDE: Flags = Flags::WIDE_CHAR.union(Flags::WIDE_CHAR_SPACER);
@@ -133,6 +133,7 @@ impl Counting<'_> {
         let cs = &g.cursor.charsets;
         !self.term.mode().contains(TermMode::INSERT)
             && self.mode.xt.single_shift.is_none()
+            && !self.mode.xt.translate
             && !g.cursor.template.flags.intersects(WIDE_ANY)
             && [
                 CharsetIndex::G0,
@@ -176,6 +177,11 @@ impl Counting<'_> {
         let line = grid.cursor.point.line;
         let start_col = grid.cursor.point.column.0;
         let mut col = start_col;
+        // From inside the margins the line ends at the right one.
+        let cols = match self.mode.xt.lr {
+            Some((_, r)) if col <= usize::from(r) => usize::from(r) + 1,
+            _ => cols,
+        };
         let t = &grid.cursor.template;
         let (fg, bg, flags) = (t.fg, t.bg, t.flags);
         let extra = t.extra.clone();
@@ -346,8 +352,39 @@ impl RunHandler for Counting<'_> {
         crate::xterm::xtversion(self);
     }
 
-    fn dec_device_status(&mut self, arg: u16) {
-        crate::xterm::dec_device_status(self, arg);
+    fn dec_device_status(&mut self, arg: u16, id: u16) {
+        crate::xterm::dec_device_status(self, arg, id);
+    }
+
+    fn ext(&mut self, e: Ext) {
+        use crate::{margins, rect, xterm};
+        match e {
+            Ext::LeftRight(l, r) => margins::set_left_right(self, l, r),
+            Ext::SaveMode(m) => xterm::save_mode(self, m),
+            Ext::RestoreMode(m) => xterm::restore_mode(self, m),
+            Ext::Protect(ps) => rect::decsca(self, ps),
+            Ext::Guard(on) => rect::guard(self, on),
+            Ext::EraseDisplay(mode) => rect::erase_display(self, mode),
+            Ext::EraseLine(mode) => rect::erase_line(self, &mode),
+            Ext::EraseRect { rect, selective } => {
+                if selective {
+                    rect::selective_erase_rect(self, rect);
+                } else {
+                    rect::erase_rect(self, rect);
+                }
+            }
+            Ext::FillRect(ch, rect) => rect::fill_rect(self, ch, rect),
+            Ext::CopyRect(rect, to) => rect::copy_rect(self, rect, to),
+            Ext::Columns { n, insert } => {
+                let c = margins::pos(self).1;
+                margins::shift_columns(self, c, n.into(), insert);
+            }
+            Ext::BackIndex => margins::back_index(self),
+            Ext::ForwardIndex => margins::forward_index(self),
+            Ext::National(slot, set) => xterm::designate(self, slot, set),
+            Ext::ColumnRelative(n) => xterm::column_relative(self, n.into()),
+            Ext::RowRelative(n) => xterm::row_relative(self, n.into()),
+        }
     }
 
     fn single_shift(&mut self, index: alacritty_terminal::vte::ansi::CharsetIndex) {

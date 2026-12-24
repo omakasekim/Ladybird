@@ -354,7 +354,7 @@ pub fn connect(ctx: &Ctx, args: ConnectArgs) -> Result<i32> {
             } else {
                 None
             };
-            let stored_url = parsed.with_token(None);
+            let stored_url = parsed.full();
             let mut reg = Registry::load(&home)?;
             let clipboard_sync = clipboard_policy(args.clipboard_sync.as_deref(), &reg, &name)?;
             reg.upsert(ServerEntry {

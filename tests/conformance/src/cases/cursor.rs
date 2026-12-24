@@ -77,11 +77,7 @@ pub fn cases() -> Vec<Case> {
         case!(Cursor, Pass, bs_no_wrap_by_default),
         case!(Cursor, Pass, bs_stops_at_origin),
         case!(Cursor, Pass, bs_cursor_starts_in_do_wrap_position),
-        case!(
-            Cursor,
-            Unsupported("reverse wraparound (DECSET 45) is not implemented: BS stops at column 1"),
-            bs_reverse_wrap_not_supported
-        ),
+        case!(Cursor, Pass, bs_reverse_wrap),
         case!(Cursor, Pass, cr_basic),
         case!(Cursor, Pass, cr_clears_pending_wrap),
         case!(Cursor, Pass, lf_basic),
@@ -560,18 +556,18 @@ fn bs_cursor_starts_in_do_wrap_position() {
     t.assert_rect(79, 1, 80, 1, &["Xb"]);
 }
 
-fn bs_reverse_wrap_not_supported() {
+/// Mode 45 goes back only over a line that wrapped; the older rule, any line, is mode 1045.
+fn bs_reverse_wrap() {
     let mut t = Vt::new();
-    assert_eq!(
-        t.decrqm(REVERSE_WRAP, true),
-        0,
-        "DECRQM ?45 says not recognized"
-    );
-    t.w(decset(DECAWM))
-        .w(decset(REVERSE_WRAP))
-        .w(cup(1, 3))
-        .w(BS);
+    t.w(decset(DECAWM)).w(decset(REVERSE_WRAP));
+    t.w(cup(1, 3)).w(BS);
     t.assert_cursor(1, 3);
+    t.w("x".repeat(81)).w(BS).w(BS);
+    t.assert_cursor(80, 3);
+    t.w(decset(1045)).w(cup(1, 3)).w(BS);
+    t.assert_cursor(80, 2);
+    t.w(cup(1, 1)).w(BS);
+    t.assert_cursor(80, 24);
 }
 
 fn cr_basic() {

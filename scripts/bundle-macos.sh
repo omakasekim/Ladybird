@@ -44,6 +44,8 @@ PLIST_TEMPLATE="${REPO_ROOT}/packaging/Info.plist.in"
 ICON_SRC="${REPO_ROOT}/assets/Ladybird.icns"
 
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/dist}"
+# Keep build-machine paths (home directory, checkout) out of the shipped binaries' panic messages.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$REPO_ROOT=. --remap-path-prefix=$HOME=~"
 TARGET_DIR="${TARGET_DIR:-${REPO_ROOT}/target/release}"
 
 if [[ ! -f "${CARGO_TOML}" ]]; then

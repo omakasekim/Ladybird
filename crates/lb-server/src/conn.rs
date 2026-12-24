@@ -30,12 +30,16 @@ pub const EVENT_LIMIT: usize = 16 << 20;
 pub const HELD_LIMIT: usize = DATA_LIMIT;
 /// Flow control window when `conn.flow` names none.
 pub const FLOW_WINDOW_DEFAULT: usize = 2 << 20;
+/// Snapshots below this are sent as they are, compression asked for or not.
+const DEFLATE_MIN: usize = 4096;
 
 pub enum Out {
     Json(Arc<str>),
     Data(u32, Bytes),
     /// Reset + snapshot bytes for a pane (after overflow).
     Snapshot(u32, Vec<u8>),
+    /// The same, compressed (`conn.binary {"deflate": true}`).
+    SnapshotZ(u32, Vec<u8>),
 }
 
 #[derive(Default)]
@@ -75,7 +79,7 @@ impl Q {
                 freed += b.len();
                 false
             }
-            Out::Snapshot(p, b) if snapshots && *p == pane => {
+            Out::Snapshot(p, b) | Out::SnapshotZ(p, b) if snapshots && *p == pane => {
                 freed += b.len();
                 false
             }
@@ -130,7 +134,10 @@ pub struct ConnQueue {
     pub id: u64,
     q: Mutex<Q>,
     notify: Notify,
+    gone: Notify,
     pub binary: AtomicBool,
+    /// Send snapshots compressed (the web client: a phone's link, and it re-attaches often).
+    pub deflate: AtomicBool,
     pub closed: AtomicBool,
     pub filter: Mutex<Option<Filter>>,
     /// Pane numbers attached by this connection.
@@ -138,6 +145,8 @@ pub struct ConnQueue {
     resync_at: Mutex<std::collections::HashMap<u32, std::time::Instant>>,
     /// Set when the connection authenticated with a share token (None = owner).
     pub grant: std::sync::OnceLock<crate::share::Grant>,
+    /// The proxy name this connection came in by (hosts.rs); None = straight to the listener.
+    pub via: std::sync::OnceLock<String>,
 }
 
 pub const RESYNC_GAP: std::time::Duration = std::time::Duration::from_millis(500);
@@ -148,12 +157,15 @@ impl ConnQueue {
             id,
             q: Mutex::new(Q::default()),
             notify: Notify::new(),
+            gone: Notify::new(),
             binary: AtomicBool::new(false),
+            deflate: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             filter: Mutex::new(None),
             attached: Mutex::new(HashSet::new()),
             resync_at: Mutex::new(std::collections::HashMap::new()),
             grant: std::sync::OnceLock::new(),
+            via: std::sync::OnceLock::new(),
         })
     }
 
@@ -164,6 +176,14 @@ impl ConnQueue {
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.notify.notify_one();
+        self.gone.notify_one();
+    }
+
+    /// Resolves once the connection is closed (one waiter: the task that reads from it).
+    pub async fn gone(&self) {
+        while !self.is_closed() {
+            self.gone.notified().await;
+        }
     }
 
     pub fn push_json(&self, msg: Arc<str>) {
@@ -331,9 +351,12 @@ impl ConnQueue {
 
     /// Complete a resync. Must be called with the pane lock held so no data slips in between.
     pub fn finish_resync(&self, pane: u32, snapshot: Option<Vec<u8>>) {
+        let small = snapshot.as_deref().and_then(|s| self.deflated(s));
         let mut q = self.q.lock();
         q.resync.retain(|p| *p != pane);
-        if let Some(mut s) = snapshot {
+        if let Some(s) = snapshot {
+            let compressed = small.is_some();
+            let mut s = small.unwrap_or(s);
             s.shrink_to_fit();
             // Older data and snapshots (and, with flow control, held output) are superseded.
             q.purge(pane, true);
@@ -342,10 +365,24 @@ impl ConnQueue {
                 f.panes.entry(pane).or_default().inflight += s.len();
             }
             q.data_bytes += s.len();
-            q.items.push_back(Out::Snapshot(pane, s));
+            q.items.push_back(if compressed {
+                Out::SnapshotZ(pane, s)
+            } else {
+                Out::Snapshot(pane, s)
+            });
         }
         drop(q);
         self.notify.notify_one();
+    }
+
+    /// `s` compressed, when this connection asked for that and it is worth it.
+    pub fn deflated(&self, s: &[u8]) -> Option<Vec<u8>> {
+        if !self.deflate.load(Ordering::Relaxed) || s.len() < DEFLATE_MIN {
+            return None;
+        }
+        // The pane's lock is held: the fastest level. Text still shrinks to a tenth.
+        let z = miniz_oxide::deflate::compress_to_vec(s, 1);
+        (z.len() < s.len()).then_some(z)
     }
 
     /// Forget queued data and pending resync for a pane (detach).
@@ -362,7 +399,7 @@ impl ConnQueue {
                 freed += b.len();
                 false
             }
-            Out::Snapshot(p, b) if *p == pane => {
+            Out::Snapshot(p, b) | Out::SnapshotZ(p, b) if *p == pane => {
                 freed += b.len();
                 false
             }
@@ -480,11 +517,41 @@ mod tests {
             .into_iter()
             .filter_map(|o| match o {
                 Out::Data(p, b) => Some((p, b.len(), false)),
-                Out::Snapshot(p, s) => Some((p, s.len(), true)),
+                Out::Snapshot(p, s) | Out::SnapshotZ(p, s) => Some((p, s.len(), true)),
                 Out::Json(_) => None,
             })
             .collect();
         (v, resync)
+    }
+
+    #[test]
+    fn snapshots_come_compressed_when_asked_for() {
+        let big: Vec<u8> = b"compress me \x1b[0m".repeat(4000);
+        let c = ConnQueue::new(1);
+        let mut items = VecDeque::new();
+        c.finish_resync(2, Some(big.clone()));
+        c.take(&mut items);
+        assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, s)) if s == big));
+        c.deflate.store(true, Ordering::Relaxed);
+        c.set_flow(Some(64 * 1024));
+        // A newer one replaces the one still waiting, and only its own bytes count.
+        c.finish_resync(2, Some(big.repeat(2)));
+        c.finish_resync(2, Some(big.clone()));
+        c.take(&mut items);
+        let Some(Out::SnapshotZ(2, z)) = items.pop_front() else {
+            panic!("not compressed");
+        };
+        assert!(items.is_empty() && z.len() * 10 < big.len(), "{}", z.len());
+        assert_eq!(miniz_oxide::inflate::decompress_to_vec(&z).unwrap(), big);
+        assert_eq!(
+            c.flow_state(2),
+            Some((z.len(), 0)),
+            "acks count what was sent"
+        );
+        // Not worth it: sent as it is.
+        c.finish_resync(2, Some(b"$ ".to_vec()));
+        c.take(&mut items);
+        assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, _))));
     }
 
     #[test]

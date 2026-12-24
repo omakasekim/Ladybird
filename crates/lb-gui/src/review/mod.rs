@@ -10,6 +10,7 @@
 //!   run off the UI thread; more context for a file is `lb review NAME --context N --file PATH`.
 //!   All git work, path checks and the hardened git environment live in
 //!   lb-cli (`review.rs`); the GUI never runs git or reads worktree files itself.
+//! - A fleet on a remote server is reviewed through its connection instead (`source.rs`).
 //! - Actions go through a confirmation step every time: a key or click only opens the dialog,
 //!   and only Enter/the confirm button in it runs `lb agent finish NAME --merge` (or
 //!   `--discard --force`), or sends the message. Tested in `tests.rs`.
@@ -18,11 +19,12 @@
 //!   changes, d discard, R reload, esc close.
 
 pub mod a11y;
-mod code;
+pub(crate) mod code;
 pub mod diff;
 mod intra;
 pub mod lex;
 mod rows;
+pub mod source;
 mod view;
 
 #[cfg(test)]
@@ -33,8 +35,9 @@ mod tests;
 
 use crate::chrome::widgets::TextInput;
 use crate::model::{AppState, Intent};
-use diff::{Diff, Limits};
+use diff::Diff;
 use serde::Deserialize;
+use source::{Job, Remote, Request};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -136,7 +139,8 @@ enum Done {
     Finish {
         what: Confirm,
         name: String,
-        result: Result<String, String>,
+        /// Words for an outcome that is not the usual one.
+        result: Result<Option<String>, String>,
     },
 }
 
@@ -190,10 +194,18 @@ pub struct ReviewView {
     generation: u64,
     /// Fetch the diff again even if the worktree stays the same.
     stale: bool,
+    /// The fleet on another server that is reviewed, instead of the worktrees of this machine.
+    remote: Option<Remote>,
+    /// Counts changes of `remote`: outcomes of the source before are dropped.
+    epoch: u64,
+    /// Requests to that server that were not sent yet, and those without an answer.
+    requests: Vec<Request>,
+    waiting: HashMap<u64, Job>,
+    next_id: u64,
     runner: Option<Runner>,
     waker: Option<Waker>,
-    tx: Sender<Done>,
-    rx: Receiver<Done>,
+    tx: Sender<(u64, Done)>,
+    rx: Receiver<(u64, Done)>,
     /// Run jobs on the calling thread (tests).
     pub inline: bool,
     /// Rows visible in the diff area last frame (page keys).
@@ -240,6 +252,11 @@ impl Default for ReviewView {
             revision: 0,
             generation: 0,
             stale: false,
+            remote: None,
+            epoch: 0,
+            requests: Vec::new(),
+            waiting: HashMap::new(),
+            next_id: 0,
             runner: None,
             waker: None,
             tx,
@@ -308,23 +325,6 @@ fn parse_list(out: &str) -> Result<Vec<Worktree>, String> {
         .map_err(|e| format!("lb review: {e}"))
 }
 
-fn parse_diff(out: &str) -> Result<Diff, String> {
-    #[derive(Deserialize)]
-    struct D {
-        diff: String,
-        #[serde(default)]
-        truncated: bool,
-        #[serde(default)]
-        bytes: u64,
-    }
-    let d: D = serde_json::from_str(out).map_err(|e| format!("lb review: {e}"))?;
-    let mut parsed = diff::parse(&d.diff, Limits::default());
-    if d.truncated && parsed.truncated.is_none() {
-        parsed.truncated = Some(format!("{} bytes", d.bytes));
-    }
-    Ok(parsed)
-}
-
 /// Message text safe to type into a pane: one line, no control characters, capped.
 pub fn clean_message(s: &str) -> String {
     let one: String = s
@@ -343,6 +343,12 @@ impl ReviewView {
 
     /// Opened (palette, sidebar, `review.open`): reload the list, preselecting `target`.
     pub fn open(&mut self, target: Option<String>) {
+        self.open_from(None, target);
+    }
+
+    /// The same for a fleet on another server; `target` is an attempt.
+    pub fn open_from(&mut self, remote: Option<Remote>, target: Option<String>) {
+        self.set_source(remote);
         self.mode = Mode::Browse;
         self.message = None;
         self.want = target;
@@ -354,41 +360,16 @@ impl ReviewView {
         self.listing = true;
         self.stale = true;
         self.list_error = None;
-        let args = vec!["--json".into(), "review".into(), "--all".into()];
-        self.spawn(args, |r| Done::List(r.and_then(|s| parse_list(&s))));
-    }
-
-    fn spawn(
-        &mut self,
-        args: Vec<String>,
-        done: impl FnOnce(Result<String, String>) -> Done + Send + 'static,
-    ) {
-        let Some(runner) = self.runner.clone() else {
-            return;
-        };
-        if self.inline {
-            let r = runner(&args).map_err(|e| json_error(&e));
-            let _ = self.tx.send(done(r));
-            return;
-        }
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        std::thread::Builder::new()
-            .name("lb-review".into())
-            .spawn(move || {
-                let r = runner(&args).map_err(|e| json_error(&e));
-                let _ = tx.send(done(r));
-                if let Some(w) = waker {
-                    w();
-                }
-            })
-            .ok();
+        self.start(Job::List);
     }
 
     /// Takes finished jobs. True when something changed (redraw).
     pub fn poll(&mut self) -> bool {
         let mut any = false;
-        while let Ok(d) = self.rx.try_recv() {
+        while let Ok((epoch, d)) = self.rx.try_recv() {
+            if epoch != self.epoch {
+                continue;
+            }
             any = true;
             match d {
                 Done::List(r) => {
@@ -457,12 +438,13 @@ impl ReviewView {
                 Done::Finish { what, name, result } => {
                     self.mode = Mode::Browse;
                     match result {
-                        Ok(_) => {
+                        Ok(note) => {
                             let k = match what {
                                 Confirm::Approve => crate::i18n::K::RvMerged,
                                 _ => crate::i18n::K::RvDiscarded,
                             };
-                            self.message = Some((crate::i18n::f(k, &[&name]), false));
+                            let said = note.unwrap_or_else(|| crate::i18n::f(k, &[&name]));
+                            self.message = Some((said, false));
                             self.diff = None;
                             self.diff_for = None;
                             self.reload();
@@ -518,12 +500,7 @@ impl ReviewView {
         let generation = self.generation;
         self.diff_loading = true;
         self.diff_error = None;
-        let args = vec!["--json".into(), "review".into(), name.clone()];
-        self.spawn(args, move |r| Done::Diff {
-            generation,
-            name,
-            result: r.and_then(|s| parse_diff(&s)),
-        });
+        self.start(Job::Diff { generation, name });
     }
 
     /// The files of the shown diff (empty while loading).
@@ -577,22 +554,14 @@ impl ReviewView {
             (false, true) => last,
             (false, false) => now + 1,
         };
-        let mut args: Vec<String> = vec![
-            "--json".into(),
-            "review".into(),
-            name,
-            "--context".into(),
-            CONTEXT[level].to_string(),
-        ];
-        args.extend(paths.into_iter().map(|p| format!("--file={p}")));
-        let (generation, file) = (self.generation, self.file);
-        self.context_loading = Some(file);
+        self.context_loading = Some(self.file);
         self.message = None;
-        self.spawn(args, move |r| Done::Context {
-            generation,
-            file,
+        self.start(Job::Context {
+            generation: self.generation,
+            name,
+            file: self.file,
             level,
-            result: r.and_then(|s| parse_diff(&s)),
+            paths,
         });
     }
 
@@ -644,25 +613,26 @@ impl ReviewView {
     }
 
     /// The agent pane of the current worktree in `st`: a pane whose lineage names the
-    /// worktree's path, else the recorded pane id if that pane is still there.
+    /// worktree's path, else the recorded pane id if that pane is still there. Only on the
+    /// server whose worktrees these are: another one can have the same paths.
     pub fn agent_pane(&self, st: &AppState) -> Option<(String, String)> {
         let w = self.current()?;
-        for (sid, sv) in &st.servers {
-            for p in sv.panes.values() {
-                if p.lineage
-                    .as_ref()
-                    .and_then(|l| l.worktree.as_ref())
-                    .is_some_and(|wt| wt.path == w.path)
-                {
-                    return Some((sid.clone(), p.id.clone()));
-                }
-            }
-        }
-        let id = w.pane.as_deref()?;
-        let sv = st.servers.get(crate::app::LOCAL)?;
-        sv.panes
-            .contains_key(id)
-            .then(|| (sv.id.clone(), id.to_string()))
+        let server = match &self.remote {
+            Some(r) => r.server.as_str(),
+            None => crate::app::LOCAL,
+        };
+        let sv = st.servers.get(server)?;
+        let here = |p: &&lb_proto::model::Pane| {
+            let wt = p.lineage.as_ref().and_then(|l| l.worktree.as_ref());
+            wt.is_some_and(|wt| wt.path == w.path)
+        };
+        let known = || sv.panes.get(w.pane.as_deref()?);
+        let p = match &self.remote {
+            // The server says itself which pane it is.
+            Some(_) => known(),
+            None => sv.panes.values().find(here).or_else(known),
+        }?;
+        Some((sv.id.clone(), p.id.clone()))
     }
 
     /// Opens the confirmation for `what` (never runs anything by itself).
@@ -752,12 +722,16 @@ impl ReviewView {
                     self.mode = Mode::Browse;
                     return;
                 };
-                let name = self.current().map(|w| w.name.clone()).unwrap_or_default();
+                let (name, dirty) = self
+                    .current()
+                    .map(|w| (w.name.clone(), w.dirty > 0))
+                    .unwrap_or_default();
                 self.mode = Mode::Busy;
-                self.spawn(args, move |r| Done::Finish {
+                self.start(Job::Finish {
                     what,
                     name,
-                    result: r,
+                    args,
+                    dirty,
                 });
             }
         }

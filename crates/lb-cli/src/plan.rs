@@ -710,6 +710,12 @@ pub struct Task {
     pub pane: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<f64>,
+    /// The start on a clock that nobody can set: the time limit counts on it.
+    #[serde(skip)]
+    since: Option<Instant>,
+    /// Seconds it ran, on the same clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -762,6 +768,23 @@ pub struct PlanState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_pane: Option<String>,
     pub tasks: Vec<Task>,
+}
+
+impl Task {
+    fn finish(&mut self, now: f64) {
+        self.finished_at = Some(now);
+        self.ran_s = self.since.map(|s| s.elapsed().as_secs_f64());
+    }
+
+    /// A runner takes over a running task: how long it has run is only known from the computer's
+    /// clock. From here on that clock can be set without ending (or never ending) the task.
+    fn take_over(&mut self, now: f64) {
+        self.since = self.started_at.map(|s| {
+            let ran = Duration::try_from_secs_f64((now - s).max(0.0)).unwrap_or_default();
+            let at = Instant::now();
+            at.checked_sub(ran).unwrap_or(at)
+        });
+    }
 }
 
 impl PlanState {
@@ -878,6 +901,8 @@ fn create_state(ctx: &Ctx, plan: Plan, hooks: Hooks, file: Option<String>) -> Re
                 attempt: 0,
                 pane: None,
                 started_at: None,
+                since: None,
+                ran_s: None,
                 finished_at: None,
                 exit_code: None,
                 reason: None,
@@ -1062,7 +1087,7 @@ fn apply_cancel(st: &mut PlanState, mut conn: Option<&mut crate::conn::Conn>) {
                 }
                 t.state = TaskState::Cancelled;
                 t.reason = Some("cancelled".into());
-                t.finished_at = Some(now);
+                t.finish(now);
             }
             TaskState::Pending => {
                 t.state = TaskState::Cancelled;
@@ -1297,6 +1322,9 @@ fn run_loop(ctx: &Ctx, id: &str, verbose: bool) -> Result<i32> {
             if st.tasks[i].state != TaskState::Running {
                 continue;
             }
+            if st.tasks[i].since.is_none() {
+                st.tasks[i].take_over(now_f());
+            }
             let Some(out) = check(&mut r, &st.tasks[i], &snap) else {
                 dirty |= tell_cut_off(&mut r, &mut st, i, &snap);
                 continue;
@@ -1481,8 +1509,8 @@ fn check(r: &mut Runner, t: &Task, snap: &Value) -> Option<Outcome> {
         || (is_agent && s.exit_code.is_none() && matches!(state, "done" | "failed"))
         || (s.status.as_deref().is_some_and(|w| w == state) && state != "idle");
     if !finished {
-        if let (Some(to), Some(st)) = (t.spec.timeout, t.started_at)
-            && now_f() - st > to
+        if let (Some(to), Some(since)) = (t.spec.timeout, t.since)
+            && since.elapsed().as_secs_f64() > to
         {
             let _ = r.call("pane.close", json!({ "target": pane_id }));
             return Some(Outcome {
@@ -1564,7 +1592,7 @@ fn finish_attempt(r: &mut Runner, st: &mut PlanState, i: usize, out: Outcome) {
         t.state = TaskState::Succeeded;
         t.exit_code = out.exit_code;
         t.reason = Some(out.reason);
-        t.finished_at = Some(now);
+        t.finish(now);
         if st.close_on_success
             && let Some(p) = &pane
         {
@@ -1614,7 +1642,7 @@ fn finish_attempt(r: &mut Runner, st: &mut PlanState, i: usize, out: Outcome) {
         } else {
             format!("{}\n{tail}", out.reason)
         });
-        t.finished_at = Some(now);
+        t.finish(now);
     }
     let t = &st.tasks[i];
     let first = t
@@ -1643,6 +1671,7 @@ fn start(r: &mut Runner, st: &mut PlanState, i: usize) {
             t.pane = Some(pane.clone());
             t.state = TaskState::Running;
             t.started_at = Some(now_f());
+            t.since = Some(Instant::now());
             t.reason = None;
             let msg = format!("{} started in {pane} (attempt {})", t.spec.id, t.attempt);
             r.log(st, &msg);
@@ -1880,7 +1909,7 @@ pub fn render(st: &PlanState, now: f64) -> String {
     ));
     for t in &st.tasks {
         let time = match (t.started_at, t.finished_at) {
-            (Some(s), Some(f)) => dur(f - s),
+            (Some(s), Some(f)) => dur(t.ran_s.unwrap_or(f - s)),
             (Some(s), None) => dur(now - s),
             _ => "-".into(),
         };
@@ -2054,6 +2083,28 @@ mod tests {
         assert_eq!(p.tasks[0].success.exit_code, Some(vec![2]));
     }
 
+    /// A runner that takes over trusts the clock once; setting it later neither ends a task early
+    /// nor lets it run forever.
+    #[test]
+    fn a_time_limit_counts_from_the_start_whatever_the_clock_says() {
+        let task = |started: Option<f64>| -> Task {
+            let mut p = plan("[[task]]\nid='a'\ncommand='x'\n").unwrap();
+            let mut spec = serde_json::to_value(p.tasks.remove(0)).unwrap();
+            spec["state"] = json!("running");
+            let mut t: Task = serde_json::from_value(spec).unwrap();
+            t.started_at = started;
+            t.take_over(1000.0);
+            t
+        };
+        let ran = |t: &Task| t.since.unwrap().elapsed().as_secs_f64();
+        assert!((40.0..45.0).contains(&ran(&task(Some(960.0)))));
+        // The clock was set back since the start, or is absurd: the limit starts again.
+        for odd in [5000.0, -1e300, f64::NAN] {
+            assert!(ran(&task(Some(odd))) < 5.0, "{odd}");
+        }
+        assert!(task(None).since.is_none());
+    }
+
     #[test]
     fn render_has_every_task() {
         let p = plan("[[task]]\nid='alpha'\ncommand='x'\n[[task]]\nid='b'\ncommand='y'\ndepends_on=['alpha']\n").unwrap();
@@ -2082,6 +2133,8 @@ mod tests {
                     attempt: 0,
                     pane: None,
                     started_at: None,
+                    since: None,
+                    ran_s: None,
                     finished_at: None,
                     exit_code: None,
                     reason: Some("x\u{1b}[2Jy\nsecond".into()),

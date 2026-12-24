@@ -69,49 +69,9 @@ pub fn commits(dir: &Path, base: &str, head: &str, limit: usize) -> Result<(u64,
 /// New files are counted by marking them "intent to add" in a private copy of the index, so one
 /// `git diff` sees everything (renames too) and the agent's own index is never touched.
 pub fn changes(w: &Worktree, base: &str) -> Result<Changes> {
-    let dir = Path::new(&w.path);
-    super::verify(w)?;
-    let index = PathBuf::from(git_read(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?);
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = Temp(index.with_file_name(format!(
-        "lb-index-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    )));
-    match std::fs::copy(&index, &tmp.0) {
-        Ok(_) => {}
-        // Everything was removed from the index: git starts from an empty one.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error(format!("reading {}: {e}", index.display()))),
-    }
-    let with_index = || {
-        let mut c = read_command(dir);
-        c.env("GIT_INDEX_FILE", &tmp.0);
-        c
-    };
-    // Skipped when nothing is untracked: `add` would rewrite the copy for nothing.
-    if !git_read_bytes(
-        dir,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-        ],
-    )?
-    .is_empty()
-    {
-        capture(
-            with_index(),
-            &["add", "--intent-to-add", "--ignore-errors", "--", "."],
-        )?;
-    }
+    let index = PrivateIndex::with_new_files(w)?;
     let b = capture(
-        with_index(),
+        index.command(),
         &[
             "diff",
             "--numstat",
@@ -125,6 +85,62 @@ pub fn changes(w: &Worktree, base: &str) -> Result<Changes> {
         ],
     )?;
     Ok(parse_numstat(&b))
+}
+
+/// A copy of a worktree's index in which its new files are marked "intent to add", removed again
+/// when dropped.
+pub(super) struct PrivateIndex<'a> {
+    dir: &'a Path,
+    file: Temp,
+}
+
+impl PrivateIndex<'_> {
+    pub(super) fn with_new_files(w: &Worktree) -> Result<PrivateIndex<'_>> {
+        let dir = Path::new(&w.path);
+        super::verify(w)?;
+        let index = PathBuf::from(git_read(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )?);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let tmp = Temp(index.with_file_name(format!(
+            "lb-index-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        match std::fs::copy(&index, &tmp.0) {
+            Ok(_) => {}
+            // Everything was removed from the index: git starts from an empty one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error(format!("reading {}: {e}", index.display()))),
+        }
+        let out = PrivateIndex { dir, file: tmp };
+        // Skipped when nothing is untracked: `add` would rewrite the copy for nothing.
+        if !git_read_bytes(
+            dir,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+        )?
+        .is_empty()
+        {
+            capture(
+                out.command(),
+                &["add", "--intent-to-add", "--ignore-errors", "--", "."],
+            )?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn command(&self) -> std::process::Command {
+        let mut c = read_command(self.dir);
+        c.env("GIT_INDEX_FILE", &self.file.0);
+        c
+    }
 }
 
 /// Files and lines that differ between two commits.

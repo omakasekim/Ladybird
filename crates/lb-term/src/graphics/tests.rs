@@ -242,6 +242,24 @@ fn images_scroll_with_text_and_leave_with_the_scrollback() {
     assert!(t.graphics().placements().is_empty());
 }
 
+/// ED 2 with a full scrollback counted the lines it was about to push before it looked for the
+/// images on the screen, so the ones on the first rows stayed (found by fuzzing).
+#[test]
+fn clear_screen_with_a_full_scrollback() {
+    for scrollback in [10, 100] {
+        let mut t = Terminal::new(10, 4, scrollback);
+        t.feed(&b"line\r\n".repeat(20));
+        t.feed(b"\x1b[H\x1bPq#1;2;99;0;0#1~\x1b\\text\r\nand\r\nmore");
+        assert_eq!(t.graphics().placements().len(), 1);
+        t.feed(b"\x1b[2J");
+        assert_eq!(
+            t.graphics().placements().len(),
+            0,
+            "scrollback {scrollback}"
+        );
+    }
+}
+
 #[test]
 fn clear_screen_and_reset() {
     let mut t = Terminal::new(20, 5, 100);

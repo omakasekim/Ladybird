@@ -60,13 +60,7 @@ pub fn cases() -> Vec<Case> {
         case!(Reset, Pass, decstr_decom_soft_reset_then_home),
         case!(Reset, Pass, decstr_decawm),
         case!(Reset, Pass, decstr_decawm_stays_on),
-        case!(
-            Reset,
-            Unsupported(
-                "reverse wraparound (?45) is not implemented, so BS stays in column 1 with or without DECSTR"
-            ),
-            decstr_reverse_wraparound
-        ),
+        case!(Reset, Pass, decstr_reverse_wraparound),
         case!(Reset, Pass, decstr_stbm),
         case!(Reset, Pass, decstr_dectcem),
         case!(Reset, Pass, decstr_decckm),

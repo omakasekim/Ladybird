@@ -107,7 +107,11 @@ async function pageMain(dir, url, touch) {
     wheel(dy, x, y) {
       g.H.canvas().dispatchEvent(new w.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: dy, deltaMode: 0, clientX: x, clientY: y }));
     },
-    key(k) { $(`#keys button[data-k="${k}"]`).dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch' })); },
+    key(k) {
+      const b = $(`#keys button[data-k="${k}"]`);
+      b.dispatchEvent(new w.PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch' }));
+      b.dispatchEvent(new w.PointerEvent('pointerup', { bubbles: true, pointerType: 'touch' }));
+    },
     comp(type, data) { $('#ime').dispatchEvent(new w.CompositionEvent(type, { bubbles: true, data })); },
     input(data) { $('#ime').dispatchEvent(new w.InputEvent('input', { bubbles: true, inputType: 'insertText', data })); },
     async pick(label) {
@@ -318,7 +322,7 @@ async function main(root) {
     const t = await page(ownerUrl(), true);
     await t.ev((l) => H.pick(l), 'phone');
     const keys = await t.ev(() => !H.$('#keys').hidden && [...document.querySelectorAll('#keys button')].map((b) => b.dataset.k).join(','));
-    ok('touch: toolbar with esc tab ctrl alt arrows | ~ /', keys === 'Escape,Tab,ctrl,alt,ArrowLeft,ArrowDown,ArrowUp,ArrowRight,|,~,/', String(keys));
+    ok('touch: toolbar with esc tab ctrl alt arrows | / more', keys === 'Escape,Tab,ctrl,alt,ArrowLeft,ArrowDown,ArrowUp,ArrowRight,|,/,more', String(keys));
     n = at('phone');
     await t.ev(() => { for (const k of ['Escape', 'alt', '|', 'ctrl', 'ArrowUp', 'ctrl', 'alt', 'Tab']) H.key(k); });
     await sleep(600);

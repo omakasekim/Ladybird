@@ -6,7 +6,8 @@
 //! to the graphics hooks; and a few sequences vte drops or misroutes are dispatched for xterm
 //! conformance (docs/conformance.md): LF/VT/FF call `newline` (LNM), `CSI ! p` (DECSTR),
 //! `CSI > q` (XTVERSION), `CSI ? Ps n` (DEC DSR), `ESC N`/`ESC O` (SS2/SS3) and `ESC n`/`ESC o`
-//! (LS2/LS3). Everything else is vte's code. `lb_term::fork_semantics` detects inputs that
+//! (LS2/LS3), and the functions in [`Ext`]. Colour specs of a bad length are refused. Everything
+//! else is vte's code. `lb_term::fork_semantics` detects inputs that
 //! reach these, so differential tests against upstream vte can skip them.
 
 use std::fmt::Write;
@@ -21,6 +22,8 @@ use alacritty_terminal::vte::ansi::{
     NamedMode, NamedPrivateMode, PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset,
     StdSyncHandler, TabulationClearMode, Timeout, cursor_icon::CursorIcon,
 };
+
+use crate::charset::National;
 
 use super::params::{Params, ParamsIter};
 use super::parser::{Parser, Perform};
@@ -72,14 +75,18 @@ pub(crate) trait RunHandler: Handler {
     #[inline]
     fn xtversion(&mut self) {}
 
-    /// DEC-style DSR `CSI ? Ps n` (fork addition). Default: no answer.
+    /// DEC-style DSR `CSI ? Ps ; Pid n` (fork addition). Default: no answer.
     #[inline]
-    fn dec_device_status(&mut self, _arg: u16) {}
+    fn dec_device_status(&mut self, _arg: u16, _id: u16) {}
 
     /// SS2 / SS3 (`ESC N` / `ESC O`): the next printed char comes from G2 / G3 (fork
     /// addition). Default: ignored, as in vte.
     #[inline]
     fn single_shift(&mut self, _index: CharsetIndex) {}
+
+    /// Functions vte has no handler for ([`Ext`], fork addition). Default: ignored, as in vte.
+    #[inline]
+    fn ext(&mut self, _e: Ext) {}
 
     /// XTWINOPS `CSI 16 t`, cell size in pixels (fork addition). Default: no answer.
     #[inline]
@@ -91,6 +98,44 @@ pub(crate) trait RunHandler: Handler {
             self.input(c);
         }
     }
+}
+
+/// Functions of a VT420 and xterm that vte drops or takes for something else (fork addition).
+/// Numbers are as sent: 1-based, 0 for the default.
+#[derive(Debug)]
+pub(crate) enum Ext {
+    /// `CSI Pl ; Pr s`: DECSLRM, or SCOSC while DECLRMM is off.
+    LeftRight(u16, u16),
+    /// XTSAVE `CSI ? Pm s`, one mode.
+    SaveMode(PrivateMode),
+    /// XTRESTORE `CSI ? Pm r`, one mode.
+    RestoreMode(PrivateMode),
+    /// DECSCA `CSI Ps " q`.
+    Protect(u16),
+    /// SPA `ESC V` and EPA `ESC W`.
+    Guard(bool),
+    /// DECSED `CSI ? Ps J`.
+    EraseDisplay(ClearMode),
+    /// DECSEL `CSI ? Ps K`.
+    EraseLine(LineClearMode),
+    /// DECERA `CSI Pt ; Pl ; Pb ; Pr $ z`, and DECSERA `$ {` (`selective`).
+    EraseRect { rect: [u16; 4], selective: bool },
+    /// DECFRA `CSI Pch ; Pt ; Pl ; Pb ; Pr $ x`.
+    FillRect(u16, [u16; 4]),
+    /// DECCRA `CSI Pt ; Pl ; Pb ; Pr ; Pp ; Pt ; Pl ; Pp $ v`: from, and the new top left.
+    CopyRect([u16; 4], [u16; 2]),
+    /// DECIC `CSI Pn ' }` and DECDC `CSI Pn ' ~`.
+    Columns { n: u16, insert: bool },
+    /// DECBI `ESC 6`.
+    BackIndex,
+    /// DECFI `ESC 9`.
+    ForwardIndex,
+    /// SCS with a national set.
+    National(CharsetIndex, National),
+    /// HPR `CSI Pn a`: CUF that a margin does not hold back.
+    ColumnRelative(u16),
+    /// VPR `CSI Pn e`.
+    RowRelative(u16),
 }
 
 macro_rules! debug {
@@ -121,9 +166,45 @@ fn xparse_color(color: &[u8]) -> Option<Rgb> {
         parse_legacy_color(&color[1..])
     } else if color.len() >= 4 && &color[..4] == b"rgb:" {
         parse_rgb_color(&color[4..])
+    } else if let Some(c) = color.strip_prefix(b"rgbi:") {
+        parse_intensity_color(c)
     } else {
         None
     }
+}
+
+fn all_hex(b: &[u8]) -> bool {
+    b.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Fork: `rgbi:<r>/<g>/<b>`, each a fraction of full intensity from 0.0 to 1.0. XParseColor
+/// corrects it for the screen's gamma; without a colour profile, as here, it is linear.
+fn parse_intensity_color(color: &[u8]) -> Option<Rgb> {
+    let mut parts = str::from_utf8(color).ok()?.split('/').map(|p| {
+        let plain = p
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'));
+        let v = p.parse::<f64>().ok().filter(|_| plain)?;
+        (0.0..=1.0).contains(&v).then(|| (v * 255.0).round() as u8)
+    });
+    let rgb = Rgb {
+        r: parts.next()??,
+        g: parts.next()??,
+        b: parts.next()??,
+    };
+    parts.next().is_none().then_some(rgb)
+}
+
+/// Fork: does an OSC 4/10/11/12 hold a colour that upstream vte reads differently?
+/// (`fork_semantics`.)
+pub(crate) fn colours_differ(params: &[&[u8]]) -> bool {
+    params.iter().any(|p| match p {
+        [b'#', hex @ ..] => parse_legacy_color(hex).is_none(),
+        _ => {
+            p.starts_with(b"rgbi:")
+                || (p.starts_with(b"rgb:") && p.iter().any(|b| b"+-".contains(b)))
+        }
+    })
 }
 
 /// Parse colors in `rgb:r(rrr)/g(ggg)/b(bbb)` format.
@@ -136,7 +217,8 @@ fn parse_rgb_color(color: &[u8]) -> Option<Rgb> {
 
     // Scale values instead of filling with `0`s.
     let scale = |input: &str| {
-        if input.len() > 4 {
+        // Fork: `from_str_radix` takes a sign.
+        if input.len() > 4 || !all_hex(input.as_bytes()) {
             None
         } else {
             let max = u32::pow(16, input.len() as u32) - 1;
@@ -155,6 +237,11 @@ fn parse_rgb_color(color: &[u8]) -> Option<Rgb> {
 /// Parse colors in `#r(rrr)g(ggg)b(bbb)` format.
 fn parse_legacy_color(color: &[u8]) -> Option<Rgb> {
     let item_len = color.len() / 3;
+    // Fork: three equal parts of one to four hex digits, as XParseColor has it (vte split any
+    // length somehow).
+    if !color.len().is_multiple_of(3) || !(1..=4).contains(&item_len) || !all_hex(color) {
+        return None;
+    }
 
     // Truncate/Fill to two byte precision.
     let color_from_slice = |slice: &[u8]| {
@@ -769,7 +856,7 @@ where
         match (action, intermediates) {
             ('@', []) => handler.insert_blank(next_param_or(1) as usize),
             ('A', []) => handler.move_up(next_param_or(1) as usize),
-            ('B', []) | ('e', []) => handler.move_down(next_param_or(1) as usize),
+            ('B', []) => handler.move_down(next_param_or(1) as usize),
             ('b', []) => {
                 if let Some(c) = self.state.preceding_char {
                     for _ in 0..next_param_or(1) {
@@ -779,7 +866,10 @@ where
                     debug!("tried to repeat with no preceding char");
                 }
             }
-            ('C', []) | ('a', []) => handler.move_forward(next_param_or(1) as usize),
+            ('C', []) => handler.move_forward(next_param_or(1) as usize),
+            // HPR and VPR, fork: vte made them CUF and CUD.
+            ('a', []) => handler.ext(Ext::ColumnRelative(next_param_or(1))),
+            ('e', []) => handler.ext(Ext::RowRelative(next_param_or(1))),
             ('c', intermediates) if next_param_or(0) == 0 => {
                 handler.identify_terminal(intermediates.first().map(|&i| i as char))
             }
@@ -826,7 +916,8 @@ where
                 }
             }
             ('I', []) => handler.move_forward_tabs(next_param_or(1)),
-            ('J', []) => {
+            // `?`: DECSED, fork addition.
+            ('J', [] | [b'?']) => {
                 let mode = match next_param_or(0) {
                     0 => ClearMode::Below,
                     1 => ClearMode::Above,
@@ -838,9 +929,14 @@ where
                     }
                 };
 
-                handler.clear_screen(mode);
+                if intermediates.is_empty() {
+                    handler.clear_screen(mode);
+                } else {
+                    handler.ext(Ext::EraseDisplay(mode));
+                }
             }
-            ('K', []) => {
+            // `?`: DECSEL, fork addition.
+            ('K', [] | [b'?']) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
                     1 => LineClearMode::Left,
@@ -851,7 +947,11 @@ where
                     }
                 };
 
-                handler.clear_line(mode);
+                if intermediates.is_empty() {
+                    handler.clear_line(mode);
+                } else {
+                    handler.ext(Ext::EraseLine(mode));
+                }
             }
             ('k', [b' ']) => {
                 // SCP control.
@@ -914,7 +1014,10 @@ where
             }
             ('n', []) => handler.device_status(next_param_or(0) as usize),
             // DEC-style DSR, fork addition.
-            ('n', [b'?']) => handler.dec_device_status(next_param_or(0)),
+            ('n', [b'?']) => {
+                let arg = next_param_or(0);
+                handler.dec_device_status(arg, next_param_or(0));
+            }
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
             // DECSTR, fork addition.
             ('p', [b'!']) => handler.soft_reset(),
@@ -926,6 +1029,8 @@ where
                 let mode = next_param_or(0);
                 handler.report_private_mode(private_mode_new(mode));
             }
+            // DECSCA, fork addition.
+            ('q', [b'"']) => handler.ext(Ext::Protect(next_param_or(0))),
             // XTVERSION, fork addition.
             ('q', [b'>']) if next_param_or(0) == 0 => handler.xtversion(),
             ('q', [b' ']) => {
@@ -964,7 +1069,39 @@ where
                 let act = next_param_or(0);
                 handler.xtsmgraphics(item, act);
             }
-            ('s', []) => handler.save_cursor_position(),
+            // Fork: SCOSC or DECSLRM (vte: always SCOSC), XTSAVE and XTRESTORE.
+            ('s', []) => {
+                let left = next_param_or(0);
+                handler.ext(Ext::LeftRight(left, next_param_or(0)));
+            }
+            ('s', [b'?']) => {
+                for param in params_iter.map(|param| param[0]) {
+                    handler.ext(Ext::SaveMode(private_mode_new(param)));
+                }
+            }
+            ('r', [b'?']) => {
+                for param in params_iter.map(|param| param[0]) {
+                    handler.ext(Ext::RestoreMode(private_mode_new(param)));
+                }
+            }
+            // Rectangles and columns, fork additions.
+            ('z' | '{', [b'$']) => handler.ext(Ext::EraseRect {
+                rect: std::array::from_fn(|_| next_param_or(0)),
+                selective: action == '{',
+            }),
+            ('x', [b'$']) => {
+                let ch = next_param_or(0);
+                handler.ext(Ext::FillRect(ch, std::array::from_fn(|_| next_param_or(0))));
+            }
+            ('v', [b'$']) => {
+                let from = std::array::from_fn(|_| next_param_or(0));
+                let _page = next_param_or(0);
+                handler.ext(Ext::CopyRect(from, [next_param_or(0), next_param_or(0)]));
+            }
+            ('}' | '~', [b'\'']) => handler.ext(Ext::Columns {
+                n: next_param_or(1),
+                insert: action == '}',
+            }),
             ('T', []) => handler.scroll_down(next_param_or(1) as usize),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
@@ -1055,6 +1192,23 @@ where
             }
             (b'7', []) => self.handler.save_cursor_position(),
             (b'8', [b'#']) => self.handler.decaln(),
+            // DECBI, DECFI, SPA, EPA and the national sets, fork additions.
+            (b'6', []) => self.handler.ext(Ext::BackIndex),
+            (b'9', []) => self.handler.ext(Ext::ForwardIndex),
+            (b'V', []) => self.handler.ext(Ext::Guard(true)),
+            (b'W', []) => self.handler.ext(Ext::Guard(false)),
+            (_, [slot @ b'('..=b'+', rest @ ..]) if !matches!((byte, rest), (b'B' | b'0', [])) => {
+                let slot = match slot {
+                    b'(' => CharsetIndex::G0,
+                    b')' => CharsetIndex::G1,
+                    b'*' => CharsetIndex::G2,
+                    _ => CharsetIndex::G3,
+                };
+                match National::from_designator(rest.first().copied(), byte) {
+                    Some(set) => self.handler.ext(Ext::National(slot, set)),
+                    None => unhandled!(),
+                }
+            }
             (b'8', []) => self.handler.restore_cursor_position(),
             (b'=', []) => self.handler.set_keypad_application_mode(),
             (b'>', []) => self.handler.unset_keypad_application_mode(),

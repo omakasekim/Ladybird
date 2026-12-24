@@ -10,6 +10,8 @@ use super::params::{MAX_PARAMS, Params};
 
 const MAX_INTERMEDIATES: usize = 2;
 const MAX_OSC_PARAMS: usize = 16;
+/// Fork addition: more OSC parameters than that, kept apart (OSC 4 with every colour has 513).
+const MAX_OSC_MORE: usize = 1024;
 const MAX_OSC_RAW: usize = 1024;
 /// Fork addition: largest APC string kept (kitty graphics chunks are 4 KiB, but a single
 /// unchunked transmission may be large). Longer strings are dropped whole.
@@ -37,6 +39,8 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     osc_raw: Vec<u8>,
     osc_params: [(usize, usize); MAX_OSC_PARAMS],
     osc_num_params: usize,
+    /// Fork addition: parameters after the first `MAX_OSC_PARAMS`.
+    osc_more: Vec<(usize, usize)>,
     /// Fork addition: the OSC string exceeded `MAX_OSC` and will be dropped.
     osc_overflow: bool,
     ignoring: bool,
@@ -139,7 +143,8 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::OscString => {
                 out.extend_from_slice(b"\x1b]");
                 let mut at = 0;
-                for &(start, end) in &self.osc_params[..self.osc_num_params] {
+                let first = &self.osc_params[..self.osc_num_params];
+                for &(start, end) in first.iter().chain(&self.osc_more) {
                     out.extend_from_slice(&self.osc_raw[start..end]);
                     out.push(b';');
                     at = end;
@@ -447,6 +452,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             0x5D => {
                 self.osc_raw.clear();
                 self.osc_num_params = 0;
+                self.osc_more.clear();
                 self.osc_overflow = false;
                 self.state = State::OscString
             }
@@ -671,8 +677,17 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             // First param is special - 0 to current byte index.
             0 => self.osc_params[param_idx] = (0, idx),
 
-            // Only process up to MAX_OSC_PARAMS.
-            MAX_OSC_PARAMS => return,
+            // Fork: vte dropped these.
+            MAX_OSC_PARAMS => {
+                if self.osc_more.len() < MAX_OSC_MORE {
+                    let prev = self
+                        .osc_more
+                        .last()
+                        .unwrap_or(&self.osc_params[param_idx - 1]);
+                    self.osc_more.push((prev.1, idx));
+                }
+                return;
+            }
 
             // All other params depend on previous indexing.
             _ => {
@@ -704,6 +719,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             self.osc_raw = Vec::new();
         }
         self.osc_num_params = 0;
+        if !self.osc_more.is_empty() {
+            self.osc_more = Vec::new();
+        }
         self.osc_overflow = false;
     }
 
@@ -727,6 +745,14 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         let num_params = self.osc_num_params;
         for (slice, &(start, end)) in slices.iter_mut().zip(&self.osc_params[..num_params]) {
             *slice = &self.osc_raw[start..end];
+        }
+        if !self.osc_more.is_empty() {
+            let more = self
+                .osc_more
+                .iter()
+                .map(|&(start, end)| &self.osc_raw[start..end]);
+            let all: Vec<&[u8]> = slices.iter().copied().chain(more).collect();
+            return performer.osc_dispatch(&all, byte == 0x07);
         }
         performer.osc_dispatch(&slices[..num_params], byte == 0x07);
     }

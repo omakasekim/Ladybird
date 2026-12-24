@@ -441,21 +441,21 @@ impl Parser {
         let (old, new) = match kind {
             LineKind::Context => {
                 let v = (Some(self.old_no), Some(self.new_no));
-                self.old_no += 1;
-                self.new_no += 1;
+                self.old_no = self.old_no.saturating_add(1);
+                self.new_no = self.new_no.saturating_add(1);
                 self.old_left = self.old_left.saturating_sub(1);
                 self.new_left = self.new_left.saturating_sub(1);
                 v
             }
             LineKind::Add => {
                 let v = (None, Some(self.new_no));
-                self.new_no += 1;
+                self.new_no = self.new_no.saturating_add(1);
                 self.new_left = self.new_left.saturating_sub(1);
                 v
             }
             LineKind::Del => {
                 let v = (Some(self.old_no), None);
-                self.old_no += 1;
+                self.old_no = self.old_no.saturating_add(1);
                 self.old_left = self.old_left.saturating_sub(1);
                 v
             }

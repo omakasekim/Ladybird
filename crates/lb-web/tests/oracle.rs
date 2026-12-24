@@ -362,6 +362,175 @@ fn fuzz_against_lb_term() {
     }
 }
 
+/// Functions the client leaves to the server: after any mix of them it shows the same as lb_term,
+/// or it knows that it does not and asks for a snapshot; and the snapshot shows the same.
+#[test]
+fn what_is_not_mirrored_asks_for_a_snapshot() {
+    let tokens: &[&str] = &[
+        "abc",
+        "hello world ",
+        "#[x]|~",
+        "\u{d55c}",
+        "\r\n",
+        "\n",
+        "\x08\x08",
+        "\t",
+        "\x1b[H",
+        "\x1b[4;6H",
+        "\x1b[9D",
+        "\x1b[3C",
+        "\x1b[2A",
+        "\x1b[3B",
+        "\x1b[3e",
+        "\x1b[2a",
+        "\x1b[2J",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[4X",
+        "\x1b[2P",
+        "\x1b[2@",
+        "\x1b[L",
+        "\x1b[M",
+        "\x1b[2;5r",
+        "\x1b[r",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b7",
+        "\x1b8",
+        "\x1b[s",
+        "\x1b[u",
+        "\x1b[3;7s",
+        "\x1b[1;99s",
+        "\x1b[7;3s",
+        "\x1b[?69h",
+        "\x1b[?69l",
+        "\x1b[?45h",
+        "\x1b[?45l",
+        "\x1b[?1045h",
+        "\x1b[?42h",
+        "\x1b[?42l",
+        "\x1b(A",
+        "\x1b(K",
+        "\x1b)4",
+        "\x1b(B",
+        "\x0e",
+        "\x0f",
+        "\x1b*0\x1bn",
+        "\x1bNq",
+        "\x1b[1\"q",
+        "\x1b[0\"q",
+        "\x1bV",
+        "\x1bW",
+        "\x1b[?2J",
+        "\x1b[?K",
+        "\x1b[1;1;3;3$z",
+        "\x1b[1;1;3;3${",
+        "\x1b[65;2;2;4;4$x",
+        "\x1b[1;1;2;2;1;3;3;1$v",
+        "\x1b[2'}",
+        "\x1b[2'~",
+        "\x1b6",
+        "\x1b9",
+        "\x1b[?6;7;69s",
+        "\x1b[?6;7;69r",
+        "\x1b[!p",
+        "\x1b[20h",
+        "\x1b[20l",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1bc",
+        "\x1b[1;31m",
+        "\x1b[m",
+    ];
+    let mut seed: u64 = 0x7e57_0420;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let cases: u32 = std::env::var("LB_WEB_FUZZ")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    let mut mirrored = 0;
+    for case in 0..cases {
+        let (cols, rows) = (8 + (next() % 20) as u16, 4 + (next() % 6) as u16);
+        let n = 1 + next() % 25;
+        let picked: Vec<&str> = (0..n)
+            .map(|_| tokens[(next() % tokens.len() as u64) as usize])
+            .collect();
+        let fails = |p: &[&str], mirrored: &mut u32| -> Result<(), String> {
+            let mut t = Terminal::new(cols, rows, 500);
+            t.set_replies(false);
+            let mut w = WebTerm::new(cols, rows, 500);
+            for (i, tok) in p.iter().enumerate() {
+                t.feed(tok.as_bytes());
+                // Cut in the middle: the rest of a sequence comes with the next packet.
+                let (a, b) = tok.as_bytes().split_at(tok.len() / 2);
+                w.feed(a);
+                w.feed(b);
+                if w.gfx_resync() {
+                    // What the client does; it goes on from the snapshot. So does the terminal it is
+                    // compared with: snapshot fidelity itself is lb_term's business.
+                    let snap = t.snapshot();
+                    t = Terminal::new(cols, rows, 500);
+                    t.set_replies(false);
+                    t.feed(&snap);
+                    w.reset();
+                    w.feed(&snap);
+                    w.gfx_resync();
+                } else {
+                    *mirrored += 1;
+                }
+                same_screen(&t, &w, &format!("after {i}: {:?}", &p[..=i]))?;
+            }
+            Ok(())
+        };
+        if fails(&picked, &mut mirrored).is_ok() {
+            continue;
+        }
+        let mut p = picked;
+        let mut i = 0;
+        while i < p.len() {
+            let mut shorter = p.clone();
+            shorter.remove(i);
+            if fails(&shorter, &mut 0).is_err() {
+                p = shorter;
+            } else {
+                i += 1;
+            }
+        }
+        panic!(
+            "case {case} {cols}x{rows}: {}",
+            fails(&p, &mut 0).unwrap_err()
+        );
+    }
+    assert!(mirrored > 0);
+}
+
+/// Ordinary output never asks for a snapshot, whatever modes are on without effect.
+#[test]
+fn ordinary_output_asks_for_nothing() {
+    let mut w = WebTerm::new(80, 24, 500);
+    w.feed(b"\x1b[?69h\x1b[1;80s\x1b[?45h\x1b[?42h\x1b[1\"q\x1b(0qq\x1b(B");
+    w.feed(b"\x1b[?2026h\x1b[31m# [ok] {x}\x1b[m\r\n\x1b[?2026l\x1b[K\x1b[2J\x1b[H12\x08\x1b[D");
+    w.feed(b"\x1b]11;#112233\x07\x1b]4;1;rgb:aa/bb/cc\x1b\\\x1b]0;#1 title\x07");
+    assert!(!w.gfx_resync());
+    w.feed(b"\x1b[5;20s");
+    assert!(w.gfx_resync(), "margins");
+    w.feed(b"x");
+    assert!(w.gfx_resync(), "output inside margins");
+    w.feed(b"\x1b[?69l");
+    let _ = w.gfx_resync();
+    w.feed(b"x");
+    assert!(!w.gfx_resync(), "margins are off again");
+    for osc in ["11;rgbi:0/0.5/1", "4;1;#12345", "10;rgb:+1/2/3"] {
+        w.feed(format!("\x1b]{osc}\x07").as_bytes());
+        assert!(w.gfx_resync(), "{osc}");
+    }
+}
+
 #[test]
 fn damage_is_row_precise() {
     let mut w = WebTerm::new(20, 5, 100);
