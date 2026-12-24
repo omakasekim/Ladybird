@@ -64,6 +64,34 @@ impl Block {
     }
 }
 
+/// A block that is being filled.
+#[derive(Default)]
+pub(crate) struct Filling {
+    enc: Vec<u8>,
+    rows: usize,
+    wraps: bool,
+}
+
+impl Filling {
+    pub fn row(&mut self, r: &[Cell]) {
+        if self.rows == 0 {
+            self.enc.reserve(BLOCK_ROWS * 64);
+        }
+        encode_row(r, &mut self.enc);
+        self.wraps = r.last().is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
+        self.rows += 1;
+    }
+
+    fn block(self) -> Option<Block> {
+        (self.rows > 0).then(|| Block {
+            rows: self.rows,
+            raw_len: self.enc.len(),
+            wraps: self.wraps,
+            data: lz4_flex::block::compress(&self.enc).into_boxed_slice(),
+        })
+    }
+}
+
 /// The frozen rows of one terminal's primary screen, oldest first.
 #[derive(Default)]
 pub(crate) struct Cold {
@@ -99,24 +127,60 @@ impl Cold {
     /// Append rows (older than everything in the grid, newer than everything stored) as one
     /// block.
     pub fn push<'a>(&mut self, rows: impl Iterator<Item = &'a [Cell]>) {
-        let mut enc = Vec::with_capacity(BLOCK_ROWS * 64);
-        let mut n = 0;
-        let mut wraps = false;
+        let mut f = Filling::default();
         for r in rows {
-            encode_row(r, &mut enc);
-            wraps = r.last().is_some_and(|c| c.flags.contains(Flags::WRAPLINE));
-            n += 1;
+            f.row(r);
         }
-        if n == 0 {
+        self.add(f);
+    }
+
+    /// Append a block filled row by row.
+    pub fn add(&mut self, f: Filling) {
+        if let Some(b) = f.block() {
+            self.rows += b.rows;
+            self.blocks.push_back(b);
+        }
+    }
+
+    /// Put rows that are older than all of these, and as wide, before them.
+    pub fn put_front(&mut self, mut older: Cold, cols: usize) {
+        if older.is_empty() {
             return;
         }
-        self.blocks.push_back(Block {
-            rows: n,
-            raw_len: enc.len(),
-            wraps,
-            data: lz4_flex::block::compress(&enc).into_boxed_slice(),
-        });
-        self.rows += n;
+        if self.skip > 0
+            && let Some(b) = self.blocks.front()
+        {
+            // Only the very first block can have rows that do not count.
+            let mut f = Filling::default();
+            self.visit(0..b.rows - self.skip, cols, |_, r| f.row(r));
+            self.blocks.pop_front();
+            if let Some(b) = f.block() {
+                self.blocks.push_front(b);
+            }
+        }
+        older.blocks.append(&mut self.blocks);
+        older.rows += self.rows;
+        *self = older;
+    }
+
+    /// Keep the oldest `n` rows only.
+    pub fn truncate(&mut self, n: usize, cols: usize) {
+        while self.rows > n
+            && let Some(b) = self.blocks.back()
+        {
+            let skip = if self.blocks.len() == 1 { self.skip } else { 0 };
+            let before = self.rows - (b.rows - skip);
+            let mut f = Filling::default();
+            if before < n {
+                self.visit(before..n, cols, |_, r| f.row(r));
+            }
+            self.blocks.pop_back();
+            self.rows = before;
+            if self.blocks.is_empty() {
+                self.skip = 0;
+            }
+            self.add(f);
+        }
     }
 
     /// Drop the oldest `n` rows.
@@ -384,7 +448,7 @@ fn get_str<'a>(b: &'a [u8], pos: &mut usize) -> &'a str {
 }
 
 #[inline(always)]
-fn is_default(c: &Cell) -> bool {
+pub(crate) fn is_default(c: &Cell) -> bool {
     c.c == ' '
         && c.flags.is_empty()
         && crate::exact::no_extra(c)

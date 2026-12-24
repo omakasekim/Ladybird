@@ -1,6 +1,6 @@
 //! Request dispatch: every method of the contract.
 
-use crate::conn::{ConnQueue, Filter, Most, Packed};
+use crate::conn::{ConnQueue, Filter, Lines, Most, Packed};
 use crate::layout::{self, Dir4};
 use crate::server::{ApiErr, ApiResult, Model, NewPane, Server, new_tab, now_s, split_dir};
 use crate::{procinfo, pty, upload};
@@ -25,8 +25,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ("state.get", "All sessions, tabs, layouts and panes", "{}"),
     (
         "conn.binary",
-        "Switch this connection to binary terminal frames; `deflate`: snapshots come compressed (`snapshot_z_b64`, binary kind 6)",
-        r#"{"deflate?":"bool (default false)"}"#,
+        "Switch this connection to binary terminal frames; `deflate`: snapshots come compressed (`snapshot_z_b64`, binary kind 6); `lines`: they come with line numbers as binary kind 7, never in the text of an answer. Returns what is on",
+        r#"{"deflate?":"bool (default false)","lines?":"bool (default false)"}"#,
     ),
     (
         "conn.flow",
@@ -121,8 +121,13 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "pane.attach",
-        "Receive a snapshot and then live output of a pane. `lines`: the most history in the snapshot. `bytes`: history that would make it larger is left out. With either and flow control, its base64 text is acked like output",
-        r#"{"target":"pane","lines?":"number","bytes?":"number"}"#,
+        "Receive a snapshot and then live output of a pane. `lines`: the most history in the snapshot. `bytes`: history that would make it larger is left out. With either and flow control, the snapshot is acked like output. After `conn.binary {lines: true}`: `held` says what the client still has of the pane, and `kept` in the answer which of that is the same here; the snapshot begins below it",
+        r#"{"target":"pane","lines?":"number","bytes?":"number","held?":"{cols, end, lines, sums}"}"#,
+    ),
+    (
+        "pane.lines",
+        "Older lines of an attached pane, for a client with only some of them (after `conn.binary {lines: true}`). `place`: the oldest ones it has. They come as binary kind 7 before the answer; `line`: the number of the place here, null when it is gone",
+        r#"{"target":"pane","place":"{cols, line, above, lines, sum}","lines":"number","bytes?":"number"}"#,
     ),
     (
         "pane.detach",
@@ -480,10 +485,14 @@ fn focus_in_model(m: &mut Model, pane_id: &str) -> bool {
 pub async fn handle(srv: &Arc<Server>, conn: &Arc<ConnQueue>, req: Request) {
     let id = req.id;
     match req.method.as_str() {
-        "pane.attach" => {
+        "pane.attach" | "pane.lines" => {
             // It waits for the parser, and a long history takes a while to write and to compress.
             let (s, c) = (srv.clone(), conn.clone());
-            let r = tokio::task::spawn_blocking(move || attach(&s, &c, id, &req.params)).await;
+            let r = tokio::task::spawn_blocking(move || match req.method.as_str() {
+                "pane.lines" => older(&s, &c, id, &req.params),
+                _ => attach(&s, &c, id, &req.params),
+            })
+            .await;
             if let Err(e) = r.unwrap_or_else(|e| Err(ApiErr::internal(e.to_string()))) {
                 respond(conn, id, Err(e));
             }
@@ -541,12 +550,24 @@ pub fn respond(conn: &ConnQueue, id: u64, r: ApiResult<Value>) {
     conn.push_json(answer(id, r).into());
 }
 
+/// One that is larger than a frame becomes an error: a client that gets such a frame gives up the
+/// connection.
 fn answer(id: u64, r: ApiResult<Value>) -> String {
-    match r {
+    let text = match r {
         Ok(v) => json!({ "id": id, "result": v }),
         Err(e) => json!({ "id": id, "error": e.to_rpc() }),
     }
-    .to_string()
+    .to_string();
+    if text.len() <= lb_proto::frame::MAX_FRAME {
+        return text;
+    }
+    let mib = |n: usize| n.div_ceil(1 << 20);
+    let e = ApiErr::bad(format!(
+        "the answer has {} MiB, and {} are the most: ask for less, for example with `lines`",
+        mib(text.len()),
+        mib(lb_proto::frame::MAX_FRAME)
+    ));
+    json!({ "id": id, "error": e.to_rpc() }).to_string()
 }
 
 /// An optional number; anything else in its place is an error.
@@ -558,6 +579,24 @@ fn number(p: &Value, k: &str) -> ApiResult<Option<u64>> {
             None => Err(ApiErr::bad(format!("`{k}` must be a number"))),
         },
     }
+}
+
+/// Something the client describes in a parameter.
+fn described<T: serde::de::DeserializeOwned>(p: &Value, k: &str) -> ApiResult<Option<T>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| ApiErr::bad(format!("`{k}`: {e}"))),
+    }
+}
+
+/// The newest command blocks (OSC 133) that reach line `first`, the newest one first.
+fn blocks_from(term: &lb_term::Terminal, first: i64) -> Vec<&lb_term::Block> {
+    let newest = term.blocks_iter().rev().take(500);
+    newest
+        .take_while(|b| b.output_end.is_none_or(|end| end >= first))
+        .collect()
 }
 
 /// Attach: snapshot + subscribe atomically under the pane lock, and queue the response there
@@ -572,11 +611,39 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
         bytes: most(bytes),
     });
     let pane = pane_json(srv, num);
-    rt.attach(conn, most, |snap, term| {
+    if conn.numbered.load(Ordering::Relaxed) {
+        let held = described(p, "held")?;
+        rt.attach(conn, most, held.as_ref(), |lines, kept, term| {
+            let size = lines.data.size();
+            let mut r = json!({
+                "pane": pane,
+                "first_line": lines.first,
+                "oldest_line": lines.oldest,
+                "blocks": blocks_from(term, lines.first),
+                "cell_px": [term.cell_pixels().0, term.cell_pixels().1],
+            });
+            if let Some(k) = kept {
+                r["kept"] = json!(k);
+            }
+            pty::Answer {
+                lines: Some(Lines {
+                    pane: num,
+                    re: id,
+                    lines,
+                    older: false,
+                }),
+                text: json!({ "id": id, "result": r }).to_string(),
+                size,
+            }
+        });
+        srv.shares.presence_dirty.notify_one();
+        return Ok(());
+    }
+    rt.attach(conn, most, None, |snapshot, _, term| {
         // Command blocks ride along (the snapshot has no OSC 133 marks), with the lines that
         // let the client move them into its own line space.
         let blocks: Vec<&lb_term::Block> = term.blocks_iter().rev().take(500).collect();
-        let (key, data) = match snap {
+        let (key, data) = match snapshot.data {
             Packed::Deflated(z) => ("snapshot_z_b64", B64.encode(z)),
             Packed::Plain(s) => ("snapshot_b64", B64.encode(s)),
         };
@@ -591,9 +658,55 @@ fn attach(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiRe
             // client places kitty images with it.
             "cell_px": [term.cell_pixels().0, term.cell_pixels().1],
         } });
-        (msg.to_string(), size)
+        pty::Answer {
+            lines: None,
+            text: msg.to_string(),
+            size,
+        }
     });
     srv.shares.presence_dirty.notify_one();
+    Ok(())
+}
+
+/// Older lines for a client that has some of a pane's (`pane.lines`).
+fn older(srv: &Arc<Server>, conn: &Arc<ConnQueue>, id: u64, p: &Value) -> ApiResult<()> {
+    if !conn.numbered.load(Ordering::Relaxed) {
+        return Err(ApiErr::conflict("needs `conn.binary` with `lines`"));
+    }
+    let num = srv.resolve(s(p, "target")?)?;
+    let rt = srv.terminal(num)?;
+    let place = described(p, "place")?.ok_or_else(|| ApiErr::bad("missing `place`"))?;
+    let lines = number(p, "lines")?.ok_or_else(|| ApiErr::bad("missing `lines`"))?;
+    let most = Most {
+        lines: lines as usize,
+        bytes: number(p, "bytes")?.map_or(usize::MAX, |n| n as usize),
+    };
+    rt.older(conn, &place, most, |at, part, term| {
+        let first = part.as_ref().map(|p| p.first).or(at);
+        let ended = |b: &&lb_term::Block| match (first, at) {
+            (Some(first), Some(at)) => {
+                b.prompt_line < at && b.output_end.is_some_and(|end| end >= first)
+            }
+            _ => false,
+        };
+        let blocks: Vec<&lb_term::Block> = term.blocks_iter().filter(ended).collect();
+        let r = json!({
+            "line": at,
+            "first_line": first,
+            "oldest_line": term.first_stored_line(),
+            "cols": term.cols(),
+            "blocks": blocks,
+        });
+        if let Some(lines) = part {
+            conn.push_lines(Lines {
+                pane: num,
+                re: id,
+                lines,
+                older: true,
+            });
+        }
+        respond(conn, id, Ok(r));
+    });
     Ok(())
 }
 
@@ -687,10 +800,15 @@ async fn server_call(
         "conn.binary" => {
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;
             c.binary.store(true, Ordering::Relaxed);
-            if let Some(z) = p.get("deflate").and_then(Value::as_bool) {
-                c.deflate.store(z, Ordering::Relaxed);
+            for (key, on) in [("deflate", &c.deflate), ("lines", &c.numbered)] {
+                if let Some(v) = p.get(key).and_then(Value::as_bool) {
+                    on.store(v, Ordering::Relaxed);
+                }
             }
-            Ok(json!({}))
+            Ok(json!({
+                "deflate": c.deflate.load(Ordering::Relaxed),
+                "lines": c.numbered.load(Ordering::Relaxed),
+            }))
         }
         "conn.flow" => {
             let c = conn.ok_or_else(|| ApiErr::bad("needs a connection"))?;

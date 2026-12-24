@@ -111,6 +111,17 @@ one `ladybirdd` was started with, if that still exists. On an older remote serve
 
 ## Slow connections
 
+**Only what you look at.** A pane starts with its screen: a few KB, compressed. The lines above it follow
+when the connection is quiet (300 of them), and more come while you scroll up, search, use copy mode or copy the output of a long
+command. When a program prints faster than the connection takes, the window skips ahead, so that ctrl+c is
+followed by the prompt.
+
+What the window has it keeps. A tab that was shown before is there at once. When the connection breaks, its panes stay
+readable, and afterwards only the lines that are new are sent, even if the server was restarted meanwhile. If
+you are reading further up, the text stays where it is.
+
+All this needs the same or a later version on the other computer. An older one still sends whole scrollbacks.
+
 **Predictive echo.** On a slow connection the GUI shows what you type at once, fainter and
 underlined, until the server's own output confirms or replaces it. It is only drawn over the pane:
 the text itself, copying, search and scrollback never contain a guess.

@@ -13,6 +13,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lb_common::testdir::TestDir;
+use lb_remote::registry::{Registry, ServerEntry, Transport};
+use lb_remote::testing::link::{SlowLink, Speed};
 use lb_term::input::KeyAction;
 use serde_json::{Value, json};
 use winit::event::{DeviceId, ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase};
@@ -53,30 +55,102 @@ fn serve() {
 pub(crate) struct Drive {
     pub app: App,
     events: mpsc::Receiver<UserEvent>,
+    /// The way to the server, when that is on another computer ([`Drive::far`]).
+    pub link: Option<SlowLink>,
     // Before the folder: the server ends first.
     server: Option<Daemon>,
     dir: TestDir,
     mods: ModifiersState,
 }
 
+/// What the window calls the server of [`Drive::far`].
+pub(crate) const FAR: &str = "x-far";
+
+fn renderer(size: (u32, u32)) -> Option<Renderer> {
+    match Renderer::new_offscreen(size.0, size.1, Fonts::new("Menlo", 13.0, None)) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            println!("SKIP: no GPU adapter for offscreen rendering ({e})");
+            None
+        }
+    }
+}
+
+/// A fresh folder with init.lua and what a shell reads.
+fn home(dir: &Path, lua: &str) {
+    let user = dir.join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join(".zshrc"), "PS1='$ '\nunsetopt PROMPT_SP\n").unwrap();
+    std::fs::write(dir.join("init.lua"), lua).unwrap();
+}
+
 impl Drive {
     /// A window of `size` (logical px) on a fresh home whose init.lua is `lua`, once its first shell
     /// shows a prompt. None without a GPU adapter.
     pub fn new(name: &str, size: (u32, u32), lua: &str) -> Option<Drive> {
-        let px = 13.0;
-        let r = match Renderer::new_offscreen(size.0, size.1, Fonts::new("Menlo", px, None)) {
-            Ok(r) => r,
-            Err(e) => {
-                println!("SKIP: no GPU adapter for offscreen rendering ({e})");
-                return None;
-            }
-        };
+        let r = renderer(size)?;
         let dir = TestDir::short(name);
-        let user = dir.join("user");
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(user.join(".zshrc"), "PS1='$ '\nunsetopt PROMPT_SP\n").unwrap();
-        std::fs::write(dir.join("init.lua"), lua).unwrap();
+        home(&dir, lua);
         let server = Some(start(&dir));
+        let mut d = Drive::open(r, dir, server, None);
+        d.until("the first prompt", |a| {
+            a.focused_key()
+                .and_then(|k| a.panes.get(&k))
+                .is_some_and(|v| v.term.lock().text(false, None).contains('$'))
+        });
+        Some(d)
+    }
+
+    /// A window whose one server is on another computer, at the end of a way like `speed`. `scene`
+    /// talks to the server directly, before there is a window. Returns with the window just opened:
+    /// nothing has come over the link yet.
+    pub fn far(
+        name: &str,
+        size: (u32, u32),
+        lua: &str,
+        speed: Speed,
+        scene: impl FnOnce(&mut Direct),
+    ) -> Option<Drive> {
+        Drive::far_by(name, size, lua, speed, scene, None)
+    }
+
+    /// The same with something else `between` the link and the server: the socket of what passes on
+    /// to it.
+    pub fn far_by(
+        name: &str,
+        size: (u32, u32),
+        lua: &str,
+        speed: Speed,
+        scene: impl FnOnce(&mut Direct),
+        between: Option<&Path>,
+    ) -> Option<Drive> {
+        let r = renderer(size)?;
+        let dir = TestDir::short(name);
+        home(&dir, lua);
+        let there = dir.join("far");
+        home(&there, "");
+        let server = Some(start(&there));
+        scene(&mut Direct::to(&there));
+        let socket = dir.join("link.sock");
+        let its = there.join("ladybird.sock");
+        let link = SlowLink::start(&socket, between.unwrap_or(&its), speed).unwrap();
+        let mut known = Registry::default();
+        known
+            .upsert(ServerEntry {
+                name: "far".into(),
+                transport: Transport::Ssh {
+                    socket: socket.to_string_lossy().into_owned(),
+                    ssh: lb_remote::ssh::SshSpec::new("far", None, Path::new("")),
+                },
+                added_at: 0,
+                clipboard_sync: Default::default(),
+            })
+            .unwrap();
+        known.save(&dir).unwrap();
+        Some(Drive::open(r, dir, server, Some(link)))
+    }
+
+    fn open(r: Renderer, dir: TestDir, server: Option<Daemon>, link: Option<SlowLink>) -> Drive {
         let (tx, events) = mpsc::channel();
         let wake = tx.clone();
         let net = Net::start(Arc::new(move || {
@@ -87,19 +161,14 @@ impl Drive {
         app.chrome.empty.welcome = false;
         app.r = Some(r);
         app.connect_servers();
-        let mut d = Drive {
+        Drive {
             app,
             events,
+            link,
             server,
             dir,
             mods: ModifiersState::empty(),
-        };
-        d.until("the first prompt", |a| {
-            a.focused_key()
-                .and_then(|k| a.panes.get(&k))
-                .is_some_and(|v| v.term.lock().text(false, None).contains('$'))
-        });
-        Some(d)
+        }
     }
 
     pub fn stop_server(&mut self) {
@@ -108,6 +177,11 @@ impl Drive {
 
     pub fn start_server(&mut self) {
         self.server = Some(start(&self.dir));
+    }
+
+    /// A connection of our own to the server of [`far`](Self::far), past the link.
+    pub fn direct(&self) -> Direct {
+        Direct::to(&self.dir.join("far"))
     }
 
     /// One turn of the event loop: what is queued, then a frame when one is due.
@@ -450,6 +524,67 @@ fn key_on(system: lb_config::Platform, chord: &str) -> String {
     same.keys.clone()
 }
 
+/// A plain connection to a server, one call at a time.
+pub(crate) struct Direct {
+    s: std::os::unix::net::UnixStream,
+    buf: Vec<u8>,
+    id: u64,
+}
+
+impl Direct {
+    fn to(home: &Path) -> Direct {
+        let s = std::os::unix::net::UnixStream::connect(home.join("ladybird.sock")).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        Direct {
+            s,
+            buf: Vec::new(),
+            id: 0,
+        }
+    }
+
+    #[track_caller]
+    pub fn call(&mut self, method: &str, params: Value) -> Value {
+        use std::io::{Read as _, Write as _};
+        self.id += 1;
+        let text = json!({ "id": self.id, "method": method, "params": params }).to_string();
+        let mut out = Vec::new();
+        lb_proto::frame::encode_frame(lb_proto::frame::FRAME_JSON, text.as_bytes(), &mut out);
+        self.s.write_all(&out).unwrap();
+        loop {
+            while let Some((_, body, used)) = lb_proto::frame::decode_frame(&self.buf).unwrap() {
+                let v: Value = serde_json::from_slice(body).unwrap();
+                self.buf.drain(..used);
+                if v["id"] == self.id {
+                    assert!(v["error"].is_null(), "{method}: {}", v["error"]);
+                    return v["result"].clone();
+                }
+            }
+            let mut some = [0u8; 65536];
+            let n = self.s.read(&mut some).unwrap();
+            assert_ne!(n, 0, "the server closed the connection");
+            self.buf.extend_from_slice(&some[..n]);
+        }
+    }
+
+    /// The last lines of a pane, once they have `what` in them.
+    #[track_caller]
+    pub fn shows(&mut self, pane: &str, what: &str) {
+        let t = Instant::now();
+        loop {
+            let v = self.call("pane.capture", json!({ "target": pane, "lines": 5 }));
+            let text = v["text"].as_str().unwrap_or_default().to_owned();
+            if text.contains(what) {
+                return;
+            }
+            assert!(
+                t.elapsed() < PATIENCE,
+                "waited for {what:?}, there is:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 fn shifted(c: char) -> char {
     const FROM: &str = "`1234567890-=[]\\;',./";
     const TO: &str = "~!@#$%^&*()_+{}|:\"<>?";
@@ -486,3 +621,6 @@ fn start(home: &Path) -> Daemon {
 
 #[path = "drive_tests.rs"]
 mod tests;
+
+#[path = "far_tests.rs"]
+mod far_tests;

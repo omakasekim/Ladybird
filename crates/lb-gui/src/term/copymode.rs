@@ -223,6 +223,8 @@ pub struct CopyMode {
     pub note: Option<Note>,
     /// emacs `alt+r` position: 0 middle, 1 top, 2 bottom.
     cycle: u8,
+    /// The last command went to the first line.
+    at_top: bool,
 }
 
 /// Read-only view of the grid in scrollback space.
@@ -610,7 +612,27 @@ impl CopyMode {
             last_find: None,
             note: None,
             cycle: 0,
+            at_top: false,
         }
+    }
+
+    /// Whether it needs the lines that a pane on another computer does not have here yet.
+    pub fn wants_all(&self) -> bool {
+        self.at_top || self.prompt.is_some() || self.last_search.is_some()
+    }
+
+    /// There are more lines above the first one now, and all numbers have become higher by `moved`.
+    pub fn more_above(&mut self, t: &mut Terminal, moved: i64) {
+        self.cursor.abs += moved;
+        if let Some((_, fixed)) = &mut self.visual {
+            fixed.abs += moved;
+        }
+        if self.at_top {
+            let g = Grid::new(t);
+            self.cursor = g.first_non_blank(g.first);
+            self.want_col = self.cursor.col;
+        }
+        self.sync(t);
     }
 
     /// Feed one key. The terminal is locked by the caller for the duration.
@@ -635,6 +657,7 @@ impl CopyMode {
         let n = self.count.max(1);
         let had_count = self.count != 0;
         self.count = 0;
+        self.at_top = cmd == Cmd::Top && !had_count;
         let out = self.run(t, cmd, n, had_count);
         if out == Outcome::Redraw {
             self.sync(t);

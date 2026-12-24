@@ -340,6 +340,22 @@ async fn unix_writer<W: AsyncWrite + Unpin>(
                     frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut p);
                     frame::encode_frame(FRAME_BINARY, &p, &mut buf);
                 }
+                Out::Lines(l) => {
+                    for part in l.frame().parts() {
+                        let start = buf.len();
+                        buf.extend_from_slice(&[FRAME_BINARY, 0, 0, 0, 0]);
+                        part.encode_head(l.pane, &mut buf);
+                        let len = (buf.len() - start - 5 + part.bytes.len()) as u32;
+                        buf[start + 1..start + 5].copy_from_slice(&len.to_le_bytes());
+                        // They can be megabytes: straight from their buffer.
+                        if wr.write_all(&buf).await.is_err()
+                            || wr.write_all(part.bytes).await.is_err()
+                        {
+                            break 'outer;
+                        }
+                        buf.clear();
+                    }
+                }
                 Out::Snapshot(pane, s) => {
                     if binary {
                         // Snapshots can be megabytes: write them straight from their buffer.
@@ -754,8 +770,8 @@ where
     }
 }
 
-fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
-    match o {
+fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool, out: &mut Vec<Message>) {
+    out.push(match o {
         Out::Ping => Message::Ping(Default::default()),
         Out::Json(s) => Message::text(s.as_ref()),
         Out::Data(pane, b) => {
@@ -777,6 +793,14 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
             frame::encode_data(KIND_SNAPSHOT_Z, pane, &z, &mut payload);
             Message::binary(payload)
         }
+        Out::Lines(l) => {
+            out.extend(l.frame().parts().map(|part| {
+                let mut payload = Vec::new();
+                part.encode(l.pane, &mut payload);
+                Message::binary(payload)
+            }));
+            return;
+        }
         Out::Snapshot(pane, s) => {
             if binary {
                 let mut payload = Vec::with_capacity(s.len() + 5);
@@ -786,7 +810,7 @@ fn ws_message(o: Out, items: &mut VecDeque<Out>, binary: bool) -> Message {
                 Message::text(resync_json(pane, &s))
             }
         }
-    }
+    });
 }
 
 async fn ws_conn<S>(
@@ -820,6 +844,7 @@ async fn ws_conn<S>(
         tokio::spawn(async move {
             let mut items = VecDeque::new();
             let mut tcp: Vec<Vec<u8>> = Vec::new();
+            let mut out = Vec::new();
             'outer: loop {
                 drain_tcp(&mut tcp_rx, |p| tcp.push(p));
                 let next = start_resyncs(&srv, &conn);
@@ -841,9 +866,11 @@ async fn ws_conn<S>(
                 }
                 let binary = conn.binary.load(Ordering::Relaxed);
                 while let Some(o) = items.pop_front() {
-                    let msg = ws_message(o, &mut items, binary);
-                    if sink.feed(msg).await.is_err() {
-                        break 'outer;
+                    ws_message(o, &mut items, binary, &mut out);
+                    for msg in out.drain(..) {
+                        if sink.feed(msg).await.is_err() {
+                            break 'outer;
+                        }
                     }
                 }
                 if sink.flush().await.is_err() {

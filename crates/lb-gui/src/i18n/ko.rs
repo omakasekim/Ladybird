@@ -216,6 +216,7 @@ pub const TABLE: &[(K, &str)] = &[
     (Send, "보내기"),
     (BlockNone, "이 패널에 명령 블록 없음"),
     (BlockCantFold, "실행 중인 명령은 접을 수 없음"),
+    (BlockComing, "출력의 나머지를 가져오는 중…"),
     (BlockExit, "종료 코드 {0}"),
     (BlockRunning, "실행 중"),
     (BlockDone, "완료"),

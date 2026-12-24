@@ -219,6 +219,7 @@ pub const TABLE: &[(K, &str)] = &[
     (Send, "Send"),
     (BlockNone, "No command blocks in this pane"),
     (BlockCantFold, "A running command cannot be folded"),
+    (BlockComing, "Getting the rest of the output…"),
     (BlockExit, "exit {0}"),
     (BlockRunning, "running"),
     (BlockDone, "done"),

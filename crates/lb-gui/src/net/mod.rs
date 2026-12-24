@@ -12,7 +12,9 @@
 //! held back on the server and its bytes never sit in front of another pane's echo here. Such
 //! connections read past `BACKPRESSURE_LIMIT` (up to `FLOW_BACKPRESSURE_LIMIT`); older servers
 //! refuse the method and the connection stays in the legacy mode. `LB_FLOW=0` turns it off,
-//! `LB_FLOW_WINDOW=<bytes>` sets the window asked for (default [`FLOW_WINDOW`]).
+//! `LB_FLOW_WINDOW=<bytes>` sets the window asked for (default [`FLOW_WINDOW`]). A server on
+//! another computer is told as well that a pane that falls behind needs no more than
+//! [`FEW_LINES`] lines of history with its screen (app/lines.rs gets the others).
 
 pub mod clip;
 mod conn;
@@ -102,6 +104,8 @@ pub enum NetEvent {
         pane: u32,
         data: Vec<u8>,
     },
+    /// The same with line numbers, or a part of the scrollback (kind 7).
+    Lines(Box<Lines>),
     /// (v0.5) A native SSH server sent a host key that is not in known_hosts. Sent once per server
     /// and key; the connection keeps retrying, and succeeds once `question.accept()` recorded it.
     HostKey {
@@ -155,12 +159,33 @@ pub enum NetEvent {
     },
 }
 
+/// Lines of a pane with their numbers, from a server that knows `conn.binary {"lines": true}`.
+#[derive(Debug)]
+pub struct Lines {
+    pub server: ServerId,
+    pub pane: u32,
+    /// The request that asked for them, whose answer comes next. 0: the pane starts anew with them.
+    pub re: u64,
+    /// The number of the first line in the pane's scrollback there, and of the oldest one there is.
+    pub first: i64,
+    pub oldest: i64,
+    /// Columns and rows of the terminal the bytes are for.
+    pub size: (u16, u16),
+    pub data: Vec<u8>,
+    /// How many bytes these were on the way: what counts for flow control.
+    pub packed: usize,
+}
+
 /// Readers pause while more than this many output bytes wait to be drained.
 pub const BACKPRESSURE_LIMIT: usize = 8 * 1024 * 1024;
 /// Flow-controlled connections (the server bounds each pane) read until this much is queued.
 pub const FLOW_BACKPRESSURE_LIMIT: usize = 64 * 1024 * 1024;
 /// Flow-control window asked for per pane (`LB_FLOW_WINDOW` overrides).
 pub const FLOW_WINDOW: u32 = 2 * 1024 * 1024;
+
+/// Lines of history that come with the screen of a pane on another computer. Those above are
+/// asked for by the lines below them, and these do not change any more as the screen does.
+pub const FEW_LINES: usize = 64;
 
 /// The `conn.flow` window to ask for; None = flow control off (`LB_FLOW=0`).
 pub(crate) fn flow_request() -> Option<u32> {
@@ -255,7 +280,7 @@ pub(crate) struct Shared {
     /// True while a wake has been sent and `drain` has not run since.
     woken: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// Output/Snapshot bytes queued but not drained.
+    /// Bytes of terminal data queued but not drained.
     queued_bytes: AtomicUsize,
     drained: Notify,
     registry: Mutex<Registry>,
@@ -270,6 +295,15 @@ pub(crate) struct Shared {
     ssh: ssh::SshState,
     #[cfg(test)]
     peak_bytes: AtomicUsize,
+}
+
+/// Bytes of terminal data in an event: the readers wait when there are too many.
+fn waiting(ev: &NetEvent) -> usize {
+    match ev {
+        NetEvent::Output { data, .. } | NetEvent::Snapshot { data, .. } => data.len(),
+        NetEvent::Lines(l) => l.data.len(),
+        _ => 0,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -311,11 +345,10 @@ impl Shared {
                         }
                         q.push_back(NetEvent::Output { server, pane, data });
                     }
-                    NetEvent::Snapshot { ref data, .. } => {
-                        added += data.len();
-                        q.push_back(ev);
+                    other => {
+                        added += waiting(&other);
+                        q.push_back(other);
                     }
-                    other => q.push_back(other),
                 }
             }
             if added > 0 {
@@ -666,9 +699,7 @@ impl Net {
             self.shared.woken.store(false, Ordering::Release);
             out.reserve(q.len());
             for ev in q.drain(..) {
-                if let NetEvent::Output { data, .. } | NetEvent::Snapshot { data, .. } = &ev {
-                    freed += data.len();
-                }
+                freed += waiting(&ev);
                 out.push(ev);
             }
         }

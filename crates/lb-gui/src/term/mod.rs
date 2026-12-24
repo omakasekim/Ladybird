@@ -4,6 +4,7 @@
 pub mod blocks_ui;
 pub mod copymode;
 pub mod cursor_anim;
+pub mod far;
 pub mod hints;
 pub mod keys;
 pub mod open;
@@ -81,6 +82,8 @@ pub struct SearchState {
     seen: Option<Seen>,
     /// It searches what is new; the current match stays where it is (its place, if there is one).
     renewing: Option<Option<(i64, usize)>>,
+    /// The place of the current match while lines further up are searched.
+    stays: Option<(i64, usize)>,
     renewed: Instant,
 }
 
@@ -117,6 +120,7 @@ impl SearchState {
             stale: false,
             seen: Some(Seen::of(t)),
             renewing: None,
+            stays: None,
             renewed: Instant::now(),
         }
     }
@@ -137,9 +141,7 @@ impl SearchState {
     /// Goes on with what is new.
     pub fn renew(&mut self, t: &Terminal, now: Instant) {
         let current = self.current.take();
-        let at = current
-            .and_then(|i| self.search.matches().get(i))
-            .map(|m| m.start);
+        let at = self.place(current);
         let is = Seen::of(t);
         let same = |s: &Seen| {
             is.screen >= s.screen
@@ -156,16 +158,43 @@ impl SearchState {
         self.renewed = now;
     }
 
+    /// There are more lines above line `below` now, which was the first one: goes on with these.
+    pub fn more_above(&mut self, t: &Terminal, below: i64) {
+        if self.search.is_done() {
+            self.stays = self.place(self.current);
+        }
+        self.search.more_above(t, below);
+    }
+
+    fn place(&mut self, i: Option<usize>) -> Option<(i64, usize)> {
+        Some(self.search.matches().get(i?)?.start)
+    }
+
+    /// The match at a place, or the last one before it.
+    fn at(&mut self, place: Option<(i64, usize)>) -> Option<usize> {
+        let place = place?;
+        let after = self.search.matches().partition_point(|m| m.start <= place);
+        (self.search.count() > 0).then(|| after.saturating_sub(1))
+    }
+
+    /// Searches about `lines` more lines. Returns true when the search is through.
+    pub fn step(&mut self, t: &Terminal, lines: usize) -> bool {
+        let done = self.search.step(t, lines);
+        if self.stays.is_some() {
+            self.current = self.at(self.stays);
+        }
+        done
+    }
+
     /// The search is through. A new one shows its newest match; one that only went on leaves the view
     /// alone, and its current match stays the current one.
     pub fn finish(&mut self, t: &mut Terminal) {
-        let Some(at) = self.renewing.take() else {
-            return self.start(t);
-        };
-        self.current = at.and_then(|at| {
-            let after = self.search.matches().partition_point(|m| m.start <= at);
-            (self.search.count() > 0).then(|| after.saturating_sub(1))
-        });
+        let stays = self.stays.take();
+        if let Some(place) = self.renewing.take() {
+            self.current = self.at(place);
+        } else if stays.is_none() {
+            self.start(t);
+        }
     }
 
     pub fn renewing(&self) -> bool {
@@ -215,6 +244,18 @@ pub struct PaneView {
     pub search: Option<SearchState>,
     /// Added to a line number of the server's terminal it gives the same line here.
     pub line_delta: i64,
+    /// The lines that are not here, for a pane on another computer (far.rs, app/lines.rs).
+    pub rest: far::Rest,
+    /// Nothing comes for it at the moment: it shows what the pane was.
+    pub stale: bool,
+    /// What the pane is now, while somebody reads in what it was.
+    pub next: Option<Box<far::Next>>,
+    /// How much came for it lately.
+    pub traffic: far::Traffic,
+    /// It started anew in the middle of a connection, without its command blocks: to be asked for.
+    pub blocks_missing: bool,
+    /// The lines here were wrapped anew since the server was told which ones they are.
+    pub rewrapped: bool,
     search_rows: Vec<(usize, usize, usize)>,
     current_row: Option<(usize, usize, usize)>,
     pub preedit: String,
@@ -298,6 +339,12 @@ impl PaneView {
             peek: Vec::new(),
             search: None,
             line_delta: 0,
+            rest: far::Rest::default(),
+            stale: false,
+            next: None,
+            traffic: far::Traffic::default(),
+            blocks_missing: false,
+            rewrapped: false,
             search_rows: Vec::new(),
             current_row: None,
             preedit: String::new(),
@@ -422,7 +469,19 @@ impl PaneView {
         if (cols, rows) == self.grid_size() || cols == 0 || rows == 0 {
             return false;
         }
-        self.term.lock().resize(cols, rows);
+        let fits = {
+            let mut t = self.term.lock();
+            self.rewrapped |= cols != t.cols();
+            t.resize_mirror(cols, rows) || !self.rest.missing()
+        };
+        let fits_next = self
+            .next
+            .as_mut()
+            .is_none_or(|n| n.term.resize_mirror(cols, rows) || !n.more());
+        if !fits || !fits_next {
+            // It would need lines that are not here: only the server knows what is on the screen.
+            self.cut_off();
+        }
         if let Some(s) = &mut self.search {
             s.touch(false);
         }

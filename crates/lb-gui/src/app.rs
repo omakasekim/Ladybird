@@ -15,6 +15,7 @@ pub(crate) mod fleet;
 mod ime;
 mod keyboard;
 mod layouts;
+mod lines;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -118,7 +119,11 @@ pub(crate) enum Pending {
     State,
     Config,
     Themes,
-    Attach(PaneKey),
+    /// `conn.binary`, `pane.attach`, `pane.lines` and `pane.blocks` (app/lines.rs).
+    Binary,
+    Attach(lines::Attach),
+    Older(PaneKey),
+    Blocks(PaneKey),
     Upload {
         pane: PaneKey,
     },
@@ -217,6 +222,8 @@ pub struct App {
     pub(crate) backlog: VecDeque<NetEvent>,
     pub(crate) panes: HashMap<PaneKey, PaneView>,
     pub(crate) attaching: HashSet<PaneKey>,
+    /// Which lines of the panes are here (app/lines.rs).
+    lines: lines::Lines,
     pub(crate) calls: HashMap<u64, Pending>,
     /// How often the focus was moved in this window.
     pub(crate) moves: u64,
@@ -455,6 +462,7 @@ impl App {
             backlog: VecDeque::new(),
             panes: HashMap::new(),
             attaching: HashSet::new(),
+            lines: Default::default(),
             calls: HashMap::new(),
             moves: 0,
             keys,
@@ -897,6 +905,8 @@ impl App {
             .as_ref()
             .map(|f| f.server.clone())
             .unwrap_or_default();
+        self.unpark(&visible);
+        let mut lacking = Vec::new();
         for pr in &self.layout.panes {
             let key = (server.clone(), pr.pane.clone());
             let (cols, rows) = layout::grid(pr.rect, cell.w, cell.h, st.pad_x, st.pad_y);
@@ -907,29 +917,24 @@ impl App {
                     self.resize_pending
                         .insert(key.clone(), ((cols, rows), now + Duration::from_millis(40)));
                 }
-            } else if !self.attaching.contains(&key) && self.server_online(&key.0) {
-                self.attaching.insert(key.clone());
-                let id = self.net.call(
-                    &key.0,
-                    "pane.attach",
-                    serde_json::json!({ "target": key.1 }),
-                );
-                self.calls.insert(id, Pending::Attach(key.clone()));
+            }
+            let has = self.panes.get(&key).is_some_and(|v| !v.stale);
+            if !has && !self.attaching.contains(&key) && self.server_online(&key.0) {
+                lacking.push((key, (cols, rows)));
             }
         }
-        // Detach panes that are no longer visible.
+        for (key, grid) in lacking {
+            self.attach(key, grid);
+        }
+        // Detach panes that are no longer visible. One whose answer is on its way waits for it.
         let hidden: Vec<PaneKey> = self
             .panes
             .keys()
-            .filter(|k| !visible.contains(*k))
+            .filter(|k| !visible.contains(*k) && !self.attaching.contains(*k))
             .cloned()
             .collect();
         for k in hidden {
-            self.panes.remove(&k);
-            let id = self
-                .net
-                .call(&k.0, "pane.detach", serde_json::json!({ "target": k.1 }));
-            self.calls.insert(id, Pending::Quiet);
+            self.hide(k);
         }
         // Focused pane rect for the chrome (search field).
         self.state.focused_pane_rect = self.focused_key().and_then(|(_, p)| {
@@ -957,16 +962,20 @@ impl App {
             .map(|(k, _)| k.clone())
             .collect();
         for k in due {
-            if let Some(((cols, rows), _)) = self.resize_pending.remove(&k) {
-                let mut req = serde_json::json!({ "target": k.1, "cols": cols, "rows": rows });
-                if let Some((w, h)) = self.cell_px() {
-                    req["cell_w"] = w.into();
-                    req["cell_h"] = h.into();
-                }
-                let id = self.net.call(&k.0, "pane.resize", req);
-                self.calls.insert(id, Pending::Quiet);
+            if let Some((grid, _)) = self.resize_pending.remove(&k) {
+                self.send_size(&k, grid);
             }
         }
+    }
+
+    fn send_size(&mut self, k: &PaneKey, (cols, rows): (u16, u16)) {
+        let mut req = serde_json::json!({ "target": k.1, "cols": cols, "rows": rows });
+        if let Some((w, h)) = self.cell_px() {
+            req["cell_w"] = w.into();
+            req["cell_h"] = h.into();
+        }
+        let id = self.net.call(&k.0, "pane.resize", req);
+        self.calls.insert(id, Pending::Quiet);
     }
 
     fn cursor_blink_enabled(&self) -> bool {
@@ -1426,7 +1435,10 @@ impl App {
             blink_enabled: self.cursor_blink_enabled(),
             cursor_blinks: self.cursor_blinks(),
             redraw_at: self.redraw_at,
-            resize_at: self.resize_pending.values().map(|(_, t)| *t).min(),
+            send_at: {
+                let sizes = self.resize_pending.values().map(|(_, t)| *t);
+                sizes.chain(self.lines.at).min()
+            },
             paste_pending: !self.paste_queue.is_empty(),
             pump_pending: !self.backlog.is_empty() || self.pump_again,
             search_running: self
@@ -1896,8 +1908,9 @@ impl App {
         }
     }
 
-    /// The searches' share of a turn of the loop.
+    /// The searches' share of a turn of the loop, and that of the lines they may wait for.
     pub(crate) fn search_tick(&mut self) {
+        self.lines_tick();
         self.find_all_tick();
         self.follow_search();
         self.step_searches();
@@ -1912,7 +1925,16 @@ impl App {
         let mut wait: Option<Instant> = None;
         for (k, v) in self.panes.iter_mut() {
             let Some(s) = &mut v.search else { continue };
+            // The older lines are on their way.
+            let more = v.rest.missing() && v.blocks.search_scope.is_none();
             if s.search.is_done() {
+                if Some(k) == focus.as_ref()
+                    && let Some(sv) = &mut self.state.search
+                    && sv.busy != more
+                {
+                    sv.busy = more;
+                    changed = true;
+                }
                 // The output of one command block is what it was.
                 let Some(due) = s.due().filter(|_| v.blocks.search_scope.is_none()) else {
                     continue;
@@ -1923,7 +1945,7 @@ impl App {
                 }
                 s.renew(&v.term.lock(), now);
             }
-            let done = s.search.step(&v.term.lock(), 4000);
+            let done = s.step(&v.term.lock(), 4000);
             changed = true;
             let quiet = s.renewing();
             if done {
@@ -1936,7 +1958,7 @@ impl App {
                 if done || !quiet {
                     sv.total = s.search.count();
                     sv.current = s.current.map_or(0, |i| i + 1);
-                    sv.busy = !done;
+                    sv.busy = !done || more;
                 }
             }
         }

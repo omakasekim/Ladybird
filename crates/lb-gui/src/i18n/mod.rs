@@ -125,7 +125,7 @@ keys! {
     // Command blocks (term/blocks_ui.rs, app/blocks.rs).
     ActBlockMenu, ActSelectBlock, ActCopyCommand, ActCopyBlock, ActCopyLastOutput, ActRerun,
     ActPager, ActSearchBlock, ActFoldBlock, ActUnfoldAll, ActSendBlock, BlockUntitled, BlockFold,
-    BlockUnfold, SendToAgent, NoAgents, SendConfirm, Send, BlockNone, BlockCantFold, BlockExit,
+    BlockUnfold, SendToAgent, NoAgents, SendConfirm, Send, BlockNone, BlockCantFold, BlockComing, BlockExit,
     BlockRunning, BlockDone, DurS, DurMinS, DurHMin, BlockHidden, BlockHiddenOne, AxBlocks,
     FindInBlock,
     // Agent worktree review (review/).

@@ -8,6 +8,7 @@
 
 use serde_json::{Value, json};
 
+use super::lines::What;
 use super::{App, PaneKey};
 use crate::i18n::{self, K};
 use crate::model::{ActivityItem, BlockInfo, Intent, SearchView, UiRequest};
@@ -203,6 +204,9 @@ impl App {
         let Some(k) = self.focused_key() else {
             return true;
         };
+        if !self.block_is_here(&k, name, args) {
+            return true;
+        }
         let id_arg = args.get("id").and_then(Value::as_u64);
         let Some(v) = self.panes.get_mut(&k) else {
             return true;
@@ -210,8 +214,22 @@ impl App {
         let handle = v.term.clone_handle();
         match name {
             "block.prev" | "block.next" => {
-                v.blocks.jump(&mut handle.lock(), name == "block.next");
+                let before = v.blocks.selected;
+                let picked = v.blocks.jump(&mut handle.lock(), name == "block.next");
                 v.invalidate();
+                if name == "block.prev" {
+                    let t = handle.lock();
+                    let new = picked.filter(|_| picked != before);
+                    let line = new.and_then(|id| t.block(id)).map(|b| b.prompt_line);
+                    // There may be more of them above the first line here.
+                    let line = line.unwrap_or(t.first_stored_line() - 1);
+                    drop(t);
+                    let again = match new {
+                        Some(id) => What::Action("block.goto".into(), json!({ "id": id })),
+                        None => What::Action(name.into(), args.clone()),
+                    };
+                    self.lines_from(&k, line, again);
+                }
                 return true;
             }
             "block.goto" => {
@@ -339,6 +357,51 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Whether the lines that an action on a block needs are here (a pane on another computer starts
+    /// with its last ones). If not, the action is done as soon as they are.
+    fn block_is_here(&mut self, k: &PaneKey, name: &str, args: &Value) -> bool {
+        match name {
+            "block.goto" | "block.select" | "block.copy_output" | "block.copy_block"
+            | "block.fold" | "block.search" | "block.pager" | "block.send" => {
+                let id = args.get("id").and_then(Value::as_u64);
+                let block = self.panes.get(k).and_then(|v| {
+                    let t = v.term.lock();
+                    let b = match id {
+                        Some(id) => t.block(id),
+                        None => v.blocks.target(&t),
+                    };
+                    b.map(|b| (b.id, b.prompt_line))
+                });
+                // The same one then, whatever has ended since.
+                block.is_none_or(|(id, line)| {
+                    let what = What::Action(name.into(), json!({ "id": id }));
+                    self.block_lines(k, line, what)
+                })
+            }
+            "block.copy_last_output" => {
+                self.output_is_here(k, What::Action(name.into(), args.clone()))
+            }
+            _ => true,
+        }
+    }
+
+    /// The same for the output of the last command.
+    pub(super) fn output_is_here(&mut self, k: &PaneKey, what: What) -> bool {
+        let line = self.panes.get(k).and_then(|v| {
+            let t = v.term.lock();
+            blocks_ui::last_finished(&t).map(|b| b.prompt_line)
+        });
+        line.is_none_or(|line| self.block_lines(k, line, what))
+    }
+
+    fn block_lines(&mut self, k: &PaneKey, line: i64, what: What) -> bool {
+        let here = self.lines_from(k, line, what);
+        if !here {
+            self.notice(i18n::t(K::BlockComing).into());
+        }
+        here
     }
 
     fn open_choices(&mut self, title: String, what: &str) {

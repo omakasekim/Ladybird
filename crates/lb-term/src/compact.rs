@@ -260,6 +260,24 @@ impl Terminal {
         self.cold.heap_bytes()
     }
 
+    /// Compress history rows until the oldest `n` of them are, or all.
+    pub(crate) fn freeze_first(&mut self, n: usize) {
+        let n = n.saturating_sub(self.cold.len()).min(self.hot_history());
+        if n == 0 {
+            return;
+        }
+        let limit = self.scrollback;
+        let cold = &mut self.cold;
+        on_primary(&mut self.term, |t| {
+            freeze(t.grid_mut(), cold, n, limit, false);
+        });
+        self.extra.evicted += n as u64;
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.extra.main_history -= n;
+        }
+        self.slack.changed();
+    }
+
     /// Turn at least `want` of the newest frozen rows (or all there are) back into grid rows.
     pub(crate) fn thaw(&mut self, want: usize) {
         let n = self.cold.thaw_rows(want);

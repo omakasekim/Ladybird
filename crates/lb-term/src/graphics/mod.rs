@@ -110,6 +110,20 @@ impl Image {
         px + self.png.as_ref().map_or(0, |p| p.len())
     }
 
+    /// A checksum of its (first) picture: the size and up to 4096 samples.
+    fn sum(&self) -> u64 {
+        let root = match &self.anim {
+            Some(a) => &a.frames[0].rgba,
+            None => &self.data.rgba,
+        };
+        let size = u64::from(self.data.width) << 32 | u64::from(self.data.height);
+        let px = root.as_chunks::<8>().0;
+        let step = px.len().div_ceil(4096).max(1);
+        px.iter()
+            .step_by(step)
+            .fold(size, |h, p| crate::older::mix(h, u64::from_le_bytes(*p)))
+    }
+
     /// Whether advancing the clock could change this image.
     pub fn animating(&self) -> bool {
         self.anim.as_ref().is_some_and(|a| a.playing())
@@ -828,15 +842,7 @@ impl Graphics {
             if p.alt || p.virtual_ || p.ends() <= top {
                 continue;
             }
-            let mut root = p;
-            for _ in 0..MAX_DEPTH {
-                let Some(key) = root.parent else { break };
-                let mut all = self.placements.iter();
-                match all.find(|q| (q.image_id, q.id) == key) {
-                    Some(q) => root = q,
-                    None => break,
-                }
-            }
+            let (root, _) = self.root(p);
             if !root.virtual_ {
                 first = first.min(root.line);
             }
@@ -844,10 +850,126 @@ impl Graphics {
         first
     }
 
+    /// The placement `p` hangs on in the end, and over how many others.
+    fn root<'a>(&'a self, p: &'a Placement) -> (&'a Placement, usize) {
+        let mut root = p;
+        for depth in 0..MAX_DEPTH {
+            let Some(key) = root.parent else {
+                return (root, depth);
+            };
+            let mut all = self.placements.iter();
+            match all.find(|q| (q.image_id, q.id) == key) {
+                Some(q) => root = q,
+                None => return (root, depth),
+            }
+        }
+        (root, MAX_DEPTH)
+    }
+
+    /// A checksum of the images that begin in each line of the primary screen (older.rs).
+    pub(crate) fn line_sums(&self) -> HashMap<i64, u64> {
+        let mut images: HashMap<u32, u64> = HashMap::new();
+        let mut lines: HashMap<i64, u64> = HashMap::new();
+        for p in self.placements.iter().filter(|p| !p.alt && !p.virtual_) {
+            let Some(img) = self.images.get(&p.image_id) else {
+                continue;
+            };
+            let image = *images.entry(img.id).or_insert_with(|| img.sum());
+            let at = crate::older::mix(u64::from(p.image_id) << 32 | u64::from(p.id), image);
+            // Whatever order they are kept in.
+            let sum = lines.entry(p.line).or_default();
+            *sum = sum.wrapping_add(crate::older::mix(at, u64::from(p.col)));
+        }
+        lines
+    }
+
+    /// The lines of the primary screen move by `by`.
+    pub(crate) fn move_lines(&mut self, by: i64) {
+        let mut moved = false;
+        for p in self.placements.iter_mut().filter(|p| !p.alt && !p.virtual_) {
+            p.line += by;
+            moved = true;
+        }
+        if moved {
+            self.touch();
+        }
+    }
+
+    /// Take over the images that begin in lines `lines` of an older part of the scrollback, which
+    /// are `by` lines further down here. What is here already stays, also when there is no room for
+    /// all.
+    pub(crate) fn take_older(&mut self, from: &Graphics, lines: std::ops::Range<i64>, by: i64) {
+        let mut new: Vec<(usize, Placement)> = Vec::new();
+        for p in from.placements.iter().filter(|p| !p.alt && !p.virtual_) {
+            let (root, depth) = from.root(p);
+            if root.virtual_ || !lines.contains(&root.line) {
+                continue;
+            }
+            let mut p = p.clone();
+            p.line += by;
+            let known = |q: &Placement| match p.id {
+                0 => *q == p,
+                id => (q.image_id, q.id) == (p.image_id, id),
+            };
+            if !self.placements.iter().any(known) {
+                new.push((depth, p));
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        let mut wanted: HashSet<u32> = new.iter().map(|(_, p)| p.image_id).collect();
+        let mut images: Vec<&Image> = from.images.values().collect();
+        images.retain(|i| wanted.contains(&i.id));
+        // The newest one with a number is the one that is meant by it.
+        images.sort_unstable_by_key(|i| std::cmp::Reverse(i.seq));
+        for img in images {
+            if let Some(mine) = self.images.get(&img.id) {
+                if mine.sum() != img.sum() {
+                    // Another image has its id by now.
+                    wanted.remove(&img.id);
+                }
+                continue;
+            }
+            let need = img.bytes();
+            if self.images.len() >= self.limits.max_images
+                || self.total_bytes + need > self.limits.max_total_bytes
+            {
+                wanted.remove(&img.id);
+                continue;
+            }
+            let mut img = img.clone();
+            if self.by_number(img.number).is_some() {
+                img.number = 0;
+            }
+            self.generation += 1;
+            img.generation = self.generation;
+            img.seq = self.generation;
+            img.last_used = 0;
+            let id = img.id;
+            self.total_bytes += need;
+            self.images.insert(id, img);
+            self.ledger_put(id);
+        }
+        new.retain(|(_, p)| wanted.contains(&p.image_id) && self.images.contains_key(&p.image_id));
+        // Children after their parents, and all of them before the ones that are here: the oldest
+        // go first when there are too many.
+        new.sort_by_key(|(depth, _)| *depth);
+        let room = self
+            .limits
+            .max_placements
+            .saturating_sub(self.placements.len());
+        let new = new.into_iter().take(room).map(|(_, p)| p);
+        self.placements.splice(0..0, new);
+        self.has_children |= self.placements.iter().any(|p| p.parent.is_some());
+        self.touch();
+        self.drop_orphans();
+    }
+
     /// Kitty commands that rebuild every image (transmit only, quiet), newest first until the
-    /// snapshot budget is spent. Placements are emitted separately at their rows. Images that are
-    /// shown nowhere but above line `first` are left out.
-    pub(crate) fn snapshot_images(&self, first: i64, out: &mut Vec<u8>) {
+    /// snapshot budget, or `most` bytes, is spent. Placements are emitted separately at their rows.
+    /// Images that are shown nowhere but above line `first` are left out.
+    pub(crate) fn snapshot_images(&self, first: i64, most: usize, out: &mut Vec<u8>) {
         let mut above: HashSet<u32> = HashSet::new();
         let mut shown: HashSet<u32> = HashSet::new();
         for p in &self.placements {
@@ -859,7 +981,7 @@ impl Graphics {
         let mut imgs: Vec<&Image> = self.images.values().collect();
         imgs.retain(|i| shown.contains(&i.id) || !above.contains(&i.id));
         imgs.sort_by_key(|i| std::cmp::Reverse(i.last_used));
-        let mut budget = self.limits.snapshot_bytes;
+        let mut budget = self.limits.snapshot_bytes.min(most);
         let mut chosen = Vec::new();
         for img in imgs {
             // The root frame (frame 1) is the image; `data` may be another frame.

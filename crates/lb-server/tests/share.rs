@@ -946,6 +946,7 @@ fn guests_reach_only_the_listed_methods() {
         "conn.flow",
         "events.subscribe",
         "pane.attach",
+        "pane.lines",
         "pane.detach",
         "pane.capture",
         "pane.blocks",

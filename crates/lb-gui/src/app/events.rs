@@ -1,7 +1,7 @@
 //! Server messages → AppState and pane terminals.
 
 use base64::Engine as _;
-use lb_proto::model::{Pane, Status, StatusState};
+use lb_proto::model::{Status, StatusState};
 use lb_proto::{ConfigResult, StateSnapshot, Theme};
 use lb_term::TermEvent;
 use serde_json::{Value, json};
@@ -11,7 +11,6 @@ use super::{App, PaneKey, Pending};
 use crate::i18n::{self, K};
 use crate::model::{ActivityItem, Conn, SETTLE};
 use crate::net::NetEvent;
-use crate::term::PaneView;
 
 /// A link target found on screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,12 +50,9 @@ impl App {
                     sv.link.stalled = false;
                 }
                 // Attachments are per connection: every view of this server must re-attach.
-                self.panes.retain(|k, _| k.0 != server);
-                self.attaching.retain(|k| k.0 != server);
-                for (m, p) in [("conn.binary", json!({})), ("events.subscribe", json!({}))] {
-                    let id = self.net.call(&server, m, p);
-                    self.calls.insert(id, Pending::Ignore);
-                }
+                self.lines_connected(&server);
+                let id = self.net.call(&server, "events.subscribe", json!({}));
+                self.calls.insert(id, Pending::Ignore);
                 // Presence is per connection: start fresh and announce ourselves.
                 self.state
                     .presence
@@ -69,10 +65,7 @@ impl App {
                 self.calls.insert(id, Pending::State);
                 let id = self.net.call(&server, "server.info", json!({}));
                 self.calls.insert(id, Pending::Info);
-                let id = self.net.call(&server, "config.get", json!({}));
-                self.calls.insert(id, Pending::Config);
-                let id = self.net.call(&server, "themes.list", json!({}));
-                self.calls.insert(id, Pending::Themes);
+                self.load_config(&server);
                 self.domain_connected(&server);
                 self.fleets_connected(&server);
                 self.redraw();
@@ -97,17 +90,18 @@ impl App {
                     }
                     sv.conn = Conn::Offline(reason);
                 }
-                self.attaching.retain(|k| k.0 != server);
+                self.lines_disconnected(&server);
                 self.redraw();
             }
             NetEvent::Response { server, id, result } => {
                 let pending = self.calls.remove(&id).unwrap_or(Pending::Ignore);
+                let Some((pending, result)) = self.lines_answer(&server, id, pending, result)
+                else {
+                    return;
+                };
                 match result {
                     Ok(v) => self.response(&server, pending, v),
                     Err(e) => {
-                        if let Pending::Attach(k) = &pending {
-                            self.attaching.remove(k);
-                        }
                         if let Pending::AiContext(generation) = pending {
                             self.ai_context(generation, Err(e));
                         } else if let Some(pending) = self.refused(pending, &e) {
@@ -157,6 +151,7 @@ impl App {
                 self.trace.snapshots += 1;
                 self.output_owned(&server, pane, data, true)
             }
+            NetEvent::Lines(l) => self.lines_came(*l),
             NetEvent::Upload {
                 server,
                 id,
@@ -327,12 +322,9 @@ impl App {
             self.trace.echoed = true;
             eprintln!("lb-trace key->output {} us", k.elapsed().as_micros());
         }
-        let Some(v) = self.panes.get_mut(&key) else {
+        let Some(v) = self.panes.get_mut(&key).filter(|v| !v.stale) else {
             // Nobody shows this pane: consumed all the same (flow-control credit).
-            if let Some(a) = self.net.acker(server, pane) {
-                a.consumed(data.len(), true);
-            }
-            return;
+            return self.credit(&key, data.len());
         };
         if reset {
             v.term.lock().reset();
@@ -436,44 +428,6 @@ impl App {
                     self.pick_theme();
                 }
             }
-            Pending::Attach(key) => {
-                self.attaching.remove(&key);
-                let pane: Option<Pane> = v
-                    .get("pane")
-                    .cloned()
-                    .and_then(|p| serde_json::from_value(p).ok());
-                let snap = v
-                    .get("snapshot_b64")
-                    .and_then(|s| s.as_str())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-                    .unwrap_or_default();
-                let (cols, rows) = pane.as_ref().map(|p| (p.cols, p.rows)).unwrap_or((80, 24));
-                let lines = self
-                    .setting("scrollback_lines")
-                    .and_then(Value::as_u64)
-                    .map_or(crate::term::SCROLLBACK, |n| n.min(10_000_000) as usize);
-                let pal = self.palette();
-                let mut view = PaneView::with_scrollback(&key.0, &key.1, (cols, rows), pal, lines);
-                if let Some((w, h)) = self.cell_px() {
-                    view.term.lock().set_cell_pixels(w, h);
-                }
-                let compress = self.setting("scrollback_compress").and_then(Value::as_bool);
-                view.term.lock().set_compression(compress.unwrap_or(true));
-                // Its events (title, colours, replies) are not news: the state has them.
-                view.term.lock().feed_snapshot(&snap);
-                // The snapshot carries no OSC 133 marks: adopt the server's command blocks.
-                super::blocks::import(&mut view, &v);
-                view.has_snapshot = true;
-                view.palette_dirty = true;
-                self.start_parser(&mut view);
-                self.panes.insert(key.clone(), view);
-                // The next layout pass sizes it to our grid; when that differs from the server's
-                // size a debounced pane.resize follows. Force one now so last-writer-wins
-                // re-asserts our size even if the grids already match.
-                self.layout_tab = None;
-                self.force_resize.insert(key);
-                self.redraw();
-            }
             Pending::Upload { pane } => {
                 if let Some(path) = v.get("path").and_then(|p| p.as_str()) {
                     let q = format!("{} ", crate::term::open::shell_quote(path));
@@ -524,7 +478,12 @@ impl App {
                     self.notice(i18n::t(K::ConfigReloaded).into());
                 }
             }
-            Pending::ConfigSet(_)
+            // Those of app/lines.rs do not come here.
+            Pending::Binary
+            | Pending::Attach(_)
+            | Pending::Older(_)
+            | Pending::Blocks(_)
+            | Pending::ConfigSet(_)
             | Pending::Told
             | Pending::Quiet
             | Pending::Focus(_)
@@ -583,6 +542,17 @@ impl App {
         }
     }
 
+    /// The local server's config drives this window, and its themes are the ones to choose from:
+    /// what another one has is of no use here.
+    fn load_config(&mut self, server: &str) {
+        if server == super::LOCAL {
+            let id = self.net.call(server, "config.get", json!({}));
+            self.calls.insert(id, Pending::Config);
+            let id = self.net.call(server, "themes.list", json!({}));
+            self.calls.insert(id, Pending::Themes);
+        }
+    }
+
     pub(crate) fn apply_state(&mut self, server: &str, s: StateSnapshot) {
         if let Some(sv) = self.state.servers.get_mut(server) {
             sv.sessions = s.sessions;
@@ -591,6 +561,7 @@ impl App {
                 self.redraw_by(now + SETTLE);
             }
         }
+        self.forget_views();
         self.keep_focus(server);
         self.fix_focus();
         self.after_attention();
@@ -889,12 +860,7 @@ impl App {
                     }
                 }
             }
-            "config.changed" => {
-                let id = self.net.call(server, "config.get", json!({}));
-                self.calls.insert(id, Pending::Config);
-                let id = self.net.call(server, "themes.list", json!({}));
-                self.calls.insert(id, Pending::Themes);
-            }
+            "config.changed" => self.load_config(server),
             "ui.request" => {
                 let rid = data.get("request_id").map(|r| match r {
                     Value::String(s) => s.clone(),

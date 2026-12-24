@@ -19,7 +19,7 @@ mod ioloop;
 mod gfxread;
 pub mod sane;
 
-use crate::conn::{ConnQueue, Most, Packed, Plan};
+use crate::conn::{ConnQueue, Lines, Most, Plan, Snapshot};
 use crate::server::Server;
 use crate::term::{StatusTracker, TermEvent, Terminal};
 use bytes::Bytes;
@@ -50,10 +50,24 @@ const RENEW_WAIT: Duration = Duration::from_millis(500);
 /// How long a snapshot for a slow client waits for output that is not parsed yet. When a flood is
 /// over that is enough for the rest of it.
 const SETTLE: Duration = Duration::from_millis(250);
+/// So many lines of a long scrollback are looked at to see how many fit in a snapshot.
+const SAMPLE: usize = 20_000;
+/// The most lines [`PaneRt::older`] gives at once, and the least, whatever their size.
+const MOST_OLDER: usize = 20_000;
+const FEW_OLDER: i64 = 64;
 /// Scrollback without the `scrollback_lines` setting.
 pub const SCROLLBACK_LINES: usize = 10_000;
 /// The most `scrollback_lines` may ask for.
 pub const MAX_SCROLLBACK_LINES: usize = 1_000_000;
+
+/// What a client that attaches is sent.
+pub struct Answer {
+    /// The snapshot, unless it is in the text.
+    pub lines: Option<Lines>,
+    pub text: String,
+    /// The size of the snapshot in it.
+    pub size: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaitState {
@@ -415,20 +429,27 @@ impl PaneRt {
         self.in_space.notify_waiters();
     }
 
-    /// Terminal state as bytes, with the newest `lines` lines of history. Call with `inner` locked.
-    fn parsed(&self, inner: &mut PaneInner, lines: usize) -> Vec<u8> {
+    /// Terminal state as bytes, with the newest `lines` lines of history, and `pictures` bytes of
+    /// images at most. Call with `inner` locked.
+    fn parsed(&self, inner: &mut PaneInner, lines: usize, pictures: usize) -> Vec<u8> {
         // Nothing is parsed before a restored pane's snapshot: that is where it starts.
         match self.feed.lock().restoring {
             true => Vec::new(),
-            false => inner.term.snapshot_last(lines),
+            false => inner.term.snapshot_within(lines, pictures),
         }
     }
 
     /// Terminal state as bytes and what is not parsed yet, and how many chunks that is
     /// ([`FeedQ::unparsed`]). Call with `inner` locked: more output may come, but the parser takes
     /// none of it away.
-    fn all_of(&self, inner: &mut PaneInner, plan: &Plan, lines: usize) -> (Vec<u8>, Option<usize>) {
-        let mut snap = self.parsed(inner, lines);
+    fn all_of(
+        &self,
+        inner: &mut PaneInner,
+        plan: &Plan,
+        lines: usize,
+        pictures: usize,
+    ) -> (Vec<u8>, Option<usize>) {
+        let mut snap = self.parsed(inner, lines, pictures);
         let raw = self.feed.lock().unparsed(plan);
         for b in raw.iter().flatten() {
             snap.extend_from_slice(b);
@@ -443,19 +464,45 @@ impl PaneRt {
         inner: &mut PaneInner,
         conn: &ConnQueue,
         plan: &Plan,
-    ) -> (Packed, Option<usize>) {
-        let mut lines = plan.lines;
-        let mut tries = 0;
+    ) -> (Snapshot, Option<usize>) {
+        let history = inner.term.primary_history();
+        // A little less than its share of the lines: the screen is always there.
+        let share = |lines: usize, size: usize| {
+            (lines as f64 * 0.9 * plan.bytes as f64 / size.max(1) as f64) as usize
+        };
+        let mut lines = plan.lines.min(history);
+        if lines > 2 * SAMPLE {
+            // A large part of them may have to go: how long are they?
+            let sample = conn.pack(self.parsed(inner, SAMPLE, 0));
+            lines = lines.min(share(SAMPLE, sample.size()));
+        }
+        let (mut pictures, mut tries) = (usize::MAX, 0);
         loop {
-            let (snap, had) = self.all_of(inner, plan, lines);
+            let (snap, had) = self.all_of(inner, plan, lines, pictures);
             let packed = conn.pack(snap);
-            tries += 1;
-            if packed.size() <= plan.bytes || lines == 0 || tries == 4 {
-                return (packed, had);
+            if lines == 0 && packed.size() > plan.frame && pictures > 0 {
+                // It is not the history. They are base64: four bytes for three.
+                pictures = match pictures {
+                    usize::MAX => plan.frame / 8 * 5,
+                    _ => 0,
+                };
+                continue;
             }
-            // A little less than that share of them: the screen is always there.
-            let all = lines.min(inner.term.primary_history()) as f64;
-            lines = (all * 0.9 * plan.bytes as f64 / packed.size() as f64) as usize;
+            tries += 1;
+            if packed.size() <= plan.bytes || lines == 0 {
+                let snapshot = Snapshot {
+                    data: packed,
+                    first: inner.term.snapshot_first(lines),
+                    oldest: inner.term.first_stored_line(),
+                    size: (inner.term.cols(), inner.term.rows()),
+                };
+                return (snapshot, had);
+            }
+            lines = if tries < 4 {
+                share(lines, packed.size())
+            } else {
+                0
+            };
         }
     }
 
@@ -480,35 +527,83 @@ impl PaneRt {
     pub fn snapshot_all(&self) -> Vec<u8> {
         let mut inner = self.inner.lock();
         inner.dirty = false;
-        self.all_of(&mut inner, &Plan::ALL, usize::MAX).0
+        self.all_of(&mut inner, &Plan::ALL, usize::MAX, usize::MAX)
+            .0
     }
 
     /// Subscribe `conn` and queue its response, which `answer` makes from the snapshot it starts
     /// from, so that no output can overtake it; the number is the size of the snapshot as sent.
     /// A client that names the `most` it wants acks the snapshot, and when much output is not
-    /// parsed yet, it gets that with a second one.
+    /// parsed yet, it gets that with a second one. What it still `held` is left out, if it is the
+    /// same here.
     /// This takes a while: not for a runtime worker.
     pub fn attach(
         &self,
         conn: &Arc<ConnQueue>,
         most: Option<Most>,
-        answer: impl FnOnce(Packed, &lb_term::Terminal) -> (String, usize),
+        held: Option<&lb_term::Held>,
+        answer: impl FnOnce(Snapshot, Option<lb_term::Same>, &lb_term::Terminal) -> Answer,
     ) {
-        let plan = most.map_or(Plan::ALL, |m| conn.attach_plan(self.num, m));
+        let mut plan = conn.attach_plan(self.num, most);
         let mut inner = self.inner.lock();
-        let (packed, had) = self.packed(&mut inner, conn, &plan);
-        let (text, size) = answer(packed, &inner.term);
+        let kept = held.and_then(|h| inner.term.find_held(h));
+        if let Some(k) = &kept {
+            plan.lines = plan.lines.min((inner.term.top_line() - k.end) as usize);
+        }
+        let (snapshot, had) = self.packed(&mut inner, conn, &plan);
+        let answer = answer(snapshot, kept, &inner.term);
         let mut f = self.feed.lock();
         if !f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) {
             f.subs.push(conn.clone());
         }
         conn.attached.lock().insert(self.num);
         conn.drop_pane(self.num);
-        conn.push_json(text.into());
+        if let Some(l) = answer.lines {
+            conn.push_lines(l);
+        }
+        conn.push_json(answer.text.into());
         if most.is_some() {
-            conn.attached(self.num, size, had.is_none());
+            conn.attached(self.num, answer.size, had.is_none());
         }
         f.send_rest(self.num, conn, had);
+    }
+
+    /// A part of the scrollback for a client that has what is below it: at most `most` lines above
+    /// `place`. `answer` gets the number of the place, if there is one, and the lines, if there are
+    /// any. This takes a while: not for a runtime worker.
+    pub fn older(
+        &self,
+        conn: &ConnQueue,
+        place: &lb_term::Place,
+        most: Most,
+        answer: impl FnOnce(Option<i64>, Option<Snapshot>, &lb_term::Terminal),
+    ) {
+        let bytes = conn.attach_plan(self.num, Some(most)).bytes;
+        let mut inner = self.inner.lock();
+        let at = inner.term.find_place(place);
+        let mut lines = most.lines.min(MOST_OLDER) as i64;
+        let mut tries = 0;
+        let part = at.filter(|_| lines > 0).and_then(|at| {
+            loop {
+                let (part, first) = inner.term.snapshot_lines(at - lines..at);
+                if first >= at {
+                    return None;
+                }
+                let packed = conn.pack(part);
+                tries += 1;
+                if packed.size() <= bytes || lines <= FEW_OLDER || tries == 4 {
+                    return Some(Snapshot {
+                        data: packed,
+                        first,
+                        oldest: inner.term.first_stored_line(),
+                        size: (inner.term.cols(), 1),
+                    });
+                }
+                let share = 0.9 * bytes as f64 / packed.size() as f64;
+                lines = (((at - first) as f64 * share) as i64).max(FEW_OLDER);
+            }
+        });
+        answer(at, part, &inner.term);
     }
 
     pub fn detach(&self, conn: &Arc<ConnQueue>) {
@@ -526,14 +621,14 @@ impl PaneRt {
             self.drain(SETTLE);
         }
         let mut inner = self.inner.lock();
-        let (packed, had) = self.packed(&mut inner, conn, &plan);
+        let (snapshot, had) = self.packed(&mut inner, conn, &plan);
         let f = self.feed.lock();
         if !f.subs.iter().any(|c| Arc::ptr_eq(c, conn)) || !conn.is_behind(self.num) {
             // Detached, or attached again, which gave it a snapshot.
             conn.finish_resync(self.num, None, false);
             return;
         }
-        conn.finish_resync(self.num, Some(packed), had.is_none());
+        conn.finish_resync(self.num, Some(snapshot), had.is_none());
         f.send_rest(self.num, conn, had);
     }
 
@@ -1496,9 +1591,13 @@ mod tests {
         spawn_parser(&srv, &rt).unwrap();
         let conn = ConnQueue::new(1);
         let mut items = VecDeque::new();
-        rt.attach(&conn, None, |_, _| {
+        rt.attach(&conn, None, None, |_, _, _| {
             rt.push_output(Bytes::from_static(b"0\r\n"), None);
-            ("answer".into(), 0)
+            Answer {
+                lines: None,
+                text: "answer".into(),
+                size: 0,
+            }
         });
         conn.take(&mut items);
         assert!(matches!(items.pop_front(), Some(Out::Json(m)) if *m == *"answer"));

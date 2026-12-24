@@ -7,9 +7,9 @@ use lb_proto::ErrorCode;
 use lb_proto::frame::KIND_OUTPUT;
 use serde_json::json;
 
-use super::conn::KIND_SNAPSHOT;
 use super::mock::{Got, Mock, pattern};
 use super::*;
+use lb_proto::frame::KIND_SNAPSHOT;
 
 fn start() -> (Net, Arc<AtomicUsize>) {
     let wakes = Arc::new(AtomicUsize::new(0));

@@ -86,6 +86,26 @@ Two kinds of frames share one connection:
 - Compressed snapshots (optional, additive, v0.8): after `conn.binary {"deflate": true}` snapshots from 4 KiB
   on come as raw deflate: resyncs as binary kind 6 (`u8 6, u32 LE pane, deflate`) instead of kind 3, and
   `pane.attach` answers `snapshot_z_b64` instead of `snapshot_b64`. Acks count the compressed bytes.
+- Numbered lines (optional, additive): after `conn.binary {"lines": true}`, if the answer says `"lines": true` as well, a
+  client starts with the end of a pane, asks for older lines when it needs them, and when it comes back it gets only
+  what is new. That is how the window shows the panes of another computer. Of a pane of its own computer it takes 20,000 lines at
+  once, and asks for older ones.
+  - Binary kind 7: `u8 7, u32 LE pane, u64 LE re, i64 LE first, i64 LE oldest, u16 LE cols, u16 LE rows, u8 flags`, then a
+    snapshot. `first` is the number of its first line, `oldest` that of the oldest line the server has. Flag 1: the snapshot
+    is compressed (raw deflate). Flag 2: it goes on in the next frame of this kind for the pane, since no frame has more
+    than 4 MiB of it. `re` is the id of the request it belongs to, whose answer follows; with 0 the pane starts anew,
+    because the client was behind (instead of kinds 3 and 6). All these are acked with the bytes that came, but
+    not the answers to `pane.lines`, and not an attach that names neither `lines` nor `bytes`.
+  - `pane.attach { target, lines?, bytes?, held? }` then answers with `first_line` and `oldest_line` instead of a snapshot.
+    `held` describes what the client still has of the pane, with checksums (`lb-term/src/older.rs`): the snapshot starts below the
+    lines that are the same here, and `kept` says which ones they are. That works after a restart of the server too.
+  - `pane.lines { target, place, lines, bytes? }` → `{ line, first_line, oldest_line, cols, blocks }`, after a frame with at most
+    `lines` lines above `place`, the oldest lines that the client has. `line` is the number of that place here, or null: there
+    are no such lines any more, or they are wrapped at another width (`cols`).
+  - Numbers stay with their lines while the pane keeps its width. A client must not rely on them across a resize or a
+    restart: the checksums decide. After a resize `pane.lines` with `lines: 0` tells the new number of a place, without a frame.
+  - A first snapshot has at most 4 MiB of history, whatever was asked for. For clients without numbered lines it is what fits in a
+    frame (`MAX_FRAME`, 16 MiB), if need be without its images. Any other answer that would be larger is an error.
 
 Request: `{"id": 7, "method": "pane.split", "params": {...}}`
 Response: `{"id": 7, "result": {...}}` or `{"id": 7, "error": {"code": "not_found", "message": "..."}}`
@@ -145,6 +165,8 @@ Panes
   flow control, and gets output that the server has not parsed yet, if that is much, with a resync right after.
   The result also carries `cell_px: [w, h]`, the cell size the pane's images are measured in
   (docs/graphics.md "Sizing"; the web client uses it).
+  With numbered lines (see "Wire protocol") the snapshot comes in binary and may be only what is new.
+- `pane.lines { target, place, lines, bytes? }`: older lines for a client with numbered lines.
 - `pane.detach { target }`.
 - `pane.capture { target, scrollback?: bool, lines?: int }` → `{ text }` (plain text, no escapes).
 - `pane.restart { target }` (respawn command in same pane, keeps scrollback, writes a dim separator line). An agent that
@@ -313,7 +335,8 @@ terminal output: any terminal can show it. A terminal of the same size that take
 `Terminal::feed_snapshot` (or `SnapshotReader`, in pieces) is then equal to the original in every
 cell, cursor, mode, stack, image and line of history, and stays equal with the output that follows.
 `Terminal::snapshot_last(n)` is the same with the newest `n` lines of history only, for a slow link; when that left
-older ones out, `has=h` at its end says so.
+older ones out, `has=h` at its end says so. `snapshot_lines` gives some of the older lines, and `put_above` puts them
+where they belong (`lb-term/src/older.rs`).
 
 A few states cannot be reached by output that starts on an empty screen: half a wide character in
 the last column, a soft wrap on the last row, a pending wrap on a row that already wraps, a cursor

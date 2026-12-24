@@ -89,19 +89,31 @@ impl Counting<'_> {
         }
     }
 
-    /// Rows ED 2 moves into the scrollback: up to the last one with content (the rule of
-    /// alacritty's `Grid::clear_viewport`, which counts a blank screen without history as one).
+    /// Rows ED 2 moves into the scrollback: up to the last one with content.
     fn used_rows(&self) -> usize {
         let g = self.term.grid();
-        let used = (0..g.screen_lines())
+        (0..g.screen_lines())
             .rev()
             .find(|&l| !g[Line(l as i32)].is_clear())
-            .map_or(0, |l| l + 1);
-        if used == 0 && g.history_size() == 0 {
-            1
-        } else {
-            used
+            .map_or(0, |l| l + 1)
+    }
+
+    /// ED 2 on a blank primary screen without history. alacritty (`Grid::clear_viewport`) moves a
+    /// row into the scrollback there, but none when there is history: the result would depend on
+    /// how many older lines this terminal has, or has packed.
+    fn clear_blank(&mut self) -> bool {
+        let g = self.term.grid();
+        if g.history_size() > 0
+            || self.term.mode().contains(TermMode::ALT_SCREEN)
+            || self.used_rows() > 0
+        {
+            return false;
         }
+        self.term.grid_mut().reset_region(..);
+        self.term.selection = None;
+        // For the damage.
+        self.term.clear_screen(ClearMode::Below);
+        true
     }
 
     /// With a full scrollback, the next scroll recycles the oldest history row and clears it.
@@ -464,6 +476,9 @@ impl Handler for Counting<'_> {
         }
         // Before the lines are counted: images are found by line number.
         crate::graphics::on_clear_screen(self, &a0);
+        if matches!(a0, ClearMode::All) && self.clear_blank() {
+            return;
+        }
         // ED 3 drops the scrollback. Count those lines as evicted so absolute line numbers
         // (blocks, search) keep their meaning; blocks in them are dropped by the caller.
         if matches!(a0, ClearMode::Saved) && !self.term.mode().contains(TermMode::ALT_SCREEN) {

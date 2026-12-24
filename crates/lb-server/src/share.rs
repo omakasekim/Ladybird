@@ -511,7 +511,9 @@ fn scoped_method(method: &str) -> Option<&'static str> {
             "local"
         }
         "conn.binary" | "conn.flow" | "events.subscribe" => "free",
-        "pane.attach" | "pane.detach" | "pane.capture" | "pane.blocks" | "wait" => "read",
+        "pane.attach" | "pane.lines" | "pane.detach" | "pane.capture" | "pane.blocks" | "wait" => {
+            "read"
+        }
         "pane.resize" => "resize",
         // Typing, by another name.
         "pane.input" | "attention.answer" => "input",

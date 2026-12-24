@@ -1919,9 +1919,8 @@ impl Emu {
         self.damage_row(row);
     }
 
-    /// alacritty's `clear_viewport` count: walk back from the bottom-right cell to the last
-    /// non-empty one; reaching history scrolls nothing, reaching
-    /// the top of an empty grid with no history scrolls one line.
+    /// How many rows ED 2 moves into the scrollback: up to the last one with content, none of a
+    /// blank screen (lb_term `Counting::used_rows`).
     fn used_lines(&self) -> usize {
         let cols = self.cols;
         for i in (0..self.rows * cols).rev() {
@@ -1932,7 +1931,7 @@ impl Emu {
                 return i / cols + 1;
             }
         }
-        usize::from(self.history.is_empty())
+        0
     }
 
     /// lb_term `xterm::split_at`: an edit boundary at column `x` that falls on a wide char's

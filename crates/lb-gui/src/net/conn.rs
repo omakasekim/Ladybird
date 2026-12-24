@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON, KIND_OUTPUT};
+use lb_proto::frame::{self, FRAME_BINARY, FRAME_JSON, KIND_LINES, KIND_OUTPUT, KIND_SNAPSHOT};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message, protocol::WebSocketConfig};
 
-use super::{Endpoint, NetEvent, Outgoing, Shared};
+use super::{Endpoint, FEW_LINES, Lines, NetEvent, Outgoing, Shared};
 
-/// Kind 3: "reset this pane's terminal, then feed these bytes".
-pub(crate) const KIND_SNAPSHOT: u8 = 3;
+/// The most that numbered lines may be, unpacked: far more than any answer to this window has.
+const MOST_UNPACKED: usize = 256 << 20;
 const READ_CHUNK: usize = 256 * 1024;
 /// Flush decoded events to the GUI at least this often (bytes) within one read burst.
 const BATCH_BYTES: usize = 1024 * 1024;
@@ -141,15 +141,16 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                     server: server.clone(),
                     gen_id,
                 };
+                let far = !matches!(ep, Endpoint::Local { .. });
                 // Ask for per-pane flow control before the GUI's first request (so before any
                 // attach); an older server answers an error and we stay in the legacy mode.
-                request_flow(&shared, &server, &flow);
+                request_flow(&shared, &server, &flow, far);
                 shared.push(NetEvent::Connected {
                     server: server.clone(),
                 });
                 // Ends with the session (dropping the set aborts it).
                 let mut ping = tokio::task::JoinSet::new();
-                if !matches!(ep, Endpoint::Local { .. }) {
+                if far {
                     ping.spawn(super::ping::run(
                         shared.clone(),
                         server.clone(),
@@ -164,6 +165,7 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
                     warned: false,
                     batch: Vec::new(),
                     batch_bytes: 0,
+                    part: Vec::new(),
                     flow,
                 };
                 let reason = match transport {
@@ -207,16 +209,19 @@ pub(crate) async fn run(shared: Arc<Shared>, server: String, gen_id: u64, ep: En
     }
 }
 
-/// Send `conn.flow` and record the granted window when the answer comes.
-fn request_flow(shared: &Shared, server: &str, flow: &Arc<AtomicU32>) {
+/// Send `conn.flow` and record the granted window when the answer comes. `far`: the server is on
+/// another computer.
+fn request_flow(shared: &Shared, server: &str, flow: &Arc<AtomicU32>, far: bool) {
     use lb_proto::frame::{FLOW_WINDOW_MAX, FLOW_WINDOW_MIN};
     let window = shared.flow_req.load(Ordering::Acquire);
     if window == 0 {
         return;
     }
-    let Some(reply) =
-        shared.call_internal(server, "conn.flow", serde_json::json!({ "window": window }))
-    else {
+    let mut params = serde_json::json!({ "window": window });
+    if far {
+        params["lines"] = FEW_LINES.into();
+    }
+    let Some(reply) = shared.call_internal(server, "conn.flow", params) else {
         return;
     };
     let flow = flow.clone();
@@ -239,6 +244,8 @@ struct Ctx<'a> {
     warned: bool,
     batch: Vec<NetEvent>,
     batch_bytes: usize,
+    /// Numbered lines of which more is to come.
+    part: Vec<u8>,
     /// Flow-control window granted (0 = off).
     flow: Arc<AtomicU32>,
 }
@@ -320,6 +327,36 @@ impl Ctx<'_> {
                     pane,
                     data: data.to_vec(),
                 });
+            }
+            KIND_LINES => {
+                let l = frame::Lines::decode(data).ok_or("protocol error: short lines")?;
+                if self.part.len() + l.bytes.len() > MOST_UNPACKED {
+                    return Err("protocol error: too many lines at once".into());
+                }
+                self.part.extend_from_slice(l.bytes);
+                if l.more {
+                    return Ok(());
+                }
+                let bytes = std::mem::take(&mut self.part);
+                let packed = bytes.len();
+                let data = match l.deflated {
+                    true => {
+                        miniz_oxide::inflate::decompress_to_vec_with_limit(&bytes, MOST_UNPACKED)
+                            .map_err(|e| format!("protocol error: {e}"))?
+                    }
+                    false => bytes,
+                };
+                self.batch_bytes += data.len();
+                self.batch.push(NetEvent::Lines(Box::new(Lines {
+                    server: self.server.to_string(),
+                    pane,
+                    re: l.re,
+                    first: l.first,
+                    oldest: l.oldest,
+                    size: l.size,
+                    data,
+                    packed,
+                })));
             }
             _ => {} // unknown kinds are ignored (forward compatibility)
         }

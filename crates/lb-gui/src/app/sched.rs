@@ -15,7 +15,7 @@ pub struct Inputs {
     pub blink_enabled: bool,
     pub cursor_blinks: bool,
     pub redraw_at: Option<Instant>,
-    pub resize_at: Option<Instant>,
+    pub send_at: Option<Instant>,
     pub paste_pending: bool,
     pub pump_pending: bool,
     pub search_running: bool,
@@ -72,7 +72,7 @@ impl Sched {
         let mut d: Option<Instant> = inputs.redraw_at;
         let mut min = |t: Instant| d = Some(d.map_or(t, |x| x.min(t)));
 
-        if let Some(t) = inputs.resize_at {
+        if let Some(t) = inputs.send_at {
             min(t);
         }
 
@@ -197,8 +197,8 @@ mod tests {
             now = d;
             res.wakes += 1;
             res.last_wake = Some(now);
-            if inputs.resize_at.is_some_and(|t| t <= now) {
-                inputs.resize_at = None;
+            if inputs.send_at.is_some_and(|t| t <= now) {
+                inputs.send_at = None;
                 res.resizes += 1;
             }
             let w = sched.on_wake(now, inputs);
@@ -370,7 +370,7 @@ mod tests {
             focused_window: false,
             blink_enabled: true,
             cursor_blinks: true,
-            resize_at: Some(t0 + Duration::from_millis(40)),
+            send_at: Some(t0 + Duration::from_millis(40)),
             ..Default::default()
         };
         let r = simulate(t0, TEN_MIN, &mut sched, &mut inputs);
@@ -381,6 +381,6 @@ mod tests {
         assert_eq!(r.wakes, 1);
         assert_eq!(r.resizes, 1);
         assert!(r.infinite_sleep);
-        assert!(inputs.resize_at.is_none());
+        assert!(inputs.send_at.is_none());
     }
 }

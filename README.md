@@ -107,8 +107,8 @@ Close the window and open it again: everything is where it was, and went on mean
   [plans and worktrees](docs/plans.md))
 - **Agents that use Ladybird.** `lb mcp` is an MCP server for Claude Code, Codex, Gemini CLI and others: panes, output,
   waiting, questions. ([Agents](docs/mcp.md))
-- **Other computers.** `lb ssh devbox` opens panes on a server and finds them again after a lost connection.
-  ([SSH](docs/ssh.md))
+- **Other computers.** `lb ssh devbox` opens panes on a server and finds them again after a lost connection. On a slow
+  line a pane begins with its screen, and older lines come when you look for them. ([SSH](docs/ssh.md))
 - **From the phone.** A small browser client shows the same panes, and answers the agents. A link can be limited to one
   pane, to reading, and to an hour. ([Browser](docs/web.md), [sharing](docs/sharing.md))
 - **Find it again.** Search in one pane or in all, and in the history of commands with their folder, exit status and

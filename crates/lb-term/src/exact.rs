@@ -70,8 +70,12 @@ pub(crate) fn no_extra(c: &Cell) -> bool {
 
 /// Links sent without an id get one from a counter shared by all terminals of the process:
 /// two terminals fed the same output number them differently.
+pub(crate) fn own_link_id(id: &str) -> bool {
+    id.ends_with("_alacritty")
+}
+
 fn link_eq(a: &Cell, b: &Cell) -> bool {
-    let own = |id: &str| id.ends_with("_alacritty");
+    let own = own_link_id;
     match (a.hyperlink(), b.hyperlink()) {
         (Some(a), Some(b)) => a == b || (a.uri() == b.uri() && own(a.id()) && own(b.id())),
         (None, None) => true,
@@ -757,20 +761,28 @@ pub struct SnapshotReader<'a> {
     rest: &'a [u8],
     /// The exact part, and the output left before it applies.
     patch: Option<(Patch, usize)>,
+    /// The number its first line is to have.
+    first: Option<i64>,
 }
 
 impl<'a> SnapshotReader<'a> {
     pub fn new(snapshot: &'a [u8]) -> SnapshotReader<'a> {
-        match split(snapshot) {
-            Some((patch, len, output)) => SnapshotReader {
-                rest: output,
-                patch: Some((patch, len)),
-            },
-            None => SnapshotReader {
-                rest: snapshot,
-                patch: None,
-            },
+        let (rest, patch) = match split(snapshot) {
+            Some((patch, len, output)) => (output, Some((patch, len))),
+            None => (snapshot, None),
+        };
+        SnapshotReader {
+            rest,
+            patch,
+            first: None,
         }
+    }
+
+    /// The first line gets the number `first`, as in the terminal the snapshot was taken of
+    /// ([`Terminal::snapshot_first`]).
+    pub fn at(mut self, first: i64) -> SnapshotReader<'a> {
+        self.first = Some(first);
+        self
     }
 
     /// Feed about `max` more bytes; events go to `out`. Returns whether there is more to feed.
@@ -786,11 +798,22 @@ impl<'a> SnapshotReader<'a> {
         };
         let (now, rest) = self.rest.split_at(n);
         self.rest = rest;
+        if self.patch.is_none()
+            && let Some(first) = self.first.take()
+        {
+            t.set_top_line(t.top_line() + first);
+        }
         if !now.is_empty() {
             t.feed_into(now, out);
         }
         if let Some((p, _)) = self.patch.take_if(|(_, left)| *left == 0) {
+            let before = t.first_stored_line();
             p.apply(t);
+            if let Some(first) = self.first.take() {
+                // Lines that only this output makes, and which are gone again, have no number.
+                let extra = t.first_stored_line() - before;
+                t.set_top_line(t.top_line() - extra + first);
+            }
         }
         !self.rest.is_empty() || self.patch.is_some()
     }
@@ -802,8 +825,23 @@ impl Terminal {
     /// snapshot was taken of. Feeding it as plain output ([`feed`](Self::feed)) comes as close
     /// as output can.
     pub fn feed_snapshot(&mut self, snapshot: &[u8]) -> Vec<TermEvent> {
+        self.feed_snapshot_at(snapshot, 0)
+    }
+
+    /// The same, and the lines get the numbers they have there: `first` is that of the first one
+    /// ([`snapshot_first`](Self::snapshot_first)).
+    ///
+    /// ```
+    /// use lb_term::Terminal;
+    /// let mut a = Terminal::new(20, 2, 100);
+    /// a.feed(b"one\r\ntwo\r\nthree\r\nfour");
+    /// let mut b = Terminal::new(20, 2, 100);
+    /// b.feed_snapshot_at(&a.snapshot_last(1), a.snapshot_first(1));
+    /// assert_eq!((b.first_abs_line(), b.top_line()), (1, a.top_line()));
+    /// ```
+    pub fn feed_snapshot_at(&mut self, snapshot: &[u8], first: i64) -> Vec<TermEvent> {
         let mut out = Vec::new();
-        let mut r = SnapshotReader::new(snapshot);
+        let mut r = SnapshotReader::new(snapshot).at(first);
         while r.step(self, usize::MAX, &mut out) {}
         out
     }

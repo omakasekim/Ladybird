@@ -113,7 +113,7 @@ Added in v0.3.0 (`lb-server/src/share.rs`, docs/sharing.md); reviewed adversaria
   connection goes through an allowlist (`scoped_method`): `api.list`, `server.info`,
   `state.get` (filtered to the scope), `presence.*`, `conn.binary`, `conn.flow`,
   `events.subscribe` (events filtered by `scoped_event`: state, status, title, cwd, exit, bell,
-  attention and notify of panes in scope only), `attention.list` (rows of panes in scope only), and, for panes in scope, `pane.attach/detach/capture/blocks`,
+  attention and notify of panes in scope only), `attention.list` (rows of panes in scope only), and, for panes in scope, `pane.attach/lines/detach/capture/blocks`,
   `wait`, and `pane.input` and `attention.answer` (controller only). `pane.resize` answers success without resizing.
   Everything else, including `history.*`, `search.scrollback`, `tcp.*`, `pane.tap`, `pane.feed`,
   clipboard, config, Lua and layout methods, is refused. A label is resolved once, checked, and

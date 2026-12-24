@@ -15,8 +15,11 @@
 //! - [`TestServer::drop_sessions`] cuts every connection (reconnect tests);
 //! - [`TestServer::open_hostile_channels`] tries agent/X11/session channels towards the client.
 //!
-//! [`openssh`] runs the real OpenSSH `sshd` instead, for interop tests.
+//! [`openssh`] runs the real OpenSSH `sshd` instead, for interop tests. [`link`] is a slow way to a
+//! server.
 
+#[cfg(unix)]
+pub mod link;
 #[cfg(unix)]
 pub mod openssh;
 

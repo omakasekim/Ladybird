@@ -1008,10 +1008,10 @@ fn every_listed_method_is_routed() {
         .collect();
     let mut checked = 0;
     for name in &names {
-        // server.stop would end the test server; attach and tcp.* are handled before `call`.
+        // server.stop would end the test server; the others are handled before `call`.
         if matches!(
             name.as_str(),
-            "server.stop" | "pane.attach" | "tcp.forward" | "tcp.close"
+            "server.stop" | "pane.attach" | "pane.lines" | "tcp.forward" | "tcp.close"
         ) {
             continue;
         }

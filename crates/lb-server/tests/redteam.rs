@@ -131,6 +131,7 @@ fn share_guests_cannot_reach_out_of_scope_through_any_method() {
         "conn.flow",
         "events.subscribe",
         "pane.attach",
+        "pane.lines",
         "pane.detach",
         "pane.capture",
         "pane.blocks",
@@ -167,6 +168,7 @@ fn share_guests_cannot_reach_out_of_scope_through_any_method() {
                     if matches!(
                         m.as_str(),
                         "pane.attach"
+                            | "pane.lines"
                             | "pane.detach"
                             | "pane.capture"
                             | "pane.blocks"

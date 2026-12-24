@@ -10,7 +10,7 @@ use crate::{SelectionKind, Terminal};
 
 /// Deterministic mixed output: plain, coloured, wide chars, long soft-wrapped lines, links,
 /// tabs, clusters.
-fn corpus(from: usize, lines: usize) -> Vec<u8> {
+pub(crate) fn corpus(from: usize, lines: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for i in from..from + lines {
         let line = match i % 9 {

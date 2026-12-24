@@ -16,6 +16,7 @@ use lb_term::TermEvent;
 
 use super::{App, PaneKey, UserEvent};
 use crate::term::PaneView;
+use crate::term::pane_term::Fresh;
 
 /// How long a sent key waits for its echo before the fast path gives up on it.
 const ECHO_WAIT: Duration = Duration::from_millis(500);
@@ -94,6 +95,7 @@ impl App {
 
     /// A key or IME text was sent to `k`: its echo gets the fast path.
     pub(crate) fn note_key_sent(&mut self, k: &PaneKey, at: Instant) {
+        self.waits_no_more();
         self.parse.key_pending = Some((k.clone(), at));
     }
 
@@ -109,8 +111,15 @@ impl App {
     /// copying; panes without one parse inline through [`App::output`].
     pub(crate) fn output_owned(&mut self, server: &str, pane: u32, data: Vec<u8>, reset: bool) {
         let key: PaneKey = (server.to_string(), format!("p{pane}"));
+        if let Some(v) = self.panes.get_mut(&key) {
+            v.traffic.count(data.len(), Instant::now());
+            // Somebody reads in what the pane was: it goes on out of sight.
+            if let Some(next) = v.next.as_mut().filter(|_| !v.stale && !reset) {
+                return next.feed(&data);
+            }
+        }
         match self.panes.get_mut(&key) {
-            Some(v) if v.term.threaded() => {
+            Some(v) if v.term.threaded() && !v.stale => {
                 if let Some(k) = self.trace.key_at
                     && !self.trace.echoed
                 {
@@ -126,6 +135,25 @@ impl App {
                 }
             }
             _ => self.output(server, pane, &data, reset),
+        }
+    }
+
+    /// A snapshot with line numbers. Whether there are `more` lines above it.
+    pub(super) fn start_anew(&mut self, key: &PaneKey, pane: u32, fresh: Fresh, more: bool) {
+        let Some(v) = self.panes.get_mut(key) else {
+            return;
+        };
+        ensure_ack(&self.net, &key.0, pane, &v.term);
+        v.line_delta = 0;
+        v.rest.again(more);
+        // Its events are not news.
+        v.term.push_reset(fresh, &mut Vec::new());
+        if !v.term.threaded() {
+            v.invalidate();
+            if let Some(s) = &mut v.search {
+                s.touch(true);
+            }
+            self.redraw();
         }
     }
 
@@ -155,8 +183,9 @@ impl App {
         }
         let mut any = false;
         let mut clips = Vec::new();
+        let mut older = Vec::new();
         for (k, v) in self.panes.iter_mut() {
-            if !v.term.threaded() {
+            if !v.term.threaded() && !v.rest.placing {
                 continue;
             }
             evs.clear();
@@ -165,6 +194,7 @@ impl App {
             if c.reset {
                 v.invalidate();
             }
+            older.extend(c.above.map(|a| (k.clone(), a)));
             for e in evs.drain(..) {
                 match e {
                     TermEvent::ClipboardSet(text) => clips.push(text),
@@ -191,6 +221,9 @@ impl App {
         self.parse.evs = evs;
         for text in clips {
             self.set_clipboard(&text, true);
+        }
+        for (k, above) in older {
+            self.older_in(&k, above);
         }
         if any {
             self.redraw();

@@ -10,6 +10,7 @@ use winit::event::KeyEvent;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::events::Target;
+use super::lines::What;
 use super::{App, PaneKey, Pending};
 use crate::i18n::{self, K};
 use crate::input::Outcome;
@@ -201,6 +202,7 @@ impl App {
     }
 
     pub(crate) fn run_action(&mut self, name: &str, args: Value) {
+        self.waits_no_more();
         if self.trace.on {
             eprintln!("lb-trace action {name} {args}");
         }
@@ -814,6 +816,7 @@ impl App {
                     }
                 }
                 self.panes.retain(|k, _| k.0 != id);
+                self.forget_views();
                 self.fix_focus();
             }
             Intent::UiRespond { value } => {
@@ -1133,8 +1136,13 @@ impl App {
         t.block_output(b.id)
     }
 
-    fn context(&mut self, what: ContextWhat, to: Option<(String, String)>) {
+    pub(super) fn context(&mut self, what: ContextWhat, to: Option<(String, String)>) {
         let Some(k) = self.focused_key() else { return };
+        if what == ContextWhat::LastOutput
+            && !self.output_is_here(&k, What::Context(what, to.clone()))
+        {
+            return;
+        }
         let cwd = self
             .state
             .servers

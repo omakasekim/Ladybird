@@ -45,6 +45,12 @@ const PATIENCE: Duration = Duration::from_secs(5);
 pub const FLOW_WINDOW_DEFAULT: usize = 2 << 20;
 /// Snapshots below this are sent as they are, compression asked for or not.
 const DEFLATE_MIN: usize = 4096;
+/// The largest snapshot in one frame, and as text in an answer. Above `MAX_FRAME` a client gives up
+/// the connection. Numbered lines come in as many frames as it takes, but nobody has to wait for more
+/// than that at once: the client asks for the older ones.
+const MOST_IN_FRAME: usize = 15 << 20;
+const MOST_IN_ANSWER: usize = 11 << 20;
+const MOST_NUMBERED: usize = 4 << 20;
 
 pub enum Out {
     Json(Arc<str>),
@@ -53,8 +59,56 @@ pub enum Out {
     Snapshot(u32, Vec<u8>),
     /// The same, compressed (`conn.binary {"deflate": true}`).
     SnapshotZ(u32, Vec<u8>),
+    /// Lines with their numbers (`conn.binary {"lines": true}`), instead of both.
+    Lines(Lines),
     /// A WebSocket ping, for a page ([`ConnQueue::watch`]); the browser answers it by itself.
     Ping,
+}
+
+/// A snapshot, or lines of the scrollback, on the way to a client.
+pub struct Snapshot {
+    pub data: Packed,
+    /// The number of its first line, and of the oldest one there is.
+    pub first: i64,
+    pub oldest: i64,
+    /// Columns and rows of the terminal it is for.
+    pub size: (u16, u16),
+}
+
+/// The same as binary kind 7.
+pub struct Lines {
+    pub pane: u32,
+    /// The request that asked for them; 0: the pane starts anew with them.
+    pub re: u64,
+    pub lines: Snapshot,
+    /// A part of the scrollback, which the client does not ack.
+    pub older: bool,
+}
+
+impl Lines {
+    pub fn frame(&self) -> lb_proto::frame::Lines<'_> {
+        lb_proto::frame::Lines {
+            re: self.re,
+            first: self.lines.first,
+            oldest: self.lines.oldest,
+            size: self.lines.size,
+            deflated: matches!(self.lines.data, Packed::Deflated(_)),
+            more: false,
+            bytes: self.lines.data.bytes(),
+        }
+    }
+}
+
+impl Out {
+    /// The pane whose terminal starts anew with this, or which it is a part of, and how much of it
+    /// counts as in flight.
+    fn snapshot_of(&self) -> Option<(u32, usize)> {
+        match self {
+            Out::Snapshot(p, b) | Out::SnapshotZ(p, b) => Some((*p, b.len())),
+            Out::Lines(l) => Some((l.pane, if l.older { 0 } else { l.lines.data.size() })),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -163,16 +217,20 @@ impl Meter {
 }
 
 /// The window a pane starts with: on a slow link the first flood would fill the whole one before
-/// anything is known about it. It grows as soon as acks show that the client takes more.
-fn first_window(granted: usize) -> usize {
-    (granted / 4).max(LEAST)
+/// anything is known about it. It grows as soon as acks show that the client takes more. A client
+/// that can do with fewer lines ([`Flow::lines`]) has reason to expect such a link.
+fn first_window(granted: usize, lines: Option<usize>) -> usize {
+    match lines {
+        Some(_) => LEAST,
+        None => (granted / 4).max(LEAST),
+    }
 }
 
 impl PaneFlow {
-    fn new(granted: usize) -> PaneFlow {
+    fn new(granted: usize, lines: Option<usize>) -> PaneFlow {
         PaneFlow {
             inflight: 0,
-            window: first_window(granted),
+            window: first_window(granted, lines),
             held: VecDeque::new(),
             held_bytes: 0,
             meter: Meter::default(),
@@ -250,10 +308,14 @@ pub enum Packed {
 }
 
 impl Packed {
-    pub fn size(&self) -> usize {
+    pub fn bytes(&self) -> &[u8] {
         match self {
-            Packed::Plain(s) | Packed::Deflated(s) => s.len(),
+            Packed::Plain(s) | Packed::Deflated(s) => s,
         }
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes().len()
     }
 }
 
@@ -274,6 +336,8 @@ pub struct Plan {
     pub lines: usize,
     /// Its size as sent, as long as leaving out history helps.
     pub bytes: usize,
+    /// Its size in any case: pictures are left out too.
+    pub frame: usize,
 }
 
 impl Plan {
@@ -281,6 +345,7 @@ impl Plan {
         output: usize::MAX,
         lines: usize::MAX,
         bytes: usize::MAX,
+        frame: usize::MAX,
     };
 
     /// Whether the client may take its time, so that it is worth waiting for a better snapshot.
@@ -313,6 +378,7 @@ impl Q {
                     Some(_) => (speed / 2).max(LEAST / 8),
                     None => usize::MAX,
                 },
+                ..Plan::ALL
             },
             // Its speed is not known yet, and it can do without the output.
             None if lines.is_some() => Plan {
@@ -338,13 +404,13 @@ impl Q {
     /// flow-control hold. Queued bytes never reach the client, so they leave its in-flight count.
     fn purge(&mut self, pane: u32, snapshots: bool) {
         let mut freed = 0;
-        self.items.retain(|o| match o {
-            Out::Data(p, b) if *p == pane => {
+        self.items.retain(|o| match (o, o.snapshot_of()) {
+            (Out::Data(p, b), _) if *p == pane => {
                 freed += b.len();
                 false
             }
-            Out::Snapshot(p, b) | Out::SnapshotZ(p, b) if snapshots && *p == pane => {
-                freed += b.len();
+            (_, Some((p, n))) if snapshots && p == pane => {
+                freed += n;
                 false
             }
             _ => true,
@@ -399,8 +465,11 @@ pub struct ConnQueue {
     notify: Notify,
     gone: Notify,
     pub binary: AtomicBool,
-    /// Send snapshots compressed (the web client: a phone's link, and it re-attaches often).
+    /// Send snapshots compressed (clients on another computer).
     pub deflate: AtomicBool,
+    /// Send them as numbered lines ([`Out::Lines`]), for a client that keeps what it has and asks
+    /// for the older ones when it needs them.
+    pub numbered: AtomicBool,
     pub closed: AtomicBool,
     pub filter: Mutex<Option<Filter>>,
     /// Pane numbers attached by this connection.
@@ -428,6 +497,7 @@ impl ConnQueue {
             gone: Notify::new(),
             binary: AtomicBool::new(false),
             deflate: AtomicBool::new(false),
+            numbered: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             filter: Mutex::new(None),
             attached: Mutex::new(HashSet::new()),
@@ -535,11 +605,11 @@ impl ConnQueue {
             return;
         }
         if let Some(f) = q.flow.as_mut() {
-            let granted = f.window;
+            let (granted, lines) = (f.window, f.lines);
             let pf = f
                 .panes
                 .entry(pane)
-                .or_insert_with(|| PaneFlow::new(granted));
+                .or_insert_with(|| PaneFlow::new(granted, lines));
             if !pf.held.is_empty() || pf.inflight >= pf.window {
                 if pf.held_bytes + data.len() <= pf.hold() {
                     pf.held_bytes += data.len();
@@ -581,7 +651,7 @@ impl ConnQueue {
         });
         (f.window, f.lines) = (w, lines);
         for pf in f.panes.values_mut() {
-            pf.window = pf.window.max(first_window(w)).min(w);
+            pf.window = pf.window.max(first_window(w, lines)).min(w);
         }
         let panes: Vec<u32> = f.panes.keys().copied().collect();
         let mut any = false;
@@ -700,16 +770,46 @@ impl ConnQueue {
     /// What a snapshot of a pane that is behind may hold.
     pub fn plan(&self, pane: u32) -> Plan {
         let q = self.q.lock();
-        q.plan(pane, q.flow.as_ref().and_then(|f| f.lines))
+        let plan = q.plan(pane, q.flow.as_ref().and_then(|f| f.lines));
+        self.bounded(plan, MOST_IN_FRAME)
     }
 
-    /// The same for the snapshot that attaching gives a client which does not want everything.
-    pub fn attach_plan(&self, pane: u32, most: Most) -> Plan {
-        let plan = self.q.lock().plan(pane, Some(most.lines));
+    /// The same for the snapshot that attaching gives, to a client that wants no more than `most`.
+    pub fn attach_plan(&self, pane: u32, most: Option<Most>) -> Plan {
+        let plan = most.map_or(Plan::ALL, |m| {
+            let plan = self.q.lock().plan(pane, Some(m.lines));
+            let bytes = plan.bytes.min(m.bytes);
+            Plan { bytes, ..plan }
+        });
+        self.bounded(plan, MOST_IN_ANSWER)
+    }
+
+    /// `frame`: the most a client takes at once that gets no numbered lines.
+    fn bounded(&self, plan: Plan, frame: usize) -> Plan {
+        if self.numbered.load(Ordering::Relaxed) {
+            let bytes = plan.bytes.min(MOST_NUMBERED);
+            return Plan { bytes, ..plan };
+        }
+        let bytes = plan.bytes.min(frame);
         Plan {
-            bytes: plan.bytes.min(most.bytes),
+            bytes,
+            frame,
             ..plan
         }
+    }
+
+    /// Queue lines that somebody asked for. The answer to that comes after them.
+    pub fn push_lines(&self, lines: Lines) {
+        if self.is_closed() {
+            return;
+        }
+        let mut q = self.q.lock();
+        if !lines.older {
+            q.data_bytes += lines.lines.data.size();
+        }
+        q.items.push_back(Out::Lines(lines));
+        drop(q);
+        self.notify.notify_one();
     }
 
     /// The answer to such a `pane.attach` is queued, with a snapshot of `size` bytes, which the
@@ -718,7 +818,7 @@ impl ConnQueue {
         let now = Instant::now();
         let mut q = self.q.lock();
         if let Some(f) = q.flow.as_mut() {
-            let mut pf = PaneFlow::new(f.window);
+            let mut pf = PaneFlow::new(f.window, f.lines);
             pf.inflight = size;
             f.panes.insert(pane, pf);
         }
@@ -735,33 +835,42 @@ impl ConnQueue {
 
     /// Complete a resync. Must be called with the pane lock held so no data slips in between.
     /// `behind`: output is missing in the snapshot already, so another one has to follow.
-    pub fn finish_resync(&self, pane: u32, snapshot: Option<Packed>, behind: bool) {
+    pub fn finish_resync(&self, pane: u32, snapshot: Option<Snapshot>, behind: bool) {
         self.finish_resync_at(pane, snapshot, behind, Instant::now());
     }
 
-    fn finish_resync_at(&self, pane: u32, snapshot: Option<Packed>, behind: bool, now: Instant) {
+    fn finish_resync_at(&self, pane: u32, snapshot: Option<Snapshot>, behind: bool, now: Instant) {
         let mut q = self.q.lock();
         if let Some(r) = q.resync.get_mut(&pane) {
             (r.making, r.behind) = (false, behind);
         }
         if let Some(s) = snapshot {
-            let size = s.size();
+            let size = s.data.size();
             // Older data and snapshots (and, with flow control, held output) are superseded.
             q.purge(pane, true);
             if let Some(f) = q.flow.as_mut() {
-                let granted = f.window;
+                let (granted, lines) = (f.window, f.lines);
                 let pf = f
                     .panes
                     .entry(pane)
-                    .or_insert_with(|| PaneFlow::new(granted));
+                    .or_insert_with(|| PaneFlow::new(granted, lines));
                 pf.inflight += size;
                 pf.snapshot = size;
             }
             q.data_bytes += size;
-            q.items.push_back(match s {
-                Packed::Plain(s) => Out::Snapshot(pane, s),
-                Packed::Deflated(z) => Out::SnapshotZ(pane, z),
-            });
+            q.items
+                .push_back(match (self.numbered.load(Ordering::Relaxed), s) {
+                    (true, lines) => Out::Lines(Lines {
+                        pane,
+                        re: 0,
+                        lines,
+                        older: false,
+                    }),
+                    (false, s) => match s.data {
+                        Packed::Plain(s) => Out::Snapshot(pane, s),
+                        Packed::Deflated(z) => Out::SnapshotZ(pane, z),
+                    },
+                });
         }
         q.note(pane, now);
         drop(q);
@@ -791,13 +900,13 @@ impl ConnQueue {
             f.panes.remove(&pane);
         }
         let mut freed = 0;
-        q.items.retain(|o| match o {
-            Out::Data(p, b) if *p == pane => {
+        q.items.retain(|o| match (o, o.snapshot_of()) {
+            (Out::Data(p, b), _) if *p == pane => {
                 freed += b.len();
                 false
             }
-            Out::Snapshot(p, b) | Out::SnapshotZ(p, b) if *p == pane => {
-                freed += b.len();
+            (_, Some((p, n))) if p == pane => {
+                freed += n;
                 false
             }
             _ => true,
@@ -829,6 +938,22 @@ impl ConnQueue {
 mod tests {
     use super::*;
 
+    /// Everything there is, as far as a frame holds it.
+    const ALL: Plan = Plan {
+        bytes: MOST_IN_FRAME,
+        frame: MOST_IN_FRAME,
+        ..Plan::ALL
+    };
+
+    fn snap(c: &ConnQueue, bytes: Vec<u8>) -> Option<Snapshot> {
+        Some(Snapshot {
+            data: c.pack(bytes),
+            first: 0,
+            oldest: 0,
+            size: (80, 24),
+        })
+    }
+
     #[test]
     fn overflow_marks_resync_and_keeps_control() {
         let c = ConnQueue::new(1);
@@ -845,12 +970,12 @@ mod tests {
         assert_eq!(items.len(), 2); // the json + pane 4 data
         assert_eq!(c.due_resyncs(), (vec![3], None));
         assert_eq!(c.due_resyncs(), (vec![], None), "it is being made");
-        c.finish_resync(3, Some(c.pack(b"snap".to_vec())), false);
+        c.finish_resync(3, snap(&c, b"snap".to_vec()), false);
         let mut items = VecDeque::new();
         c.take(&mut items);
         assert!(matches!(items.front(), Some(Out::Snapshot(3, _))));
         assert!(!c.is_behind(3));
-        assert_eq!(c.plan(3), Plan::ALL, "no flow control, no speed");
+        assert_eq!(c.plan(3), ALL, "no flow control, no speed");
         // The next one comes no sooner than RESYNC_GAP after it.
         for _ in 0..5 {
             c.push_data(3, &chunk);
@@ -910,8 +1035,8 @@ mod tests {
             .into_iter()
             .filter_map(|o| match o {
                 Out::Data(p, b) => Some((p, b.len(), false)),
-                Out::Snapshot(p, s) | Out::SnapshotZ(p, s) => Some((p, s.len(), true)),
                 Out::Json(_) | Out::Ping => None,
+                o => o.snapshot_of().map(|(p, n)| (p, n, true)),
             })
             .collect()
     }
@@ -939,14 +1064,14 @@ mod tests {
         let big: Vec<u8> = b"compress me \x1b[0m".repeat(4000);
         let c = ConnQueue::new(1);
         let mut items = VecDeque::new();
-        c.finish_resync(2, Some(c.pack(big.clone())), false);
+        c.finish_resync(2, snap(&c, big.clone()), false);
         c.take(&mut items);
         assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, s)) if s == big));
         c.deflate.store(true, Ordering::Relaxed);
         c.set_flow(Some(64 * 1024), None);
         // A newer one replaces the one still waiting, and only its own bytes count.
-        c.finish_resync(2, Some(c.pack(big.repeat(2))), false);
-        c.finish_resync(2, Some(c.pack(big.clone())), false);
+        c.finish_resync(2, snap(&c, big.repeat(2)), false);
+        c.finish_resync(2, snap(&c, big.clone()), false);
         c.take(&mut items);
         let Some(Out::SnapshotZ(2, z)) = items.pop_front() else {
             panic!("not compressed");
@@ -959,7 +1084,7 @@ mod tests {
             "acks count what was sent"
         );
         // Not worth it: sent as it is.
-        c.finish_resync(2, Some(c.pack(b"$ ".to_vec())), false);
+        c.finish_resync(2, snap(&c, b"$ ".to_vec()), false);
         c.take(&mut items);
         assert!(matches!(items.pop_front(), Some(Out::Snapshot(2, _))));
     }
@@ -1058,7 +1183,7 @@ mod tests {
         c.ack(1, 1);
         assert_eq!(c.due_resyncs().0, vec![1]);
         c.push_data(1, &chunk); // it is in the snapshot
-        c.finish_resync(1, Some(c.pack(vec![b's'; 3 * window])), false);
+        c.finish_resync(1, snap(&c, vec![b's'; 3 * window]), false);
         assert_eq!(drain(&c), vec![(1, 3 * window, true)]);
         assert_eq!(c.flow_state(1), Some((window / 2 + 3 * window, 0)));
         // Later output waits for acks of the snapshot.
@@ -1094,11 +1219,10 @@ mod tests {
         assert!((80 * KB..=110 * KB).contains(&plan.output), "{plan:?}");
         assert!(plan.slow());
         assert_eq!(
-            plan.bytes,
-            usize::MAX,
+            plan.bytes, ALL.bytes,
             "this client did not say that it can do with less"
         );
-        c.finish_resync(1, Some(c.pack(vec![b's'; 30 * KB])), false);
+        c.finish_resync(1, snap(&c, vec![b's'; 30 * KB]), false);
         // From now on no more than that waits from the start.
         let before = c.flow_state(1).unwrap().0;
         for _ in 0..200 {
@@ -1109,7 +1233,7 @@ mod tests {
             before < inflight && inflight <= 101 * KB,
             "{before} {inflight}"
         );
-        assert_eq!(c.plan(1), Plan::ALL, "caught up, so nothing is known");
+        assert_eq!(c.plan(1), ALL, "caught up, so nothing is known");
     }
 
     #[test]
@@ -1127,7 +1251,7 @@ mod tests {
         assert!((25 * KB..=45 * KB).contains(&plan.bytes), "{plan:?}");
         // The parser is still behind by more than that: output went on, so the pane does too.
         assert_eq!(c.due_resyncs_at(t + 1000 * MS).0, vec![1]);
-        c.finish_resync(1, Some(c.pack(vec![b's'; 100])), true);
+        c.finish_resync(1, snap(&c, vec![b's'; 100]), true);
         assert!(c.is_behind(1));
         c.push_data(1, &bytes(10));
         assert_eq!(drain(&c), vec![(1, 100, true)]);
@@ -1170,12 +1294,12 @@ mod tests {
         c.push_data(1, &bytes(40 * KB));
         c.ack_at(1, 40 * KB, t + Duration::from_secs(3600));
         let (_, inflight) = flooded(&c, 128 * KB);
-        assert_eq!(c.plan(1), Plan::ALL);
+        assert_eq!(c.plan(1), ALL);
         // The last of it goes out: nothing waits any more, and the next flood starts afresh.
         c.ack(1, inflight as u32);
         assert_eq!(c.flow_state(1).unwrap().1, 0);
         c.ack_at(1, 1, t + Duration::from_secs(7200));
-        assert_eq!(c.plan(1), Plan::ALL);
+        assert_eq!(c.plan(1), ALL);
     }
 
     /// Small snapshots of a pane that is behind, half a second apart: not a slow link.
@@ -1192,7 +1316,7 @@ mod tests {
         assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
         for _ in 0..20 {
             assert_eq!(c.due_resyncs_at(t).0, vec![1]);
-            c.finish_resync(1, Some(c.pack(vec![b's'; 2 * KB])), true);
+            c.finish_resync(1, snap(&c, vec![b's'; 2 * KB]), true);
             t += RESYNC_GAP;
             c.ack_at(1, 2 * KB, t);
             assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
@@ -1213,7 +1337,7 @@ mod tests {
         c.ack_at(1, inflight, t);
         assert!(c.plan(1).slow());
         assert_eq!(c.due_resyncs_at(t).0, vec![1]);
-        c.finish_resync_at(1, Some(c.pack(vec![b's'; 1200 * KB])), true, t);
+        c.finish_resync_at(1, snap(&c, vec![b's'; 1200 * KB]), true, t);
         t += 10 * MS;
         c.ack_at(1, 1200 * KB, t);
         assert!(!c.plan(1).slow(), "{:?}", c.plan(1));
@@ -1266,7 +1390,7 @@ mod tests {
             now += Duration::from_secs(1);
             if !c.due_resyncs_at(now).0.is_empty() {
                 given.push(now.duration_since(t).as_secs());
-                c.finish_resync(1, Some(c.pack(vec![b's'; 100])), true);
+                c.finish_resync(1, snap(&c, vec![b's'; 100]), true);
             }
         }
         assert_eq!(given, [15, 35, 75]);

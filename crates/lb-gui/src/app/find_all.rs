@@ -41,6 +41,14 @@ struct Jump {
     until: Instant,
 }
 
+impl State {
+    /// The line that a pane goes to as soon as it can, numbered as on its server.
+    pub(super) fn line(&self, pane: &PaneKey) -> Option<i64> {
+        let jump = self.jump.as_ref().filter(|j| j.key == *pane);
+        jump.map(|j| j.line)
+    }
+}
+
 impl App {
     /// Opens the overlay; the text of the find field comes along.
     pub(crate) fn find_all_open(&mut self) {
@@ -225,20 +233,28 @@ impl App {
         self.redraw();
     }
 
-    /// Finishes a jump as soon as its pane is attached, sized and searched.
+    /// Finishes a jump as soon as its pane is attached, sized and searched, and has the line.
     pub(crate) fn jump_tick(&mut self) {
-        let Some(j) = &self.find_all.jump else { return };
-        if j.until < Instant::now() {
+        let Some(j) = &mut self.find_all.jump else {
+            return;
+        };
+        let now = Instant::now();
+        if j.until < now {
             self.find_all.jump = None;
             return;
         }
         let Some(v) = self.panes.get_mut(&j.key) else {
             return;
         };
-        if v.rect.w <= 0.0 || self.force_resize.contains(&j.key) {
+        if v.rect.w <= 0.0 || v.stale || self.force_resize.contains(&j.key) {
             return;
         }
         let line = j.line + v.line_delta;
+        if v.rest.missing() && line < v.term.lock().first_stored_line() {
+            // On its way (app/lines.rs), however long that takes.
+            j.until = now + JUMP_FOR;
+            return;
+        }
         let mut current = None;
         if let Some(text) = &j.text
             && self

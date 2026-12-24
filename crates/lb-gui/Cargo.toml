@@ -28,6 +28,8 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", 
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64.workspace = true
+# Snapshots from another computer come compressed (already in Cargo.lock via lb_term).
+miniz_oxide = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

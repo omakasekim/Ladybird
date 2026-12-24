@@ -752,6 +752,7 @@ pub fn read_only(method: &str) -> bool {
             | "events.subscribe"
             | "events.unsubscribe"
             | "pane.capture"
+            | "pane.lines"
             | "pane.get"
             | "pane.blocks"
             | "pane.input"

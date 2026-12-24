@@ -21,6 +21,9 @@
 //! that stops being scrolled back or selected is compressed again the same way. Panes that parse
 //! inline are left as they are.
 //!
+//! Older lines: a pane on another computer has only the newest ones at first. The ones above come
+//! in parts ([`PaneTerm::push_older`]); each is read beside the pane's terminal, without its lock.
+//!
 //! Flow control: with an ack function ([`PaneTerm::set_ack`]) every byte this pane consumes is
 //! reported as it is parsed (inline or on the parse thread), and also bytes it throws away (pane
 //! closed, held output dropped), so the server's credit for the pane tracks parse speed.
@@ -29,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use lb_term::{SnapshotReader, TermEvent, Terminal};
+use lb_term::{Block, Place, SnapshotReader, TermEvent, Terminal};
 use parking_lot::{Mutex, MutexGuard};
 
 /// Bytes parsed per lock hold on the parse thread.
@@ -50,10 +53,95 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 /// Flow-control credit: `(bytes consumed, the parser is idle now)`.
 pub type AckFn = Box<dyn Fn(usize, bool) + Send + Sync>;
 
+/// A snapshot, for [`PaneTerm::push_reset`].
+pub struct Fresh {
+    pub data: Vec<u8>,
+    /// The number of its first line, and columns and rows of the terminal it was taken of, if the
+    /// server says so.
+    pub at: Option<(i64, (u16, u16))>,
+    /// Its size as far as flow control goes.
+    pub credit: usize,
+}
+
+impl From<Vec<u8>> for Fresh {
+    fn from(data: Vec<u8>) -> Fresh {
+        Fresh {
+            at: None,
+            credit: data.len(),
+            data,
+        }
+    }
+}
+
+impl Fresh {
+    /// Resets the terminal, and gives it the size of the snapshot until all of it is in.
+    fn begin(&self, t: &mut Terminal) {
+        t.reset();
+        if let Some((_, (cols, rows))) = self.at {
+            t.resize(cols, rows);
+        }
+    }
+
+    /// The number of the first line.
+    fn first(&self) -> i64 {
+        self.at.map_or(0, |(first, _)| first)
+    }
+}
+
+/// Lines from further up, for [`PaneTerm::push_older`].
+pub struct Older {
+    /// Output that rebuilds them (`Terminal::snapshot_lines`), and how many they are.
+    pub data: Vec<u8>,
+    pub lines: usize,
+    /// The first lines here when they were asked for: they belong right above.
+    pub place: Place,
+    /// Command blocks that end among them, and what to add to their line numbers.
+    pub blocks: Vec<Block>,
+    pub delta: i64,
+}
+
+impl Older {
+    /// Puts them above the lines of a pane.
+    fn put(self, term: &Mutex<Terminal>) -> Above {
+        let mut older = Terminal::new(self.place.cols, 1, self.lines);
+        older.set_replies(false);
+        let (w, h) = term.lock().cell_pixels();
+        older.set_cell_pixels(w, h);
+        older.feed_snapshot(&self.data);
+        let end = older.top_line();
+        let mut t = term.lock();
+        let (now, top) = (t.place(), t.top_line());
+        let same = Place {
+            above: now.above,
+            ..self.place
+        } == now;
+        if !same || t.put_above(now.line, &mut older, 0..end) == 0 {
+            return Above::default();
+        }
+        // There were not enough numbers for them.
+        let moved = t.top_line() - top;
+        t.import_blocks(&self.blocks, self.delta + moved);
+        Above {
+            below: Some(now.line + moved),
+            moved,
+        }
+    }
+}
+
+/// What became of some [`Older`] lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Above {
+    /// The number of the line they are above. None when the lines here are others by now.
+    pub below: Option<i64>,
+    /// What all line numbers here have become higher by.
+    pub moved: i64,
+}
+
 enum Msg {
     Data(Vec<u8>),
     /// Throw the state away, then parse these bytes (a resync snapshot).
-    Reset(Vec<u8>),
+    Reset(Fresh),
+    Older(Box<Older>),
     /// The UI left something to compress (see [`Shared::idle`]).
     Idle,
 }
@@ -70,6 +158,8 @@ struct Shared {
     reset: AtomicBool,
     /// Events produced by the parser, for the UI.
     events: Mutex<Vec<TermEvent>>,
+    /// The last older lines are in (or not).
+    above: Mutex<Option<Above>>,
     /// Bytes handed to the parser and not parsed yet.
     queued: AtomicUsize,
     /// Messages fully parsed.
@@ -105,6 +195,8 @@ pub struct Collected {
     pub dirty: bool,
     /// A snapshot replaced the state: rebuild every row.
     pub reset: bool,
+    /// What became of the lines given to [`PaneTerm::push_older`].
+    pub above: Option<Above>,
 }
 
 pub struct PaneTerm {
@@ -121,8 +213,9 @@ impl Drop for PaneTerm {
     fn drop(&mut self) {
         // The parse thread ends when the channel closes; it skips the rest of its queue.
         self.sh.closed.store(true, Ordering::Release);
-        if self.held_bytes > 0 {
-            self.sh.ack(self.held_bytes, true);
+        let credit = self.held.iter().map(msg_credit).sum::<usize>();
+        if credit > 0 {
+            self.sh.ack(credit, true);
         }
     }
 }
@@ -211,6 +304,7 @@ impl PaneTerm {
                 woken: AtomicBool::new(false),
                 reset: AtomicBool::new(false),
                 events: Mutex::new(Vec::new()),
+                above: Mutex::new(None),
                 queued: AtomicUsize::new(0),
                 parsed: AtomicU64::new(0),
                 idle: AtomicBool::new(false),
@@ -288,9 +382,14 @@ impl PaneTerm {
         self.send(Msg::Data(data), evs);
     }
 
-    /// Reset, then parse `data` (a resync snapshot), in order with earlier output.
-    pub fn push_reset(&mut self, data: Vec<u8>, evs: &mut Vec<TermEvent>) {
-        self.send(Msg::Reset(data), evs);
+    /// Reset, then parse a snapshot (a resync), in order with earlier output.
+    pub fn push_reset(&mut self, fresh: impl Into<Fresh>, evs: &mut Vec<TermEvent>) {
+        self.send(Msg::Reset(fresh.into()), evs);
+    }
+
+    /// Put lines above the ones there are; `collect` tells when they are there.
+    pub fn push_older(&mut self, older: Older) {
+        self.send(Msg::Older(Box::new(older)), &mut Vec::new());
     }
 
     fn send(&mut self, msg: Msg, evs: &mut Vec<TermEvent>) {
@@ -340,20 +439,28 @@ impl PaneTerm {
             }
             None => msg,
         };
-        let n = msg_len(&msg);
-        let mut t = self.lock();
         match msg {
-            Msg::Data(d) => t.feed_into(&d, evs),
-            Msg::Reset(d) => {
-                t.reset();
-                evs.append(&mut t.feed_snapshot(&d));
+            Msg::Data(d) => {
+                self.lock().feed_into(&d, evs);
+                self.sh.ack(d.len(), true);
+            }
+            Msg::Reset(f) => {
+                let mut t = self.lock();
+                let own = (t.cols(), t.rows());
+                f.begin(&mut t);
+                evs.append(&mut t.feed_snapshot_at(&f.data, f.first()));
+                t.resize(own.0, own.1);
+                drop(t);
                 self.sh.reset.store(true, Ordering::Release);
+                self.sh.ack(f.credit, true);
+            }
+            Msg::Older(o) => {
+                let above = o.put(&self.sh.term);
+                *self.sh.above.lock() = Some(above);
             }
             // Only sent to a parse thread.
             Msg::Idle => {}
         }
-        drop(t);
-        self.sh.ack(n, true);
         self.sh.dirty.store(true, Ordering::Release);
         self.sent += 1;
         self.sh.parsed.fetch_add(1, Ordering::AcqRel);
@@ -369,6 +476,7 @@ impl PaneTerm {
         Collected {
             dirty: self.sh.dirty.swap(false, Ordering::AcqRel),
             reset: self.sh.reset.swap(false, Ordering::AcqRel),
+            above: self.sh.above.lock().take(),
         }
     }
 
@@ -406,10 +514,22 @@ impl PaneTerm {
     }
 }
 
+/// The bytes there are to parse.
 fn msg_len(m: &Msg) -> usize {
     match m {
-        Msg::Data(d) | Msg::Reset(d) => d.len(),
+        Msg::Data(d) => d.len(),
+        Msg::Reset(f) => f.data.len(),
+        Msg::Older(o) => o.data.len(),
         Msg::Idle => 0,
+    }
+}
+
+/// What the server waits to hear about them.
+fn msg_credit(m: &Msg) -> usize {
+    match m {
+        Msg::Data(d) => d.len(),
+        Msg::Reset(f) => f.credit,
+        Msg::Older(_) | Msg::Idle => 0,
     }
 }
 
@@ -449,33 +569,57 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
             },
         };
         if sh.closed.load(Ordering::Acquire) {
-            sh.ack(msg_len(&msg), true);
+            sh.ack(msg_credit(&msg), true);
             continue;
         }
-        let (reset, data) = match msg {
-            Msg::Data(d) => (false, d),
-            Msg::Reset(d) => (true, d),
+        let (fresh, data) = match msg {
+            Msg::Data(d) => (None, d),
+            Msg::Reset(mut f) => {
+                let data = std::mem::take(&mut f.data);
+                (Some(f), data)
+            }
+            Msg::Older(o) => {
+                let n = o.data.len();
+                let above = o.put(&sh.term);
+                *sh.above.lock() = Some(above);
+                sh.queued.fetch_sub(n, Ordering::AcqRel);
+                sh.parsed.fetch_add(1, Ordering::AcqRel);
+                notify(true, &mut last_wake);
+                continue;
+            }
             Msg::Idle => {
                 idle = Some(IDLE_AFTER);
                 continue;
             }
         };
         // A snapshot is fed in pieces too; it starts with a part for the terminal itself.
-        let mut snapshot = reset.then(|| SnapshotReader::new(&data));
+        let mut snapshot = fresh
+            .as_ref()
+            .map(|f| SnapshotReader::new(&data).at(f.first()));
+        let ack = |n: usize| {
+            if fresh.is_none() {
+                sh.ack(n, false);
+            }
+        };
+        let mut own = (0, 0);
         let mut off = 0;
         loop {
             let end = (off + CHUNK).min(data.len());
             let mut more = end < data.len();
             {
                 let mut t = sh.term.lock();
-                match &mut snapshot {
-                    Some(r) => {
+                match (&mut snapshot, &fresh) {
+                    (Some(r), Some(f)) => {
                         if off == 0 {
-                            t.reset();
+                            own = (t.cols(), t.rows());
+                            f.begin(&mut t);
                         }
                         more = r.step(&mut t, CHUNK, &mut evs);
+                        if !more {
+                            t.resize(own.0, own.1);
+                        }
                     }
-                    None => t.feed_into(&data[off..end], &mut evs),
+                    _ => t.feed_into(&data[off..end], &mut evs),
                 }
                 if !more {
                     let wants = t.wants_compaction();
@@ -484,13 +628,13 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
                 }
                 MutexGuard::unlock_fair(t);
             }
-            if reset && off == 0 {
+            if fresh.is_some() && off == 0 {
                 sh.reset.store(true, Ordering::Release);
             }
             // The last piece accounts for whatever was not output.
             let end = if more { end } else { data.len() };
             sh.queued.fetch_sub(end - off, Ordering::AcqRel);
-            sh.ack(end - off, false);
+            ack(end - off);
             if !evs.is_empty() {
                 sh.events.lock().append(&mut evs);
             }
@@ -498,13 +642,14 @@ fn parse_loop(sh: &Shared, rx: &mpsc::Receiver<Msg>, wake: &Waker) {
             if !more || sh.closed.load(Ordering::Acquire) {
                 // Closed mid-message: the rest is consumed too.
                 sh.queued.fetch_sub(data.len() - off, Ordering::AcqRel);
-                sh.ack(data.len() - off, false);
+                ack(data.len() - off);
                 break;
             }
             notify(false, &mut last_wake);
         }
         sh.parsed.fetch_add(1, Ordering::AcqRel);
-        sh.ack(0, sh.queued.load(Ordering::Acquire) == 0);
+        let credit = fresh.map_or(0, |f| f.credit);
+        sh.ack(credit, sh.queued.load(Ordering::Acquire) == 0);
         notify(true, &mut last_wake);
     }
 }

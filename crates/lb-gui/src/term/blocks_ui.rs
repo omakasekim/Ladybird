@@ -145,6 +145,13 @@ pub struct PaneBlocks {
     ranges: Vec<(i64, i64)>,
 }
 
+/// What is picked and folded, by the lines of the prompts: the ids are others in another terminal.
+#[derive(Debug, Default)]
+pub struct Marked {
+    pub selected: Option<i64>,
+    folded: Vec<i64>,
+}
+
 /// Last line of a block: its output end, or the cursor line while it is open.
 pub fn block_end(t: &Terminal, b: &Block) -> i64 {
     b.output_end
@@ -200,6 +207,26 @@ impl PaneBlocks {
                 block_at(t, a).filter(|b| is_command(b))
             })
             .or_else(|| last_finished(t))
+    }
+
+    pub fn marked(&self, t: &Terminal) -> Marked {
+        let line = |id: &u64| t.block(*id).map(|b| b.prompt_line);
+        Marked {
+            selected: self.selected.as_ref().and_then(line),
+            folded: self.folded.iter().filter_map(line).collect(),
+        }
+    }
+
+    /// The same blocks in `t`, where their lines have numbers that are `by` higher.
+    pub fn mark_again(&mut self, t: &Terminal, marked: &Marked, by: i64) {
+        let ids = |lines: &[i64]| -> Vec<u64> {
+            let marked = |b: &&Block| lines.contains(&(b.prompt_line - by));
+            t.blocks_iter().filter(marked).map(|b| b.id).collect()
+        };
+        let selected = marked.selected.map(|l| ids(&[l]));
+        self.pick(t, selected.and_then(|ids| ids.first().copied()));
+        self.folded = ids(&marked.folded);
+        self.search_scope = self.search_scope.map(|(a, b)| (a + by, b + by));
     }
 
     fn pick(&mut self, t: &Terminal, id: Option<u64>) {

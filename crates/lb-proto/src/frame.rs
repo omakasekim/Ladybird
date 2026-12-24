@@ -16,6 +16,10 @@ pub const KIND_ACK: u8 = 5;
 /// Server → client: [`KIND_SNAPSHOT`] with its bytes compressed (raw deflate). Only after
 /// `conn.binary {"deflate": true}`; acks count the compressed bytes.
 pub const KIND_SNAPSHOT_Z: u8 = 6;
+/// Server → client: a snapshot, or a part of the scrollback, with the number of its first line.
+/// Only after `conn.binary {"lines": true}`, and then instead of [`KIND_SNAPSHOT`] and of the base64
+/// text in answers. After pane number: see [`Lines`].
+pub const KIND_LINES: u8 = 7;
 /// Smallest and largest window a server grants for `conn.flow`.
 pub const FLOW_WINDOW_MIN: u32 = 64 * 1024;
 pub const FLOW_WINDOW_MAX: u32 = 16 * 1024 * 1024;
@@ -87,6 +91,100 @@ pub fn decode_data(payload: &[u8]) -> Option<(u8, u32, &[u8])> {
     }
     let pane = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
     Some((payload[0], pane, &payload[5..]))
+}
+
+/// The data of a [`KIND_LINES`] payload: `u64 re, i64 first, i64 oldest, u16 cols, u16 rows, u8 flags,
+/// bytes`, all little endian. Flags: 1 compressed, 2 more follows.
+///
+/// ```
+/// use lb_proto::frame::{KIND_LINES, Lines, decode_data};
+/// let size = (80, 24);
+/// let l = Lines { re: 5, first: 1200, oldest: 0, size, deflated: true, more: false, bytes: b"..." };
+/// let mut p = Vec::new();
+/// l.encode(17, &mut p);
+/// let (kind, pane, data) = decode_data(&p).unwrap();
+/// assert_eq!((kind, pane, Lines::decode(data)), (KIND_LINES, 17, Some(l)));
+/// assert_eq!(Lines::decode(&data[..28]), None);
+/// // More than fits in a frame.
+/// let bytes = &vec![7; Lines::PART + 1][..];
+/// let parts: Vec<Lines> = Lines { bytes, ..l }.parts().collect();
+/// assert_eq!(parts, [Lines { more: true, bytes: &bytes[1..], ..l }, Lines { bytes: &[7], ..l }]);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lines<'a> {
+    /// The id of the request they belong to, whose answer follows. 0: nobody asked, the pane was
+    /// too far behind and starts anew with them.
+    pub re: u64,
+    /// The number of the first line, in the pane's scrollback.
+    pub first: i64,
+    /// The number of the oldest line that the server has.
+    pub oldest: i64,
+    /// Columns and rows of the terminal that the bytes are for: the pane's, or one row for a part of the
+    /// scrollback.
+    pub size: (u16, u16),
+    /// The bytes are compressed (raw deflate).
+    pub deflated: bool,
+    /// There are more bytes than these: the rest is in the next frame for this pane.
+    pub more: bool,
+    /// Output that rebuilds the lines.
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Lines<'a> {
+    /// The most bytes in one frame.
+    pub const PART: usize = 4 << 20;
+    const DEFLATED: u8 = 1;
+    const MORE: u8 = 2;
+
+    /// The same in as many frames as it takes.
+    pub fn parts(self) -> impl Iterator<Item = Lines<'a>> {
+        let n = self.bytes.len().div_ceil(Self::PART).max(1);
+        (0..n).map(move |i| {
+            let rest = &self.bytes[i * Self::PART..];
+            Lines {
+                more: i + 1 < n,
+                bytes: &rest[..rest.len().min(Self::PART)],
+                ..self
+            }
+        })
+    }
+
+    /// The whole payload but the bytes.
+    pub fn encode_head(&self, pane: u32, out: &mut Vec<u8>) {
+        let mut head = [0; 29];
+        head[..8].copy_from_slice(&self.re.to_le_bytes());
+        head[8..16].copy_from_slice(&self.first.to_le_bytes());
+        head[16..24].copy_from_slice(&self.oldest.to_le_bytes());
+        head[24..26].copy_from_slice(&self.size.0.to_le_bytes());
+        head[26..28].copy_from_slice(&self.size.1.to_le_bytes());
+        for (on, flag) in [(self.deflated, Self::DEFLATED), (self.more, Self::MORE)] {
+            head[28] |= if on { flag } else { 0 };
+        }
+        encode_data(KIND_LINES, pane, &head, out);
+    }
+
+    pub fn encode(&self, pane: u32, out: &mut Vec<u8>) {
+        self.encode_head(pane, out);
+        out.extend_from_slice(self.bytes);
+    }
+
+    pub fn decode(data: &'a [u8]) -> Option<Lines<'a>> {
+        let (re, rest) = data.split_first_chunk::<8>()?;
+        let (first, rest) = rest.split_first_chunk::<8>()?;
+        let (oldest, rest) = rest.split_first_chunk::<8>()?;
+        let (cols, rest) = rest.split_first_chunk::<2>()?;
+        let (rows, rest) = rest.split_first_chunk::<2>()?;
+        let (flags, bytes) = rest.split_first()?;
+        Some(Lines {
+            re: u64::from_le_bytes(*re),
+            first: i64::from_le_bytes(*first),
+            oldest: i64::from_le_bytes(*oldest),
+            size: (u16::from_le_bytes(*cols), u16::from_le_bytes(*rows)),
+            deflated: flags & Self::DEFLATED != 0,
+            more: flags & Self::MORE != 0,
+            bytes,
+        })
+    }
 }
 
 /// A complete KIND_ACK data payload (wrap it in a binary frame / WebSocket binary message).

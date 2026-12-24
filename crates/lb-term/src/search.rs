@@ -58,8 +58,12 @@ pub struct Search {
     done: bool,
     /// Stop collecting after this many matches (count shows "N+").
     pub limit: usize,
-    /// Only lines at or after this absolute line (search within one command block).
+    /// Only lines at or after this absolute line: of all of them (search within one command block),
+    /// and of the part that is searched at the moment.
+    scope: Option<i64>,
     floor: Option<i64>,
+    /// The lines above this one are to be searched after that part.
+    rest: Option<i64>,
     /// Compressed scrollback rows (cold.rs) are searched in a scratch grid, decoded per chunk.
     scratch: Option<Term<VoidListener>>,
     /// An empty pattern finds nothing.
@@ -95,7 +99,9 @@ impl Search {
             next_abs: None,
             done: pattern.is_empty(),
             limit: 100_000,
+            scope: None,
             floor: None,
+            rest: None,
             scratch: None,
             blank: pattern.is_empty(),
             kept: 0,
@@ -105,7 +111,8 @@ impl Search {
     /// Search only absolute lines `start..=end` (one command block's output). Call before the
     /// first [`step`](Self::step).
     pub fn within(mut self, start: i64, end: i64) -> Search {
-        self.floor = Some(start);
+        self.scope = Some(start);
+        self.floor = self.scope;
         self.next_abs = Some(end.saturating_add(1));
         if end < start {
             self.done = true;
@@ -135,10 +142,77 @@ impl Search {
             }
             top + i64::from(line)
         });
+        self.rest = self.rest.filter(|_| from.is_some());
         let (first, floor) = (t.first_abs_line(), self.floor.unwrap_or(i64::MIN));
         self.matches
             .retain(|m| m.start.0 >= first && m.end.0 < floor);
         self.kept = self.matches.len();
+    }
+
+    /// There are more lines above line `below` now, which was the first one here
+    /// ([`Terminal::put_above`]). Goes on with these ([`step`](Self::step)); what was found further
+    /// down stays.
+    ///
+    /// ```
+    /// use lb_term::{Terminal, search::Search};
+    /// let mut t = Terminal::new(20, 2, 100);
+    /// t.feed(b"cat\r\ndog");
+    /// t.set_top_line(10);
+    /// let mut s = Search::new("cat", None).unwrap();
+    /// s.run(&t);
+    /// let mut older = Terminal::new(20, 1, 100);
+    /// older.feed(b"cat\r\nfox\r\n");
+    /// t.put_above(10, &mut older, 0..2);
+    /// s.more_above(&t, 10);
+    /// s.run(&t);
+    /// assert_eq!(s.matches().iter().map(|m| m.start.0).collect::<Vec<_>>(), [8, 10]);
+    /// ```
+    pub fn more_above(&mut self, t: &Terminal, below: i64) {
+        if self.blank || self.scope.is_some_and(|first| first >= below) {
+            return;
+        }
+        // It may be the rest of a line that begins further up.
+        let top = t.top_abs();
+        let mut rows = t.rows_view();
+        let mut line = (below - top).clamp(i64::from(rows.top()), i64::from(rows.bottom())) as i32;
+        while line < rows.bottom() && crate::snapshot::wraps(rows.row(line)) {
+            line += 1;
+        }
+        let end = top + i64::from(line) + 1;
+        let below = |m: &SearchMatch| m.start.0 >= end;
+        self.kept = self.matches[..self.kept]
+            .iter()
+            .filter(|m| below(m))
+            .count();
+        self.matches.retain(below);
+        if self.done {
+            self.go_above(end);
+        } else if self.floor != self.scope {
+            self.rest = Some(end);
+        }
+    }
+
+    /// Goes on with the lines above line `end`, if there may be more matches.
+    fn go_above(&mut self, end: i64) {
+        if self.matches.len() < self.limit {
+            (self.next_abs, self.floor) = (Some(end), self.scope);
+            self.done = false;
+        }
+    }
+
+    /// The part that is searched at the moment is through. Returns whether everything is.
+    fn part_done(&mut self) -> bool {
+        self.done = true;
+        self.scratch = None;
+        let over = self.matches.len().saturating_sub(self.limit);
+        if std::mem::take(&mut self.kept) > 0 && over > 0 {
+            self.sort();
+            self.matches.drain(..over);
+        }
+        if let Some(end) = self.rest.take() {
+            self.go_above(end);
+        }
+        self.done
     }
 
     /// Scan about `max_lines` more lines (newest first). Returns true when the whole scrollback
@@ -161,9 +235,7 @@ impl Search {
         let end_line = (upto_abs - top_abs - 1).clamp(i64::from(i32::MIN), i64::from(last_line));
         let end_line = end_line as i32;
         if end_line < first_line {
-            self.done = true;
-            self.scratch = None;
-            return true;
+            return self.part_done();
         }
         let max_lines = max_lines.clamp(1, 1 << 24) as i32;
         let mut start_line = (end_line - max_lines + 1).max(first_line);
@@ -226,18 +298,10 @@ impl Search {
             self.scratch = Some(scratch);
         }
         self.next_abs = Some(top_abs + i64::from(start_line));
-        if start_line <= first_line {
-            self.done = true;
+        if self.done || start_line <= first_line {
+            return self.part_done();
         }
-        if self.done {
-            self.scratch = None;
-            let over = self.matches.len().saturating_sub(self.limit);
-            if std::mem::take(&mut self.kept) > 0 && over > 0 {
-                self.sort();
-                self.matches.drain(..over);
-            }
-        }
-        self.done
+        false
     }
 
     /// Add the matches between two grid points; `base` is the absolute line of grid line 0.

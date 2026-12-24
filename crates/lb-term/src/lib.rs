@@ -31,6 +31,7 @@ pub mod links;
 mod margins;
 mod modestate;
 mod needles;
+mod older;
 mod osc;
 pub mod palette;
 pub mod process;
@@ -66,6 +67,7 @@ pub use alacritty_terminal::term::cell::Flags as CellFlags;
 pub use exact::SnapshotReader;
 #[doc(hidden)]
 pub use exact::row_eq as same_cells;
+pub use older::{Held, Place, Same};
 pub use osc::{clean_text, shell_join, shell_split};
 pub use viewmap::ViewRow;
 
@@ -149,6 +151,15 @@ impl Block {
             None => return None,
         };
         Some(e.saturating_sub(s))
+    }
+
+    fn move_by(&mut self, by: i64) {
+        self.prompt_line += by;
+        self.cmd_line += by;
+        if self.output_start >= 0 {
+            self.output_start += by;
+        }
+        self.output_end = self.output_end.map(|e| e + by);
     }
 }
 
@@ -485,6 +496,9 @@ pub struct Terminal {
     /// Compress old rows when idle ([`Terminal::compact_step`]).
     compress: bool,
     slack: compact::Slack,
+    /// The width changed while the first line was the oldest here: if it began further up, where
+    /// this terminal has nothing, it is wrapped in another way than in a terminal with all of it.
+    rewrapped: bool,
 }
 
 /// Largest OSC 52 clipboard write accepted (decoded bytes); bigger ones are dropped.
@@ -535,6 +549,7 @@ impl Terminal {
             cold: cold::Cold::default(),
             compress: true,
             slack: compact::Slack::new(size.rows),
+            rewrapped: false,
         }
     }
 
@@ -739,6 +754,7 @@ impl Terminal {
             self.extra.clears += 1;
             self.cold.clear();
             self.slack.changed();
+            self.rewrapped = false;
             self.drop_cleared_blocks();
         }
         self.trim_frozen();
@@ -941,6 +957,7 @@ impl Terminal {
             self.term.resize(size);
             if size.cols != old_cols {
                 compact::mark_written(&mut self.term);
+                self.rewrapped = true;
             }
             // Also while the alternate screen is up: its history changed all the same.
             self.extra.main_history =
@@ -1305,7 +1322,7 @@ impl Terminal {
     }
 
     /// Oldest absolute line of the primary screen still stored, whichever screen is active.
-    fn first_stored_line(&self) -> i64 {
+    pub fn first_stored_line(&self) -> i64 {
         self.extra.evicted as i64 - self.cold.len() as i64
     }
 
@@ -1349,61 +1366,58 @@ impl Terminal {
             .chain(self.shell.open.iter())
     }
 
-    /// Adopt blocks another terminal saw (the server's, when a GUI mirror attaches from a
-    /// snapshot, which carries no OSC 133 marks). `delta` moves their lines into this
-    /// terminal's line space. Only blocks older than the ones seen here are taken; the source's
-    /// open block becomes the open one when nothing was seen here yet, so its 133;D lands.
-    /// Returns how many were taken.
+    /// Adopt blocks another terminal saw (the server's, when a client starts from a snapshot, which
+    /// carries no OSC 133 marks). `delta` moves their lines into this terminal's line space. Blocks
+    /// that begin where one seen here does are left out, and so are those that begin below the
+    /// screen: this terminal has yet to see them. The source's open block becomes the open one when
+    /// it is the newest, so its 133;D lands. Returns how many were taken.
     pub fn import_blocks(&mut self, blocks: &[Block], delta: i64) -> usize {
         let first = self.first_stored_line();
-        let newest = self
+        let bottom = self.top_abs() + self.term.screen_lines() as i64;
+        let below = self
             .shell
-            .blocks
-            .front()
-            .or(self.shell.open.as_ref())
-            .map(|b| b.prompt_line);
-        let fresh = newest.is_none();
+            .open
+            .as_ref()
+            .map_or(bottom, |b| b.prompt_line.min(bottom));
+        let here: std::collections::HashSet<i64> =
+            self.shell.blocks.iter().map(|b| b.prompt_line).collect();
         let mut take: Vec<Block> = Vec::new();
         for b in blocks {
             let mut b = b.clone();
-            b.prompt_line += delta;
-            b.cmd_line += delta;
-            if b.output_start >= 0 {
-                b.output_start += delta;
+            b.move_by(delta);
+            let gone = b.output_end.is_some_and(|e| e < first);
+            if !gone && b.prompt_line < below && !here.contains(&b.prompt_line) {
+                take.push(b);
             }
-            b.output_end = b.output_end.map(|e| e + delta);
-            if b.output_end.is_some_and(|e| e < first) {
-                continue;
-            }
-            if newest.is_some_and(|n| b.prompt_line >= n) {
-                continue;
-            }
-            take.push(b);
         }
         take.sort_by_key(|b| b.prompt_line);
-        let mut n = 0;
-        let open = if fresh && take.last().is_some_and(|b| b.output_end.is_none()) {
-            take.pop()
-        } else {
-            None
-        };
+        let last = here.iter().max();
+        let open = take.pop_if(|b| {
+            b.output_end.is_none()
+                && self.shell.open.is_none()
+                && last.is_none_or(|l| *l < b.prompt_line)
+        });
         // Unfinished in the source and not the last one: dropped (no end line to draw).
         take.retain(|b| b.output_end.is_some());
         let room = MAX_BLOCKS.saturating_sub(self.shell.blocks.len());
-        let skip = take.len().saturating_sub(room);
-        for b in take.iter_mut().skip(skip) {
+        take.drain(..take.len().saturating_sub(room));
+        for b in take.iter_mut() {
             b.id = self.shell.next_id;
             self.shell.next_id += 1;
         }
-        for b in take.into_iter().skip(skip).rev() {
-            self.shell.blocks.push_front(b);
-            n += 1;
+        let n = take.len() + usize::from(open.is_some());
+        let mut take = take.into_iter().peekable();
+        for b in std::mem::take(&mut self.shell.blocks) {
+            while let Some(t) = take.next_if(|t| t.prompt_line < b.prompt_line) {
+                self.shell.blocks.push_back(t);
+            }
+            self.shell.blocks.push_back(b);
         }
+        self.shell.blocks.extend(take);
         if let Some(mut b) = open {
             b.id = self.shell.next_id;
             self.shell.next_id += 1;
             self.shell.open = Some(b);
-            n += 1;
         }
         if n > 0 {
             self.shell.seen = true;
@@ -1824,11 +1838,13 @@ impl Terminal {
     /// assert_eq!(b.text(true, None), "two\nthree\nfour");
     /// ```
     pub fn snapshot_last(&mut self, lines: usize) -> Vec<u8> {
-        let (stored, top) = (self.first_stored_line(), self.top_abs());
-        let mut first = stored.max(top.saturating_sub_unsigned(lines as u64));
-        if first > stored {
-            first = self.gfx.snapshot_first(first, top).max(stored);
-        }
+        self.snapshot_within(lines, usize::MAX)
+    }
+
+    /// The same with at most `pictures` bytes of images, the ones used last, for a client that does
+    /// not take more at once. Where the others were, there is nothing.
+    pub fn snapshot_within(&mut self, lines: usize, pictures: usize) -> Vec<u8> {
+        let (first, top) = (self.snapshot_first(lines), self.top_abs());
         let lines = (top - first) as usize;
         // Images: transmitted first, placements re-created at their lines, virtual ones last.
         let mut prelude = Vec::new();
@@ -1836,7 +1852,7 @@ impl Terminal {
         let (primary, alt): (Vec<i32>, Vec<i32>) = if self.gfx.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            self.gfx.snapshot_images(first, &mut prelude);
+            self.gfx.snapshot_images(first, pictures, &mut prelude);
             self.gfx.snapshot_virtual(&mut trailer);
             (
                 self.gfx
