@@ -639,6 +639,14 @@ pub fn key_hint(
     bw
 }
 
+/// The width of such a hint.
+pub fn key_hint_w(p: &mut dyn Painter, m: &mut Measurer, label: &str) -> f32 {
+    if label.is_empty() {
+        return 0.0;
+    }
+    (m.width(p, label, FONT_XS, Weight::Medium) + 12.0).round()
+}
+
 /// A status dot. `pulse` (0..1) modulates alpha for "working".
 pub fn dot(p: &mut dyn Painter, cx: f32, cy: f32, d: f32, color: Rgba, pulse: Option<f32>) {
     let a = match pulse {

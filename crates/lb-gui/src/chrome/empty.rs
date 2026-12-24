@@ -17,7 +17,11 @@ use serde_json::Value;
 
 const COL_W: f32 = 320.0;
 const ROW: f32 = 32.0;
+/// In a row: 12 px at both ends and between the words and the key.
+const ROW_PAD: f32 = 36.0;
+/// The card grows with its longest row, as far as `CARD_MAX`.
 const CARD_W: f32 = 304.0;
+const CARD_MAX: f32 = 420.0;
 const CARD_PAD: f32 = 16.0;
 /// Starting takes a moment: only say so when it takes longer.
 const QUIET: f64 = 0.4;
@@ -226,7 +230,10 @@ impl EmptyView {
         let t = cx.t;
         let steps = self.steps();
         let note = i18n::t(K::EmTipKeep);
-        let inner = CARD_W - 2.0 * CARD_PAD;
+        // All rows count, also those that have left: the card keeps its width.
+        let whole = (rows_w(cx, &STEPS) + 8.0).clamp(CARD_W, CARD_MAX);
+        let w = whole.min(ws.w - 2.0 * EDGE);
+        let inner = w - 2.0 * CARD_PAD;
         let mut lines = cx.m.wrap(cx.p, note, FONT_SM, Weight::Regular, inner, 4);
         let body = HEAD + steps.len() as f32 * ROW;
         let height = |lines: usize| match lines {
@@ -235,14 +242,13 @@ impl EmptyView {
         };
         let mut h = height(lines.len());
         // Never in the way of a small window, unless somebody asked for it.
-        if !self.asked && (ws.w < CARD_W * 1.5 || ws.h < h * 1.5) {
+        if !self.asked && (ws.w < whole * 1.5 || ws.h < h * 1.5) {
             return;
         }
         if ws.h < h + 2.0 * EDGE {
             lines.clear();
             h = height(0);
         }
-        let w = CARD_W.min(ws.w - 2.0 * EDGE);
         let r = Rect::new(ws.right() - EDGE - w, ws.bottom() - EDGE - h, w, h).snap();
         if self.notice.is_some_and(|n| n.overlaps(r)) {
             return;
@@ -295,6 +301,24 @@ fn centred(cx: &mut Ctx, ws: Rect, y: f32, s: &str, weight: Weight) {
     cx.m.draw_fit(cx.p, x, y, s, FONT, weight, color, max);
 }
 
+/// The key of an action as it is shown; nothing if it has none.
+fn key_of(cx: &Ctx, action: &str, out: &mut String) {
+    out.clear();
+    if let Some(b) = data::binding_for(cx.state, action, &Value::Null) {
+        data::format_keys(b, out);
+    }
+}
+
+/// How wide action rows have to be for all their words. On Linux the keys are words, too.
+fn rows_w(cx: &mut Ctx, list: &[(K, &str)]) -> f32 {
+    let mut keys = String::new();
+    list.iter().fold(0.0, |widest: f32, (k, action)| {
+        key_of(cx, action, &mut keys);
+        let label = cx.m.width(cx.p, i18n::t(*k), FONT, Weight::Regular).ceil();
+        widest.max(label + widgets::key_hint_w(cx.p, cx.m, &keys) + ROW_PAD)
+    })
+}
+
 /// Action rows: what it does, and its key.
 fn rows(cx: &mut Ctx, col: Rect, list: &[(K, &str)]) {
     let t = cx.t;
@@ -306,10 +330,7 @@ fn rows(cx: &mut Ctx, col: Rect, list: &[(K, &str)]) {
         if let Some(f) = widgets::state_fill(t, h) {
             cx.p.rect(r, RADIUS_SM, f);
         }
-        keys.clear();
-        if let Some(b) = data::binding_for(cx.state, action, &Value::Null) {
-            data::format_keys(b, &mut keys);
-        }
+        key_of(cx, action, &mut keys);
         let kw = widgets::key_hint(cx.p, cx.m, r.right() - 12.0, r.y + ROW * 0.5, &keys, t);
         cx.m.draw_fit(
             cx.p,
@@ -319,7 +340,7 @@ fn rows(cx: &mut Ctx, col: Rect, list: &[(K, &str)]) {
             FONT,
             Weight::Regular,
             t.text_muted,
-            r.w - 36.0 - kw,
+            r.w - ROW_PAD - kw,
         );
         if h.clicked {
             cx.out.push(Intent::Action {
@@ -464,6 +485,28 @@ mod tests {
         };
         frame(&mut ch, &st, &click);
         assert!(!card(&mut ch, &st).0);
+    }
+
+    #[test]
+    fn a_long_key_widens_the_card_instead_of_cutting_its_words() {
+        let mut st = fixture();
+        let keymap = &mut st.config.as_mut().unwrap().keymap;
+        keymap.retain(|b| b.action != "settings.open");
+        keymap.push(lb_proto::Binding {
+            keys: "ctrl+a ctrl+alt+shift+cmd+,".into(),
+            action: "settings.open".into(),
+            args: Value::Null,
+        });
+        let mut ch = Chrome::default();
+        ch.empty.welcome = true;
+        assert_eq!(card(&mut ch, &st).1.len(), STEPS.len());
+        let wide = ch.empty.rect().unwrap();
+        assert!(wide.w > CARD_W && wide.w <= CARD_MAX, "{wide:?}");
+        // The row with the long key leaves: the others stay where they are.
+        ch.empty.used("settings.open");
+        assert_eq!(card(&mut ch, &st).1.len(), STEPS.len() - 1);
+        let r = ch.empty.rect().unwrap();
+        assert_eq!((r.x, r.w), (wide.x, wide.w));
     }
 
     #[test]
