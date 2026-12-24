@@ -334,7 +334,7 @@ pub fn all() -> Vec<Surface> {
         }),
         surface("confirm", |st| {
             st.confirm = Some(Confirm {
-                title: i18n::f(K::CloseAsk, &["cargo run"]),
+                title: i18n::f(K::ClosePaneAsk, &["cargo run"]),
                 body: i18n::t(K::CloseAskBody).into(),
                 yes: i18n::t(K::Close).into(),
                 danger: true,

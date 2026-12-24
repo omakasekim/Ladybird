@@ -656,10 +656,13 @@ fn search(th: Th) -> Scene {
 
 /// Korean UI strings (longer, CJK) in the palette and the review overlay.
 fn korean(what: &str) -> Scene {
+    let prev = crate::i18n::current();
+    crate::i18n::set(Locale::Ko);
     let mut sc = match what {
         "review" => review(Th::Dark),
         _ => palette(Th::Dark),
     };
+    crate::i18n::set(prev);
     sc.name = format!("{what}-ko");
     sc.locale = crate::i18n::Locale::Ko;
     sc
@@ -841,8 +844,12 @@ fn ui(name: &str, th: Th, locale: Locale, size: (f32, f32)) -> Scene {
     sc.feeds.insert("p1".into(), PROMPT.into());
     sc.feeds.insert("p2".into(), AGENT.into());
     let ko = if locale == Locale::Ko { "-ko" } else { "" };
-    let narrow = if size.0 < SIZE.0 { "-narrow" } else { "" };
-    sc.name = format!("ui-{name}{ko}{narrow}-{}", th.tag());
+    let wide = match size.0 {
+        w if w < SIZE.0 => "-narrow",
+        w if w > SIZE.0 => "-wide",
+        _ => "",
+    };
+    sc.name = format!("ui-{name}{ko}{wide}-{}", th.tag());
     sc
 }
 

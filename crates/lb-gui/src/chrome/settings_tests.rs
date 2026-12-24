@@ -800,3 +800,25 @@ fn assistive_tech_asks_are_done_on_the_next_frame() {
     let (_, out) = b.frame(&Input::default(), false);
     assert_eq!(sets(&out), set1("cursor_blink", json!(true)));
 }
+
+/// The search field begins where the labels do, and the cross ends where the controls do, in a wide
+/// panel and in a narrow one.
+#[test]
+fn everything_stands_on_the_same_two_edges() {
+    for (w, h) in [(1000.0, 700.0), (440.0, 420.0)] {
+        let mut b = Bench::new(json!({}));
+        b.win = Rect::new(0.0, 0.0, w, h);
+        let rec = b.still();
+        let search = b.stop(Stop::Search);
+        let label = rec.text_pos("Follow system appearance").expect("a label");
+        assert_eq!(search.x, label.0, "{w} wide");
+        let control = b.stop(Stop::Opt("follow_system_appearance"));
+        let cross = rec.ops.iter().find_map(|o| match o {
+            Op::Icon(r, Icon::Close, _) => Some(*r),
+            _ => None,
+        });
+        // The strokes of the cross end 3 px before the edge of its box.
+        let cross = cross.expect("a cross").right() - 3.0;
+        assert_eq!(cross, control.right(), "{w} wide");
+    }
+}

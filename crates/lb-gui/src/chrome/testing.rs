@@ -239,7 +239,7 @@ pub fn fixture() -> AppState {
     use StatusState::*;
     let mut local = ServerView {
         id: "local".into(),
-        name: "this Mac".into(),
+        name: crate::i18n::t(crate::i18n::K::LocalMac).into(),
         url: "unix:///tmp/ladybird.sock".into(),
         conn: Conn::Online,
         sessions: vec![

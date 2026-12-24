@@ -200,6 +200,13 @@ impl Attempt {
         if let Some(r) = self.reason.as_deref().filter(|r| !r.is_empty()) {
             parts.push(clean_text(r));
         }
+        // Nothing to compare yet: what it is waiting for.
+        match self.state.as_str() {
+            _ if self.cleaned => {}
+            "queued" => parts.push(i18n::t(K::FlQueuedUntil).into()),
+            "starting" => parts.push(i18n::t(K::FlStartingNow).into()),
+            _ => {}
+        }
         match &self.work {
             Some(Work { error: Some(e), .. }) => parts.push(clean_text(e)),
             Some(w) if w.nothing() => {

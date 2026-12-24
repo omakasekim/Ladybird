@@ -169,6 +169,9 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   The sentence above the buttons says what opening does, and the main button says *Open and run* only
   when commands start. The other choice is always next to it. Save, rename and delete are in the same
   panel; delete asks, starting on *Cancel*.
+- **Explain last failure** (`ai.explain`, only with `ai.enabled`). The command, the answer, and the command it suggests.
+  A long answer opens at its first line and scrolls. Text that is still arriving is followed only after you
+  scrolled to its end. A fade shows where there is more.
 - **Notices.** One at a time at the bottom: *Closed … Undo* after a close, a config error, a short
   result, or a lost connection for as long as it lasts. A click hides a notice.
   - A lost connection says what happened and what to do, in plain words. The technical reason is in
@@ -199,6 +202,9 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   close button appears.
 - A list of whole rows fades only below the text of its last row.
 - Text that does not fit is cut with an ellipsis, or left out when half of it would mislead.
+- In Settings everything beside the list of sections stands on two edges: the search field, the labels and the
+  explanations begin at the left one, the controls and the cross of the close button end at the right one.
+- Rows of one list have the same number of lines. A fleet's attempt that has nothing to show yet says what it waits for.
 
 ## Interaction
 
@@ -221,6 +227,8 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   sentences that tell what will happen or went wrong have one. Search fields have no ellipsis; an
   ellipsis on an action means it asks for something first.
 - Korean uses 창 for the window and 패널 for a pane, and noun endings for labels and explanations.
+- A Korean particle never follows a name that is filled in, because its form depends on how the name ends when
+  it is read aloud: a noun stands between (`{0} 패널을`, not `{0}을(를)`). A test refuses anything else.
 
 ## Accessibility
 

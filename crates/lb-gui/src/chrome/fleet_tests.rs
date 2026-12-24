@@ -97,6 +97,26 @@ fn shows_what_every_attempt_did() {
     assert!(has("error: test failed"), "why the check failed");
 }
 
+/// Every row has two lines: an attempt that has not begun says what it waits for.
+#[test]
+fn an_attempt_that_waits_says_for_what() {
+    let mut b = Bench::new(state());
+    assert!(b.idle().has_text("Starts when another attempt is done"));
+    let i = b.st.fleets.list.iter().position(|f| f.id == "f2").unwrap();
+    for (state, line) in [
+        ("queued", "Starts when another attempt is done"),
+        ("starting", "Preparing its worktree"),
+    ] {
+        let f = &mut b.st.fleets.list[i];
+        f.attempts[3].state = state.into();
+        assert_eq!(f.attempts[3].detail(), line);
+        assert!(f.label(&f.attempts[3], 0).ends_with(line), "read out too");
+        f.attempts[3].cleaned = true;
+        assert_eq!(f.attempts[3].detail(), "");
+        f.attempts[3].cleaned = false;
+    }
+}
+
 #[test]
 fn a_running_attempt_counts_on_and_the_others_do_not() {
     let mut b = Bench::new(state());

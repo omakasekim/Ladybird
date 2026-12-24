@@ -33,7 +33,13 @@ const PANEL_H: f32 = 520.0;
 const RAIL_W: f32 = 168.0;
 /// Panels narrower than this show the sections as one row above the options.
 const COMPACT_W: f32 = 560.0;
+/// From the panel's edge, or from the line beside the sections, to what stands there.
 const PAD: f32 = 24.0;
+const COMPACT_PAD: f32 = 16.0;
+/// How far a row's or a button's fill reaches beyond its text.
+const OUTDENT: f32 = 12.0;
+/// From the edge of the close button to the cross in it.
+const CROSS_INSET: f32 = 10.0;
 const NAV_ROW: f32 = 28.0;
 const HEAD_H: f32 = 60.0;
 const FIELD_H: f32 = 32.0;
@@ -1239,6 +1245,17 @@ impl SettingsView {
         }
     }
 
+    /// Left and right edge of everything that is not the list of sections: the search field
+    /// begins where the labels do, and the cross ends where the controls do.
+    fn column(&self, compact: bool) -> (f32, f32) {
+        let (left, pad) = if compact {
+            (self.panel.x, COMPACT_PAD)
+        } else {
+            (self.panel.x + RAIL_W, PAD)
+        };
+        (left + pad, self.panel.right() - pad)
+    }
+
     fn draw_close(&self, cx: &mut Ctx, r: Rect, acts: &mut Vec<Act>) {
         if widgets::icon_button(cx.p, cx.input, r, Icon::Close, cx.t.text_muted, cx.t) {
             acts.push(Act::Close);
@@ -1249,13 +1266,9 @@ impl SettingsView {
     fn draw_rail(&mut self, cx: &mut Ctx, pr: Rect, acts: &mut Vec<Act>) -> Rect {
         let t = cx.t;
         let right = Rect::new(pr.x + RAIL_W, pr.y, pr.w - RAIL_W, pr.h);
-        let close = Rect::new(right.right() - 16.0 - CTRL_H, pr.y + 16.0, CTRL_H, CTRL_H);
-        let search = Rect::new(
-            right.x + PAD - 8.0,
-            pr.y + 14.0,
-            close.x - 8.0 - (right.x + PAD - 8.0),
-            FIELD_H,
-        );
+        let (x, end) = self.column(false);
+        let close = Rect::new(end + CROSS_INSET - CTRL_H, pr.y + 16.0, CTRL_H, CTRL_H);
+        let search = Rect::new(x, pr.y + 14.0, close.x - 8.0 - x, FIELD_H);
         self.draw_search(cx, search, acts);
         self.draw_close(cx, close, acts);
         cx.p.rect(
@@ -1318,13 +1331,9 @@ impl SettingsView {
     /// Narrow panel: search and close, then "‹ Section ›".
     fn draw_compact_head(&mut self, cx: &mut Ctx, pr: Rect, acts: &mut Vec<Act>) -> Rect {
         let t = cx.t;
-        let close = Rect::new(pr.right() - 12.0 - CTRL_H, pr.y + 12.0, CTRL_H, CTRL_H);
-        let search = Rect::new(
-            pr.x + 12.0,
-            pr.y + 10.0,
-            close.x - 8.0 - pr.x - 12.0,
-            FIELD_H,
-        );
+        let (x, end) = self.column(true);
+        let close = Rect::new(end + CROSS_INSET - CTRL_H, pr.y + 12.0, CTRL_H, CTRL_H);
+        let search = Rect::new(x, pr.y + 10.0, close.x - 8.0 - x, FIELD_H);
         self.draw_search(cx, search, acts);
         self.draw_close(cx, close, acts);
         let below = |top: f32| {
@@ -1339,7 +1348,12 @@ impl SettingsView {
             // Results come from every section.
             return below(search.bottom() + 8.0);
         }
-        let r = Rect::new(pr.x + 12.0, search.bottom() + 4.0, pr.w - 24.0, FIELD_H);
+        let r = Rect::new(
+            x - OUTDENT,
+            search.bottom() + 4.0,
+            end - x + 2.0 * OUTDENT,
+            FIELD_H,
+        );
         self.stops.push((Stop::Nav, r));
         let i = Section::ALL
             .iter()
@@ -1443,8 +1457,8 @@ impl SettingsView {
         let mouse = std::mem::take(&mut self.mouse_in);
         let bi: &Input = if inside { input } else { &mouse };
 
-        let pad = if compact { 16.0 } else { PAD };
-        let (x, w) = (view.x + pad, view.w - 2.0 * pad);
+        let (x, end) = self.column(compact);
+        let w = end - x;
         let y0 = (view.y - self.scroll).round();
         let mut y = y0 + 4.0;
         cx.p.push_clip(view);
@@ -1474,7 +1488,7 @@ impl SettingsView {
             y += 24.0 + lh;
         }
         if compact {
-            let r = Rect::new(x - 12.0, y + 8.0, w + 24.0, NAV_ROW);
+            let r = Rect::new(x - OUTDENT, y + 8.0, w + 2.0 * OUTDENT, NAV_ROW);
             self.draw_file_buttons(cx, r, bi, true, acts);
             y += NAV_ROW + 8.0;
         }

@@ -25,6 +25,8 @@ pub const ACTION: &str = "ai.explain";
 const W: f32 = SETTINGS_W;
 const WIN_MARGIN_X: f32 = 48.0;
 const MIN_TOP: f32 = 64.0;
+/// Below the panel in a window that is too low for the whole answer.
+const LOW: f32 = 12.0;
 const PAD: f32 = 20.0;
 const GAP: f32 = 8.0;
 const BOX_PAD: f32 = 12.0;
@@ -74,7 +76,8 @@ pub fn one_line(s: &str) -> String {
 pub struct AiPanel {
     /// Px from the top of the wrapped answer.
     scroll: f32,
-    /// Keep the newest line in view while the answer streams in.
+    /// Scrolled to the end: keep the newest line in view while the answer streams in. An answer
+    /// starts at its top and stays there, so that nothing moves under the reader's eyes.
     follow: bool,
     generation: Option<u64>,
     /// (generation, text length, width bits) the wrap below was computed for.
@@ -121,7 +124,7 @@ impl AiPanel {
         if self.generation != Some(v.generation) {
             self.generation = Some(v.generation);
             self.scroll = 0.0;
-            self.follow = true;
+            self.follow = false;
             self.lines.clear();
         }
         if cx.escape() {
@@ -140,11 +143,23 @@ impl AiPanel {
         let sm_h = ceil_grid(sm_lh);
 
         let waiting = v.text.is_empty() && v.busy;
+        // Everything but the answer.
+        let mut h = PAD + title_h + GAP + GAP * 2.0 + BTN_H + PAD;
+        if v.command.is_some() {
+            h += sm_h;
+        }
+        if v.error.is_some() {
+            h += GAP + sm_h;
+        }
+        if v.suggested.is_some() {
+            h += GAP + sm_h;
+        }
         let n_lines = if waiting { 1 } else { self.lines.len() };
-        // Short windows get fewer lines; the rest scrolls.
-        let fixed = PAD * 2.0 + title_h + GAP * 4.0 + sm_h * 3.0 + BTN_H + BOX_PAD * 2.0;
-        let room = ((cx.window.h - MIN_TOP - fixed) / lh).floor().max(1.0) as usize;
-        let visible = n_lines.clamp(MIN_LINES, MAX_LINES).min(room.max(1));
+        // Low windows get fewer lines; the rest scrolls.
+        let top = MIN_TOP.min(cx.window.h * 0.1);
+        let room = cx.window.h - top - LOW - h - BOX_PAD * 2.0;
+        let room = (room / lh).floor().max(1.0) as usize;
+        let visible = n_lines.clamp(MIN_LINES, MAX_LINES).min(room);
         // Nothing was answered: only the error, not an empty box above it.
         let bare = v.error.is_some() && v.text.is_empty() && !v.busy;
         let box_h = if bare {
@@ -152,23 +167,10 @@ impl AiPanel {
         } else {
             BOX_PAD * 2.0 + visible as f32 * lh
         };
-        let has_cmd = v.command.is_some();
-        let has_err = v.error.is_some();
-        let has_sugg = v.suggested.is_some();
-        let mut h = PAD + title_h + GAP + box_h + PAD;
-        if has_cmd {
-            h += sm_h;
-        }
-        if has_err {
-            h += GAP + sm_h;
-        }
-        if has_sugg {
-            h += GAP + sm_h;
-        }
-        h += GAP * 2.0 + BTN_H;
+        h += box_h;
 
         let x = cx.window.x + (cx.window.w - w) * 0.5;
-        let y = cx.window.y + ((cx.window.h - h) / 3.0).max(MIN_TOP.min(cx.window.h * 0.1));
+        let y = cx.window.y + ((cx.window.h - h) / 3.0).max(top);
         let panel = Rect::new(x, y, w, h).snap();
         widgets::panel(cx.p, panel, cx.t);
         let inner = panel.inset(PAD, PAD);
@@ -237,12 +239,14 @@ impl AiPanel {
         }
         if delta != 0.0 {
             self.scroll = (self.scroll + delta).clamp(0.0, max_scroll);
-            self.follow = self.scroll >= max_scroll - 0.5;
+            self.follow = max_scroll > 0.0 && self.scroll >= max_scroll - 0.5;
         } else if self.follow {
             self.scroll = max_scroll;
         }
         self.scroll = self.scroll.clamp(0.0, max_scroll);
-        cx.p.push_clip(text_r);
+        // Up to the box: the line that goes on under the edge says that there is more.
+        let seen = body.inset(BOX_PAD - 4.0, HAIRLINE);
+        cx.p.push_clip(seen);
         if waiting {
             cx.p.text(
                 text_r.x,
@@ -253,11 +257,10 @@ impl AiPanel {
                 cx.t.text_muted,
             );
         } else {
-            let first = (self.scroll / lh).floor() as usize;
-            let off = self.scroll - first as f32 * lh;
+            let first = ((self.scroll - BOX_PAD) / lh).floor().max(0.0) as usize;
             for (i, &(a, b)) in self.lines.iter().enumerate().skip(first) {
-                let ly = text_r.y - off + (i - first) as f32 * lh;
-                if ly > text_r.bottom() {
+                let ly = text_r.y - self.scroll + i as f32 * lh;
+                if ly > seen.bottom() {
                     break;
                 }
                 if a < b {
@@ -268,6 +271,12 @@ impl AiPanel {
             }
         }
         cx.p.pop_clip();
+        if self.scroll > 0.5 {
+            widgets::edge_fade(cx.p, seen, false, cx.t.surface2);
+        }
+        if self.scroll < max_scroll - 0.5 {
+            widgets::edge_fade(cx.p, seen, true, cx.t.surface2);
+        }
         cy += box_h;
 
         if let Some(e) = &v.error {

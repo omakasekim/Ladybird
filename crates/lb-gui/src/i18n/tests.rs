@@ -47,20 +47,41 @@ fn placeholders_match_across_tables() {
     }
 }
 
+/// How a Korean particle is written depends on the sound before it, which nobody can tell from
+/// "api", "zsh" or "v2". So none follows a name: a noun stands between them ("api 패널을").
 #[test]
-fn particles_follow_the_word_before_them() {
+fn no_korean_particle_depends_on_a_name() {
+    const PAIRS: [&str; 5] = ["을(를)", "이(가)", "은(는)", "과(와)", "(으)로"];
+    const CHANGING: [&str; 11] = [
+        "을", "를", "이", "가", "은", "는", "과", "와", "으로", "로", "이나",
+    ];
+    // Words that begin like a particle, right after a count or a name.
+    let word = |rest: &str| {
+        CHANGING.iter().any(|p| {
+            rest.strip_prefix(p)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric()))
+        })
+    };
+    let mut bad = Vec::new();
+    for k in K::ALL {
+        let s = text(Locale::Ko, *k);
+        let after = s.match_indices('}').map(|(i, _)| &s[i + 1..]);
+        if PAIRS.iter().any(|p| s.contains(p)) || after.clone().any(word) {
+            bad.push(format!("{}: {s:?}", k.name()));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "put a noun between the name and the particle:\n{}",
+        bad.join("\n")
+    );
     let prev = current();
     set(Locale::Ko);
-    assert_eq!(f(K::CloseAsk, &["서버"]), "서버를 닫을까요?");
-    assert_eq!(f(K::CloseAsk, &["탭"]), "탭을 닫을까요?");
-    assert_eq!(f(K::CloseAsk, &["빌드 3"]), "빌드 3을 닫을까요?");
-    assert_eq!(f(K::CloseAsk, &["빌드 2"]), "빌드 2를 닫을까요?");
-    assert_eq!(f(K::CloseAsk, &["api"]), "api을(를) 닫을까요?");
-    let to = |w: &str| particle(w, "(으)로 보냄").map(|x| x.1);
-    assert_eq!(to("서버"), Some("로"));
-    assert_eq!(to("서울"), Some("로"));
-    assert_eq!(to("집"), Some("으로"));
-    assert_eq!(particle("집", " 보냄"), None);
+    assert_eq!(f(K::ClosePaneAsk, &["api"]), "api 패널을 닫을까요?");
+    assert_eq!(
+        f(K::SetRemoveServer, &["devbox"]),
+        "devbox 서버를 제거할까요?"
+    );
     set(prev);
 }
 
@@ -76,7 +97,7 @@ fn words_go_with_their_count() {
     assert_eq!(first("12"), "12 uncommitted files are committed first.");
     assert_eq!(f(K::AgAsking, &["1"]), "1 needs you");
     // What is put in is left as it is.
-    assert_eq!(f(K::CloseAsk, &["a[b|c]"]), "Close a[b|c]?");
+    assert_eq!(f(K::ClosePaneAsk, &["a[b|c]"]), "Close pane a[b|c]?");
     set(prev);
 }
 

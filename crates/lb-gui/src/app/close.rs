@@ -22,12 +22,13 @@ pub(crate) enum Then {
     Quit,
 }
 
-/// One close: the request and what it is called on screen.
+/// One close: the request, what it is called on screen, and the question before it.
 pub(crate) struct Close {
     server: ServerId,
     method: &'static str,
     params: Value,
     name: String,
+    ask: K,
 }
 
 /// A close that can still be undone.
@@ -54,7 +55,7 @@ impl App {
         };
         if working && self.setting_on("confirm_close_running", false) {
             self.state.confirm = Some(Confirm {
-                title: i18n::f(K::CloseAsk, &[&c.name]),
+                title: i18n::f(c.ask, &[&c.name]),
                 body: i18n::t(K::CloseAskBody).into(),
                 yes: i18n::t(K::Close).into(),
                 danger: true,
@@ -72,7 +73,7 @@ impl App {
         let server = text(args, "server").or_else(|| focus.map(|f| f.server.clone()))?;
         let sv = self.state.servers.get(&server)?;
         let tab_busy = |t: &lb_proto::model::Tab| busy(data::tab_status(t, sv));
-        let (method, params, name, working) = match name {
+        let (method, params, name, working, ask) = match name {
             "pane.close" => {
                 let id = text(args, "pane").or_else(|| focus.map(|f| f.pane.clone()))?;
                 let p = sv.panes.get(&id)?;
@@ -82,6 +83,7 @@ impl App {
                     json!({ "target": id }),
                     name,
                     busy(p.status.state),
+                    K::ClosePaneAsk,
                 )
             }
             "tab.close" => {
@@ -92,14 +94,26 @@ impl App {
                     .flat_map(|s| &s.tabs)
                     .find(|t| t.id == id)?;
                 let name = data::tab_title(t, sv).to_owned();
-                ("tab.close", json!({ "tab": id }), name, tab_busy(t))
+                (
+                    "tab.close",
+                    json!({ "tab": id }),
+                    name,
+                    tab_busy(t),
+                    K::CloseTabAsk,
+                )
             }
             _ => {
                 let id = text(args, "session").or_else(|| focus.map(|f| f.session.clone()))?;
                 let s = sv.sessions.iter().find(|s| s.id == id)?;
                 let working = s.tabs.iter().any(tab_busy);
                 let name = s.name.clone();
-                ("session.kill", json!({ "session": id }), name, working)
+                (
+                    "session.kill",
+                    json!({ "session": id }),
+                    name,
+                    working,
+                    K::CloseSessionAsk,
+                )
             }
         };
         Some((
@@ -108,6 +122,7 @@ impl App {
                 method,
                 params,
                 name,
+                ask,
             },
             working,
         ))

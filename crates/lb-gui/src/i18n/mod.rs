@@ -177,7 +177,7 @@ keys! {
     SetAiEndpoint, HintAiEndpoint, SetAiModel, HintAiModel, SetAiApi, HintAiApi, SetAiContext,
     HintAiContext, SetAiTimeout, HintAiTimeout, SetAiRemote, HintAiRemote,
     // Undo, confirmations, notices (chrome/toast.rs, chrome/dialogs.rs).
-    ActUndoClose, Undo, Closed, UndoGone, CloseAsk, CloseAskBody, Close, QuitAsk, QuitAskBody,
+    ActUndoClose, Undo, Closed, UndoGone, ClosePaneAsk, CloseTabAsk, CloseSessionAsk, CloseAskBody, Close, QuitAsk, QuitAskBody,
     Quit, PasteRefused, PasteRefusedBody,
     // Empty window and connection state (chrome/empty.rs, chrome/toast.rs).
     EmNoSessions, EmStarting, EmNoServer, EmRetrying, EmOpenLog, EmWelcome, EmTipPalette,
@@ -202,7 +202,7 @@ keys! {
     // Palette: the row that lists the keys.
     PalKeys,
     // Fleets (chrome/fleet.rs).
-    ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned, FlPick, FlPickTitle, FlPickHint, FlPicked, FlUnlisted, FlPickAll, FlPickNone, FlBack, FlTake, FlAlso, FlAlsoMany, FlHas, FlTakeAskOne, FlTakeAsk, FlTookOne, FlTook, FlLeaveAsk, FlLeaveBody, FlLeaveYes, FlLeft, FlLeftTitle, FlOnMachine,
+    ActFleet, FlTitle, FlNone, FlAttempts, FlDone, FlInto, FlQueued, FlStarting, FlQueuedUntil, FlStartingNow, FlChecking, FlTimedOut, FlStopped, FlInterrupted, FlRemoved, FlCheckPassed, FlCheckFailed, FlCheckTimedOut, FlCheckStopped, FlCommitsOne, FlCommits, FlFilesOne, FlFiles, FlUncommitted, FlNoChanges, FlMerged, FlTaken, FlShared, FlMore, FlGo, FlMerge, FlMergeYes, FlStop, FlClean, FlPrev, FlNext, FlStopAsk, FlStopBody, FlCleanAsk, FlCleanBody, FlCleanYes, FlForceAsk, FlForceBody, FlForceYes, FlLost, FlRecover, FlMergedNote, FlNothing, FlConflict, FlCleaned, FlPick, FlPickTitle, FlPickHint, FlPicked, FlUnlisted, FlPickAll, FlPickNone, FlBack, FlTake, FlAlso, FlAlsoMany, FlHas, FlTakeAskOne, FlTakeAsk, FlTookOne, FlTook, FlLeaveAsk, FlLeaveBody, FlLeaveYes, FlLeft, FlLeftTitle, FlOnMachine,
 }
 
 /// Folds a `(key, text)` table into an array indexed by key. Runs at compile time: a key that
@@ -256,38 +256,6 @@ pub fn t(k: K) -> &'static str {
     text(current(), k)
 }
 
-/// A Korean particle written as a pair after a placeholder ("{0}을(를)") depends on how the
-/// word before it ends. Returns the length of the pair and the form to use; a word in another
-/// script keeps the pair, as Korean interfaces do.
-fn particle(word: &str, rest: &str) -> Option<(usize, &'static str)> {
-    /// (as written, after a final consonant, after a vowel)
-    const PAIRS: [(&str, &str, &str); 5] = [
-        ("을(를)", "을", "를"),
-        ("이(가)", "이", "가"),
-        ("은(는)", "은", "는"),
-        ("과(와)", "과", "와"),
-        ("(으)로", "으로", "로"),
-    ];
-    const RIEUL: u32 = 8;
-    let (pair, closed, open) = PAIRS.into_iter().find(|(p, ..)| rest.starts_with(p))?;
-    let c = word.chars().next_back()?;
-    // The final consonant of the last syllable (0: none), digits as they are read.
-    let last = match c {
-        '\u{AC00}'..='\u{D7A3}' => (c as u32 - 0xAC00) % 28,
-        '1' | '7' | '8' => RIEUL,
-        '0' | '3' | '6' => 1,
-        '2' | '4' | '5' | '9' => 0,
-        _ => return None,
-    };
-    let to = pair == "(으)로";
-    let form = if last == 0 || (to && last == RIEUL) {
-        open
-    } else {
-        closed
-    };
-    Some((pair.len(), form))
-}
-
 /// `k` with `{0}`, `{1}`... replaced by `args`, appended to `out`. "[one|many]" after a placeholder
 /// says which words go with its count.
 pub fn fmt_into(out: &mut String, k: K, args: &[&str]) {
@@ -312,10 +280,6 @@ pub fn fmt_into(out: &mut String, k: K, args: &[&str]) {
             if let Some(a) = args.get(usize::from(b[i - 2] - b'0')) {
                 out.push_str(a);
                 one = *a == "1";
-                if let Some((pair, p)) = particle(a, &s[i..]) {
-                    out.push_str(p);
-                    i += pair;
-                }
             }
             start = i;
         } else {

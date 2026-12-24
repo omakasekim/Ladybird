@@ -189,21 +189,54 @@ fn long_answers_wrap_and_scroll() {
     }
     assert!(lines.contains(&"  indented line"), "indentation kept");
     assert!(lines.contains(&""), "blank line kept");
-    // Streaming follows the end: the last line is drawn, the first is scrolled away.
+    // It is read from its top, whatever arrives below.
     let last = lines.last().unwrap().to_string();
-    assert!(p.has_text(&last));
-    assert!(
-        !p.texts()
-            .contains(&"word0 word1 word2 word3 word4 word5 word6 word7")
-    );
-    // Home scrolls to the top.
-    let home = Input {
-        keys: vec![Key::Home],
+    let top = |p: &Recorder| p.texts().iter().any(|t| t.starts_with("word0 word1"));
+    assert!(top(&p) && !p.has_text(&last), "{:?}", p.texts());
+    let more = |st: &mut AppState, s: &str| st.ai.as_mut().unwrap().text.push_str(s);
+    more(&mut st, "\nfirst more");
+    let (p, _) = frame(&mut c, &st, &Input::default());
+    assert!(top(&p) && !p.has_text("first more"));
+    // At its end it follows what arrives.
+    let key = |k| Input {
+        keys: vec![k],
         ..Default::default()
     };
-    let (p, _) = frame(&mut c, &st, &home);
-    assert!(p.texts().iter().any(|t| t.starts_with("word0 word1")));
-    assert!(!p.has_text(&last));
+    let (p, _) = frame(&mut c, &st, &key(Key::End));
+    assert!(!top(&p) && p.has_text("first more"));
+    more(&mut st, &"\nand more".repeat(40));
+    more(&mut st, "\nthe end");
+    let (p, _) = frame(&mut c, &st, &Input::default());
+    assert!(p.has_text("the end"));
+    let (p, _) = frame(&mut c, &st, &key(Key::Home));
+    assert!(top(&p) && !p.has_text("the end"));
+}
+
+/// A finished answer in a low window: its first line is the first thing in the box, and the line
+/// under the last whole one shows that it goes on.
+#[test]
+fn a_long_answer_opens_at_its_first_line() {
+    let mut st = fixture();
+    let mut v = view(&format!("First line.\n\n{}", "more words ".repeat(60)));
+    v.busy = false;
+    st.ai = Some(v);
+    let mut c = Chrome::default();
+    let l = c.layout(Rect::new(0.0, 0.0, 440.0, 300.0), &st);
+    let mut p = Recorder::default();
+    let _ = c.draw(&mut p, &Input::default(), &st, &l);
+    let (_, first) = p.text_pos("First line.").expect("the first line");
+    let boxed = p.ops.iter().rev().find_map(|o| match o {
+        Op::Border(r, ..) if r.y <= first && r.bottom() > first => Some(*r),
+        _ => None,
+    });
+    let boxed = boxed.expect("the box around it");
+    assert_eq!(first - boxed.y, BOX_PAD);
+    let lines = p.ops.iter().filter_map(|o| match o {
+        Op::Text(_, y, s, ..) if s.starts_with("more words") => Some(*y),
+        _ => None,
+    });
+    let last = lines.fold(0.0, f32::max);
+    assert!(last < boxed.bottom() && last + FONT > boxed.bottom() - BOX_PAD);
 }
 
 #[test]
