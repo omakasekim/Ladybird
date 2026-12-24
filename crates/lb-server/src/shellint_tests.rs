@@ -627,3 +627,43 @@ fn bash_scripts_are_not_made_interactive() {
         assert!(out.iter().any(|a| a == "-i"), "{argv:?}");
     }
 }
+
+/// bash refuses a long option after a short one, `bash -i --norc` for example. Asked of a real bash: it reads
+/// what to do from its input and ends with that code, or with 2 when it does not like its options.
+#[test]
+fn bash_accepts_its_options_with_ours() {
+    let home = TempDir::new("bashopts");
+    install(&home.path).unwrap();
+    for argv in [
+        &["bash"][..],
+        &["bash", "--norc"],
+        &["bash", "--noprofile", "--norc"],
+        &["bash", "--posix"],
+        &["bash", "--login"],
+        &["bash", "--norc", "-l"],
+        &["bash", "--rcfile", "/dev/null"],
+        &["bash", "--norc", "-o", "vi"],
+        &["bash", "--norc", "-s", "arg"],
+        &["bash", "--norc", "--"],
+        &["-bash", "--noediting"],
+    ] {
+        let argv = s(argv);
+        let (out, env) = inject(&home.path, &argv, &|_| None);
+        assert_eq!(&out[1..2], ["--rcfile"], "{argv:?}");
+        let mut child = Command::new(&out[0])
+            .args(&out[1..])
+            .envs(env)
+            .env("HOME", &home.path)
+            .env_remove("ENV")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("bash");
+        // A bash that refuses its options may be gone before it is written to.
+        let _ = child.stdin.take().unwrap().write_all(b"exit 7\n");
+        let done = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&done.stderr);
+        assert_eq!(done.status.code(), Some(7), "{argv:?} as {out:?}: {said}");
+    }
+}

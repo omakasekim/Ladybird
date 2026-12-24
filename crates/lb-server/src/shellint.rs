@@ -382,16 +382,29 @@ pub fn inject(
             let mut is_login = argv0.starts_with('-');
             let bin = argv0.strip_prefix('-').unwrap_or(argv0).to_string();
 
-            let mut new_argv = vec![bin, "--rcfile".to_string(), rcfile, "-i".to_string()];
+            let mut new_argv = vec![bin, "--rcfile".to_string(), rcfile];
+            // bash takes long options only before the short ones, so `-i` comes after those that were given.
+            let mut rest = argv[1..].iter().peekable();
+            while let Some(arg) = rest.next_if(|a| a.starts_with("--") && a.as_str() != "--") {
+                if arg == "--login" {
+                    is_login = true;
+                    continue;
+                }
+                new_argv.push(arg.clone());
+                if arg == "--rcfile" || arg == "--init-file" {
+                    new_argv.extend(rest.next().cloned());
+                }
+            }
+            new_argv.push("-i".to_string());
             let mut end_of_flags = false;
-            for arg in &argv[1..] {
+            for arg in rest {
                 if !end_of_flags {
                     if arg == "--" {
                         end_of_flags = true;
                         new_argv.push(arg.clone());
                         continue;
                     }
-                    if arg == "-l" || arg == "--login" {
+                    if arg == "-l" {
                         is_login = true;
                         continue;
                     }
