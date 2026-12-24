@@ -137,8 +137,16 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 fn tilde(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
+    short(path, &std::env::var("HOME").unwrap_or_default())
+}
+
+/// `path` with `~` for the home folder itself, not for a neighbour whose name begins like it.
+fn short(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
         _ => path.to_string(),
     }
 }
@@ -313,6 +321,18 @@ mod tests {
         }
     }
     use serde_json::json;
+
+    #[test]
+    fn the_home_folder_is_short() {
+        assert_eq!(short("/home/ann", "/home/ann"), "~");
+        assert_eq!(short("/home/ann/src/app", "/home/ann"), "~/src/app");
+        assert_eq!(short("/home/ann/src", "/home/ann/"), "~/src");
+        assert_eq!(short("/home/ann2/src", "/home/ann"), "/home/ann2/src");
+        assert_eq!(short("/home/anna", "/home/ann"), "/home/anna");
+        assert_eq!(short("/srv", ""), "/srv");
+        assert_eq!(short("/srv", "/"), "/srv");
+        assert_eq!(short("", "/home/ann"), "");
+    }
 
     #[test]
     fn escapes() {
