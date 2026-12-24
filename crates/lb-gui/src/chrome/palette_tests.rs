@@ -185,6 +185,31 @@ fn a_theme_is_kept() {
     assert!(saved(&out, "theme_light"), "{out:?}");
 }
 
+/// `palette.keys`, from the menu bar or a key: every action that has a key, and nothing else.
+#[test]
+fn the_shortcuts_open_as_a_list_of_their_own() {
+    let mut p = P::new();
+    p.st.overlays.palette = false;
+    p.frame(&Input::default());
+    p.c.finder.show_keys();
+    p.st.overlays.palette = true;
+    p.frame(&Input::default());
+    let all: Vec<_> = p.c.finder.shown().collect();
+    // The keys the sample state has.
+    assert_eq!(all, ["Split right"]);
+    assert!(p.find("review").is_empty());
+    // The next time it is the palette again.
+    p.st.overlays.palette = false;
+    p.frame(&Input::default());
+    p.st.overlays.palette = true;
+    p.frame(&Input::default());
+    assert!(p.c.finder.shown().count() > 9);
+    // The same from its own row.
+    p.find("keyboard shortcuts");
+    p.enter();
+    assert_eq!(p.c.finder.shown().collect::<Vec<_>>(), ["Split right"]);
+}
+
 /// Layouts and hosts are asked for when the palette opens and may come later.
 #[test]
 fn late_layouts_appear_without_moving_the_selection() {

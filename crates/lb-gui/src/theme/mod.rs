@@ -280,7 +280,7 @@ impl Default for Resolved {
 }
 
 /// The theme to use: `theme`, or with `follow_system_appearance` the `theme_dark` /
-/// `theme_light` setting matching the system appearance (`theme_dark` defaults to `theme`).
+/// `theme_light` setting matching the system appearance. A system that does not say counts as dark.
 pub fn effective_theme_name(c: &lb_proto::ConfigResult, system_dark: Option<bool>) -> String {
     let s = &c.settings;
     let follow = s
@@ -292,11 +292,12 @@ pub fn effective_theme_name(c: &lb_proto::ConfigResult, system_dark: Option<bool
             .and_then(|v| v.as_str())
             .filter(|n| !n.is_empty())
     };
-    match (follow, system_dark) {
-        (true, Some(true)) => pick("theme_dark").unwrap_or(&c.theme).to_string(),
-        (true, Some(false)) => pick("theme_light").unwrap_or(&c.theme).to_string(),
-        _ => c.theme.clone(),
-    }
+    let key = match system_dark {
+        Some(false) => "theme_light",
+        _ => "theme_dark",
+    };
+    let of_system = pick(key).filter(|_| follow);
+    of_system.unwrap_or(&c.theme).to_owned()
 }
 
 #[cfg(test)]
@@ -411,7 +412,7 @@ mod tests {
         c.settings["follow_system_appearance"] = serde_json::json!(true);
         assert_eq!(effective_theme_name(&c, Some(false)), "Ladybird Day");
         assert_eq!(effective_theme_name(&c, Some(true)), "Ladybird Night");
-        assert_eq!(effective_theme_name(&c, None), "Mine", "unknown appearance");
+        assert_eq!(effective_theme_name(&c, None), "Ladybird Night");
         c.settings["theme_dark"] = serde_json::json!("");
         assert_eq!(effective_theme_name(&c, Some(true)), "Mine");
         c.settings = serde_json::Value::Null;

@@ -668,17 +668,12 @@ impl App {
     }
 
     pub(crate) fn pick_theme(&mut self) {
-        let name = self
-            .state
-            .config
-            .as_ref()
-            .map(|c| crate::theme::effective_theme_name(c, self.system_dark))
-            .unwrap_or_default();
-        if let Some(t) = self.find_theme(&name)
+        if let Some(t) = self.theme_now()
             && t != self.state.theme
         {
             self.set_theme(t);
         }
+        self.keep_look();
     }
 
     /// A theme by name: the server's, else a built-in one.

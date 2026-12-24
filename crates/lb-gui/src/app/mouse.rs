@@ -119,7 +119,7 @@ impl App {
         }
         if self.chrome.wants_mouse(lm, &self.state) {
             self.set_cursor(CursorIcon::Default);
-            if self.hover_tip.take().is_some() {
+            if self.chrome.in_pane.take().is_some() {
                 self.clear_hover();
             }
             self.redraw();
@@ -154,7 +154,7 @@ impl App {
 
     /// cmd held over a link: underline it and show its target.
     pub(crate) fn update_hover(&mut self) {
-        let before = self.hover_tip.clone();
+        let before = self.chrome.in_pane.clone();
         let mut tip = None;
         let mut hover = None;
         if self.mods.super_key()
@@ -185,8 +185,8 @@ impl App {
                 self.needs_redraw = true;
             }
         }
-        self.hover_tip = tip;
-        if self.hover_tip != before || self.needs_redraw {
+        self.chrome.in_pane = tip;
+        if self.chrome.in_pane != before || self.needs_redraw {
             self.redraw();
         }
     }

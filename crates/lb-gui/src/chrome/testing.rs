@@ -164,6 +164,7 @@ pub fn overlay_frame(
         keys: true,
         window: Rect::new(0.0, 0.0, 1000.0, 700.0),
         redraw_in: None,
+        tip: None,
     };
     draw(&mut cx);
     assert_eq!(rec.clip_depth, 0, "unbalanced clips");

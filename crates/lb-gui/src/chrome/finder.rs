@@ -19,14 +19,58 @@ use serde_json::{Value, json};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
-/// Built-in actions shown in the palette: (action, title).
+/// Built-in actions shown in the palette: (action, title). Before anything is typed or used, the
+/// first nine are what a newcomer sees of the program, so what most people need comes first.
 pub const BUILTINS: &[(&str, &str)] = &[
+    ("tab.new", "New tab"),
     ("split.right", "Split right"),
     ("split.below", "Split down"),
+    ("session.picker", "Go to session"),
+    ("search.open", "Find in scrollback"),
+    ("history.open", "Command history"),
+    ("agents.next", "Go to waiting agent"),
+    ("agents.overview", "Agents overview"),
+    ("settings.open", "Settings"),
+    ("session.new", "New session"),
+    ("sidebar.toggle", "Toggle sidebar"),
+    ("activity.toggle", "Activity"),
+    ("review.open", "Review agent worktrees"),
+    ("search.all", "Find in all panes"),
+    ("layouts.open", "Layouts…"),
+    ("domain.pick", "New tab on host…"),
+    ("pane.zoom", "Zoom pane"),
+    ("close.undo", "Undo close"),
+    ("pane.close", "Close pane"),
+    ("tab.close", "Close tab"),
+    ("session.close", "Close session"),
+    ("tab.rename", "Rename tab…"),
+    ("session.rename", "Rename session…"),
+    ("layouts.save", "Save session as layout…"),
+    ("block.prev", "Previous command"),
+    ("block.next", "Next command"),
+    ("block.copy_output", "Copy command output"),
+    ("block.menu", "Command actions…"),
+    ("block.copy_last_output", "Copy last output"),
+    ("block.copy_command", "Copy command"),
+    ("block.copy_block", "Copy command and output"),
+    ("block.select", "Select command output"),
+    ("block.rerun", "Rerun command"),
+    ("block.search", "Find in command output"),
+    ("block.fold", "Fold or unfold output"),
+    ("block.unfold_all", "Unfold all output"),
+    ("block.pager", "Open output in pager"),
+    ("block.send", "Send command to an agent…"),
+    ("copy", "Copy"),
+    ("paste", "Paste"),
+    ("clear", "Clear screen"),
+    ("hints.open", "Open link or file"),
+    ("hints.select", "Quick select"),
+    ("copy_mode.open", "Copy mode"),
+    ("context.copy", "Copy context"),
+    ("context.send", "Send context to pane"),
+    ("runbook.open", "Run runbook…"),
     ("split.left", "Split left"),
     ("split.above", "Split up"),
-    ("pane.close", "Close pane"),
-    ("pane.zoom", "Zoom pane"),
     ("pane.focus.left", "Focus pane left"),
     ("pane.focus.right", "Focus pane right"),
     ("pane.focus.up", "Focus pane up"),
@@ -41,60 +85,22 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("pane.move.down", "Move pane down"),
     ("pane.fork", "Fork pane"),
     ("pane.restart", "Restart pane"),
-    ("tab.new", "New tab"),
-    ("tab.close", "Close tab"),
     ("tab.next", "Next tab"),
     ("tab.prev", "Previous tab"),
-    ("tab.rename", "Rename tab…"),
-    ("session.new", "New session"),
-    ("session.picker", "Go to session"),
-    ("session.rename", "Rename session…"),
-    ("session.close", "Close session"),
-    ("close.undo", "Undo close"),
-    ("layouts.open", "Layouts…"),
-    ("layouts.save", "Save session as layout…"),
-    ("domain.pick", "New tab on host…"),
-    ("search.open", "Find in scrollback"),
-    ("search.all", "Find in all panes"),
-    ("history.open", "Command history"),
-    ("review.open", "Review agent worktrees"),
-    ("block.prev", "Previous command"),
-    ("block.next", "Next command"),
-    ("block.copy_output", "Copy command output"),
-    ("block.copy_last_output", "Copy last output"),
-    ("block.copy_command", "Copy command"),
-    ("block.copy_block", "Copy command and output"),
-    ("block.select", "Select command output"),
-    ("block.menu", "Command actions…"),
-    ("block.rerun", "Rerun command"),
-    ("block.search", "Find in command output"),
-    ("block.fold", "Fold or unfold output"),
-    ("block.unfold_all", "Unfold all output"),
-    ("block.pager", "Open output in pager"),
-    ("block.send", "Send command to an agent…"),
-    ("runbook.open", "Run runbook…"),
-    ("hints.open", "Open link or file"),
-    ("hints.select", "Quick select"),
-    ("copy_mode.open", "Copy mode"),
-    ("context.copy", "Copy context"),
-    ("context.send", "Send context to pane"),
-    ("copy", "Copy"),
-    ("paste", "Paste"),
-    ("clear", "Clear screen"),
-    ("activity.toggle", "Activity"),
-    ("agents.overview", "Agents overview"),
-    ("agents.next", "Go to waiting agent"),
-    ("sidebar.toggle", "Toggle sidebar"),
-    ("settings.open", "Settings"),
     ("font.bigger", "Bigger font"),
     ("font.smaller", "Smaller font"),
     ("font.reset", "Reset font size"),
+    ("palette.keys", "Keyboard shortcuts"),
+    ("welcome.open", "Getting started"),
     ("mode.exit", "Exit key mode"),
-    ("config.reload", "Reload config"),
     ("config.edit", "Edit init.lua"),
+    ("config.reload", "Reload config"),
     ("server.log", "Open the server log"),
     ("app.quit", "Quit Ladybird"),
 ];
+
+/// Opens the palette as the list of keyboard shortcuts.
+const KEYS: &str = "palette.keys";
 
 /// Actions that never appear as plain palette rows (they need arguments or are the palette).
 const HIDDEN: &[&str] = &["palette.open", "mode.enter", "tab.goto", "block.goto"];
@@ -106,6 +112,8 @@ fn words(action: &str) -> &'static str {
         "agents.next" => "claude codex gemini aider approval 클로드 코덱스 제미나이 승인",
         "session.picker" => "panes tabs switch 패널 탭 이동",
         "config.edit" => "keymap keybindings 키 설정",
+        "palette.keys" => "keys hotkeys keybindings 단축키 키보드",
+        "welcome.open" => "help welcome first steps tips 도움말 처음 안내",
         _ => "",
     }
 }
@@ -258,6 +266,8 @@ pub struct Finder {
     preview_count: usize,
     /// The palette lists the keyboard shortcuts.
     keys_only: bool,
+    /// The palette opens as the list of shortcuts next time ([`KEYS`]).
+    keys_next: bool,
     /// Shown instead of "No matches" when the list is empty and nothing is typed.
     empty: String,
     /// Rect of the panel on the last frame.
@@ -385,6 +395,12 @@ impl Finder {
         self.recents_path = path;
     }
 
+    /// The palette lists only the actions that have keys, when it is drawn next.
+    pub fn show_keys(&mut self) {
+        self.keys_next = true;
+        self.kind = None;
+    }
+
     fn open(&mut self, kind: Kind) {
         self.resting = None;
         self.kind = Some(kind);
@@ -397,7 +413,7 @@ impl Finder {
         self.submitted = false;
         self.recent_count = 0;
         self.preview_count = 0;
-        self.keys_only = false;
+        self.keys_only = std::mem::take(&mut self.keys_next);
         self.empty.clear();
     }
 
@@ -551,14 +567,6 @@ impl Finder {
             self.items.retain(|i| !i.hint.is_empty());
             return;
         }
-        let title = i18n::t(K::PalKeys);
-        let mut it = Item::new(title, "", Act::Keys);
-        it.english = i18n::text(i18n::Locale::En, K::PalKeys);
-        it.hay = format!(
-            "{title} {} keys hotkeys keybindings 단축키 키보드",
-            it.english
-        );
-        self.items.push(it);
         let themes = if st.themes.is_empty() {
             crate::theme::builtin()
         } else {
@@ -620,6 +628,11 @@ impl Finder {
         for (name, title) in BUILTINS {
             let shown = i18n::action(name).unwrap_or(title);
             self.push_action(st, shown, name, json!({}), title);
+            if *name == KEYS
+                && let Some(it) = self.items.last_mut()
+            {
+                it.act = Act::Keys;
+            }
         }
         // [localai] "Explain last failure": only when the local config enables ai.
         if super::ai::enabled(st) {
@@ -956,8 +969,8 @@ impl Finder {
         };
         match self.draw_list(cx, i18n::t(ph), None, true) {
             Outcome::Chosen(i) if matches!(self.items[i].act, Act::Keys) => {
+                self.show_keys();
                 self.open(Kind::Palette);
-                self.keys_only = true;
                 self.build_palette(cx);
                 self.sig = palette_sig(cx);
                 self.rerank(cx.state.now);
@@ -1554,6 +1567,7 @@ mod tests {
                 keys: true,
                 window,
                 redraw_in: None,
+                tip: None,
             };
             let o = std::mem::replace(&mut self.first, false);
             match s {
@@ -1879,7 +1893,7 @@ mod tests {
         let (_, out) = h.frame(&st, S::Palette, &key(Key::Enter));
         assert!(
             out.iter()
-                .any(|i| matches!(i, Intent::Action { name, .. } if name == "split.below"))
+                .any(|i| matches!(i, Intent::Action { name, .. } if name == "split.right"))
         );
     }
 
@@ -1940,12 +1954,12 @@ mod tests {
         let st = fixture();
         let mut h = H::new();
         let (p, _) = h.frame(&st, S::Palette, &Input::default());
-        assert!(p.has_text("split.right") && !p.has_text("split.below"));
+        assert!(p.has_text("tab.new") && !p.has_text("split.right"));
         let (p, _) = h.frame(&st, S::Palette, &key(Key::Down));
         let (p2, _) = h.frame(&st, S::Palette, &Input::default());
         let texts = [p.texts(), p2.texts()].concat();
-        assert!(texts.contains(&"split.below"), "{texts:?}");
-        assert!(!p2.has_text("split.right"));
+        assert!(texts.contains(&"split.right"), "{texts:?}");
+        assert!(!p2.has_text("tab.new"));
         // What tells rows apart stays on all of them.
         let (p, _) = H::new().frame(&st, S::Palette, &typed("language"));
         assert!(p.has_text("Setting · Appearance"), "{:?}", p.texts());
@@ -1956,7 +1970,7 @@ mod tests {
         let st = fixture();
         let mut h = H::new();
         let (p, _) = h.frame(&st, S::Palette, &Input::default());
-        let (x, y) = p.text_pos("Split left").unwrap();
+        let (x, y) = p.text_pos("Split down").unwrap();
         let at = |dx: f32| Input {
             mouse: (x + dx, y + 5.0),
             ..Default::default()
@@ -2244,17 +2258,17 @@ mod tests {
         let l = c.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
         let mut p = Recorder::default();
         let _ = c.draw(&mut p, &Input::default(), &st, &l);
-        // Move to "Split down" and run it once.
+        // Move to "Split right" and run it once.
         let _ = c.draw(&mut p, &key(Key::Down), &st, &l);
         let _ = c.draw(&mut p, &key(Key::Enter), &st, &l);
         assert!(path.exists(), "running a palette item saves recents file");
 
-        // Fresh Chrome loads the saved recents and puts "Split down" first.
+        // Fresh Chrome loads the saved recents and puts "Split right" first.
         let mut c2 = crate::chrome::Chrome::default();
         c2.set_recents_path(Some(path));
         let l2 = c2.layout(Rect::new(0.0, 0.0, 1000.0, 700.0), &st);
         let _ = c2.draw(&mut p, &Input::default(), &st, &l2);
-        assert_eq!(c2.finder.shown().next(), Some("Split down"));
+        assert_eq!(c2.finder.shown().next(), Some("Split right"));
     }
 
     #[test]

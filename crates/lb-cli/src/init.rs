@@ -45,9 +45,9 @@ pub const STARTER_INIT: &str = r#"-- Ladybird configuration. Saved changes reloa
 -- Changes from the Settings panel go to settings.lua, which loads after this file.
 local lb = ladybird
 
--- Look and feel.
+-- Look and feel. One theme for always, or one each for a light and a dark system.
 -- lb.set { theme = "Ladybird Night", font = { family = "JetBrains Mono", size = 13 } }
--- lb.set { follow_system_appearance = true, theme_dark = "Ladybird Night", theme_light = "Ladybird Day" }
+-- lb.set { theme_dark = "Ladybird Night", theme_light = "Ladybird Day" }
 
 -- Keys. "cmd" is the Command key on macOS and ctrl elsewhere.
 -- lb.bind("cmd+d", "split.right")

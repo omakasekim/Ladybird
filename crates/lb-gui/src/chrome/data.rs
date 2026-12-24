@@ -37,17 +37,24 @@ pub fn pane_count(n: &Node) -> usize {
     c
 }
 
-/// Aggregate status of a tab (highest-priority pane status).
-pub fn tab_status(tab: &Tab, sv: &ServerView) -> StatusState {
-    let mut best = StatusState::Idle;
+/// The pane a tab's dot stands for: the one that needs the user most, None when all are idle.
+pub fn loudest_pane<'a>(tab: &'a Tab, sv: &'a ServerView) -> Option<&'a Pane> {
+    let mut best: Option<&Pane> = None;
+    let mut most = rank(StatusState::Idle);
     for_each_pane(&tab.layout, &mut |id| {
         if let Some(p) = sv.panes.get(id)
-            && rank(p.status.state) > rank(best)
+            && rank(p.status.state) > most
         {
-            best = p.status.state;
+            most = rank(p.status.state);
+            best = Some(p);
         }
     });
     best
+}
+
+/// Aggregate status of a tab (highest-priority pane status).
+pub fn tab_status(tab: &Tab, sv: &ServerView) -> StatusState {
+    loudest_pane(tab, sv).map_or(StatusState::Idle, |p| p.status.state)
 }
 
 /// Tab title: explicit title, else its active pane's name.

@@ -7,6 +7,7 @@ use crate::theme::Resolved;
 use crate::ui::{Input, Key};
 
 struct H {
+    tip: Option<Tip>,
     bar: TabBar,
     m: Measurer,
     t: Resolved,
@@ -21,6 +22,7 @@ impl H {
     fn new_sized(st: &AppState, w: f32, h: f32) -> H {
         let window = Rect::new(0.0, 0.0, w, h);
         H {
+            tip: None,
             bar: TabBar::default(),
             m: Measurer::default(),
             t: Resolved::default(),
@@ -41,8 +43,10 @@ impl H {
             keys: true,
             window: self.window,
             redraw_in: None,
+            tip: None,
         };
         self.bar.draw(&mut cx, &self.l);
+        self.tip = cx.tip.take();
         if let Some(s) = cx.redraw_in {
             out.push(Intent::RedrawIn(s));
         }
@@ -309,18 +313,56 @@ fn badge_opens_activity_and_mode_pill() {
     );
 }
 
+/// Lines of the tip the bar leaves for the pointer at `pos`.
+fn tip_at(h: &mut H, st: &AppState, pos: (f32, f32)) -> Vec<String> {
+    h.frame(st, &at(pos));
+    let tip = h.tip.take();
+    tip.map_or_else(Vec::new, |t| t.lines.into_iter().map(|l| l.text).collect())
+}
+
 #[test]
-fn tooltip_after_delay_shows_git() {
-    let st = fixture();
+fn a_tab_says_what_it_has_no_room_for() {
+    let mut st = fixture();
     let mut h = H::new(&st);
-    h.frame(&st, &Input::default());
+    let (p, _) = h.frame(&st, &Input::default());
+    assert!(
+        p.has_text("server") && !p.has_text("ladybird"),
+        "the tab itself stays clean"
+    );
     let c = h.tab_center(1);
-    let (p, out) = h.frame(&st, &Input { time: 1.0, ..at(c) });
-    assert!(!p.has_text("ladybird · main"));
-    assert!(out.iter().any(|i| matches!(i, Intent::RedrawIn(_))));
-    let (p, _) = h.frame(&st, &Input { time: 1.7, ..at(c) });
-    assert!(p.has_text("ladybird · main"));
-    assert!(p.has_text("server"), "the tab title itself stays clean");
+    let git = "ladybird · main · uncommitted changes";
+    assert_eq!(tip_at(&mut h, &st, c), ["cargo run · working", git]);
+
+    // Nothing runs, nothing changed; then the title does not fit.
+    let sv = st.servers.get_mut("local").unwrap();
+    let id = sv.sessions[0].tabs[1].active_pane.clone().unwrap();
+    let pane = sv.panes.get_mut(&id).unwrap();
+    pane.status.state = StatusState::Idle;
+    pane.git.as_mut().unwrap().dirty = false;
+    assert_eq!(tip_at(&mut h, &st, c), ["ladybird · main"]);
+    let long = "a title that is much longer than any tab could ever show in full";
+    let sv = st.servers.get_mut("local").unwrap();
+    sv.sessions[0].tabs[1].title = long.into();
+    assert_eq!(tip_at(&mut h, &st, c), [long, "ladybird · main"]);
+    // Not while the pointer is on the cross that closes it, and not beside the tabs.
+    let r = h.bar.rects[1];
+    assert!(tip_at(&mut h, &st, (r.right() - 16.0, r.y + 14.0)).is_empty());
+    assert!(tip_at(&mut h, &st, (800.0, 18.0)).is_empty());
+}
+
+#[test]
+fn the_badge_names_both_keys_while_an_agent_waits() {
+    let mut st = fixture();
+    let mut h = H::new(&st);
+    let on = (h.l.tabbar.right() - 20.0, 18.0);
+    let (all, next) = (i18n::t(K::ActActivity), i18n::t(K::ActNextAgent));
+    assert_eq!(tip_at(&mut h, &st, on), [all, next]);
+    for sv in st.servers.values_mut() {
+        for p in sv.panes.values_mut() {
+            p.status.state = StatusState::Idle;
+        }
+    }
+    assert_eq!(tip_at(&mut h, &st, on), [all]);
 }
 
 #[test]

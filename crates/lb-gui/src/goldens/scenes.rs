@@ -960,6 +960,9 @@ pub fn all() -> Vec<Scene> {
         ("empty", Th::Light, Locale::Ko, SIZE),
         ("no-server", Th::Dark, Locale::En, SIZE),
         ("welcome", Th::Light, Locale::En, SIZE),
+        ("welcome", Th::Dark, Locale::Ko, SIZE),
+        ("tab-tip", Th::Light, Locale::Ko, SIZE),
+        ("badge-tip", Th::Dark, Locale::En, SIZE),
     ] {
         v.push(ui(name, th, locale, size));
     }

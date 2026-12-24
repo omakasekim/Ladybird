@@ -838,6 +838,9 @@ fn finish(shared: &Shared, platform: Platform) -> Config {
         c.actions.append(&mut b.actions);
         if let Some(t) = b.theme.take() {
             c.theme = t;
+            // Whoever chose a theme sees it in light and dark, unless they ask for both.
+            c.settings
+                .insert("follow_system_appearance".into(), json!(false));
         }
         if let Some(f) = b.font_family.take() {
             c.font.family = f;

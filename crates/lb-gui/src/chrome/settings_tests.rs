@@ -57,6 +57,7 @@ impl Bench {
             keys: true,
             window: self.win,
             redraw_in: None,
+            tip: None,
         };
         self.v.draw(&mut cx, opened);
         assert_eq!(rec.clip_depth, 0, "unbalanced clips");
@@ -349,6 +350,24 @@ fn following_the_system_shows_the_light_and_dark_theme() {
     // Saved only: which of the two is on screen is the system's choice.
     assert_eq!(sets(&out)[0].0, "theme_light");
     assert!(!out.iter().any(|i| matches!(i, Intent::SetTheme(_))));
+}
+
+#[test]
+fn leaving_the_system_s_appearance_keeps_the_colours() {
+    let mut b = Bench::new(json!({ "follow_system_appearance": true }));
+    let light = |t: &lb_proto::Theme| t.appearance == lb_proto::Appearance::Light;
+    b.st.theme = crate::theme::builtin().into_iter().find(light).unwrap();
+    let day = json!(b.st.theme.name);
+    b.show("follow_system_appearance");
+    let out = b.text(" ");
+    // The theme first: no other one shows in between.
+    let off = ("follow_system_appearance".to_owned(), json!(false));
+    assert_eq!(sets(&out), [("theme".to_owned(), day), off]);
+    // It is the one in the config already: nothing to save but the switch.
+    let mut b = Bench::new(json!({ "follow_system_appearance": true }));
+    b.show("follow_system_appearance");
+    let out = b.text(" ");
+    assert_eq!(sets(&out), set1("follow_system_appearance", json!(false)));
 }
 
 #[test]

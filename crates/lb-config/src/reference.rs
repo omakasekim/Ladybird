@@ -43,7 +43,7 @@ pub static SETTINGS: &[SettingDoc] = &[
         key: "theme",
         kind: "string",
         default: "\"Ladybird Night\"",
-        doc: "Active theme name (built-in or from themes/*.json).",
+        doc: "Theme (built-in or from themes/*.json). Setting it turns follow_system_appearance off, unless that is set too.",
     },
     SettingDoc {
         key: "theme_dark",
@@ -60,8 +60,8 @@ pub static SETTINGS: &[SettingDoc] = &[
     SettingDoc {
         key: "follow_system_appearance",
         kind: "bool",
-        default: "false",
-        doc: "Switch automatically between theme_light and theme_dark with system appearance.",
+        default: "true",
+        doc: "Switch between theme_light and theme_dark with the system's appearance. Off once theme is set.",
     },
     SettingDoc {
         key: "font.family",

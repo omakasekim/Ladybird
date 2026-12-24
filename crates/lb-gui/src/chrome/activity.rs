@@ -296,6 +296,7 @@ mod tests {
                 keys: true,
                 window: WINDOW,
                 redraw_in: None,
+                tip: None,
             };
             view.draw(&mut cx, &l, opened);
         }

@@ -102,6 +102,9 @@ pub const TABLE: &[(K, &str)] = &[
     (FindAllFailed, "{0}에서 찾을 수 없음: {1}"),
     (InvalidRegex, "잘못된 정규식"),
     (NoResults, "결과 없음"),
+    (FindPrev, "이전 결과"),
+    (FindNext, "다음 결과"),
+    (FindCase, "대소문자 구분"),
     (Settings, "설정"),
     (Theme, "테마"),
     (FontSize, "글꼴 크기"),
@@ -139,6 +142,7 @@ pub const TABLE: &[(K, &str)] = &[
     (Reconnecting, "다시 연결 중"),
     (NotAnswering, "응답 없음"),
     (TabName, "탭 이름"),
+    (Uncommitted, "커밋하지 않은 변경"),
     (ConfigError, "설정 오류"),
     (ConfigReloaded, "설정을 다시 불러옴"),
     (StIdle, "대기"),
@@ -590,11 +594,13 @@ pub const TABLE: &[(K, &str)] = &[
     (EmNoServer, "Ladybird 서버가 실행 중이 아닙니다"),
     (EmRetrying, "Ladybird가 계속 시작을 시도합니다."),
     (EmOpenLog, "서버 로그 열기"),
-    (EmWelcome, "알아 두면 좋은 것"),
+    (EmWelcome, "시작하기"),
     (EmTipPalette, "모든 기능과 설정 찾기"),
     (EmTipSplit, "패널 나누기"),
-    (EmTipSessions, "세션 이동"),
-    (EmTipKeep, "창을 닫아도 세션은 계속 실행됩니다."),
+    (
+        EmTipKeep,
+        "코딩 에이전트는 평소처럼 실행하세요. 답을 기다리면 종 아이콘에 표시됩니다. 창을 닫아도 계속 실행됩니다.",
+    ),
     (Dismiss, "닫기"),
     (ConnLost, "{0} 연결이 끊어졌습니다"),
     (ConnLostLocal, "Ladybird 서버가 중지되었습니다"),
@@ -704,7 +710,7 @@ pub const TABLE: &[(K, &str)] = &[
     (LyNoSession, "먼저 세션을 여세요"),
     (LyShell, "셸"),
     // First-run card, one more tip.
-    (EmTipSettings, "설정 바꾸기"),
+    (EmTipSettings, "테마, 글꼴, 언어 바꾸기"),
     // server.log action.
     (EmNoLog, "아직 서버 로그가 없습니다"),
     // Palette: a remote server row.

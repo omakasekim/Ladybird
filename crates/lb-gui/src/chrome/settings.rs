@@ -476,6 +476,12 @@ impl SettingsView {
         match (o.key, v.as_str(), v.as_f64()) {
             ("theme", Some(name), _) => cx.out.push(Intent::SetTheme(name.to_owned())),
             ("font.size", _, Some(n)) => cx.out.push(Intent::SetFontSize(n as f32)),
+            // The window keeps the colours it has. Saved first: nothing else shows in between.
+            ("follow_system_appearance", ..) if v == json!(false) => {
+                if let Some(theme) = settings::find("theme") {
+                    self.set(cx, theme, json!(cx.state.theme.name));
+                }
+            }
             _ => {}
         }
         self.pending.retain(|(k, ..)| *k != o.key);

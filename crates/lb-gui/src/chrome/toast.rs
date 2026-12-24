@@ -54,6 +54,8 @@ pub struct Toast {
     pub say: Option<String>,
     /// Where the notice was drawn last (mouse capture).
     rect: Option<Rect>,
+    /// The card of the first window (empty.rs): the notice stands beside it.
+    pub card: Option<Rect>,
 }
 
 pub fn config_error(state: &AppState) -> Option<&str> {
@@ -311,12 +313,13 @@ impl Toast {
     /// The panel, centred above `bottom`.
     fn place(&mut self, cx: &mut Ctx, bottom: f32, w: f32, h: f32) -> Rect {
         let t = cx.t;
-        let r = Rect::new(
-            (cx.window.x + (cx.window.w - w) / 2.0).round(),
-            (bottom - 12.0 - h).round(),
-            w.round(),
-            h,
-        );
+        let mut x = cx.window.x + (cx.window.w - w) / 2.0;
+        // Without room beside it the card gives way (`EmptyView::notice`).
+        let beside = self.card.map(|c| c.x - PAD - w);
+        if let Some(left) = beside.filter(|l| *l >= cx.window.x + PAD) {
+            x = x.min(left);
+        }
+        let r = Rect::new(x.round(), (bottom - PAD - h).round(), w.round(), h);
         cx.p.shadow(r, RADIUS, SHADOW_BLUR, t.shadow);
         cx.p.rect(r, RADIUS, t.surface);
         cx.p.border(r, RADIUS, HAIRLINE, t.hairline);

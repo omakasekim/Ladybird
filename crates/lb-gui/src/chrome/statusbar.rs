@@ -158,6 +158,7 @@ mod tests {
             keys: true,
             window: Rect::new(0.0, 0.0, 1000.0, 700.0),
             redraw_in: None,
+            tip: None,
         };
         draw(&mut cx, Rect::new(0.0, 676.0, 1000.0, STATUSBAR_H));
         assert!(p.has_text("resize"));

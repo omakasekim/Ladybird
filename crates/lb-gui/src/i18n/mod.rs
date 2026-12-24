@@ -94,7 +94,7 @@ keys! {
     // Paste dialog.
     PasteTitle, PasteBody, Bytes, Cancel, Paste,
     // Search field.
-    Find, InvalidRegex, NoResults,
+    Find, InvalidRegex, NoResults, FindPrev, FindNext, FindCase,
     // Find in all panes.
     ActFindAll, FindAllShort, FindAllHint, FindAllCount, FindAllOne, FindAllNewest, FindAllOld, FindAllFailed,
     // Settings.
@@ -105,7 +105,7 @@ keys! {
     // Sidebar.
     NeedsYou, Working, Done, Sessions, Connecting, Offline, Reconnecting, NotAnswering,
     // Tab bar.
-    TabName,
+    TabName, Uncommitted,
     // Toast.
     ConfigError, ConfigReloaded,
     // Status words (accessibility descriptions).
@@ -181,7 +181,7 @@ keys! {
     Quit, PasteRefused, PasteRefusedBody,
     // Empty window and connection state (chrome/empty.rs, chrome/toast.rs).
     EmNoSessions, EmStarting, EmNoServer, EmRetrying, EmOpenLog, EmWelcome, EmTipPalette,
-    EmTipSplit, EmTipSessions, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnLostLocalDo, ConnLostDo, ConnLostCert, RetryIn,
+    EmTipSplit, EmTipKeep, Dismiss, ConnLost, ConnLostLocal, ConnLostLocalDo, ConnLostDo, ConnLostCert, RetryIn,
     UpTitle, UpProgress, UpDone, UpFailed, ServerOffline, HistoryUnavailable, AgoSuffix,
     ExitCode,
     // Palette: more actions and where a row comes from.
@@ -375,6 +375,8 @@ pub fn action(name: &str) -> Option<&'static str> {
         "runbook.open" => ActRunbook,
         "domain.pick" => ActDomainTab,
         "ai.explain" => ActAiExplain,
+        "palette.keys" => PalKeys,
+        "welcome.open" => EmWelcome,
         _ => return None,
     };
     Some(t(k))

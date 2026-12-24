@@ -642,6 +642,7 @@ fn status_bar_shows_the_latest_block() {
             keys: true,
             window: Rect::new(0.0, 0.0, 1000.0, 700.0),
             redraw_in: None,
+            tip: None,
         };
         crate::chrome::statusbar::draw(&mut cx, Rect::new(0.0, 676.0, 1000.0, 24.0));
         let redraw = cx.redraw_in;

@@ -70,6 +70,14 @@ pub const BUILTIN_ACTIONS: &[(&str, &str)] = &[
     ),
     ("layouts.save", "Save the session as a layout"),
     ("palette.open", "Command palette"),
+    (
+        "palette.keys",
+        "Keyboard shortcuts: the palette with only the actions that have keys",
+    ),
+    (
+        "welcome.open",
+        "Getting started: the card of the first window; again: close it",
+    ),
     ("activity.toggle", "Activity list"),
     ("sidebar.toggle", "Sidebar"),
     ("settings.open", "Settings"),
@@ -184,6 +192,8 @@ pub const PALETTE_ONLY: &[&str] = &[
     "layouts.save",
     "config.edit",
     "server.log",
+    "palette.keys",
+    "welcome.open",
 ];
 
 pub fn is_builtin(name: &str) -> bool {

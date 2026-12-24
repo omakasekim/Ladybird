@@ -23,11 +23,12 @@ mod mouse;
 pub(crate) mod parse;
 mod runbook;
 mod sched;
+mod start;
 #[cfg(windows)]
 pub mod windows;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -236,12 +237,13 @@ pub struct App {
     pub(crate) ime_fix: ime::CommitKey,
     /// System appearance (dark?) for `follow_system_appearance`; None until known.
     pub(crate) system_dark: Option<bool>,
+    /// What gui-theme.json holds (app/start.rs).
+    look: Option<start::Look>,
     /// Last keyboard resize (time, action, repeat count) for acceleration.
     pub(crate) resize_streak: Option<(Instant, String, u32)>,
     pub(crate) paste_queue: VecDeque<(String, u32, Vec<u8>)>,
     pub(crate) paste_held: Option<(PaneKey, String)>,
     pub(crate) exists: HashMap<String, bool>,
-    pub(crate) hover_tip: Option<String>,
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) clipboard: Option<arboard::Clipboard>,
     /// Tests never touch the user's clipboard, nor start a program that opens something.
@@ -294,21 +296,6 @@ pub struct App {
     quit: bool,
     /// The system's (reduce motion, increase contrast), read when the window gets focus.
     system_a11y: (bool, bool),
-}
-
-/// No server and no window ever used this home: the first window shows its card. Whatever
-/// happens next leaves one of these files, so the card never comes back.
-fn first_run(home: &Path) -> bool {
-    const TRACES: &[&str] = &[
-        "server.json",
-        "server.log",
-        "state.json",
-        "state.journal",
-        "history.db",
-        "gui-recents.json",
-        "gui-servers.json",
-    ];
-    TRACES.iter().all(|f| !home.join(f).exists())
 }
 
 pub fn ladybird_home() -> PathBuf {
@@ -447,7 +434,7 @@ impl App {
             chrome: {
                 let mut c = Chrome::default();
                 c.set_recents_path(Some(home.join("gui-recents.json")));
-                c.empty.welcome = first_run(&home);
+                c.empty.welcome = start::is_first(&home);
                 c
             },
             net,
@@ -479,7 +466,6 @@ impl App {
             paste_queue: VecDeque::new(),
             paste_held: None,
             exists: HashMap::new(),
-            hover_tip: None,
             clipboard: None,
             #[cfg(test)]
             test_clipboard: None,
@@ -488,6 +474,7 @@ impl App {
             home,
             ime_fix: ime::CommitKey::default(),
             system_dark: None,
+            look: None,
             resize_streak: None,
             base_font: 13.0,
             first_frame: true,
@@ -1002,6 +989,7 @@ impl App {
         let resolved = self.chrome.theme(&self.state).clone();
         let focus_key = self.focused_key();
         let now = Instant::now();
+        self.card_makes_way();
         let Some(mut r) = self.r.take() else { return };
         // Panes.
         let mut held = false;
@@ -1125,7 +1113,7 @@ impl App {
             let t = now + Duration::from_secs(1);
             self.redraw_at = Some(self.redraw_at.map_or(t, |x| x.min(t)));
         }
-        // Core layer: placeholder, dividers, dimming, hints, tooltip.
+        // Core layer: placeholder, dividers, dimming, hints.
         let s = self.scale();
         self.core_batch.insts.clear();
         {
@@ -1142,7 +1130,7 @@ impl App {
                 );
             }
         }
-        // Dimming of inactive panes, hints and the tooltip go on top of the panes.
+        // Dimming of inactive panes and hints go on top of the panes.
         let mut over = std::mem::take(&mut self.over_batch.insts);
         over.clear();
         let cell = r.glyphs.fonts.cell;
@@ -1177,22 +1165,6 @@ impl App {
             }
             self.draw_hints(&mut p, cell, &resolved);
             self.draw_copy_mode(&mut p, cell, &resolved);
-            if let Some(tip) = &self.hover_tip {
-                let (tw, th) = p.measure(tip, 11.0, ui::Weight::Regular);
-                let (mx, my) = (self.mouse.0 / s, self.mouse.1 / s);
-                let rect = Rect::new(mx + 12.0, my + 16.0, tw + 12.0, th + 6.0);
-                p.shadow(rect, 5.0, 8.0, resolved.shadow);
-                p.rect(rect, 5.0, resolved.surface);
-                p.border(rect, 5.0, 1.0, resolved.hairline);
-                p.text(
-                    rect.x + 6.0,
-                    rect.y + 3.0,
-                    tip,
-                    11.0,
-                    ui::Weight::Regular,
-                    resolved.text_muted,
-                );
-            }
         }
         self.over_batch.insts = over;
         // Chrome.
@@ -1201,6 +1173,7 @@ impl App {
             let mut p = UiPainter::new(&mut r.glyphs, &mut self.chrome_batch.insts, s);
             let l = self.chrome_layout;
             self.chrome.empty.hold = self.copy.is_some() || self.hints.is_some();
+            self.chrome.empty.notice = self.chrome.toast.rect();
             self.chrome.draw(&mut p, &self.ui_in, &self.state, &l)
         };
         self.core_batch.mark_all();
@@ -1517,6 +1490,7 @@ impl App {
         self.frame_interval = Duration::from_micros(1_000_000_000 / hz as u64);
         self.r = Some(r);
         self.system_dark = window.theme().map(|t| t == winit::window::Theme::Dark);
+        self.first_look();
         self.window = Some(window);
         self.read_system_a11y();
         self.apply_locale();
@@ -1829,7 +1803,7 @@ impl App {
                 self.mouse_moved();
             }
             WindowEvent::CursorLeft { .. } => {
-                self.hover_tip = None;
+                self.chrome.in_pane = None;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.mouse_button(state == ElementState::Pressed, button)

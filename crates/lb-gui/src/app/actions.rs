@@ -204,6 +204,7 @@ impl App {
         if self.trace.on {
             eprintln!("lb-trace action {name} {args}");
         }
+        self.chrome.empty.used(name);
         let focus = self.state.focus.clone();
         match name {
             "split.right" | "split.below" | "split.left" | "split.above" => {
@@ -335,6 +336,11 @@ impl App {
                     self.load_palette_sources();
                 }
             }
+            "palette.keys" => {
+                self.state.overlays.palette = true;
+                self.chrome.finder.show_keys();
+                self.load_palette_sources();
+            }
             "activity.toggle" => self.toggle_overlay(Overlay::Activity),
             "agents.overview" => {
                 self.toggle_overlay(Overlay::Agents);
@@ -452,6 +458,7 @@ impl App {
                 self.calls.insert(id, Pending::Reload);
             }
             "config.edit" => self.edit_config(&args),
+            "welcome.open" => self.chrome.empty.ask(),
             "welcome.close" => self.chrome.empty.welcome = false,
             "server.log" => match newest_log(&self.home) {
                 Some(path) => self.open_file(&path.to_string_lossy(), None, None),
@@ -1470,12 +1477,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         assert_eq!(newest_log(home), None);
-        assert!(crate::app::first_run(home));
-        assert!(crate::app::first_run(&home.join("missing")));
+        assert!(crate::app::start::is_first(home));
+        assert!(crate::app::start::is_first(&home.join("missing")));
         let start = home.join("server.log");
         std::fs::write(&start, "x").unwrap();
         assert_eq!(newest_log(home), Some(start.clone()));
-        assert!(!crate::app::first_run(home));
+        assert!(!crate::app::start::is_first(home));
         let log = home.join("logs/ladybirdd.log");
         std::fs::create_dir(home.join("logs")).unwrap();
         std::fs::write(&log, "y").unwrap();

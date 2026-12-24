@@ -1,6 +1,10 @@
 //! What the window shows when there is no pane to show: no session left, the server still
-//! starting, or no server at all. And, once ever, a small card in the first window that names
-//! the few things worth knowing. Every row is a button and shows its key.
+//! starting, or no server at all. And, in the first window ever, a small card that names the few
+//! things worth knowing. Every row is a button and shows its key.
+//!
+//! The card goes away by itself: a row leaves when its action was used, by whatever way, and the
+//! card with its last row, or as soon as a program prints where it stands (app/start.rs). It
+//! comes back only when somebody asks for it (`welcome.open`).
 
 use super::Ctx;
 use super::data;
@@ -18,13 +22,23 @@ const CARD_PAD: f32 = 16.0;
 /// Starting takes a moment: only say so when it takes longer.
 const QUIET: f64 = 0.4;
 
-/// The first window's tips: (what it does, action).
-const TIPS: &[(K, &str)] = &[
+/// The card's rows: what it does, and the action.
+const STEPS: [(K, &str); 4] = [
     (K::EmTipPalette, "palette.open"),
     (K::EmTipSplit, "split.right"),
-    (K::EmTipSessions, "session.picker"),
+    (K::ActNextAgent, "agents.next"),
     (K::EmTipSettings, "settings.open"),
 ];
+
+/// The row that somebody who used this action does not need any more.
+fn step_of(action: &str) -> Option<usize> {
+    let same = match action {
+        "palette.keys" => "palette.open",
+        a if a.starts_with("split.") => "split.right",
+        a => a,
+    };
+    STEPS.iter().position(|(_, a)| *a == same)
+}
 
 /// Offered when nothing is open.
 const START: &[(K, &str)] = &[
@@ -36,10 +50,16 @@ const START: &[(K, &str)] = &[
 
 #[derive(Default)]
 pub struct EmptyView {
-    /// Show the first-run card.
+    /// Show the card.
     pub welcome: bool,
+    /// Somebody asked for it: it stays over text until it is closed or used up.
+    asked: bool,
+    /// Rows whose action was used.
+    used: [bool; STEPS.len()],
     /// Copy mode or quick select shows its keys in the same corner: the card waits.
     pub hold: bool,
+    /// Where a notice stands: the card waits when it is in the way.
+    pub notice: Option<Rect>,
     /// When the window became empty.
     since: Option<f64>,
     rect: Option<Rect>,
@@ -78,6 +98,33 @@ impl EmptyView {
     /// The card or the buttons, for mouse capture.
     pub fn rect(&self) -> Option<Rect> {
         self.rect
+    }
+
+    /// Where the card stands, if text below it makes it go.
+    pub fn makes_way(&self) -> Option<Rect> {
+        self.rect.filter(|_| self.welcome && !self.asked)
+    }
+
+    /// `welcome.open`: the whole card, or away with it when that is what is there.
+    pub fn ask(&mut self) {
+        self.asked = !(self.asked && self.welcome && self.rect.is_some());
+        self.welcome = self.asked;
+        self.used = Default::default();
+    }
+
+    /// An action ran: its row has done its part.
+    pub fn used(&mut self, action: &str) {
+        if self.welcome
+            && let Some(i) = step_of(action)
+        {
+            self.used[i] = true;
+            self.welcome = self.used.contains(&false);
+        }
+    }
+
+    fn steps(&self) -> Vec<(K, &'static str)> {
+        let left = STEPS.iter().zip(self.used).filter(|(_, used)| !used);
+        left.map(|(s, _)| *s).collect()
     }
 
     pub fn draw(&mut self, cx: &mut Ctx, ws: Rect) {
@@ -172,28 +219,38 @@ impl EmptyView {
         }
     }
 
-    /// The first-run card, bottom right. Gone for good with its close button.
+    /// The card, bottom right.
     fn draw_card(&mut self, cx: &mut Ctx, ws: Rect) {
+        const HEAD: f32 = 40.0;
+        const EDGE: f32 = 16.0;
         let t = cx.t;
+        let steps = self.steps();
         let note = i18n::t(K::EmTipKeep);
         let inner = CARD_W - 2.0 * CARD_PAD;
-        let lines = cx.m.wrap(cx.p, note, FONT_SM, Weight::Regular, inner, 2);
-        let h = 44.0 + TIPS.len() as f32 * ROW + 8.0 + lines.len() as f32 * 16.0 + 12.0;
-        // Never in the way of a small window.
-        if ws.w < CARD_W * 1.5 || ws.h < h * 1.5 {
+        let mut lines = cx.m.wrap(cx.p, note, FONT_SM, Weight::Regular, inner, 4);
+        let body = HEAD + steps.len() as f32 * ROW;
+        let height = |lines: usize| match lines {
+            0 => body + 8.0,
+            n => body + 8.0 + n as f32 * 16.0 + 14.0,
+        };
+        let mut h = height(lines.len());
+        // Never in the way of a small window, unless somebody asked for it.
+        if !self.asked && (ws.w < CARD_W * 1.5 || ws.h < h * 1.5) {
             return;
         }
-        let r = Rect::new(
-            ws.right() - 16.0 - CARD_W,
-            ws.bottom() - 16.0 - h,
-            CARD_W,
-            h,
-        )
-        .snap();
+        if ws.h < h + 2.0 * EDGE {
+            lines.clear();
+            h = height(0);
+        }
+        let w = CARD_W.min(ws.w - 2.0 * EDGE);
+        let r = Rect::new(ws.right() - EDGE - w, ws.bottom() - EDGE - h, w, h).snap();
+        if self.notice.is_some_and(|n| n.overlaps(r)) {
+            return;
+        }
         self.rect = Some(r);
         widgets::panel(cx.p, r, t);
         let lh = cx.m.line_h(cx.p, FONT, Weight::Medium);
-        let head = Rect::new(r.x + CARD_PAD, r.y + 8.0, inner, 28.0);
+        let head = Rect::new(r.x + CARD_PAD, r.y + 8.0, w - 2.0 * CARD_PAD, 28.0);
         cx.p.text(
             head.x,
             head.center_v(lh),
@@ -207,8 +264,8 @@ impl EmptyView {
             self.welcome = false;
             cx.out.push(Intent::Redraw);
         }
-        let col = Rect::new(r.x + 4.0, r.y + 40.0, r.w - 8.0, TIPS.len() as f32 * ROW);
-        rows(cx, col, TIPS);
+        let col = Rect::new(r.x + 4.0, r.y + HEAD, r.w - 8.0, body - HEAD);
+        rows(cx, col, &steps);
         let mut y = col.bottom() + 8.0;
         for (a, b) in lines {
             cx.m.draw_fit(
@@ -280,7 +337,7 @@ impl EmptyView {
         let list = |l: &[(K, &'static str)]| l.iter().map(|(k, a)| (i18n::t(*k), *a)).collect();
         if st.focus.is_some() {
             self.rect.filter(|_| self.welcome)?;
-            let mut actions: Vec<_> = list(TIPS);
+            let mut actions: Vec<_> = list(&self.steps());
             actions.push((i18n::t(K::Dismiss), "welcome.close"));
             let text = format!("{}. {}", i18n::t(K::EmWelcome), i18n::t(K::EmTipKeep));
             return Some((text, actions));
@@ -364,29 +421,129 @@ mod tests {
         assert!(p.has_text("Open the server log"));
     }
 
+    /// Is the card there, and its rows from the top.
+    fn card(ch: &mut Chrome, st: &AppState) -> (bool, Vec<&'static str>) {
+        let (p, _) = frame(ch, st, &at(0.1));
+        let mut rows: Vec<_> = STEPS
+            .iter()
+            .filter_map(|(k, _)| Some((p.text_pos(i18n::t(*k))?.1, i18n::t(*k))))
+            .collect();
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let shown = p.has_text("Getting started");
+        assert_eq!(shown, ch.empty.rect().is_some());
+        (shown, rows.into_iter().map(|(_, s)| s).collect())
+    }
+
     #[test]
     fn the_first_window_shows_its_card_until_dismissed() {
         let st = fixture();
         let mut ch = Chrome::default();
-        let (p, _) = frame(&mut ch, &st, &at(0.0));
-        assert!(!p.has_text("Good to know"), "never by default");
+        assert!(!card(&mut ch, &st).0, "never by default");
         ch.empty.welcome = true;
-        let (p, _) = frame(&mut ch, &st, &at(0.1));
-        assert!(p.has_text("Good to know") && p.has_text("Split this pane"));
+        let all = [
+            "Find any action or setting",
+            "Split this pane",
+            "Go to waiting agent",
+            "Change theme, font or language",
+        ];
+        assert_eq!(card(&mut ch, &st), (true, all.to_vec()));
+        // Something else needs the corner: it waits.
         ch.empty.hold = true;
-        let (p, _) = frame(&mut ch, &st, &at(0.1));
-        assert!(!p.has_text("Good to know") && ch.empty.rect().is_none());
+        assert!(!card(&mut ch, &st).0);
         ch.empty.hold = false;
-        let (p, _) = frame(&mut ch, &st, &at(0.1));
-        assert!(p.has_text("Good to know"));
+        assert!(card(&mut ch, &st).0);
         let r = ch.empty.rect().unwrap();
+        ch.empty.notice = Some(Rect::new(r.x + 40.0, r.bottom() - 20.0, 200.0, 40.0));
+        assert!(!card(&mut ch, &st).0);
+        ch.empty.notice = Some(Rect::new(r.x - 200.0, r.y, 180.0, 40.0));
+        assert!(card(&mut ch, &st).0);
         let click = Input {
             mouse: (r.right() - 20.0, r.y + 20.0),
             clicked: true,
             ..at(0.2)
         };
         frame(&mut ch, &st, &click);
-        let (p, _) = frame(&mut ch, &st, &at(0.3));
-        assert!(!p.has_text("Good to know"));
+        assert!(!card(&mut ch, &st).0);
+    }
+
+    #[test]
+    fn a_notice_stands_beside_the_card() {
+        let st = fixture();
+        let mut ch = Chrome::default();
+        ch.empty.welcome = true;
+        let long = "a notice of several words that needs most of its room ".repeat(2);
+        ch.toast.note(long);
+        for (w, beside) in [(1000.0, true), (700.0, false)] {
+            let win = Rect::new(0.0, 0.0, w, 700.0);
+            for time in [0.1, 0.2] {
+                let l = ch.layout(win, &st);
+                let hold = ch.toast.rect();
+                ch.empty.notice = hold;
+                ch.draw(&mut Recorder::default(), &at(time), &st, &l);
+            }
+            let notice = ch.toast.rect().unwrap();
+            assert!(notice.x >= 0.0 && notice.right() <= w);
+            match ch.empty.rect() {
+                Some(card) => assert!(beside && !card.overlaps(notice), "{card:?} {notice:?}"),
+                // No room for both: the card waits, and the notice is in the middle.
+                None => assert!(!beside && (notice.x - (w - notice.w) / 2.0).abs() <= 1.0),
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_leaves_with_its_first_use_and_the_card_with_the_last_row() {
+        let st = fixture();
+        let mut ch = Chrome::default();
+        ch.empty.used("split.right");
+        ch.empty.welcome = true;
+        assert_eq!(card(&mut ch, &st).1.len(), 4);
+        let tall = ch.empty.rect().unwrap();
+        // Any way to split is a way to split; an action without a row changes nothing.
+        ch.empty.used("split.below");
+        ch.empty.used("tab.new");
+        let (_, rows) = card(&mut ch, &st);
+        assert!(rows.len() == 3 && !rows.contains(&"Split this pane"));
+        let short = ch.empty.rect().unwrap();
+        assert_eq!((short.h, short.bottom()), (tall.h - ROW, tall.bottom()));
+        ch.empty.used("palette.keys");
+        ch.empty.used("agents.next");
+        assert_eq!(card(&mut ch, &st).1, ["Change theme, font or language"]);
+        ch.empty.used("settings.open");
+        assert!(!card(&mut ch, &st).0);
+    }
+
+    #[test]
+    fn asked_for_the_card_is_whole_and_stays_over_text() {
+        let st = fixture();
+        let mut ch = Chrome::default();
+        ch.empty.welcome = true;
+        card(&mut ch, &st);
+        assert!(ch.empty.makes_way().is_some());
+        ch.empty.used("split.right");
+        ch.empty.ask();
+        assert_eq!(card(&mut ch, &st).1.len(), 4);
+        assert_eq!(ch.empty.makes_way(), None);
+        // Again: away with it, and back.
+        ch.empty.ask();
+        assert!(!card(&mut ch, &st).0);
+        ch.empty.ask();
+        assert!(card(&mut ch, &st).0);
+        // A small window shows it only to somebody who asked, and all of it is inside.
+        for (w, h) in [(400.0, 260.0), (280.0, 240.0)] {
+            let win = Rect::new(0.0, 0.0, w, h);
+            for asked in [false, true] {
+                ch.empty.asked = asked;
+                let l = ch.layout(win, &st);
+                ch.draw(&mut Recorder::default(), &at(0.3), &st, &l);
+                let r = ch.empty.rect();
+                assert_eq!(r.is_some(), asked, "{w} x {h}");
+                if let Some(r) = r {
+                    let ws = l.workspace;
+                    assert!(r.x >= ws.x && r.right() <= ws.right(), "{r:?} in {ws:?}");
+                    assert!(r.y >= ws.y && r.bottom() <= ws.bottom(), "{r:?} in {ws:?}");
+                }
+            }
+        }
     }
 }

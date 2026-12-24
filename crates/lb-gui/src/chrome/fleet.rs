@@ -10,6 +10,7 @@ mod files;
 
 use super::agents::pill;
 use super::style::*;
+use super::tip::Hint;
 use super::widgets::{self, ButtonKind, ListState, hit};
 use super::{Ctx, data};
 use crate::i18n::{self, K};
@@ -719,6 +720,11 @@ impl FleetView {
                 let h = hit(cx.input, br);
                 if on && let Some(f) = widgets::state_fill(t, h) {
                     cx.p.rect(br, RADIUS_SM, f);
+                    let (name, key) = match b {
+                        Btn::Prev => (K::FlPrev, "left"),
+                        _ => (K::FlNext, "right"),
+                    };
+                    cx.explain(br, i18n::t(name), Hint::Keys(key));
                 }
                 let sw = cx.m.width(cx.p, sign, FONT_LG, Weight::Regular);
                 let sh = cx.m.line_h(cx.p, FONT_LG, Weight::Regular);

@@ -40,10 +40,10 @@ All functions live on the global `ladybird` table:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `theme` | string | `"Ladybird Night"` | Active theme name (built-in or from themes/*.json). |
+| `theme` | string | `"Ladybird Night"` | Theme (built-in or from themes/*.json). Setting it turns follow_system_appearance off, unless that is set too. |
 | `theme_dark` | string | `"Ladybird Night"` | Dark theme used when follow_system_appearance is true. |
 | `theme_light` | string | `"Ladybird Day"` | Light theme used when follow_system_appearance is true. |
-| `follow_system_appearance` | bool | `false` | Switch automatically between theme_light and theme_dark with system appearance. |
+| `follow_system_appearance` | bool | `true` | Switch between theme_light and theme_dark with the system's appearance. Off once theme is set. |
 | `font.family` | string | `"Menlo"` | Primary monospace font family (defaults to "Menlo" on macOS, "monospace" elsewhere). |
 | `font.size` | number | `13` | Font size in logical points (range 4..=96). |
 | `font.fallback` | list of strings | `{}` | Fallback font families tried before built-ins (stored in settings.font_fallback). |
@@ -138,6 +138,8 @@ A command typed with a leading space is never recorded.
 | `layouts.open` | Workspace layouts: preview, open, save, rename, delete |
 | `layouts.save` | Save the session as a layout |
 | `palette.open` | Command palette |
+| `palette.keys` | Keyboard shortcuts: the palette with only the actions that have keys |
+| `welcome.open` | Getting started: the card of the first window; again: close it |
 | `activity.toggle` | Activity list |
 | `sidebar.toggle` | Sidebar |
 | `settings.open` | Settings |

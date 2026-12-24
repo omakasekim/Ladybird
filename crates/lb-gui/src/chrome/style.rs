@@ -50,6 +50,7 @@ pub trait RectExt {
     fn take_top(self, h: f32) -> (Rect, Rect);
     fn take_bottom(self, h: f32) -> (Rect, Rect);
     fn center_v(self, h: f32) -> f32;
+    fn overlaps(self, o: Rect) -> bool;
     fn snap(self) -> Rect;
 }
 
@@ -103,6 +104,9 @@ impl RectExt for Rect {
     /// y that vertically centres something of height `h`.
     fn center_v(self, h: f32) -> f32 {
         (self.y + (self.h - h) * 0.5).round()
+    }
+    fn overlaps(self, o: Rect) -> bool {
+        self.x < o.right() && o.x < self.right() && self.y < o.bottom() && o.y < self.bottom()
     }
     fn snap(self) -> Rect {
         Rect::new(

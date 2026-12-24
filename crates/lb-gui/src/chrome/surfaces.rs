@@ -50,6 +50,15 @@ impl Surface {
     }
 }
 
+/// The pointer rests at this place, so long that its tip is there.
+fn resting(name: &'static str, at: (f32, f32), change: impl FnOnce(&mut AppState)) -> Surface {
+    let mut s = surface(name, change);
+    for f in &mut s.frames {
+        f.mouse = at;
+    }
+    s
+}
+
 fn still(time: f64) -> Input {
     Input {
         mouse: (-1e6, -1e6),
@@ -199,6 +208,12 @@ pub fn all() -> Vec<Surface> {
     };
     vec![
         surface("tabbar", |_| {}),
+        resting("tab-tip", (340.0, 18.0), |st| {
+            if let Some(sv) = st.servers.get_mut("local") {
+                sv.sessions[0].tabs[1].title = "move the importer to the new table format".into();
+            }
+        }),
+        resting("badge-tip", (690.0, 18.0), |_| {}),
         surface("sidebar", |st| {
             st.sidebar_open = true;
             st.status_bar = true;

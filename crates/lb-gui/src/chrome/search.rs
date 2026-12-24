@@ -3,6 +3,7 @@
 use super::Ctx;
 use super::style::*;
 use super::text::Measurer;
+use super::tip::Hint;
 use super::widgets::{Edit, TextInput, hit, icon_button, state_fill};
 use crate::i18n::{self, K};
 use crate::model::{Intent, SearchView};
@@ -170,6 +171,9 @@ impl SearchField {
             );
         }
 
+        if let Some(r) = all_r {
+            cx.explain(r, i18n::t(K::ActFindAll), Hint::Action("search.open"));
+        }
         if let Some(r) = all_r
             && text_toggle(cx.p, cx.m, cx.input, r, all, false, cx.t)
         {
@@ -179,6 +183,7 @@ impl SearchField {
             });
         }
         if let Some((case_r, regex_r)) = toggles {
+            explain_toggles(cx, regex_r, case_r);
             if text_toggle(cx.p, cx.m, cx.input, regex_r, ".*", self.regex, cx.t) {
                 self.regex = !self.regex;
                 query_changed = true;
@@ -189,6 +194,8 @@ impl SearchField {
             }
         }
         if let Some((next_r, prev_r)) = arrows {
+            cx.explain(prev_r, i18n::t(K::FindPrev), Hint::Keys("enter"));
+            cx.explain(next_r, i18n::t(K::FindNext), Hint::Keys("shift+enter"));
             if text_button(cx.p, cx.m, cx.input, prev_r, "↑", cx.t.text_muted, cx.t) {
                 cx.out.push(Intent::SearchStep(-1));
             }
@@ -244,6 +251,12 @@ fn fmt_ratio(buf: &mut [u8; 48], current: usize, total: usize) -> &str {
         cur.position() as usize
     };
     std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+/// `.*` and `Aa` in words, here and in the search of all panes.
+pub(super) fn explain_toggles(cx: &mut Ctx, regex: Rect, case: Rect) {
+    cx.explain(regex, i18n::t(K::PhPatRegex), Hint::None);
+    cx.explain(case, i18n::t(K::FindCase), Hint::None);
 }
 
 pub(super) fn text_toggle(
@@ -330,6 +343,7 @@ mod tests {
             keys,
             window: Rect::new(0., 0., 1000., 700.),
             redraw_in: None,
+            tip: None,
         };
         field.draw(&mut cx, sv, pane, false);
         assert_eq!(rec.clip_depth, 0);

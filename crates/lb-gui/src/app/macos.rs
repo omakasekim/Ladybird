@@ -119,7 +119,7 @@ fn fixed(key: &str, cmd: bool, ctrl: bool, alt: bool) -> Option<KeyEquiv> {
     chord_equiv(key, cmd, ctrl, alt, false)
 }
 
-/// The complete menu bar: Ladybird, Shell, Edit, View, Window, Help.
+/// The complete menu bar: Ladybird, Shell, Edit, View, Agents, Window, Help.
 /// `keys(action)` returns the key equivalent of an action's single-chord binding, if any
 /// (sequences like `ctrl+a d` cannot be menu equivalents and come back `None`).
 pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
@@ -171,6 +171,7 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
             title: "Shell".into(),
             items: vec![
                 act("New Tab", "tab.new"),
+                act("New Tab on Host\u{2026}", "domain.pick"),
                 act("New Session", "session.new"),
                 None,
                 act("Split Right", "split.right"),
@@ -201,6 +202,7 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
                 None,
                 act("Find\u{2026}", "search.open"),
                 act("Find in All Panes\u{2026}", "search.all"),
+                act("Command History\u{2026}", "history.open"),
                 act("Open Link or File\u{2026}", "hints.open"),
                 None,
                 act("Clear", "clear"),
@@ -212,7 +214,6 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
                 act("Command Palette", "palette.open"),
                 act("Sessions", "session.picker"),
                 act("Sidebar", "sidebar.toggle"),
-                act("Activity", "activity.toggle"),
                 None,
                 act("Zoom Pane", "pane.zoom"),
                 act("Resize Panes", "mode.enter"),
@@ -223,6 +224,17 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
                 None,
                 act("Previous Command", "block.prev"),
                 act("Next Command", "block.next"),
+            ],
+        },
+        MenuSection {
+            title: "Agents".into(),
+            items: vec![
+                act("Go to Waiting Agent", "agents.next"),
+                act("Overview", "agents.overview"),
+                act("Activity", "activity.toggle"),
+                None,
+                act("Review Worktrees\u{2026}", "review.open"),
+                act("Fleets", "fleet.open"),
             ],
         },
         MenuSection {
@@ -254,7 +266,8 @@ pub fn menu_spec(keys: &dyn Fn(&str) -> Option<KeyEquiv>) -> Vec<MenuSection> {
             title: "Help".into(),
             items: vec![
                 act("Search Actions\u{2026}", "palette.open"),
-                act("Edit init.lua", "config.edit"),
+                act("Keyboard Shortcuts", "palette.keys"),
+                act("Getting Started", "welcome.open"),
             ],
         },
     ]
@@ -749,6 +762,14 @@ mod tests {
         "layouts.open",
         "layouts.save",
         "close.undo",
+        "domain.pick",
+        "history.open",
+        "agents.next",
+        "agents.overview",
+        "review.open",
+        "fleet.open",
+        "palette.keys",
+        "welcome.open",
     ];
 
     fn mac_keys(action: &str) -> Option<KeyEquiv> {
@@ -772,7 +793,9 @@ mod tests {
         let titles: Vec<_> = spec.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(
             titles,
-            ["Ladybird", "Shell", "Edit", "View", "Window", "Help"]
+            [
+                "Ladybird", "Shell", "Edit", "View", "Agents", "Window", "Help"
+            ]
         );
         for s in &spec {
             assert!(s.items.iter().flatten().count() > 0, "{} is empty", s.title);

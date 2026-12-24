@@ -512,6 +512,7 @@ mod tests {
                 keys: true,
                 window: WINDOW,
                 redraw_in: None,
+                tip: None,
             };
             v.draw(&mut cx, opened);
         }

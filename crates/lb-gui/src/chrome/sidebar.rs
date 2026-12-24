@@ -632,6 +632,7 @@ mod tests {
             keys: true,
             window: Rect::new(0.0, 0.0, 1000.0, 800.0),
             redraw_in: None,
+            tip: None,
         };
         sb.draw(&mut cx, Rect::new(0.0, 36.0, SIDEBAR_W, 764.0));
         (p, out)

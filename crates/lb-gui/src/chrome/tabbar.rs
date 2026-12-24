@@ -4,6 +4,7 @@
 
 use super::data;
 use super::style::*;
+use super::tip::{Hint, Tip};
 use super::widgets::{self, Edit, TextInput, hit, state_fill};
 use super::{ChromeLayout, Ctx};
 use crate::i18n::{self, K};
@@ -11,12 +12,10 @@ use crate::model::ServerView;
 use crate::model::{Intent, Overlay};
 use crate::theme::{mix, with_alpha};
 use crate::ui::{Icon, Input, Painter, Rect, Rgba, Weight};
-use lb_proto::model::Session;
-use lb_proto::model::StatusState;
+use lb_proto::model::{Session, StatusState, Tab};
 use serde_json::json;
 
 const DRAG_SLOP: f32 = 4.0;
-const TOOLTIP_DELAY: f64 = 0.6;
 const PULSE_PERIOD: f64 = 1.6;
 const GAP: f32 = 4.0;
 /// Overflowing tabs keep this width and the strip scrolls (wide enough for "build 12" plus
@@ -52,7 +51,6 @@ pub struct TabBar {
     rename: Option<Rename>,
     /// A move we sent that the server has not reflected yet: (tab id, index, sent at).
     pending: Option<(String, usize, f64)>,
-    hover: Option<(usize, f64)>,
     /// Horizontal scroll offset of the tab strip in logical px (>= 0).
     scroll: f32,
     /// Accumulated fractional wheel / edge-drag scroll delta (snapped to `GRID`).
@@ -130,7 +128,6 @@ struct TabRow<'a> {
 #[derive(Default)]
 struct TabAcc {
     any_working: bool,
-    hovered_now: Option<usize>,
     /// (tab id, new title); an empty tab id means cancelled.
     finish_rename: Option<(String, String)>,
 }
@@ -222,6 +219,7 @@ impl TabBar {
             let r = Rect::new(left, cy - 14.0, plus_w, 28.0);
             self.hot.push(r);
             self.rects.clear();
+            cx.explain(r, i18n::t(K::ActNewSession), Hint::Action("session.new"));
             if widgets::icon_button(cx.p, input, r, Icon::Plus, t.text_muted, t) {
                 cx.out.push(Intent::Action {
                     name: "session.new".into(),
@@ -311,6 +309,7 @@ impl TabBar {
         };
         let plus = Rect::new(after, cy - 14.0, plus_w, 28.0);
         self.hot.push(plus);
+        cx.explain(plus, i18n::t(K::ActNewTab), Hint::Action("tab.new"));
         if widgets::icon_button(cx.p, input, plus, Icon::Plus, t.text_muted, t) {
             cx.out.push(Intent::Action {
                 name: "tab.new".into(),
@@ -321,8 +320,6 @@ impl TabBar {
         if acc.any_working {
             cx.want_redraw_in(0.1);
         }
-
-        self.draw_hover_tooltip(cx, sv, session, strip, acc.hovered_now);
     }
 
     /// Display order (an in-flight move), scroll (session switch, wheel, edge auto-scroll while
@@ -455,10 +452,9 @@ impl TabBar {
         self.hot.push(vis_r);
         let is_active = row.active == Some(tab.id.as_str());
         let h = hit(input, vis_r);
+        let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
         let free = self.drag.as_ref().is_none_or(|d| !d.active);
-        if h.hover && free {
-            acc.hovered_now = Some(ti);
-        }
+        let over_close = close_r.contains(input.mouse);
 
         if is_active || is_dragged {
             cx.p.rect(r, RADIUS_SM, t.bg);
@@ -484,8 +480,6 @@ impl TabBar {
                 widgets::dot(cx.p, r.right() - 16.0, r.y + r.h * 0.5, 5.0, t.accent, None);
             }
         }
-
-        let close_r = Rect::new(r.right() - 24.0, r.y + 6.0, 16.0, 16.0);
 
         if editing_this {
             let field_r = Rect::new(x - 4.0, r.y + 4.0, r.right() - x, r.h - 8.0);
@@ -520,16 +514,13 @@ impl TabBar {
             } else {
                 (t.text_muted, Weight::Regular)
             };
-            cx.m.draw_fit(
-                cx.p,
-                x,
-                r.center_v(lh),
-                title,
-                FONT_SM,
-                weight,
-                color,
-                close_r.x - x - 2.0,
-            );
+            let room = close_r.x - x - 2.0;
+            let y = r.center_v(lh);
+            cx.m.draw_fit(cx.p, x, y, title, FONT_SM, weight, color, room);
+            if h.hover && free && !over_close {
+                let cut = cx.m.width(cx.p, title, FONT_SM, weight) > room;
+                cx.tip = Some(tab_tip(row.sv, tab, vis_r, cut.then_some(title)));
+            }
             if h.hover
                 && free
                 && widgets::icon_button_sized(
@@ -551,7 +542,7 @@ impl TabBar {
         }
 
         // Press: focus and arm a drag. Double press: rename inline.
-        if h.clicked && !editing_this && !close_r.contains(input.mouse) {
+        if h.clicked && !editing_this && !over_close {
             if input.double {
                 self.rename = Some(Rename {
                     server: row.sv.id.clone(),
@@ -642,49 +633,6 @@ impl TabBar {
         }
     }
 
-    /// Tooltip with `repo · branch` (+ dirty dot) after a short hover.
-    fn draw_hover_tooltip(
-        &mut self,
-        cx: &mut Ctx,
-        sv: &ServerView,
-        session: &Session,
-        strip: Rect,
-        hovered_now: Option<usize>,
-    ) {
-        let input = cx.input;
-        match (hovered_now, self.hover) {
-            (Some(i), Some((j, _))) if i == j => {}
-            (Some(i), _) => self.hover = Some((i, input.time)),
-            (None, _) => self.hover = None,
-        }
-        if let Some((ti, since)) = self.hover
-            && self.rename.is_none()
-        {
-            let waited = input.time - since;
-            let git = session.tabs[ti]
-                .active_pane
-                .as_deref()
-                .and_then(|id| sv.panes.get(id))
-                .and_then(|p| p.git.as_ref());
-            if let Some(g) = git {
-                if waited < TOOLTIP_DELAY {
-                    cx.want_redraw_in((TOOLTIP_DELAY - waited) as f32 + 0.01);
-                } else if let Some(pos) = self.order.iter().position(|&o| o == ti) {
-                    self.scratch.clear();
-                    self.scratch.push_str(&g.repo);
-                    if let Some(b) = &g.branch {
-                        self.scratch.push_str(" · ");
-                        self.scratch.push_str(b);
-                    }
-                    let anchor = clip_x(self.rects[pos], strip).unwrap_or(self.rects[pos]);
-                    let s = std::mem::take(&mut self.scratch);
-                    draw_tooltip(cx, anchor, &s, g.dirty);
-                    self.scratch = s;
-                }
-            }
-        }
-    }
-
     /// The needs-you badge (or a quiet bell when nothing needs you). Returns its left edge.
     fn draw_badge(&mut self, cx: &mut Ctx, right: f32, cy: f32) -> f32 {
         let t = cx.t;
@@ -696,6 +644,7 @@ impl TabBar {
         if count == 0 {
             let r = Rect::new(right - 28.0, cy - 14.0, 28.0, 28.0);
             self.hot.push(r);
+            cx.explain(r, i18n::t(K::ActActivity), Hint::Action("activity.toggle"));
             if widgets::icon_button(cx.p, cx.input, r, Icon::Bell, t.text_faint, t) {
                 cx.out.push(toggle);
             }
@@ -709,6 +658,14 @@ impl TabBar {
         let r = Rect::new(right - w, cy - 11.0, w, 22.0);
         self.hot.push(r);
         let h = hit(cx.input, r);
+        if h.hover {
+            let mut tip =
+                Tip::new(r).line(i18n::t(K::ActActivity), Hint::Action("activity.toggle"));
+            if super::sidebar::next_waiting(cx.state).is_some() {
+                tip = tip.line(i18n::t(K::ActNextAgent), Hint::Action("agents.next"));
+            }
+            cx.tip = Some(tip);
+        }
         let fill = if h.pressed {
             mix(t.accent, t.text, 0.15)
         } else if h.hover {
@@ -737,6 +694,30 @@ impl TabBar {
     }
 }
 
+/// What a tab has no room for: its whole title when it is `cut`, what its dot means, and the
+/// repository and branch of its pane.
+fn tab_tip(sv: &ServerView, tab: &Tab, at: Rect, cut: Option<&str>) -> Tip {
+    let mut tip = Tip::new(at);
+    if let Some(title) = cut {
+        tip = tip.line(title, Hint::None);
+    }
+    if let Some(p) = data::loudest_pane(tab, sv) {
+        let state = i18n::status(p.status.state);
+        tip = tip.line(format!("{} · {state}", data::pane_name(p)), Hint::None);
+    }
+    let pane = tab.active_pane.as_deref().and_then(|id| sv.panes.get(id));
+    if let Some(g) = pane.and_then(|p| p.git.as_ref()) {
+        let mut s = g.repo.clone();
+        let dirty = g.dirty.then(|| i18n::t(K::Uncommitted));
+        for part in g.branch.as_deref().into_iter().chain(dirty) {
+            s.push_str(" · ");
+            s.push_str(part);
+        }
+        tip = tip.line(s, Hint::None);
+    }
+    tip
+}
+
 fn draw_mode_pill(cx: &mut Ctx, right: f32, cy: f32, mode: &str) -> f32 {
     let t = cx.t;
     let (w, lh) = cx.m.measure(cx.p, mode, FONT_XS, Weight::Medium);
@@ -753,39 +734,6 @@ fn draw_mode_pill(cx: &mut Ctx, right: f32, cy: f32, mode: &str) -> f32 {
         t.text,
     );
     r.x
-}
-
-fn draw_tooltip(cx: &mut Ctx, anchor: Rect, text: &str, dirty: bool) {
-    let t = cx.t;
-    let (w, lh) = cx.m.measure(cx.p, text, FONT_SM, Weight::Regular);
-    let extra = if dirty { DOT + 8.0 } else { 0.0 };
-    let r = Rect::new(
-        anchor.x.max(cx.window.x + 4.0),
-        anchor.bottom() + 8.0,
-        (w + 20.0 + extra).round(),
-        24.0,
-    );
-    cx.p.shadow(r, RADIUS_SM, 12.0, t.shadow);
-    cx.p.rect(r, RADIUS_SM, t.surface);
-    cx.p.border(r, RADIUS_SM, HAIRLINE, t.hairline);
-    cx.p.text(
-        r.x + 10.0,
-        r.center_v(lh),
-        text,
-        FONT_SM,
-        Weight::Regular,
-        t.text_muted,
-    );
-    if dirty {
-        widgets::dot(
-            cx.p,
-            r.x + 10.0 + w + 8.0 + DOT * 0.5,
-            r.y + r.h * 0.5,
-            DOT,
-            t.waiting,
-            None,
-        );
-    }
 }
 
 #[cfg(test)]

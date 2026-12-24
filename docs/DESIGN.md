@@ -15,7 +15,7 @@ Ladybird should look calm. The terminal is the product, and the chrome exists on
 
   Selection and hover are neutral.
 - **Hairlines, not boxes.** Separators and outlines are 1 px. Fills are shades of the theme background.
-- **Shadows only on things that float.** Overlays, tooltips and the find field get a shadow; nothing else does.
+- **Shadows only on things that float.** Overlays, tips and the find field get a shadow; nothing else does.
 - **No decoration.** No gradients, no emoji, no icons where a word is clearer.
 - **4 px grid.** All sizes and gaps are multiples of 4 (hairlines excepted). Geometry is snapped to whole pixels.
 - **System UI font** for the chrome. The terminal uses the configured monospace font, and so does
@@ -127,6 +127,10 @@ everything the terminal draws, stay as they are.
 
 The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-config) use the same values.
 
+Until a theme is chosen the window follows the system: `theme_light` or `theme_dark`. Whoever sets `theme` has that one for
+always, unless `follow_system_appearance` is set too. The window keeps both in `gui-theme.json`, so that its first frame
+already has the right colours, before a server has answered.
+
 ## Surfaces
 
 - **Tab bar.** Sits in the transparent title bar.
@@ -134,7 +138,8 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   - A status dot shows only when the tab isn't idle. The close button appears on hover, and `+` follows the last tab.
   - Drag a tab to reorder it; double-click to rename it in place.
   - On the right: the key-mode pill (only when the status bar is off) and the needs-you badge, which opens Activity. When nothing needs you, the badge is a faint bell.
-  - Hovering a tab for 0.6 s shows `repo · branch` with a dirty dot. The tab title itself never shows git info.
+  - Its tip says what a tab has no room for: the whole title when it is cut, what its dot stands for
+    (`claude · waiting`), and `repo · branch` with *uncommitted changes*. The tab title itself never shows git info.
 - **Sidebar** (`sidebar.toggle`).
   - First the groups that have panes: *Needs you* (every pane), *Working* and *Done* (agents only; a shell has its
     dot in the tree below).
@@ -143,9 +148,10 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   - Agent panes get the agent mark, tinted by status. Two-line rows show `repo · branch` and a dirty dot.
 - **Palette** (`palette.open`) and **picker** (`session.picker`). These are one component: a field over a fuzzy-ranked list.
   - The palette lists every built-in and Lua action with its key binding, each key mode, and the
-    other themes. What you use often comes first. The chosen row also shows the name that `lb.bind` takes.
-  - *Keyboard shortcuts* (typing "keys" finds it) leaves only the actions that have keys. Typing a chord, as in
-    init.lua (`cmd+d`) or as it is shown (`⌘D`), finds what it does.
+    other themes. What you use often comes first; before that, the first nine rows are what most people need
+    (`BUILTINS` in `chrome/finder.rs`). The chosen row also shows the name that `lb.bind` takes.
+  - *Keyboard shortcuts* (`palette.keys`; typing "keys" finds it) leaves only the actions that have keys. Typing a
+    chord, as in init.lua (`cmd+d`) or as it is shown (`⌘D`), finds what it does.
   - An agent's pane is found by the agent's name in English and Korean, whatever its title says.
   - Typing also finds sessions, tabs, panes, layouts, SSH hosts and servers, and every setting (by its
     label, its key in init.lua, or its English name). These are not in the list before you type, and
@@ -180,8 +186,17 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
   ahead loses something, the keyboard starts on *Cancel* and the ring shows it.
 - **Empty window.** Without a pane the window offers what to do next, with keys. When the server is
   missing it shows the reason and opens the log.
-- **First run.** The very first window shows one small card with four actions and their keys. It never
-  comes back.
+- **First run.** The very first window shows one small card at the bottom right: four actions with their keys,
+  and two sentences about agents. It gets out of the way by itself.
+  - A row leaves when its action was used, by whatever way, and the card with its last row, its cross, or the window.
+  - It never covers text: as soon as a line would run below it, or a program takes the whole screen, it is gone.
+    A small window does not show it.
+  - It comes back only when asked for, whole, and stays until it is closed: *Getting started* (`welcome.open`) in the
+    palette and in the Help menu.
+- **Tips.** Resting on a button that has only a sign shows what it does and its key, after 0.6 s; the next one along the
+  row comes at once. A click ends it. `Ctx::explain` in `chrome/tip.rs` is the only way to make one.
+- **Menu bar** (macOS). Everything a newcomer looks for there, with the keys of the keymap: *Agents* has a menu of its
+  own, *Help* has the keyboard shortcuts and *Getting Started*.
 - **Find field.** Floats at the top right of the focused pane. It shows the match count (`3/41`), *All* (the same text in all panes), toggles for `.*` (regex) and `Aa` (case), ↑/↓ and close.
   - Enter and ↑ go to the match above, Shift+Enter and ↓ to the one below: a search starts at the newest line.
   - It follows the focus: another pane is searched at once, and find opened again searches the text it still has.
@@ -246,7 +261,7 @@ The ANSI palettes are in `theme/presets.rs`. The server's built-in themes (lb-co
 ## Performance rules for the chrome
 
 - Draw only when the core asks.
-  - Animations request their next frame with `Intent::RedrawIn` (pulse about 10 fps, tooltip delay once). An idle window requests nothing.
+  - Animations request their next frame with `Intent::RedrawIn` (pulse about 10 fps, a tip's delay once). An idle window requests nothing.
   - A window that nobody sees (covered, minimized, on another space) draws at most once a second, and at once when it is seen again.
 - New output is searched for the open find field without going through the scrollback again: only the lines that can have changed.
 - A pane that scrolls by pixels reuses its rows and moves them, and asks for frames only until it rests.

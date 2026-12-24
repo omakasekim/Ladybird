@@ -29,6 +29,7 @@ pub mod statusbar;
 pub mod style;
 pub mod tabbar;
 pub mod text;
+pub mod tip;
 pub mod toast;
 pub mod widgets;
 
@@ -69,6 +70,8 @@ pub struct Ctx<'a> {
     pub window: Rect,
     /// Seconds to the next frame some animation needs (min-merged).
     pub redraw_in: Option<f32>,
+    /// What the pointer rests on, in words (tip.rs draws it).
+    pub tip: Option<tip::Tip>,
 }
 
 impl Ctx<'_> {
@@ -197,6 +200,9 @@ pub struct Chrome {
     pub settings: settings::SettingsView,
     pub search: search::SearchField,
     pub toast: toast::Toast,
+    tips: tip::Tips,
+    /// What the pointer is on in a pane: the target of a link, the state of a command.
+    pub in_pane: Option<String>,
     /// "Explain last failure" overlay state (ai.rs).
     pub ai: ai::AiPanel,
     /// Runbook side panel (docked right while open).
@@ -347,6 +353,7 @@ impl Chrome {
             keys: modal.is_none(),
             window,
             redraw_in: None,
+            tip: None,
         };
 
         self.tabbar.draw(&mut cx, l);
@@ -413,7 +420,15 @@ impl Chrome {
         // Notices float over everything and always see the mouse.
         cx.input = input;
         let bottom = l.statusbar.map_or(window.bottom(), |s| s.y);
+        self.toast.card = self.empty.rect().filter(|_| cx.state.focus.is_some());
         self.toast.draw(&mut cx, bottom);
+        if let Some(s) = &self.in_pane
+            && modal.is_none()
+            && cx.tip.is_none()
+        {
+            cx.tip = Some(tip::Tip::at_pointer(input.mouse, s));
+        }
+        self.tips.draw(&mut cx);
 
         if let Some(s) = cx.redraw_in {
             out.push(Intent::RedrawIn(s));

@@ -102,6 +102,9 @@ pub const TABLE: &[(K, &str)] = &[
     (FindAllFailed, "{0} could not be searched: {1}"),
     (InvalidRegex, "Invalid regex"),
     (NoResults, "No results"),
+    (FindPrev, "Previous match"),
+    (FindNext, "Next match"),
+    (FindCase, "Match case"),
     (Settings, "Settings"),
     (Theme, "Theme"),
     (FontSize, "Font size"),
@@ -142,6 +145,7 @@ pub const TABLE: &[(K, &str)] = &[
     (Reconnecting, "reconnecting"),
     (NotAnswering, "not answering"),
     (TabName, "Tab name"),
+    (Uncommitted, "uncommitted changes"),
     (ConfigError, "Config error"),
     (ConfigReloaded, "Config reloaded"),
     (StIdle, "idle"),
@@ -641,11 +645,13 @@ pub const TABLE: &[(K, &str)] = &[
     (EmNoServer, "The Ladybird server is not running"),
     (EmRetrying, "Ladybird keeps trying to start it."),
     (EmOpenLog, "Open the server log"),
-    (EmWelcome, "Good to know"),
+    (EmWelcome, "Getting started"),
     (EmTipPalette, "Find any action or setting"),
     (EmTipSplit, "Split this pane"),
-    (EmTipSessions, "Move between sessions"),
-    (EmTipKeep, "Closing the window keeps your sessions running."),
+    (
+        EmTipKeep,
+        "Run your coding agents as usual. The bell shows when one needs you. Closing the window keeps them running.",
+    ),
     (Dismiss, "Dismiss"),
     (ConnLost, "Connection to {0} lost"),
     (ConnLostLocal, "The Ladybird server stopped"),
@@ -749,7 +755,7 @@ pub const TABLE: &[(K, &str)] = &[
     (LyNoSession, "Open a session first"),
     (LyShell, "shell"),
     // First-run card, one more tip.
-    (EmTipSettings, "Change settings"),
+    (EmTipSettings, "Change theme, font or language"),
     // server.log action.
     (EmNoLog, "The server has not written a log yet"),
     // Palette: a remote server row.

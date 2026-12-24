@@ -89,6 +89,28 @@ fn defaults_without_init() {
 }
 
 #[test]
+fn the_window_follows_the_system_until_a_theme_is_chosen() {
+    let follows = |name: &str, init: &str, settings: &str| {
+        let lua = |s: &str| format!("ladybird.set {{ {s} }}");
+        let h = home(
+            name,
+            &[("init.lua", &lua(init)), ("settings.lua", &lua(settings))],
+        );
+        let (c, err) = Config::load(&h);
+        assert_eq!(err, None);
+        c.settings["follow_system_appearance"] == json!(true)
+    };
+    let (nord, on) = (r#"theme = "Nord""#, "follow_system_appearance = true");
+    assert!(follows("follow-0", "", ""));
+    assert!(!follows("follow-1", nord, ""));
+    assert!(!follows("follow-2", "", nord), "chosen in Settings");
+    // Both, said by whoever wrote it, in either file.
+    assert!(follows("follow-3", &format!("{nord}, {on}"), ""));
+    assert!(follows("follow-4", on, nord));
+    assert!(follows("follow-5", nord, on));
+}
+
+#[test]
 fn sample_config_parses() {
     let h = home("sample", &[("init.lua", SAMPLE)]);
     let (c, err) = Config::load(&h);

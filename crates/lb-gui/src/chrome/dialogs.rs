@@ -387,6 +387,7 @@ mod tests {
                 keys,
                 window: Rect::new(0., 0., 1000., 700.),
                 redraw_in: None,
+                tip: None,
             };
             paste_confirm(&mut cx, pc, &mut Buttons::new(true));
         }
@@ -606,6 +607,7 @@ mod tests {
                 keys: true,
                 window: Rect::new(0., 0., 440., 300.),
                 redraw_in: None,
+                tip: None,
             };
             confirm(&mut cx, &c, &mut b);
             (rec, out)

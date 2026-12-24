@@ -16,6 +16,7 @@ const KO: &[(&str, &str)] = &[
     ("Quit Ladybird", "Ladybird 종료"),
     ("Shell", "셸"),
     ("New Tab", "새 탭"),
+    ("New Tab on Host\u{2026}", "호스트에 새 탭\u{2026}"),
     ("New Session", "새 세션"),
     ("Split Right", "오른쪽으로 분할"),
     ("Split Down", "아래로 분할"),
@@ -39,6 +40,7 @@ const KO: &[(&str, &str)] = &[
     ("Send Context\u{2026}", "컨텍스트 보내기\u{2026}"),
     ("Find\u{2026}", "찾기\u{2026}"),
     ("Find in All Panes\u{2026}", "모든 패널에서 찾기\u{2026}"),
+    ("Command History\u{2026}", "명령 기록\u{2026}"),
     ("Open Link or File\u{2026}", "링크 또는 파일 열기\u{2026}"),
     ("Clear", "지우기"),
     ("View", "보기"),
@@ -53,6 +55,11 @@ const KO: &[(&str, &str)] = &[
     ("Actual Size", "실제 크기"),
     ("Previous Command", "이전 명령"),
     ("Next Command", "다음 명령"),
+    ("Agents", "에이전트"),
+    ("Go to Waiting Agent", "기다리는 에이전트로 이동"),
+    ("Overview", "개요"),
+    ("Review Worktrees\u{2026}", "워크트리 검토\u{2026}"),
+    ("Fleets", "플릿"),
     ("Window", "윈도우"),
     ("Minimize", "최소화"),
     ("Zoom", "확대/축소"),
@@ -66,6 +73,8 @@ const KO: &[(&str, &str)] = &[
     ("Bring All to Front", "모두 앞으로 가져오기"),
     ("Help", "도움말"),
     ("Search Actions\u{2026}", "동작 검색\u{2026}"),
+    ("Keyboard Shortcuts", "키보드 단축키"),
+    ("Getting Started", "시작하기"),
 ];
 
 /// A menu title in the current locale (unknown titles stay as they are).

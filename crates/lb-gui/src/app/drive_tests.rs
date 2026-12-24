@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::chrome::data;
+use crate::chrome::style::RectExt;
 use crate::i18n::{self, K};
 
 const EN: &str = "ladybird.set { locale = 'en' }\n";
@@ -382,6 +383,114 @@ fn panes_and_tabs() {
     });
     d.rest(300);
     assert_eq!(d.complaints(), [""; 0], "closing is no failure");
+}
+
+/// The first minutes of somebody who has just got Ladybird.
+#[test]
+fn a_first_start() {
+    let Some(mut d) = Drive::new("first", (960, 620), EN) else {
+        return;
+    };
+    let card = |d: &Drive| d.app.chrome.empty.rect();
+    let row = |d: &Drive, i: f32| {
+        let r = card(d).expect("the card");
+        (r.x + 40.0, r.y + 40.0 + 32.0 * i + 16.0)
+    };
+    assert_eq!(card(&d), None);
+    d.app.chrome.empty.welcome = true;
+    d.app.redraw();
+    d.turn();
+    d.shot("first-1");
+    let whole = card(&d).expect("the card");
+    // Short output does not reach it.
+    d.run("seq 1 60", "\n60");
+    assert_eq!(card(&d), Some(whole));
+    // A click on a row does what it says, and that was that row. So does the key.
+    let (x, y) = row(&d, 1.0);
+    let n = d.app.layout.panes.len();
+    d.click(x, y);
+    d.until("the split", |a| a.layout.panes.len() == n + 1);
+    d.mouse(5.0, 300.0);
+    d.until("a prompt", |a| pane_text(a).contains('$'));
+    assert_eq!(card(&d).map(|r| r.h), Some(whole.h - 32.0));
+    d.shot("first-2-split");
+    let (x, y) = row(&d, 1.0);
+    d.click(x, y);
+    d.mouse(5.0, 300.0);
+    d.rest(50);
+    // Nobody waits: it says so, beside the card.
+    let (r, said) = (card(&d).expect("the card"), d.app.chrome.toast.rect());
+    assert!(said.is_some_and(|s| s.right() < r.x), "{said:?} {r:?}");
+    d.shot("first-3-nobody-waits");
+    d.key("cmd+shift+p");
+    d.shot("first-4-palette");
+    d.key("escape");
+    assert_eq!(card(&d).map(|r| r.h), Some(whole.h - 96.0));
+    // A line that would run below it: it is gone, for good.
+    d.typed("printf '%055d\\n' $(seq 1 30)\n");
+    d.until("the card to go", |a| a.chrome.empty.rect().is_none());
+    d.shot("first-5-gone");
+    d.key("cmd+shift+p");
+    d.typed("getting started");
+    d.key("enter");
+    d.rest(50);
+    assert_eq!(card(&d), Some(whole), "asked for: whole, over text too");
+    d.shot("first-6-asked");
+    d.click(whole.right() - 20.0, whole.y + 20.0);
+    d.rest(50);
+    assert_eq!(card(&d), None);
+
+    // A full-screen program has the window for itself.
+    d.app.chrome.empty = Default::default();
+    d.key("cmd+t");
+    d.until("a clean tab", |a| {
+        a.layout.panes.len() == 1 && pane_text(a).trim() == "$"
+    });
+    d.app.chrome.empty.welcome = true;
+    d.app.redraw();
+    d.turn();
+    assert!(card(&d).is_some());
+    d.typed("printf '\\033[?1049h'; read x\n");
+    d.until("the card to go", |a| a.chrome.empty.rect().is_none());
+}
+
+/// A window starts in the colours the last one had, before any server has answered.
+#[test]
+fn the_first_frame_has_the_right_colours() {
+    let Some(mut d) = Drive::new("look", (400, 300), EN) else {
+        return;
+    };
+    let theme = |a: &App| a.state.theme.name.clone();
+    let next = |home: PathBuf, dark: Option<bool>| {
+        let net = Net::start(Arc::new(|| {}));
+        let mut a = App::new(Proxy::Queue(mpsc::channel().0), Instant::now(), net, home);
+        a.system_dark = dark;
+        a.first_look();
+        theme(&a)
+    };
+    // Nothing chosen: as the system is, also in the very first window.
+    for (dark, name) in [(true, "Ladybird Night"), (false, "Ladybird Day")] {
+        d.app.system_dark = Some(dark);
+        d.app.pick_theme();
+        assert_eq!(theme(&d.app), name);
+        assert_eq!(next(d.app.home.join("missing"), Some(dark)), name);
+        assert_eq!(next(d.app.home.clone(), Some(dark)), name);
+    }
+    // One for light, one for dark.
+    let init = d.app.home.join("init.lua");
+    let two = "ladybird.set { theme_light = 'Solarized Light', theme_dark = 'Nord' }\n";
+    std::fs::write(&init, format!("{EN}{two}")).unwrap();
+    d.until("the light theme", |a| {
+        a.state.theme.name == "Solarized Light"
+    });
+    assert_eq!(next(d.app.home.clone(), Some(true)), "Nord");
+    assert_eq!(next(d.app.home.clone(), Some(false)), "Solarized Light");
+    // One for always.
+    std::fs::write(&init, format!("{EN}ladybird.set {{ theme = 'Dracula' }}\n")).unwrap();
+    d.until("the one theme", |a| a.state.theme.name == "Dracula");
+    for dark in [Some(true), Some(false), None] {
+        assert_eq!(next(d.app.home.clone(), dark), "Dracula");
+    }
 }
 
 #[test]

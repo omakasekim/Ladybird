@@ -71,7 +71,8 @@ pub fn default_settings() -> Map<String, Value> {
         "bold_is_bright": false,
         "theme_light": themes::DEFAULT_LIGHT,
         "theme_dark": themes::DEFAULT_DARK,
-        "follow_system_appearance": false,
+        // Off when `theme` is set (runtime.rs): a chosen theme stays.
+        "follow_system_appearance": true,
         "font_fallback": [],
         "font_ligatures": false,
         // OpenType features for the terminal font, e.g. ["calt", "ss01", "-liga", "cv05=2"].

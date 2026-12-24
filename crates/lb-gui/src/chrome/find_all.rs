@@ -2,7 +2,7 @@
 //! every pane of every server, grouped by pane, the newest first. Choosing one goes there with the
 //! find field open on the same text. The searching is in app/find_all.rs.
 
-use super::search::text_toggle;
+use super::search::{explain_toggles, text_toggle};
 use super::style::*;
 use super::widgets::{self, Edit, ListState, TextInput, hit};
 use super::{Ctx, data};
@@ -175,6 +175,7 @@ impl FindAll {
         let ph = i18n::t(K::ActFindAll);
         self.field
             .draw(cx.p, cx.m, input, field_r, t, ph, true, FONT_LG);
+        explain_toggles(cx, regex_r, case_r);
         if text_toggle(cx.p, cx.m, input, regex_r, ".*", self.regex, t) {
             self.regex = !self.regex;
             changed = true;
