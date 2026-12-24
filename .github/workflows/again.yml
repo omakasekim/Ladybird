@@ -1,0 +1,45 @@
+# GitHub has few Macs. A job that gets none within a quarter of an hour ends without having begun, and its whole
+# run counts as failed. Such jobs are started again here, up to seven times. A job that has failed by itself
+# stays failed.
+name: Again
+
+on:
+  workflow_run:
+    workflows: [CI, Release, Released]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  again:
+    name: Jobs that got no computer
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Start them again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          failed=0 waiting=()
+          for job in $(gh run view "$RUN" --json jobs \
+            --jq '.jobs[] | select(.conclusion | IN("success", "skipped") | not) | .databaseId'); do
+            why=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message')
+            case "$why" in
+              *"not acquired by Runner"*) waiting+=("$job") ;;
+              *) failed=$((failed + 1)) ;;
+            esac
+          done
+          echo "${#waiting[@]} jobs got no computer, $failed have failed by themselves"
+          if [ ${#waiting[@]} = 0 ]; then
+            exit 0
+          elif [ "$failed" = 0 ]; then
+            gh run rerun "$RUN" --failed
+          else
+            # One at a time: its end brings the next one here.
+            gh run rerun --job "${waiting[0]}"
+          fi

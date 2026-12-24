@@ -11,6 +11,7 @@ container are described in [docs/platforms.md](../docs/platforms.md), the Homebr
 | `release.yml` | a tag `v1.2.3` | makes `Ladybird.app` and both Linux archives, installs and uses each in a new home, keeps them for `publish.sh` |
 | `released.yml` | a release is published | downloads it on three systems that have never seen Ladybird, and uses it |
 | `nightly.yml` | every night | fuzz targets, programs of older versions with those of today, the real window on Linux, the table of docs/conformance.md |
+| `again.yml` | one of the first three has ended | starts the jobs again that got no computer: GitHub has few Macs |
 
 `.github/actions/setup` has what they share: the version of Rust that releases are built with, the crates, and the shells,
 fonts and SSH server of the tests. A push to a branch `ci/...` runs `ci.yml` as well.
@@ -29,7 +30,8 @@ what has arrived, and only then is the release public. If something goes wrong b
 
 - **A rehearsal** does the same without a tag: `gh workflow run release.yml --ref BRANCH`, then
   `packaging/publish.sh --rehearse ID` with the number of that run. Its draft is deleted again.
-- GitHub has few Macs. A job that gets none ends with "The job was not acquired by Runner"; `publish.sh` starts it again.
+- A job for which GitHub has no Mac ends with "The job was not acquired by Runner". It is started again by itself, and
+  `publish.sh` waits for it.
 
 ## `packaging/Info.plist.in`
 

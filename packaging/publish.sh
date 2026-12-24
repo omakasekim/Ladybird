@@ -60,7 +60,8 @@ while :; do
             [ "$begun" = 0 ] && [ "$again" -lt 8 ] || die "the run has failed: $url"
             again=$((again + 1))
             echo "GitHub had no computer free for a job: once more ($again)"
-            gh run rerun "$run" --failed
+            # `again.yml` may have been quicker.
+            gh run rerun "$run" --failed || true
             sleep 20
             ;;
         *) sleep 20 ;;
