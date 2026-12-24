@@ -342,6 +342,23 @@ mod tests {
         assert!(acc.ends_with(b"BCDE"));
     }
 
+    /// A picture sent directly goes through as it is, wherever a read ends.
+    #[test]
+    fn a_picture_in_two_reads() {
+        let sent = b"A\x1b_Ga=T,f=32,s=1,v=1,i=5,m=1;AAAA\x1b\\\x1b_Gm=0;/w==\x1b\\B\x1b_X\x1b\\C";
+        for at in 0..=sent.len() {
+            let rt = PaneRt::new(9006, 80, 24, false);
+            let c = sub(&rt);
+            for part in [&sent[..at], &sent[at..]] {
+                assert!(!rt.push_pty(Bytes::from_static(part), 7));
+            }
+            let mut acc = Vec::new();
+            got(&c, &mut acc);
+            let (acc, sent) = (String::from_utf8_lossy(&acc), String::from_utf8_lossy(sent));
+            assert_eq!(acc, sent, "split at {at}");
+        }
+    }
+
     #[test]
     fn slow_read_does_not_block_other_panes() {
         let slow = PaneRt::new(9002, 80, 24, false);

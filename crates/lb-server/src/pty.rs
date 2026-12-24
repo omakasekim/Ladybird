@@ -344,11 +344,12 @@ impl PaneRt {
         // Only the cheap scan runs here (borrowed, no copy, unless the chunk holds a kitty file
         // transmission); file reads run on a `gfxread` worker, in order.
         let data = match self.gfx_files.lock().scan(&b) {
-            Scan::Done(Cow::Borrowed(_)) => None,
-            Scan::Done(Cow::Owned(v)) => Some(gfxread::Data::Bytes(Bytes::from(v))),
-            Scan::Deferred(segs) => Some(gfxread::Data::Segs(segs)),
+            // Not always all of it: what may be the start of a transmission waits for the next chunk.
+            Scan::Done(Cow::Borrowed(now)) => gfxread::Data::Bytes(b.slice_ref(now)),
+            Scan::Done(Cow::Owned(v)) => gfxread::Data::Bytes(Bytes::from(v)),
+            Scan::Deferred(segs) => gfxread::Data::Segs(segs),
         };
-        gfxread::push_pty(self, data.unwrap_or(gfxread::Data::Bytes(b)), token)
+        gfxread::push_pty(self, data, token)
     }
 
     /// Bytes that did not come from the PTY (hint lines, separators): parsed and forwarded in
