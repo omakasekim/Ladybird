@@ -443,8 +443,8 @@ impl StatusTracker {
             // Echo, or redraws while a prompt is showing: not work.
             return false;
         }
-        if self.shell_integration && !self.is_agent {
-            // Shell with OSC 133: command blocks decide.
+        if self.shell_integration && (!self.is_agent || self.shell && !self.command_running) {
+            // Shell with OSC 133: command blocks decide. After the end of an agent it is the shell that prints.
             return false;
         }
         if self.shell && !self.is_agent && self.last_input.is_none() {
@@ -817,6 +817,31 @@ mod tests {
         s.on_command_end(at(60_000), Some(1));
         assert_eq!(s.state(), StatusState::Failed);
         assert_eq!(s.next_deadline(), None);
+    }
+
+    /// An agent that takes its time to end, and the prompt after it: that is no work of the agent, which is only
+    /// forgotten a moment later.
+    #[test]
+    fn the_prompt_after_an_agent_is_no_work() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (code, state) in [(0, StatusState::Done), (148, StatusState::Idle)] {
+            let mut s = StatusTracker::new(false);
+            s.set_shell(true);
+            s.on_prompt();
+            s.on_command_start(at(0));
+            s.set_agent(true);
+            s.on_output(at(500), b"thinking");
+            s.tick(at(5000));
+            s.on_input(at(6000));
+            s.on_command_end(at(7000), Some(code));
+            s.on_prompt();
+            s.on_output(at(7000), b"$ ");
+            assert_eq!(s.state(), state, "{code}");
+            assert!(!s.set_agent(false));
+            assert_eq!(s.tick(at(60_000)), None);
+            assert_eq!(s.state(), state, "{code}");
+        }
     }
 
     /// It may do so before it is known here. What was there before it does not count.
