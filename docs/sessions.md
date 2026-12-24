@@ -78,7 +78,7 @@ programs, scrollback, splits and ratios. When the tab or the session is gone too
 - When the time is up the programs are ended as a normal close ends them. Quitting the GUI does not
   shorten the time.
 - A closed pane cannot be typed into, read or listed meanwhile, and a restart of `ladybirdd` ends it.
-- Closing from the CLI (`lb kill` and similar) is immediate, as before.
+- Closing from the CLI (`lb close`, `lb kill-session`) is immediate.
 
 ## Declaring layouts in init.lua
 
