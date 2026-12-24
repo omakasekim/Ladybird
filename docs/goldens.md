@@ -90,9 +90,13 @@ What 0.9.0 (averages of 8x8 squares) and this comparison notice, of the faults t
 
 ## Platforms
 
-Goldens depend on the system fonts and the GPU's rasteriser, so they are per platform: only
-`tests/goldens/macos/` exists. Elsewhere (and without a GPU adapter) the test prints `SKIP` and
-passes. Another Mac with different system font versions may differ; regenerate there if so.
+Goldens depend on the system fonts, so they are per platform: only `tests/goldens/macos/` exists.
+Elsewhere (and without a GPU adapter) the test prints `SKIP` and passes.
+
+`tests/goldens/macos/SYSTEM` names the version of macOS they were made with; `LB_GOLDENS=update` writes it.
+On another version the test says so and allows 16 levels instead of one (`STRIP_TOL_ELSEWHERE`): the
+images of macOS 27 and 15 are the same to the pixel, on different graphics chips too, but for a few signs of the
+system font such as ⌘. Regenerate only on the version that is named there, or all of them.
 What these tests do not cover: presenting to a real window (the Metal surface, its colour
 space and the compositor), animations over time, and the mouse hover states.
 

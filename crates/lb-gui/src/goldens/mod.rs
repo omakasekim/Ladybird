@@ -43,6 +43,9 @@ pub const MAX_TILE_DIFF: usize = 8;
 pub const STRIP: usize = 8;
 /// A channel of such an average may differ by this many levels.
 pub const STRIP_TOL: u32 = 1;
+/// The same on another macOS than the goldens were made with: the system font draws a few signs differently
+/// there (⌘ of macOS 15 and 27: 11.4 levels).
+pub const STRIP_TOL_ELSEWHERE: u32 = 16;
 
 /// Extra drawing on the overlay layer of one scene.
 #[derive(Clone, Debug, Default)]
@@ -285,6 +288,10 @@ pub fn compare(a: &Image, b: &Image) -> Option<(Diff, Image)> {
 /// The first strip of `STRIP` px in a row or column whose average colour is over `STRIP_TOL` off:
 /// where it begins, how far off it is, and how many there are.
 pub fn compare_strips(a: &Image, b: &Image) -> Option<((u32, u32), u32, usize)> {
+    compare_strips_within(a, b, STRIP_TOL)
+}
+
+fn compare_strips_within(a: &Image, b: &Image, tol: u32) -> Option<((u32, u32), u32, usize)> {
     let (w, h) = (a.w as usize, a.h as usize);
     if (a.w, a.h) != (b.w, b.h) {
         return Some(((0, 0), 255, 1));
@@ -304,7 +311,7 @@ pub fn compare_strips(a: &Image, b: &Image) -> Option<((u32, u32), u32, usize)> 
             })
             .max()
             .unwrap_or(0);
-        if off > STRIP_TOL * len as u32 {
+        if off > tol * len as u32 {
             bad += 1;
             first.get_or_insert((((at % w) as u32, (at / w) as u32), off.div_ceil(len as u32)));
         }
@@ -670,6 +677,19 @@ pub fn texts(scene: &mut Scene) -> Vec<String> {
     rec.texts().into_iter().map(str::to_owned).collect()
 }
 
+/// The major version of macOS; nothing on other systems, whose goldens carry no version.
+fn system() -> String {
+    if !cfg!(target_os = "macos") {
+        return String::new();
+    }
+    let out = std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .expect("sw_vers");
+    let version = String::from_utf8_lossy(&out.stdout);
+    version.trim().split('.').next().unwrap_or("").to_string()
+}
+
 /// Renders every scene and compares (or, with `LB_GOLDENS=update`, writes) its golden.
 /// Returns the failures.
 pub fn run(scenes: Vec<Scene>) -> Vec<String> {
@@ -689,6 +709,19 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
         );
         return Vec::new();
     }
+    let here = system();
+    let made_on = std::fs::read_to_string(dir.join("SYSTEM")).unwrap_or_default();
+    let made_on = made_on.trim();
+    let same = made_on == here;
+    if update && only.is_some() && !same {
+        return vec![format!(
+            "the goldens are of macOS {made_on}, this is {here}: update all of them, not a few"
+        )];
+    }
+    if !update && !same {
+        println!("goldens of macOS {made_on} on macOS {here}: compared loosely");
+    }
+    let tol = if same { STRIP_TOL } else { STRIP_TOL_ELSEWHERE };
     let scratch = workspace_dir().join(".scratch/goldens");
     let mut fails = Vec::new();
     for mut sc in scenes {
@@ -742,7 +775,7 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
                     sc.name, d.pixels, d.total, d.max_delta, d.tile, d.tile_at
                 ))
             }
-            Some((_, vis)) => compare_strips(&img, &golden).map(|(at, by, n)| {
+            Some((_, vis)) => compare_strips_within(&img, &golden, tol).map(|(at, by, n)| {
                 let _ = vis.save(&scratch.join(format!("{}.diff.png", sc.name)));
                 format!(
                     "{}: the average colour of {n} strips of {STRIP} px is off, by {by} levels in \
@@ -755,6 +788,12 @@ pub fn run(scenes: Vec<Scene>) -> Vec<String> {
             let _ = img.save(&scratch.join(format!("{}.actual.png", sc.name)));
             fails.push(b);
         }
+    }
+    if update
+        && only.is_none()
+        && let Err(e) = std::fs::write(dir.join("SYSTEM"), format!("{here}\n"))
+    {
+        fails.push(format!("write {}: {e}", dir.join("SYSTEM").display()));
     }
     fails
 }
