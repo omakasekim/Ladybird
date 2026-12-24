@@ -32,6 +32,8 @@ struct View {
 struct Page {
     c: Client,
     rate: f64,
+    /// When the link is free again.
+    free: Instant,
     views: HashMap<u32, View>,
     /// Requests on their way: id → pane.
     attaching: HashMap<u64, u32>,
@@ -48,6 +50,7 @@ impl Page {
         Page {
             c,
             rate,
+            free: Instant::now(),
             views: HashMap::new(),
             attaching: HashMap::new(),
             next: 1 << 32,
@@ -75,20 +78,23 @@ impl Page {
         n
     }
 
-    /// Read for `d`, no faster than the link.
+    /// Read for `d`, as fast as the link.
     fn pump(&mut self, d: Duration) {
         let end = Instant::now() + d;
         let mut tmp = [0u8; 4096];
         while Instant::now() < end {
-            let t = Instant::now();
             match self.c.s.read(&mut tmp) {
                 Ok(0) => panic!("server closed the connection"),
                 Ok(n) => {
                     self.c.buf_extend(&tmp[..n]);
-                    let due = Duration::from_secs_f64(n as f64 / self.rate);
-                    std::thread::sleep(due.saturating_sub(t.elapsed()));
+                    // After a sleep that took too long (a virtual Mac may take 100 ms for 20) the next reads
+                    // make up for it.
+                    self.free += Duration::from_secs_f64(n as f64 / self.rate);
+                    std::thread::sleep(self.free.saturating_duration_since(Instant::now()));
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    self.free = Instant::now();
+                }
                 Err(e) => panic!("read: {e}"),
             }
             while let Some(f) = self.c.next_buffered() {

@@ -172,7 +172,11 @@ mod tests {
     #[test]
     fn instructions_follow_the_work() {
         let work = |n: &mut u64| (0..*n).fold(0u64, |a, i| std::hint::black_box(a ^ i));
-        let one = fewest(5, || 1_000_000, work).expect("counted");
+        let Some(one) = fewest(5, || 1_000_000, work) else {
+            // The program says so too, and the gate fails when that happens to it.
+            println!("not checked: nothing counts instructions here (a virtual Mac)");
+            return;
+        };
         let four = fewest(5, || 4_000_000, work).expect("counted");
         assert!((3.5..4.5).contains(&(four / one)), "{one} {four}");
     }

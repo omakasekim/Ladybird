@@ -35,6 +35,8 @@ struct Attached {
     pty: File,
     term: Terminal,
     read: usize,
+    /// When the link is free again.
+    free: Instant,
 }
 
 impl Attached {
@@ -74,6 +76,7 @@ impl Attached {
             pty,
             term: Terminal::new(COLS, ROWS, 1000),
             read: 0,
+            free: Instant::now(),
         }
     }
 
@@ -81,21 +84,25 @@ impl Attached {
         self.pty.write_all(s.as_bytes()).unwrap();
     }
 
-    /// Read for `d`, no faster than the link.
+    /// Read for `d`, as fast as the link.
     fn pump(&mut self, d: Duration) {
         let end = Instant::now() + d;
         let mut buf = [0u8; 2048];
         while Instant::now() < end {
-            let t = Instant::now();
             match self.pty.read(&mut buf) {
                 Ok(n) if n > 0 => {
                     self.read += n;
                     self.term.feed(&buf[..n]);
-                    let due = Duration::from_secs_f64(n as f64 / RATE);
-                    std::thread::sleep(due.saturating_sub(t.elapsed()));
+                    // After a sleep that took too long (a virtual Mac may take 100 ms for 20) the next reads
+                    // make up for it.
+                    self.free += Duration::from_secs_f64(n as f64 / RATE);
+                    std::thread::sleep(self.free.saturating_duration_since(Instant::now()));
                 }
                 // Nothing now, or (after `lb` has ended) nothing any more.
-                _ => std::thread::sleep(Duration::from_millis(2)),
+                _ => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    self.free = Instant::now();
+                }
             }
         }
     }
