@@ -166,6 +166,15 @@ impl World {
         id
     }
 
+    /// A signal ends the agent in the shell of `pane`, as when the computer shuts down.
+    fn ends(&self, c: &mut Client, pane: &str) {
+        let pid = std::fs::read_to_string(self.user(&format!("pid-{pane}"))).unwrap();
+        // SAFETY: a plain system call. The agent leads a process group of its own in the shell.
+        let done = unsafe { libc::kill(-pid.trim().parse::<i32>().unwrap(), libc::SIGTERM) };
+        assert_eq!(done, 0);
+        until(c, pane, "a shell", |p| p["agent"].is_null());
+    }
+
     /// Nothing opens a conversation, however long one waits.
     fn stays_quiet(&self) {
         std::thread::sleep(Duration::from_millis(1500));
@@ -903,16 +912,8 @@ fn agents_that_a_shutdown_ends_come_back() {
     let a = w.typed(&mut c, "proj", "claude", &["one"]);
     let b = w.typed(&mut c, "other", "claude", &["two"]);
     let before = w.opened(2);
-    let user = w.user("");
-    let signal = |id: &str| {
-        let pid = std::fs::read_to_string(user.join(format!("pid-{id}"))).unwrap();
-        // SAFETY: a plain system call. The agent leads a process group of its own in the shell.
-        let done = unsafe { libc::kill(-pid.trim().parse::<i32>().unwrap(), libc::SIGTERM) };
-        assert_eq!(done, 0);
-    };
     for id in [&a, &b] {
-        signal(id);
-        until(&mut c, id, "a shell", |p| p["agent"].is_null());
+        w.ends(&mut c, id);
     }
     drop(c);
     drop(w.srv.take());
@@ -920,8 +921,7 @@ fn agents_that_a_shutdown_ends_come_back() {
     assert_eq!(w.opened(2), before);
     // Without a shutdown whoever ends an agent has ended it.
     until(&mut c, &a, "claude", |p| p["agent"] == "claude");
-    signal(&a);
-    until(&mut c, &a, "a shell", |p| p["agent"].is_null());
+    w.ends(&mut c, &a);
     drop(c);
     let c = w.restart();
     assert_eq!(w.opened(1).keys().next(), Some(&b));
@@ -964,4 +964,167 @@ fn a_shell_that_does_not_say_when_it_is_ready_gets_the_line_shown() {
     c.wait_text(&a, "mute", 20);
     c.wait_text(&a, "(To go on: claude --continue)", 60);
     assert!(w.diary().is_empty(), "{:?}", w.diary());
+}
+
+/// Another server program takes over while the agents run (docs/sessions.md, "Updating while programs run"). For
+/// them that is no restart.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod next_server {
+    use super::*;
+
+    fn change(c: &mut Client) {
+        let v = c.call("server.restart", json!({}));
+        assert_eq!(v["version"], lb_proto::VERSION, "{v}");
+    }
+
+    /// Nobody is started, asked or given another conversation, and who asks goes on asking.
+    #[test]
+    fn it_changes_no_conversation() {
+        let mut w = World::new("cv-next");
+        let mut c = w.client();
+        let a = w.agent(&mut c, "proj", &["claude"], &["one"]);
+        let b = w.agent(&mut c, "proj", &["claude"], &["two"]);
+        let x = w.agent(&mut c, "proj", &["codex"], &["three"]);
+        let y = w.agent(&mut c, "proj", &["codex"], &["four"]);
+        let s = w.typed(&mut c, "other", "claude --verbose", &["five"]);
+        let before = w.opened(5);
+        drop(c);
+        let mut c = w.restart();
+        w.opened(5);
+        // These two show a list, and nobody has chosen yet.
+        for id in [&x, &y] {
+            asks(&mut c, id);
+        }
+        until(&mut c, &s, "claude", |p| p["agent"] == "claude");
+        let all = [&a, &b, &x, &y, &s];
+        let known = |c: &mut Client| {
+            all.map(|id| {
+                let p = pane(c, id);
+                json!([p["pid"], p["command"], p["agent"], p["resume"]])
+            })
+        };
+        let (had, diary) = (known(&mut c), w.diary());
+        for _ in 0..3 {
+            change(&mut c);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(w.diary(), diary);
+        assert_eq!(known(&mut c), had);
+        for id in [&x, &y] {
+            asks(&mut c, id);
+            say(&mut c, id, &before[id]);
+            until(&mut c, id, "content", |p| p["status"]["state"] != "waiting");
+        }
+        // Closed with one server, and brought back with the next.
+        c.call("pane.close", json!({ "target": s, "undo_s": 60 }));
+        change(&mut c);
+        c.call("close.undo", json!({}));
+        assert_eq!(pane(&mut c, &s)["agent"], "claude");
+        // A restart that is one finds everybody where they were.
+        drop(c);
+        let c = w.restart();
+        let now = w.opened(5);
+        for id in [&a, &b, &s] {
+            assert_eq!(now[id], before[id]);
+        }
+        drop(c);
+    }
+
+    /// A shell that is not ready yet gets its agent from the next server, and only once.
+    #[test]
+    fn an_agent_is_typed_once() {
+        in_all_shells(|shell| {
+            let mut w = World::with("cv-next-typed", shell);
+            let mut c = w.client();
+            let a = w.typed(&mut c, "proj", "claude", &["one"]);
+            let b = w.typed(&mut c, "proj", "claude", &["two"]);
+            let before = w.opened(2);
+            // It takes a while until there is a prompt, and then until somebody reads what is typed there.
+            w.shells_read("sleep 0.5");
+            w.shells_read("[ -z \"$ZSH_VERSION\" ] || setopt prompt_subst; PS1='$(sleep 0.5)$ '");
+            drop(c);
+            let mut c = w.restart();
+            let t = Instant::now();
+            while w.diary().len() < 2 {
+                change(&mut c);
+                let so_far = w.diary();
+                assert!(t.elapsed() < Duration::from_secs(30), "{shell}: {so_far:?}");
+            }
+            change(&mut c);
+            assert_eq!(w.opened(2), before, "{shell}");
+            for id in [&a, &b] {
+                until(&mut c, id, "claude", |p| p["agent"] == "claude");
+                // Typed again it would be a message.
+                let new = since_restart(&mut c, id);
+                assert!(!new.contains("heard"), "{shell}: {new}");
+            }
+        });
+    }
+
+    /// An agent that was told to go on ends because there is nothing, and only the next server sees it.
+    #[test]
+    fn who_finds_nothing_starts_anew() {
+        let mut w = World::new("cv-next-empty");
+        let mut c = w.client();
+        let a = w.agent(&mut c, "proj", &["claude", "--verbose"], &[]);
+        let b = w.typed(&mut c, "other", "claude --verbose", &[]);
+        w.opened(2);
+        // From now on it looks for a conversation only when it may.
+        let agent = include_str!("fixtures/agent.sh");
+        let waits = "\nuntil [ -e \"$HOME/may\" ]; do sleep 0.05; done\nhow=new";
+        let slow = agent.replacen("\nhow=new", waits, 1);
+        assert_ne!(slow, agent);
+        w.its.agent("claude", &slow).unwrap();
+        drop(c);
+        let mut c = w.restart();
+        for id in [&a, &b] {
+            c.wait_text(id, "[--continue]", 20);
+        }
+        change(&mut c);
+        assert!(w.diary().is_empty(), "{:?}", w.diary());
+        std::fs::write(w.user("may"), "").unwrap();
+        w.opened(2);
+        for id in [&a, &b] {
+            c.wait_text(id, "No conversation found to continue", 10);
+            until(&mut c, id, "claude", |p| p["agent"] == "claude");
+            says(&mut c, id, &["hello"]);
+        }
+    }
+
+    /// The agents get their signal, another server takes over, and then the computer shuts down.
+    #[test]
+    fn agents_that_a_shutdown_ends_come_back() {
+        let mut w = World::new("cv-next-off");
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude", &["one"]);
+        let b = w.typed(&mut c, "other", "claude", &["two"]);
+        let before = w.opened(2);
+        for id in [&a, &b] {
+            w.ends(&mut c, id);
+        }
+        change(&mut c);
+        drop(c);
+        drop(w.srv.take());
+        let c = w.start_anew();
+        assert_eq!(w.opened(2), before);
+        drop(c);
+    }
+
+    /// The shell never says that it is ready, and the server that was to say so to the user is gone.
+    #[test]
+    fn the_line_is_shown_in_the_end() {
+        let Some(zsh) = shells().into_iter().find(|s| s.ends_with("zsh")) else {
+            return;
+        };
+        let mut w = World::with("cv-next-mute", zsh);
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude", &["one"]);
+        w.shells_read("precmd_functions=(); echo mute");
+        drop(c);
+        let mut c = w.restart();
+        c.wait_text(&a, "mute", 20);
+        change(&mut c);
+        c.wait_text(&a, "(To go on: claude --continue)", 60);
+        assert!(w.diary().is_empty(), "{:?}", w.diary());
+    }
 }

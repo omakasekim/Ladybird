@@ -163,9 +163,11 @@ struct PaneFlow {
 
 /// How fast a client takes a pane's output. Its acks say so only while the pane waits for them;
 /// otherwise they tell how much there was to take.
-#[derive(Default)]
-struct Meter {
-    /// Waiting for an ack since then.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Meter {
+    /// Waiting for an ack since then. Another server begins to count for itself: while they change, nobody can
+    /// ack anything.
+    #[serde(skip)]
     since: Option<Instant>,
     /// In this span: time spent waiting, and bytes acked meanwhile.
     time: Duration,
@@ -569,6 +571,9 @@ impl ConnQueue {
             let mut pf = PaneFlow::new(p.window, None);
             pf.inflight = p.inflight;
             pf.window = p.window;
+            pf.meter = p.meter.clone();
+            pf.patience = p.patience;
+            pf.snapshot = p.snapshot;
             pf.held_bytes = held.len();
             // In pieces again: each goes as a whole, and there is seldom room for all of it.
             let held = Bytes::copy_from_slice(held);
@@ -596,7 +601,12 @@ impl ConnQueue {
         blobs: &crate::handover::doc::Blobs,
     ) -> (Option<crate::handover::doc::FlowPart>, Vec<u32>) {
         use crate::handover::doc::{FlowPart, PaneFlowPart};
-        let q = self.q.lock();
+        let (q, now) = (self.q.lock(), Instant::now());
+        let meter = |pf: &PaneFlow| {
+            let mut m = pf.meter.clone();
+            m.count(now);
+            m
+        };
         let flow = q.flow.as_ref().map(|f| FlowPart {
             window: f.window,
             lines: f.lines,
@@ -607,6 +617,9 @@ impl ConnQueue {
                     pane,
                     inflight: pf.inflight,
                     window: pf.window,
+                    meter: meter(pf),
+                    patience: pf.patience,
+                    snapshot: pf.snapshot,
                     held: blobs.add(pf.held.iter().flat_map(|b| b.iter().copied()).collect()),
                 })
                 .collect(),

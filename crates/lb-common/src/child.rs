@@ -66,6 +66,23 @@ pub fn status(c: &mut Command) -> io::Result<ExitStatus> {
     c.status()
 }
 
+/// To be called before a `fork`, which a [`Command`] with a `pre_exec` does too.
+///
+/// On macOS the system's own libraries come first in the child, and their notification library (notify(3), which
+/// the first look at the time zone uses, or at who somebody is) has something to put in order there. When another
+/// thread was just setting that library up, the child is killed at once. This call waits for that thread or does it
+/// itself, and from then on it has been done.
+pub fn before_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+        // SAFETY: it takes a number, and says whether this process has a token of that number.
+        unsafe { notify_is_valid_token(0) };
+    }
+}
+
 /// The program gets its three standard streams and nothing else of ours. For one that goes on for long: the
 /// server, a plan's runner, a fleet's check.
 ///
@@ -78,6 +95,7 @@ pub fn only_stdio(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     // A limit can be "none".
     const MOST: libc::c_int = 65_536;
+    before_fork();
     // SAFETY: getdtablesize and fcntl on plain numbers are all that runs between fork and exec;
     // neither allocates nor locks. A number that is no open file is refused.
     unsafe {
@@ -137,6 +155,43 @@ mod tests {
             assert!(blocked(None), "this thread has to stay as it was");
         });
         t.join().unwrap();
+    }
+
+    /// In a new process each time, because it is about the first use of a library.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_starts_whatever_another_thread_does_for_the_first_time() {
+        use std::hint::spin_loop;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const LATER: &str = "LB_TEST_FORK_LATER";
+        if let Ok(later) = std::env::var(LATER) {
+            let later: u32 = later.parse().unwrap();
+            let mut c = Command::new("/usr/bin/true");
+            only_stdio(&mut c);
+            let go = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !go.load(Ordering::Acquire) {
+                        spin_loop();
+                    }
+                    (0..later).for_each(|_| spin_loop());
+                    before_fork();
+                });
+                // It is there and waits.
+                std::thread::sleep(std::time::Duration::from_micros(300));
+                go.store(true, Ordering::Release);
+                assert!(status(&mut c).unwrap().success());
+            });
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        let name = "child::tests::a_program_starts_whatever_another_thread_does_for_the_first_time";
+        let died = (0..200).filter(|i| {
+            let mut c = Command::new(&me);
+            c.args([name, "--exact"]).env(LATER, (i * 40).to_string());
+            !c.output().unwrap().status.success()
+        });
+        assert_eq!(died.count(), 0);
     }
 
     #[test]

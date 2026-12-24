@@ -1016,6 +1016,7 @@ pub fn start(srv: &Arc<Server>, rt: &Arc<PaneRt>, spec: Spawn<'_>) -> anyhow::Re
         cmd.env(k, v);
     }
     let io = ioloop::get()?;
+    lb_common::child::before_fork();
     let child = pair.slave.spawn_command(cmd)?;
     #[cfg(unix)]
     let child = over::started(child);

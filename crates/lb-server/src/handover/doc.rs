@@ -11,7 +11,7 @@
 
 use super::mem;
 use crate::closed;
-use crate::conn::{Filter, Open};
+use crate::conn::{Filter, Meter, Open};
 use crate::server::Model;
 use lb_proto::model::{Agent, Need, StatusState};
 use lb_term::Carry;
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Another one is another way to write all of it.
 pub const FORMAT: u32 = 1;
@@ -239,6 +239,10 @@ pub struct PaneFlowPart {
     pub pane: u32,
     pub inflight: usize,
     pub window: usize,
+    /// How fast the client is, as far as that is known.
+    pub meter: Meter,
+    pub patience: Duration,
+    pub snapshot: usize,
     pub held: Blob,
 }
 

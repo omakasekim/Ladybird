@@ -344,7 +344,21 @@ fn another_width_and_other_numbers() {
 /// A client that does not keep up gets the pane anew, with numbers and without a request.
 #[test]
 fn one_that_falls_behind_starts_anew() {
-    let home = Home::new("numflow");
+    falls_behind("numflow", |_| ());
+}
+
+/// The same when the server that it could not keep up with is gone: the next one knows it all.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn one_that_fell_behind_starts_anew_with_the_next_server() {
+    falls_behind("numnextflow", |c| {
+        c.call("server.restart", json!({}));
+    });
+}
+
+/// `then`: what happens while it is behind.
+fn falls_behind(name: &str, then: fn(&mut Client)) {
+    let home = Home::new(name);
     let srv = Server::start(&home);
     let mut c = srv.client();
     let p = run(&mut c, ECHO);
@@ -356,6 +370,7 @@ fn one_that_falls_behind_starts_anew() {
     w.c.send_ack(n, size as u32);
     w.c.send_input(n, b"seq 1 400000; echo done\n");
     c.wait_text(&p, "\ndone", 60);
+    then(&mut c);
     // Nothing was acked: not more than the window is on its way.
     let mut m: Option<Mirror> = None;
     let mut before = 0;
@@ -544,4 +559,74 @@ fn what_is_wrong_is_refused() {
         let v = c.call("pane.attach", json!({ "target": p, "held": held }));
         assert!(v["kept"].is_null(), "{v}");
     }
+}
+
+/// Another server program takes over while a window reads and asks (docs/sessions.md, "Updating while programs run").
+/// The lines keep their numbers, every request is answered once, and nothing is missing or there twice.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn the_next_server_goes_on_with_the_numbers() {
+    let home = Home::new("numnext");
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let p = run(&mut c, &format!("seq 1 9000; {ECHO}"));
+    let n: u32 = p[1..].parse().unwrap();
+    c.wait_text(&p, "\nready", 20);
+    let mut w = Window::open(&srv, true);
+    w.c.call("conn.flow", json!({ "window": 1 << 20, "lines": 200 }));
+    let (mut m, _, size) = w.attach(json!({ "target": p, "lines": 100 }));
+    w.c.send_ack(n, size as u32);
+    let prints = "until [ -e stop ]; do i=$((i+1)); echo line $i; sleep 0.002; done; echo done";
+    w.c.send_input(n, format!("{prints}\n").as_bytes());
+    for _ in 0..4 {
+        let place = m.t.place();
+        let above = json!({ "target": p, "place": place, "lines": 500, "bytes": 1 << 20 });
+        let mut other = srv.client();
+        let change = std::thread::spawn(move || other.call("server.restart", json!({})));
+        // All the time: before the change, in it and after it. Most answers are still on their way then.
+        let mut asked = Vec::new();
+        while !change.is_finished() || asked.len() < 20 {
+            w.id += 1;
+            asked.push(w.id);
+            w.c.send_json(&json!({ "id": w.id, "method": "pane.lines", "params": above }));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        change.join().unwrap();
+        let mut answered = Vec::new();
+        while answered.len() < asked.len() {
+            match w.c.read_frame() {
+                Frame::Bin(f) => w.take(&f),
+                Frame::Json(v) => {
+                    let id = v["id"].as_u64().unwrap();
+                    assert_eq!(v["result"]["line"], place.line, "{v}");
+                    let lines = w.came.iter().filter(|g| g.re == id);
+                    assert_eq!(lines.count(), 1, "the lines of {id} before its answer");
+                    answered.push(id);
+                }
+            }
+        }
+        answered.sort();
+        assert_eq!(answered, asked);
+        for g in w.came.drain(..) {
+            assert_eq!((g.pane, g.first), (n, place.line - 500), "re {}", g.re);
+        }
+        // Nothing of all this comes a second time, and the next ones fit too.
+        assert!(w.older(&mut m, &p, 500, 1 << 20));
+        assert!(w.came.is_empty());
+        let output = std::mem::take(&mut w.output);
+        m.t.feed(&output);
+        w.c.send_ack(n, output.len() as u32);
+    }
+    std::fs::write(home.dir.join("user/stop"), "").unwrap();
+    while !String::from_utf8_lossy(&w.output).contains("done") {
+        match w.c.read_frame() {
+            Frame::Bin(f) => w.take(&f),
+            Frame::Json(v) => panic!("nobody asked: {v}"),
+        }
+    }
+    m.t.feed(&std::mem::take(&mut w.output));
+    assert!(text(&mut c, &p).ends_with(&m.text()));
+    while w.older(&mut m, &p, 2000, 1 << 20) {}
+    assert_eq!(m.text(), text(&mut c, &p));
+    assert!(w.came.is_empty(), "it never fell behind");
 }

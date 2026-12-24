@@ -85,6 +85,7 @@ impl Guard {
         let (hears, line) = pipe()?;
         // SAFETY: getpid and getdtablesize have no arguments.
         let (server, most) = unsafe { (libc::getpid(), libc::getdtablesize().min(65_536)) };
+        lb_common::child::before_fork();
         // SAFETY: the child calls `watch` and nothing else, which keeps to what is allowed there.
         match cvt(unsafe { libc::fork() })? {
             // SAFETY: as above.
