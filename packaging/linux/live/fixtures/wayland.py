@@ -8,9 +8,11 @@ Reads one command per line from stdin and says "ok" when its events are sent:
     move X Y                   the mouse goes there, in pixels of the output given as WIDTHxHEIGHT
     down, up                   its left button
     wheel N                    N steps down, or up if negative
+    compose TEXT               what an input method does: shows the last character, then commits all of them
 
-It speaks the wire protocol itself: zwp_virtual_keyboard_v1 with the keymap of a US keyboard (from xkbcli) and
-zwlr_virtual_pointer_v1. Both devices are there as long as the program runs, like real ones that stay plugged in.
+It speaks the wire protocol itself: zwp_virtual_keyboard_v1 with the keymap of a US keyboard (from xkbcli),
+zwlr_virtual_pointer_v1 and zwp_input_method_v2. All three are there as long as the program runs, like real devices
+that stay plugged in and an input method that starts with the desktop.
 """
 
 import os
@@ -62,6 +64,8 @@ class Devices:
         self.last = 1
         self.rest = b""
         self.globals = {}
+        # The input method, and how often the compositor has told it how things stand: its answers name that number.
+        self.method, self.told = None, 0
         self.registry = self.new()
         self.send(1, 1, struct.pack("=I", self.registry))
         self.settle()
@@ -71,6 +75,9 @@ class Devices:
         self.keyboard, self.pointer = self.new(), self.new()
         self.send(keyboards, 0, struct.pack("=II", seat, self.keyboard))
         self.send(pointers, 0, struct.pack("=II", seat, self.pointer))
+        methods = self.bind("zwp_input_method_manager_v2", 1)
+        self.method = self.new()
+        self.send(methods, 0, struct.pack("=II", seat, self.method))
         keymap = subprocess.run(["xkbcli", "compile-keymap", "--layout", "us"], check=True, capture_output=True).stdout
         with tempfile.TemporaryFile() as f:
             f.write(keymap + b"\0")
@@ -123,6 +130,10 @@ class Devices:
             if id == self.registry and opcode == 0:
                 name, length = struct.unpack("=II", body[:8])
                 self.globals[body[8 : 8 + length - 1].decode()] = name
+            if id == self.method and opcode == 5:
+                self.told += 1
+            elif id == self.method and opcode == 6:
+                sys.exit("there is another input method")
             seen = seen or id == awaited
         return seen
 
@@ -173,6 +184,15 @@ class Devices:
             self.send(self.pointer, 4)
             time.sleep(0.02)
 
+    def compose(self, s):
+        self.settle()
+        self.send(self.method, 1, text(s[-1]) + struct.pack("=ii", 0, 0))
+        self.send(self.method, 3, struct.pack("=I", self.told))
+        time.sleep(0.1)
+        self.settle()
+        self.send(self.method, 0, text(s))
+        self.send(self.method, 3, struct.pack("=I", self.told))
+
     def do(self, line):
         command, _, rest = line.partition(" ")
         if command == "key":
@@ -187,6 +207,8 @@ class Devices:
             self.button(int(command == "down"))
         elif command == "wheel":
             self.wheel(int(rest))
+        elif command == "compose":
+            self.compose(rest)
         else:
             raise ValueError(f"unknown command {command!r}")
         time.sleep(0.03)

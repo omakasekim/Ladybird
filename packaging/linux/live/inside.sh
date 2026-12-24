@@ -282,6 +282,9 @@ sc_clipboard() {
     stop_gui
 }
 
+# A key sequence that types something, for the checks of input methods.
+SEQUENCE='ladybird.bind("ctrl+b g", function(ctx) ladybird.send(ctx.pane, "seq-") end)'
+
 sc_ime() {
     # ibus over XIM with the Hangul engine. ibus-hangul starts in Latin mode; the Hangul key
     # (or shift+space) switches it to Hangul input.
@@ -289,7 +292,7 @@ sc_ime() {
     ibus-daemon --xim --daemonize --replace >/tmp/ibus.log 2>&1
     sleep 2
     ibus engine hangul >>/tmp/ibus.log 2>&1
-    start_gui || return 1
+    INIT_LUA=$SEQUENCE start_gui || return 1
     focus
     typ 'echo '
     xdotool key Hangul 2>>/tmp/ibus.log || key shift+space
@@ -305,6 +308,23 @@ sc_ime() {
     cp /tmp/ibus.log "$out/ibus.log"
     lb capture p1 >"$out/ime-capture.txt" 2>/dev/null
     check hangul_typed grep -q '^안녕하세요' "$out/ime-capture.txt"
+    # Where letters are commands no input method is asked: Latin letters count although Hangul is on. Afterwards it is
+    # there again, still in Hangul. A letter or Escape that went to the shell would spoil the line.
+    after() { # after NAME WANT KEYS...
+        local name=$1 want=$2; shift 2
+        xdotool key Hangul; sleep 0.3
+        line 'clear; echo 12345'; typ 'echo '
+        xdotool key Hangul; sleep 0.3
+        key "$@"; sleep 0.8
+        xdotool type --delay ${IME_DELAY:-120} 'dkssud'
+        sleep 0.8; key Return
+        check "$name" wait_for 8 sh -c "lb capture p1 | grep -q '^$want *\$'"
+        shot "$name"
+    }
+    after hangul_after_sequence seq-안녕 ctrl+b g
+    after hangul_after_copy_mode 안녕 ctrl+shift+x k k Escape
+    after hangul_after_labels 안녕 ctrl+shift+space Escape
+    lb capture p1 >>"$out/ime-capture.txt" 2>/dev/null
     stop_gui
     # The engine stays in Hangul mode: without this every later scenario types Hangul.
     ibus exit >>/tmp/ibus.log 2>&1
@@ -540,7 +560,7 @@ sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
     says() { wait_for 10 sh -c "lb capture p1 | grep -q '$1'"; }
     start() { # start LOG [ENV=VAL ...]
         H=$(mktemp -d /tmp/lbhome.XXXX); export LADYBIRD_HOME=$H
-        echo 'ladybird.set { notifications = true }' >"$H/init.lua"
+        printf '%s\n' 'ladybird.set { notifications = true }' "$SEQUENCE" >"$H/init.lua"
         env LADYBIRD_TRACE=1 "${@:2}" ladybird >"$out/$1" 2>&1 &
         GUI_PID=$!
         wait_for 30 window_is 'w["rect"]["width"] == 1280' && wait_for 10 lb ls && sleep 1.5
@@ -596,6 +616,22 @@ sys.exit(not eval(sys.argv[1], {"c": p["cols"], "r": p["rows"]}))' "$1"
     says '^listening'
     input wheel -2
     check wheel says '^listening 6 steps'
+
+    # The text of an input method arrives, and does so again after everything in which letters are commands.
+    composed() { # composed NAME WANT [KEYS...]
+        local name=$1 want=$2; shift 2
+        line 'clear; echo 12345'; typ 'echo '
+        [ $# = 0 ] || key "$@"
+        sleep 0.8
+        input compose 안녕; key Return
+        check "$name" says "^$want *\$"
+        shot "$name"
+    }
+    composed hangul 안녕
+    composed hangul_after_sequence seq-안녕 ctrl+b g
+    composed hangul_after_copy_mode 안녕 ctrl+shift+x k k Escape
+    composed hangul_after_labels 안녕 ctrl+shift+space Escape
+    line clear
 
     # Twice the density, then one and a half: fewer columns, and sharp letters.
     cols=$(lb call state.get | python3 -c 'import json,sys; print(json.load(sys.stdin)["panes"]["p1"]["cols"])')
