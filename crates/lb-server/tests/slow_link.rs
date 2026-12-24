@@ -13,6 +13,7 @@ use lb_term::Terminal;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 /// What the page asks for.
@@ -232,8 +233,16 @@ fn shell(c: &mut Client) -> String {
     r["pane"]["id"].as_str().unwrap().to_string()
 }
 
+/// Whoever floods has the computer together with others, but not with the one client that has to keep up.
+static COMPUTER: RwLock<()> = RwLock::new(());
+
+fn with_others() -> RwLockReadGuard<'static, ()> {
+    COMPUTER.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 const YES: &str = "yes \"$(seq 1 40 | tr '\\n' ' ')\"";
-const RANDOM: &str = "while :; do cat random.txt; done";
+/// Not a loop of the shell: ctrl+c between two commands can get lost there, and the loop goes on.
+const RANDOM: &str = "yes random.txt | xargs cat";
 
 /// 10,000 lines that shrink by a quarter at best.
 fn random_lines(home: &Home) {
@@ -257,6 +266,7 @@ const SOON: Duration = Duration::from_secs(4);
 
 /// Run `cmd` for a few seconds and stop it, five times.
 fn out_of_a_flood(name: &str, cmd: &str) {
+    let _shared = with_others();
     let home = Home::new(name);
     random_lines(&home);
     let srv = Server::start(&home);
@@ -304,6 +314,7 @@ fn a_history_that_compresses_badly_does_not_hold_it_up() {
 /// A phone finds the network again, or somebody opens the page to look what is going on.
 #[test]
 fn a_page_that_comes_in_the_middle_of_a_flood() {
+    let _shared = with_others();
     for (name, cmd) in [("lateyes", YES), ("laterandom", RANDOM)] {
         let home = Home::new(name);
         random_lines(&home);
@@ -329,6 +340,7 @@ fn a_page_that_comes_in_the_middle_of_a_flood() {
 /// Panes that do not flood: one beside the flood on the same slow link, one on another connection.
 #[test]
 fn a_flood_does_not_hold_up_other_panes() {
+    let _shared = with_others();
     let home = Home::new("slowecho");
     let srv = Server::start(&home);
     let mut page = Page::open(&srv, RATE);
@@ -374,6 +386,7 @@ fn a_flood_does_not_hold_up_other_panes() {
 /// The snapshots for a slow page are made beside everything else, also when the server is told to stop.
 #[test]
 fn the_server_stops_in_the_middle_of_a_flood() {
+    let _shared = with_others();
     for round in 0..4 {
         let home = Home::new("slowstop");
         let mut srv = Server::start(&home);
@@ -404,6 +417,8 @@ fn the_server_stops_in_the_middle_of_a_flood() {
 /// On a link that takes what there is nothing is left out: 1.4 MB arrive as the output they are.
 #[test]
 fn a_normal_link_gets_every_byte() {
+    // A client that gets no time from the computer is slow, and then something is left out.
+    let _alone = COMPUTER.write().unwrap_or_else(PoisonError::into_inner);
     let home = Home::new("fastlink");
     let srv = Server::start(&home);
     let mut page = Page::open(&srv, LAN);

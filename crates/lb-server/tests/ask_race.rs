@@ -6,9 +6,11 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 struct Pane {
     c: Client,
@@ -113,49 +115,82 @@ fn of_many_answers_to_one_question_one_counts() {
     }
 }
 
+/// The number of the question `Do you want to run step N?` with its two choices.
+fn step(ask: &Value) -> Option<u32> {
+    let n = ask["lines"].as_array()?.iter().find_map(|l| {
+        let l = l.as_str()?.strip_prefix("Do you want to run step ")?;
+        l.strip_suffix('?')?.parse().ok()
+    });
+    n.filter(|_| ask["choices"].as_array().is_some_and(|c| c.len() == 2))
+}
+
 /// The program puts another question in place of the first one by itself, again and again, while
-/// answers come in. Every key it gets was meant for the question it had on the screen.
+/// answers come in. An answer that is sent when the server can know of the next question never gets to
+/// it. One that is on its way at that moment does: nobody can call it back.
 #[test]
 fn a_question_that_changes_by_itself_gets_no_answer_of_another() {
     let home = Home::new("askflip");
     let srv = Server::start(&home);
     // Odd questions are harmless and are answered with 1, even ones with 2. It waits
-    // 0.6 s for a key and then asks the next one.
+    // 0.6 s for a key and then asks the next one. The time of the file `keys.N` says when question N was
+    // on the screen.
     let mut p = agent(
         &home,
         &srv,
         "stty -icanon -echo min 0 time 6; i=0; while [ ! -e \"$LOG.stop\" ]; do i=$((i+1)); \
-         printf '\\033[H\\033[2JDo you want to run step %s?\\n❯ 1. Yes\\n  2. No\\n' $i; \
+         printf '\\033[H\\033[2JDo you want to run step %s?\\n❯ 1. Yes\\n  2. No\\n' $i; : >\"$LOG.$i\"; \
          k=$(dd bs=1 count=1 2>/dev/null); [ -z \"$k\" ] || echo \"$i $k\" >>\"$LOG\"; \
          done; echo \"end $i\" >>\"$LOG\"; sleep 60",
     );
-    let number = |a: &Value| -> Option<u32> {
-        let l = a["lines"].as_array()?.iter().find_map(|l| {
-            let l = l.as_str()?.strip_prefix("Do you want to run step ")?;
-            l.strip_suffix('?')?.parse().ok()
-        });
-        l.filter(|_| a["choices"].as_array().is_some_and(|c| c.len() == 2))
+    let log = p.log.clone();
+    let printed = move |n: u32| -> SystemTime {
+        let file = log.with_extension(n.to_string());
+        std::fs::metadata(file).unwrap().modified().unwrap()
     };
-    let (mut sent, mut late) = (0, 0);
+    // Somebody else looks all the time and notes when each question was there to be seen.
+    let watching = Arc::new(AtomicBool::new(true));
+    let watcher = {
+        let (mut c, watching) = (srv.client(), watching.clone());
+        std::thread::spawn(move || {
+            let mut shown = HashMap::new();
+            while watching.load(Ordering::Relaxed) {
+                let l = c.call("attention.list", json!({ "needs": true }));
+                if let Some(n) = step(&l["panes"][0]["ask"]) {
+                    shown.entry(n).or_insert_with(SystemTime::now);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            shown
+        })
+    };
+    // The question, the key and when it was sent, of each answer that got through.
+    let mut sent: Vec<(u32, u32, SystemTime)> = Vec::new();
+    let mut late = 0;
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(10) {
         let l = p.c.call("attention.list", json!({ "needs": true }));
         let a = l["panes"][0]["ask"].clone();
-        let Some(n) = number(&a) else { continue };
+        let Some(n) = step(&a) else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
         // Some at once, some when the question has been replaced.
         std::thread::sleep(Duration::from_millis(u64::from(n * 170 % 700)));
-        let choice = if n % 2 == 1 { "1" } else { "2" };
+        let key = if n % 2 == 1 { 1 } else { 2 };
+        let at = SystemTime::now();
         let r = p.c.call_raw(
             "attention.answer",
-            json!({ "target": p.id, "ask": a["id"], "choice": choice }),
+            json!({ "target": p.id, "ask": a["id"], "choice": key.to_string() }),
         );
         if r["error"].is_null() {
-            sent += 1;
+            sent.push((n, key, at));
         } else {
             assert_eq!(r["error"]["code"], "conflict", "{r}");
             late += 1;
         }
     }
+    watching.store(false, Ordering::Relaxed);
+    let shown = watcher.join().unwrap();
     std::fs::write(p.log.with_extension("stop"), "").unwrap();
     let t = Instant::now();
     let got = loop {
@@ -172,14 +207,46 @@ fn a_question_that_changes_by_itself_gets_no_answer_of_another() {
         .map(|l| l.split_once(' ').unwrap())
         .map(|(i, k)| (i.parse().unwrap(), k.parse().unwrap()))
         .collect();
-    println!("{sent} sent, {late} too late, {} arrived", got.len());
-    assert!(sent > 0 && late > 0, "{sent} sent, {late} too late");
-    // What the server cannot see: a key on its way while the program draws the next question.
-    let wrong = got
-        .iter()
-        .filter(|(i, k)| (i % 2 == 1) != (*k == 1))
-        .count();
-    assert!(wrong * 20 <= got.len().max(20), "{wrong} wrong of {got:?}");
+    // How long this computer needs to show a question that has been printed.
+    let took = |n: &u32| shown[n].duration_since(printed(*n)).unwrap_or_default();
+    let slowest = shown.keys().map(took).max().unwrap_or_default();
+    println!(
+        "{} sent, {late} too late, {} arrived; it took {} ms at most to show a printed question",
+        sent.len(),
+        got.len(),
+        slowest.as_millis()
+    );
+    // They arrive in the order in which they were sent. The program may have ended before the last one.
+    assert!(
+        (got.len()..=got.len() + 1).contains(&sent.len()),
+        "{got:?} of {sent:?}"
+    );
+    for (&(at, key), &(asked, choice, when)) in got.iter().zip(&sent) {
+        assert_eq!(key, choice, "{got:?} of {sent:?}");
+        if at == asked {
+            continue;
+        }
+        // From `known` on the server knew better.
+        let next = printed(asked + 1);
+        let known = shown.get(&(asked + 1)).copied().unwrap_or(next + slowest);
+        let after = |t: SystemTime| match t.duration_since(next) {
+            Ok(d) => format!("{} ms after", d.as_millis()),
+            Err(e) => format!("{} ms before", e.duration().as_millis()),
+        };
+        let what = format!(
+            "the answer to question {asked} got to question {at}: sent {} the next one was printed, which \
+             was there to be seen {} it was printed",
+            after(when),
+            after(known)
+        );
+        println!("{what}");
+        assert!(when <= known, "{what}");
+    }
+    assert!(
+        !sent.is_empty() && late > 0,
+        "{} sent, {late} too late",
+        sent.len()
+    );
 }
 
 /// `[y/n]` of a program that takes the key without Enter, and asks the next thing at once. The Enter that

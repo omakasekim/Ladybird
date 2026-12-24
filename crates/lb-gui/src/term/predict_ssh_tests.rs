@@ -86,16 +86,22 @@ impl Pane {
         }
     }
 
-    async fn wait_for(&mut self, text: &str) {
+    /// Let output in until the terminal is as `is` says.
+    async fn until(&mut self, what: &str, is: impl Fn(&Terminal) -> bool) {
         let t = Instant::now();
-        while !self.term.text(false, None).contains(text) {
+        while !is(&self.term) {
             assert!(
                 t.elapsed() < Duration::from_secs(20),
-                "no {text:?} in:\n{}",
+                "not {what}:\n{}",
                 self.term.text(false, None)
             );
             self.pass(20).await;
         }
+    }
+
+    async fn wait_for(&mut self, text: &str) {
+        let shows = |t: &Terminal| t.text(false, None).contains(text);
+        self.until(&format!("{text:?} on the screen"), shows).await;
     }
 
     async fn key(&mut self, k: &[u8], gap: u64) {
@@ -155,8 +161,10 @@ async fn drive(session: &Session, shell: &str) {
     p.pass(400).await;
 
     // No echo: nothing of it is ever drawn.
-    p.text("read -s x; echo got=$x").await;
-    p.key(b"\r", 300).await;
+    p.text("echo se\"\"cret; read -s x; echo got=$x").await;
+    p.key(b"\r", 0).await;
+    p.wait_for("\nsecret").await;
+    p.pass(300).await;
     p.drawn.clear();
     p.text("S3cret").await;
     p.key(b"\r", 0).await;
@@ -167,25 +175,28 @@ async fn drive(session: &Session, shell: &str) {
     if std::path::Path::new("/usr/bin/vi").exists() {
         p.pass(300).await;
         p.text("vi -u NONE -n").await;
-        p.key(b"\r", 1200).await;
-        assert!(p.term.modes().alt_screen, "vi did not start");
+        p.key(b"\r", 0).await;
+        // Its empty lines are the last thing that it draws.
+        p.until("in vi", |t| {
+            t.modes().alt_screen && t.text(false, None).contains("\n~")
+        })
+        .await;
+        p.pass(500).await;
         p.drawn.clear();
         p.text("jjkkhl").await;
         assert!(p.drawn.is_empty(), "{:?}", p.drawn);
         p.key(b"i", 500).await;
-        p.text("the quick brown fox jumps").await;
+        p.text("the").await;
+        p.wait_for("the").await;
+        p.text(" quick brown fox jumps").await;
         assert!(p.longest() >= 3, "{:?}", p.drawn);
         p.key(b"\x1b", 700).await;
-        assert!(
-            p.term
-                .text(false, None)
-                .contains("the quick brown fox jumps")
-        );
+        p.wait_for("the quick brown fox jumps").await;
         p.drawn.clear();
         p.text("0wwx").await;
         p.text(":q!").await;
-        p.key(b"\r", 900).await;
-        assert!(!p.term.modes().alt_screen);
+        p.key(b"\r", 0).await;
+        p.until("out of vi", |t| !t.modes().alt_screen).await;
     }
 
     // Quiet again: no guess is left, and the terminal is what it is without them.

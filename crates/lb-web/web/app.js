@@ -2438,7 +2438,8 @@ main().catch((e) => { document.body.textContent = 'Ladybird web client failed to
 
 // For the headless end-to-end test: read-only peek at the client.
 window.__lb = {
-  ready: () => S.opened && [...S.views.values()].every((v) => v.attached),
+  // Not before the first state: until then there are no views, and the role is not known.
+  ready: () => S.opened && !!S.model && [...S.views.values()].every((v) => v.attached),
   role: () => S.role,
   text: (paneId) => {
     const v = [...S.views.values()].find((x) => x.id === paneId) || focusView();

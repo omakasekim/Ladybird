@@ -12,7 +12,8 @@ const WS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key
 fn get(port: u16, path: &str, headers: &str) -> String {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    write!(s, "GET {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
+    // Whoever is refused early finds the connection closed while it still writes.
+    let _ = write!(s, "GET {path} HTTP/1.1\r\n{headers}\r\n");
     let mut buf = vec![0u8; 4096];
     let n = s.read(&mut buf).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).into_owned()
