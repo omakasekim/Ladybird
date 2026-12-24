@@ -600,13 +600,15 @@ fn real_older_servers() {
         let version = bins.file_name().unwrap().to_string_lossy().into_owned();
         let mut srv = Server::of("farold", Some(bins));
         srv.bins = None;
-        let pane = built(&srv, 2000);
         let link = link_to(&srv, Speed::new(400, PING));
-        let far = from_elsewhere(&srv, link.port(), &pane);
-        for (who, lb, way) in [
-            ("server", far, Way::NEAR),
-            ("terminal", in_an_ssh(&srv, &pane), Way::ssh(400, PING)),
-        ] {
+        for who in ["server", "terminal"] {
+            // Each time a pane of its own: a flood takes the place of the log.
+            let pane = built(&srv, 2000);
+            let (lb, way) = if who == "server" {
+                (from_elsewhere(&srv, link.port(), &pane), Way::NEAR)
+            } else {
+                (in_an_ssh(&srv, &pane), Way::ssh(400, PING))
+            };
             let mut tty = Tty::start(lb, way);
             let first = tty.shows("done-");
             filled(&mut tty);
