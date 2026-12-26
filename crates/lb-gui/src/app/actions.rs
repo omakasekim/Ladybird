@@ -48,7 +48,13 @@ impl App {
         // replay its release as the press.
         let down = raw.action != KeyAction::Release;
         let mut fix = std::mem::take(&mut self.ime_fix);
-        let replay = fix.on_key(raw.physical, raw.logical, down, &|| self.korean());
+        // A letter that is let go after the next key went down is not the one that ended the syllable.
+        let older = !down && super::ime::watch(|w| w.is_older(raw.physical));
+        let replay = if older {
+            None
+        } else {
+            fix.on_key(raw.physical, raw.logical, down, &|| self.korean())
+        };
         self.ime_fix = fix;
         let released_with = raw.mods;
         if let Some(held) = replay {

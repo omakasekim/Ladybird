@@ -275,6 +275,7 @@ impl Mac {
             return self.flags(m, true);
         }
         let k = cap(name);
+        ime::watch(|w| w.went_down(PhysicalKey::Code(k.at)));
         if self.watch && self.source != Source::Abc {
             self.look(&k);
         }
@@ -569,6 +570,13 @@ impl Mac {
             if self.after == After::Nothing {
                 return;
             }
+        }
+        // Where nothing is composed, Apple's method marks a space and then inserts it twice. (After a
+        // syllable that app/macos.rs has finished, nothing is composed.)
+        if plain && done.is_empty() && self.source == Source::Korean && k.at == KeyCode::Space {
+            self.set_marked_text(" ");
+            self.insert_text(" ");
+            return self.insert_text(" ");
         }
         let chars = self.characters(k);
         if let Some(accent) = self.dead.take() {

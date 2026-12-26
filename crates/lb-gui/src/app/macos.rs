@@ -29,6 +29,9 @@ use objc2_user_notifications::{
     UNUserNotificationCenter,
 };
 
+use winit::keyboard::PhysicalKey;
+use winit::platform::scancode::PhysicalKeyExtScancode;
+
 use super::ime::{self, MacKey};
 
 const MAX_NOTIFICATION_CHARS: usize = 200;
@@ -557,6 +560,8 @@ pub fn watch_keys(window: &winit::window::Window) {
 }
 
 fn key_down(view: &NSView, ev: &NSEvent) {
+    let key = PhysicalKey::from_scancode(u32::from(ev.keyCode()));
+    ime::watch(|w| w.went_down(key));
     if ime::watch(|w| w.idle()) {
         return;
     }

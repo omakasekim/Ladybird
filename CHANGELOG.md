@@ -3,6 +3,14 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## Unreleased
+
+### Keys and Korean
+- Fixed: on a Mac with Apple's Korean input source every space came twice. Where nothing is being composed, the input method
+  inserts a space twice, and the window library hands both over.
+- Fixed: the last letter of a word came once more after the space (`한글 ㄹ`) when it was let go after the space bar was pressed, as
+  quick hands do.
+
 ## 2.0.0 (2026-12-25)
 
 ### Updating while programs run

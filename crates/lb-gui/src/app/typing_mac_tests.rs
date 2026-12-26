@@ -135,6 +135,52 @@ fn every_key_after_a_syllable_counts_once() {
     }
 }
 
+/// Quick hands press the next key before the last letter is up.
+#[test]
+fn a_letter_let_go_after_the_space_does_not_come_back() {
+    let Some(mut m) = window("rollover", "") else {
+        return;
+    };
+    for source in [Source::Korean, Source::Gureum] {
+        m.select(source);
+        for (after, watch) in WAYS {
+            (m.after, m.watch) = (after, watch);
+            for (key, what) in [
+                ("space", " "),
+                ("enter", "^M"),
+                (",", ","),
+                ("left", "^[[D"),
+            ] {
+                m.typed("그르");
+                for k in ["f", key] {
+                    m.down(k);
+                }
+                for k in ["f", key] {
+                    m.up(k);
+                }
+                m.typed("나무");
+                let want = format!("그를{what}나무");
+                assert_eq!(m.got(), want, "{key} {source:?} {after:?} {watch}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_space_after_no_syllable_counts_once() {
+    let Some(mut m) = window("spaces", "") else {
+        return;
+    };
+    for source in [Source::Abc, Source::Korean, Source::Gureum] {
+        m.select(source);
+        m.tap("space 6 space , space space");
+        m.down("space");
+        m.down("space");
+        m.up("space");
+        assert_eq!(m.got(), " 6 ,    ", "{source:?}");
+    }
+}
+
 #[test]
 fn chords_are_latin() {
     let Some(mut m) = window("chords", "") else {

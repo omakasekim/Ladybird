@@ -14,6 +14,9 @@
 //!   after a commit, of a key that was never pressed since" and has it replayed as a press, unless its
 //!   text was committed.
 //!
+//! Apple's Korean method treats a space as text of its own where no syllable is being composed: it marks it
+//! and then inserts it twice, and winit commits it twice. [`CommitKey::again`] knows the second one.
+//!
 //! Where keys are commands the input method is switched off (app/typing.rs). Under X11 that does not work:
 //! see app/hand.rs.
 
@@ -108,9 +111,17 @@ pub struct Watch {
     hanja: bool,
     /// It is being typed by our own hand: the key that ended it is still to come.
     pub ending: bool,
+    /// The key that went down last, where the keys are looked at.
+    down: Option<PhysicalKey>,
 }
 
 impl Watch {
+    /// Whether this key went down before another one did. Then it did not end the syllable: quick hands
+    /// press the space while the last letter is still down.
+    pub fn is_older(&self, key: PhysicalKey) -> bool {
+        self.down.is_some_and(|last| last != key)
+    }
+
     /// What is being composed. Empty: nothing.
     pub fn composing(&mut self, text: &str) {
         self.syllable.clear();
@@ -121,6 +132,11 @@ impl Watch {
 
 #[cfg(any(target_os = "macos", test))]
 impl Watch {
+    /// Any key goes down, before the window hears of it.
+    pub fn went_down(&mut self, key: PhysicalKey) {
+        self.down = Some(key);
+    }
+
     /// Nothing is being composed that a key could end.
     pub fn idle(&self) -> bool {
         self.syllable.is_empty() || self.hanja
@@ -177,6 +193,7 @@ pub fn route(ime: Ime, held: ModifiersState, fix: &mut CommitKey, sink: &mut dyn
                 sink.set_pane_preedit(text);
             }
         }
+        Ime::Commit(text) if fix.again(&text) => {}
         Ime::Commit(text) => {
             sink.set_ui_preedit(String::new());
             sink.set_pane_preedit(String::new());
@@ -198,6 +215,15 @@ pub fn route(ime: Ime, held: ModifiersState, fix: &mut CommitKey, sink: &mut dyn
     }
 }
 
+/// A space that the input method shows as text being composed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Space {
+    #[default]
+    None,
+    Marked,
+    Typed,
+}
+
 /// Recovers the key press winit drops after a Hangul commit (see the module docs).
 #[derive(Debug, Default)]
 pub struct CommitKey {
@@ -208,9 +234,25 @@ pub struct CommitKey {
     held: ModifiersState,
     /// Keys pressed since the last commit (a handful at most).
     pressed: Vec<PhysicalKey>,
+    space: Space,
 }
 
 impl CommitKey {
+    /// Whether this is the second commit of one marked space. The next space is marked anew.
+    fn again(&mut self, text: &str) -> bool {
+        if text != " " {
+            self.space = Space::None;
+        }
+        match self.space {
+            Space::None => false,
+            Space::Marked => {
+                self.space = Space::Typed;
+                false
+            }
+            Space::Typed => true,
+        }
+    }
+
     pub fn on_commit(&mut self, text: &str, held: ModifiersState) {
         self.armed = true;
         self.last = text.chars().last();
@@ -223,11 +265,17 @@ impl CommitKey {
     pub fn on_preedit(&mut self, text: &str) {
         if !text.is_empty() {
             self.armed = false;
+            self.space = if text == " " {
+                Space::Marked
+            } else {
+                Space::None
+            };
         }
     }
 
     pub fn reset(&mut self) {
         self.armed = false;
+        self.space = Space::None;
         self.pressed.clear();
     }
 
@@ -614,6 +662,28 @@ mod tests {
         assert_eq!(String::from_utf8(h.pty).unwrap(), "한 ");
     }
 
+    /// The calls of Apple's 2-set Korean for a space where nothing is composed.
+    #[test]
+    fn a_marked_space_that_is_inserted_twice_counts_once() {
+        let mut h = harness();
+        let space = [
+            Ev::Pre(" "),
+            Ev::Pre(""),
+            Ev::Commit(" "),
+            Ev::Pre(""),
+            Ev::Commit(" "),
+            Ev::Key(KeyCode::Space, named(NamedKey::Space), false),
+        ];
+        h.run(&space);
+        assert_eq!(h.pty, b" ");
+        h.run(&space);
+        assert_eq!(h.pty, b"  ");
+        // Input methods that commit without marking: every one counts.
+        h.run(&[jamo("한"), Ev::Pre(""), Ev::Commit("한")]);
+        h.run(&[Ev::Commit(" "), Ev::Commit(" ")]);
+        assert_eq!(String::from_utf8(h.pty).unwrap(), "  한  ");
+    }
+
     #[test]
     fn a_replayed_key_has_the_modifiers_of_its_press() {
         let mut fix = CommitKey::default();
@@ -776,6 +846,21 @@ mod tests {
         w.composing("");
         w.composing("글");
         assert_eq!(w.key_down(TWO_SET, &down).as_deref(), Some("글"));
+    }
+
+    #[test]
+    fn a_key_is_older_once_another_went_down() {
+        let (f, space) = (
+            PhysicalKey::Code(KeyCode::KeyF),
+            PhysicalKey::Code(KeyCode::Space),
+        );
+        let mut w = Watch::default();
+        assert!(!w.is_older(f), "nobody looks at the keys");
+        w.went_down(f);
+        assert!(!w.is_older(f));
+        w.went_down(space);
+        assert!(w.is_older(f));
+        assert!(!w.is_older(space));
     }
 
     #[test]
