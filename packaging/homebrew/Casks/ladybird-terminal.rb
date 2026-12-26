@@ -1,8 +1,8 @@
 # Local cask for Ladybird.app. Not published: there is no tap. Refresh version and sha256 with
 # packaging/homebrew/update.sh after building the release assets.
 cask "ladybird-terminal" do
-  version "2.0.0"
-  sha256 "903bcc62668d0db63ead74714c98081d9d090b82d3a1a6aed364e67f927f4578"
+  version "2.1.0"
+  sha256 "65cb8e8786dd751ce5b18aaac40c8082a64e0dc5f972b9708b86ffe57773b9ac"
 
   url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/Ladybird-#{version}-macos-arm64.zip"
   name "Ladybird"
