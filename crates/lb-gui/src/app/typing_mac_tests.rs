@@ -1,7 +1,7 @@
 //! The Mac's part of typing_tests.rs: every kind of input source, and every way in which a Korean input
 //! method can end a syllable. drive_mac.rs is the keyboard.
 
-use super::super::mac::{After, Mac, Source};
+use super::super::mac::{After, Bar, Mac, Source};
 use super::*;
 use crate::model::Overlay;
 
@@ -167,17 +167,34 @@ fn a_letter_let_go_after_the_space_does_not_come_back() {
 }
 
 #[test]
-fn a_space_after_no_syllable_counts_once() {
+fn one_press_of_the_space_bar_is_one_space() {
     let Some(mut m) = window("spaces", "") else {
         return;
     };
     for source in [Source::Abc, Source::Korean, Source::Gureum] {
         m.select(source);
-        m.tap("space 6 space , space space");
-        m.down("space");
-        m.down("space");
-        m.up("space");
-        assert_eq!(m.got(), " 6 ,    ", "{source:?}");
+        for bar in [Bar::Inserted, Bar::Marked, Bar::Key, Bar::Again] {
+            m.bar = bar;
+            for (after, watch) in WAYS {
+                (m.after, m.watch) = (after, watch);
+                let way = format!("{source:?} {bar:?} {after:?} {watch}");
+                m.tap("space 6 space , space space");
+                // Held down, it repeats.
+                m.down("space");
+                m.down("space");
+                m.up("space");
+                assert_eq!(m.got(), " 6 ,    ", "{way}");
+                if source != Source::Abc {
+                    m.typed("나무");
+                    m.tap("space");
+                    m.typed("그");
+                    m.tap("backspace backspace space");
+                    m.typed("비");
+                    m.tap("space shift+space");
+                    assert_eq!(m.got(), "나무  비  ", "{way}");
+                }
+            }
+        }
     }
 }
 

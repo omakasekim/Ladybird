@@ -203,7 +203,10 @@ impl App {
         if self.composing.is_none() {
             return;
         }
-        let text = self.composed().to_owned();
+        let mut text = self.composed().to_owned();
+        if ime::watch(|w| w.spent(&text)) {
+            text.clear();
+        }
         ImeTarget(self).clear();
         match self.composing.take() {
             Some(Composing::Pane(k)) => self.send_text_to(&k, &text),

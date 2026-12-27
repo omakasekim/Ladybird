@@ -40,6 +40,19 @@ impl Source {
     }
 }
 
+/// How the second space of one press comes. Which of these it is on a real Mac is not known for certain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bar {
+    /// Inserted twice.
+    Inserted,
+    /// Marked and inserted twice.
+    Marked,
+    /// Inserted once, and then the key is passed on.
+    Key,
+    /// The whole press is reported twice.
+    Again,
+}
+
 /// What an input method does with the key that ended a syllable, once the syllable is inserted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum After {
@@ -63,6 +76,8 @@ pub(super) struct Mac {
     pub after: After,
     /// Whether app/macos.rs looks at the keys first.
     pub watch: bool,
+    pub bar: Bar,
+    clock: f64,
     /// A key that is in the menu bar with cmd, and its action. The view hears of its release only.
     pub menu: Option<(&'static str, &'static str)>,
     /// The input source was changed since the last key.
@@ -227,6 +242,8 @@ impl Mac {
             source: Source::Abc,
             after: After::Inserts,
             watch: true,
+            bar: Bar::Inserted,
+            clock: 0.0,
             menu: None,
             changed: false,
             allowed: d.app.gate.method,
@@ -275,13 +292,19 @@ impl Mac {
             return self.flags(m, true);
         }
         let k = cap(name);
-        ime::watch(|w| w.went_down(PhysicalKey::Code(k.at)));
+        self.clock += 1.0;
+        let at = self.clock;
+        ime::watch(|w| w.went_down(PhysicalKey::Code(k.at), at));
         if self.watch && self.source != Source::Abc {
             self.look(&k);
         }
         match self.menu.filter(|m| m.0 == name && self.held.super_key()) {
             Some((_, action)) => self.d.app.on_user_event(UserEvent::Menu(action.into())),
             None => self.key_down(&k),
+        }
+        if self.bar == Bar::Again && self.source == Source::Korean && k.at == KeyCode::Space {
+            ime::watch(|w| w.went_down(PhysicalKey::Code(k.at), at));
+            self.key_down(&k);
         }
         self.settle();
     }
@@ -571,12 +594,20 @@ impl Mac {
                 return;
             }
         }
-        // Where nothing is composed, Apple's method marks a space and then inserts it twice. (After a
-        // syllable that app/macos.rs has finished, nothing is composed.)
+        // Where nothing is composed, Apple's method marks a space, and it comes twice. (After a syllable that
+        // app/macos.rs has finished, nothing is composed.)
         if plain && done.is_empty() && self.source == Source::Korean && k.at == KeyCode::Space {
             self.set_marked_text(" ");
             self.insert_text(" ");
-            return self.insert_text(" ");
+            match self.bar {
+                Bar::Inserted | Bar::Again => self.insert_text(" "),
+                Bar::Marked => {
+                    self.set_marked_text(" ");
+                    self.insert_text(" ");
+                }
+                Bar::Key => self.set_marked_text(""),
+            }
+            return;
         }
         let chars = self.characters(k);
         if let Some(accent) = self.dead.take() {

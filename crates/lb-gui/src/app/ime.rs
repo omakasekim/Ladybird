@@ -14,8 +14,10 @@
 //!   after a commit, of a key that was never pressed since" and has it replayed as a press, unless its
 //!   text was committed.
 //!
-//! Apple's Korean method treats a space as text of its own where no syllable is being composed: it marks it
-//! and then inserts it twice, and winit commits it twice. [`CommitKey::again`] knows the second one.
+//! Apple's Korean method treats a space as text of its own where no syllable is being composed, and it comes
+//! twice: as committed text two times, or as committed text and as a key. In which way depends on what the
+//! input method and winit do between themselves, so nothing is concluded from the order: one press of the
+//! space bar is one space ([`Watch::spent`]).
 //!
 //! Where keys are commands the input method is switched off (app/typing.rs). Under X11 that does not work:
 //! see app/hand.rs.
@@ -23,7 +25,7 @@
 use std::cell::RefCell;
 
 use winit::event::Ime;
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 use super::PaneKey;
 
@@ -113,6 +115,11 @@ pub struct Watch {
     pub ending: bool,
     /// The key that went down last, where the keys are looked at.
     down: Option<PhysicalKey>,
+    /// When that was, as the system counts. The same press can be reported twice.
+    #[cfg(any(target_os = "macos", test))]
+    at: f64,
+    /// It was the space bar, and its space has been typed.
+    spaced: bool,
 }
 
 impl Watch {
@@ -120,6 +127,13 @@ impl Watch {
     /// press the space while the last letter is still down.
     pub fn is_older(&self, key: PhysicalKey) -> bool {
         self.down.is_some_and(|last| last != key)
+    }
+
+    /// Asked before `text` is typed: whether it is the space of a press that has given its space already.
+    /// Where the keys are not looked at, never.
+    pub fn spent(&mut self, text: &str) -> bool {
+        let bar = self.down == Some(PhysicalKey::Code(KeyCode::Space));
+        bar && text == " " && std::mem::replace(&mut self.spaced, true)
     }
 
     /// What is being composed. Empty: nothing.
@@ -132,9 +146,13 @@ impl Watch {
 
 #[cfg(any(target_os = "macos", test))]
 impl Watch {
-    /// Any key goes down, before the window hears of it.
-    pub fn went_down(&mut self, key: PhysicalKey) {
+    /// Any key goes down, or is repeated, before the window hears of it.
+    pub fn went_down(&mut self, key: PhysicalKey, at: f64) {
+        if self.down != Some(key) || self.at != at {
+            self.spaced = false;
+        }
         self.down = Some(key);
+        self.at = at;
     }
 
     /// Nothing is being composed that a key could end.
@@ -193,7 +211,7 @@ pub fn route(ime: Ime, held: ModifiersState, fix: &mut CommitKey, sink: &mut dyn
                 sink.set_pane_preedit(text);
             }
         }
-        Ime::Commit(text) if fix.again(&text) => {}
+        Ime::Commit(text) if watch(|w| w.spent(&text)) => {}
         Ime::Commit(text) => {
             sink.set_ui_preedit(String::new());
             sink.set_pane_preedit(String::new());
@@ -215,15 +233,6 @@ pub fn route(ime: Ime, held: ModifiersState, fix: &mut CommitKey, sink: &mut dyn
     }
 }
 
-/// A space that the input method shows as text being composed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Space {
-    #[default]
-    None,
-    Marked,
-    Typed,
-}
-
 /// Recovers the key press winit drops after a Hangul commit (see the module docs).
 #[derive(Debug, Default)]
 pub struct CommitKey {
@@ -234,25 +243,9 @@ pub struct CommitKey {
     held: ModifiersState,
     /// Keys pressed since the last commit (a handful at most).
     pressed: Vec<PhysicalKey>,
-    space: Space,
 }
 
 impl CommitKey {
-    /// Whether this is the second commit of one marked space. The next space is marked anew.
-    fn again(&mut self, text: &str) -> bool {
-        if text != " " {
-            self.space = Space::None;
-        }
-        match self.space {
-            Space::None => false,
-            Space::Marked => {
-                self.space = Space::Typed;
-                false
-            }
-            Space::Typed => true,
-        }
-    }
-
     pub fn on_commit(&mut self, text: &str, held: ModifiersState) {
         self.armed = true;
         self.last = text.chars().last();
@@ -265,17 +258,11 @@ impl CommitKey {
     pub fn on_preedit(&mut self, text: &str) {
         if !text.is_empty() {
             self.armed = false;
-            self.space = if text == " " {
-                Space::Marked
-            } else {
-                Space::None
-            };
         }
     }
 
     pub fn reset(&mut self) {
         self.armed = false;
-        self.space = Space::None;
         self.pressed.clear();
     }
 
@@ -666,6 +653,7 @@ mod tests {
     #[test]
     fn a_marked_space_that_is_inserted_twice_counts_once() {
         let mut h = harness();
+        let bar = PhysicalKey::Code(KeyCode::Space);
         let space = [
             Ev::Pre(" "),
             Ev::Pre(""),
@@ -674,11 +662,18 @@ mod tests {
             Ev::Commit(" "),
             Ev::Key(KeyCode::Space, named(NamedKey::Space), false),
         ];
+        watch(|w| w.went_down(bar, 1.0));
         h.run(&space);
         assert_eq!(h.pty, b" ");
+        // The same press, reported again.
+        watch(|w| w.went_down(bar, 1.0));
+        h.run(&space);
+        assert_eq!(h.pty, b" ");
+        watch(|w| w.went_down(bar, 2.0));
         h.run(&space);
         assert_eq!(h.pty, b"  ");
-        // Input methods that commit without marking: every one counts.
+        // Where the keys are not looked at, every one counts.
+        watch(|w| *w = Watch::default());
         h.run(&[jamo("한"), Ev::Pre(""), Ev::Commit("한")]);
         h.run(&[Ev::Commit(" "), Ev::Commit(" ")]);
         assert_eq!(String::from_utf8(h.pty).unwrap(), "  한  ");
@@ -856,9 +851,9 @@ mod tests {
         );
         let mut w = Watch::default();
         assert!(!w.is_older(f), "nobody looks at the keys");
-        w.went_down(f);
+        w.went_down(f, 1.0);
         assert!(!w.is_older(f));
-        w.went_down(space);
+        w.went_down(space, 2.0);
         assert!(w.is_older(f));
         assert!(!w.is_older(space));
     }

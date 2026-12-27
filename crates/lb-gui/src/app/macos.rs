@@ -561,7 +561,7 @@ pub fn watch_keys(window: &winit::window::Window) {
 
 fn key_down(view: &NSView, ev: &NSEvent) {
     let key = PhysicalKey::from_scancode(u32::from(ev.keyCode()));
-    ime::watch(|w| w.went_down(key));
+    ime::watch(|w| w.went_down(key, ev.timestamp()));
     if ime::watch(|w| w.idle()) {
         return;
     }

@@ -7,6 +7,7 @@ use lb_proto::model::Direction;
 use lb_term::input::{KeyAction, KeyEvent as TKeyEvent};
 use serde_json::{Value, json};
 use winit::event::{ElementState, KeyEvent};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use super::events::Target;
@@ -56,6 +57,10 @@ impl App {
             fix.on_key(raw.physical, raw.logical, down, &|| self.korean())
         };
         self.ime_fix = fix;
+        let bar = raw.physical == PhysicalKey::Code(KeyCode::Space);
+        if bar && (down || replay.is_some()) && super::ime::watch(|w| w.spent(" ")) {
+            return;
+        }
         let released_with = raw.mods;
         if let Some(held) = replay {
             raw.action = KeyAction::Press;
