@@ -462,26 +462,6 @@ fn compare(a: &mut Terminal, b: &mut Reference, bells_a: usize, ctx: &str) {
     );
 }
 
-/// Is a character or sequence in `data` cut off by the start of a synchronized update? The fork
-/// finishes it there, as it does outside an update; upstream vte only once the update ends (when the
-/// one before it ended in the same chunk). Until then the two screens differ.
-fn cut_by_sync(data: &[u8]) -> bool {
-    const BSU: &[u8] = b"\x1b[?2026h";
-    data.windows(BSU.len())
-        .enumerate()
-        .filter(|(_, w)| *w == BSU)
-        .any(|(at, _)| {
-            let mut t = Terminal::new(10, 2, 0);
-            t.feed(&data[..at]);
-            let mut open = Vec::new();
-            if t.in_sync_update() {
-                t.flush_sync();
-            }
-            t.parser.unfinished(None, &mut open);
-            !open.is_empty()
-        })
-}
-
 /// `data` for vte, which carries out an OSC that CAN or SUB cancelled: those are blanked with NUL.
 fn without_cancelled_strings(data: &[u8]) -> Vec<u8> {
     use alacritty_terminal::vte::{Parser, Perform};
@@ -540,7 +520,7 @@ fn run_case(
     let parts = chunks(rng, data);
     let check_at = rng.below(parts.len().max(1));
     let comparable =
-        |a: &Terminal, upto: usize| !(a.in_sync_update() && cut_by_sync(&data[..upto]));
+        |a: &Terminal, upto: usize| !(a.in_sync_update() && crate::cut_by_sync(&data[..upto]));
     for (i, r) in parts.iter().enumerate() {
         bells += a
             .feed(&data[r.clone()])

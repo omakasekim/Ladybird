@@ -1125,6 +1125,27 @@ fn sgr_report(t: &Cell) -> String {
 
 // ---- differential-test support -----------------------------------------------------------
 
+/// Is a character or sequence in `data` cut off by the start of a synchronized update? The fork
+/// finishes it there, as it does outside an update; upstream vte only once the update ends (when the
+/// one before it ended in the same chunk). Until then the two screens differ.
+#[doc(hidden)]
+pub fn cut_by_sync(data: &[u8]) -> bool {
+    const BSU: &[u8] = b"\x1b[?2026h";
+    data.windows(BSU.len())
+        .enumerate()
+        .filter(|(_, w)| *w == BSU)
+        .any(|(at, _)| {
+            let mut t = crate::Terminal::new(10, 2, 0);
+            t.feed(&data[..at]);
+            let mut open = Vec::new();
+            if t.in_sync_update() {
+                t.flush_sync();
+            }
+            t.parser.unfinished(None, &mut open);
+            !open.is_empty()
+        })
+}
+
 /// Does `input` reach a sequence the forked parser dispatches differently from upstream vte
 /// (see `vt/ansi.rs`)? LNM set (`CSI 20 h`: LF then also returns), DECSTR (`CSI ! p`),
 /// SS2/SS3/LS2/LS3 (`ESC N`/`O`/`n`/`o`), left and right margins, protection, rectangles,

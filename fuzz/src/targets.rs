@@ -210,7 +210,9 @@ pub fn term_feed(data: &[u8]) {
         parser.sync_timeout().sync_timeout().is_some(),
         "{ctx}: sync update"
     );
-    compare_grids(a.term().grid(), b.grid(), &ctx);
+    if !(a.in_sync_update() && lb_term::cut_by_sync(input)) {
+        compare_grids(a.term().grid(), b.grid(), &ctx);
+    }
     // Leave sync mode and the alternate screen so the primary grid is compared too.
     let tail = b"\x1b[?2026l\x1b[?1049l\x1b[0mtail\r\n";
     a.feed_into(tail, &mut events);

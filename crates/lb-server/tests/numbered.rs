@@ -166,6 +166,40 @@ fn text(c: &mut Client, pane: &str) -> String {
     r["text"].as_str().unwrap().trim_end().to_string()
 }
 
+/// What a window has is the end of what the server has, or `all` of it. A window gets output before it is on the server's
+/// own screen (`pty.rs`), so it may be ahead for a moment. If they do not come together, this says from where on they differ.
+fn agree(c: &mut Client, pane: &str, m: &Mirror, all: bool) {
+    let window = m.text();
+    let until = Instant::now() + Duration::from_secs(20);
+    let server = loop {
+        let server = text(c, pane);
+        if server.ends_with(&window) && (!all || server.len() == window.len()) {
+            return;
+        }
+        if Instant::now() > until {
+            break server;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let same = (server.bytes().rev())
+        .zip(window.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let around = |t: &str| {
+        let at = t.len() - same;
+        let from = at.saturating_sub(200)..(at + 100).min(t.len());
+        String::from_utf8_lossy(&t.as_bytes()[from]).into_owned()
+    };
+    panic!(
+        "only the last {same} bytes are the same, of {} in the server and {} in the window\n\
+         --- the server\n{}\n--- the window\n{}",
+        server.len(),
+        window.len(),
+        around(&server),
+        around(&window)
+    );
+}
+
 /// Says that it is ready, and prints what it is told.
 const ECHO: &str = "stty -echo; echo ready; while read -r l; do eval \"$l\"; done";
 
@@ -194,7 +228,7 @@ fn the_end_first_and_the_rest_on_demand() {
             parts += 1;
         }
         assert!((8..40).contains(&parts), "{parts} parts");
-        assert_eq!(m.text(), text(&mut c, &p));
+        agree(&mut c, &p, &m, true);
         let b = m.t.blocks_iter().next().unwrap().clone();
         assert_eq!((b.exit_code, b.output_start), (Some(3), b.prompt_line + 1));
         assert!(
@@ -210,7 +244,7 @@ fn the_end_first_and_the_rest_on_demand() {
             }
         }
         m.t.feed(&std::mem::take(&mut w.output));
-        assert_eq!(m.text(), text(&mut c, &p));
+        agree(&mut c, &p, &m, true);
     }
 }
 
@@ -268,7 +302,7 @@ fn only_what_is_new_for_one_that_was_here() {
     let (m, joined) = again(&mut w, &mut old.t, &held, 1000);
     assert!(joined);
     assert_eq!(m.t.first_stored_line(), held.end - 1500);
-    assert!(text(&mut c, &p).ends_with(&m.text()));
+    agree(&mut c, &p, &m, false);
 
     // Too much is new for what it wants: the end of it, as if it had nothing.
     let mut old = m;
@@ -304,7 +338,7 @@ fn only_what_is_new_for_one_that_was_here() {
     let (m, joined) = again(&mut w, &mut old.t, &held, 1000);
     assert!(joined);
     assert!(m.t.history_size() >= 1000);
-    assert!(text(&mut c, &p).ends_with(&m.text()));
+    agree(&mut c, &p, &m, false);
 }
 
 /// With another width the server wraps more lines anew than a client that has only the last ones, and
@@ -342,7 +376,7 @@ fn another_width_and_other_numbers() {
     m.t.set_top_line(m.t.top_line() + line - place.line);
     let end = part.top_line();
     assert!(m.t.put_above(line, &mut part, 0..end) > 5000);
-    assert_eq!(m.text(), text(&mut c, &p));
+    agree(&mut c, &p, &m, true);
 }
 
 /// A client that does not keep up gets the pane anew, with numbers and without a request.
@@ -407,9 +441,9 @@ fn falls_behind(name: &str, then: fn(&mut Client)) {
     }
     assert!(before < 4 * 65536, "{before} bytes of a flood");
     let mut m = m.unwrap();
-    assert!(text(&mut c, &p).ends_with(&m.text()));
+    agree(&mut c, &p, &m, false);
     assert!(w.older(&mut m, &p, 5000, 1 << 20));
-    assert!(text(&mut c, &p).ends_with(&m.text()));
+    agree(&mut c, &p, &m, false);
     assert!(m.t.history_size() > 5000);
 }
 
@@ -629,8 +663,8 @@ fn the_next_server_goes_on_with_the_numbers() {
         }
     }
     m.t.feed(&std::mem::take(&mut w.output));
-    assert!(text(&mut c, &p).ends_with(&m.text()));
+    agree(&mut c, &p, &m, false);
     while w.older(&mut m, &p, 2000, 1 << 20) {}
-    assert_eq!(m.text(), text(&mut c, &p));
+    agree(&mut c, &p, &m, true);
     assert!(w.came.is_empty(), "it never fell behind");
 }

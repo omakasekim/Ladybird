@@ -47,7 +47,7 @@ mod vt;
 mod xterm;
 
 #[doc(hidden)]
-pub use xterm::fork_semantics;
+pub use xterm::{cut_by_sync, fork_semantics};
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
