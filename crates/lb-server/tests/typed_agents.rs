@@ -239,8 +239,12 @@ fn one_agent_after_another() {
 
 /// Waits until every process of the agent in the shell of pane `p` has stopped. The shell is back as soon as the first
 /// one has. On Linux another one that was reading a line still takes the next one that is typed before it stops: the
-/// kernel looks for input before it looks for the signal, and no terminal can change that.
+/// kernel looks for input before it looks for the signal, and no terminal can change that. Other systems look for the
+/// signal first, so there is nothing to wait for. (The sandbox of the gate on macOS would not let ps start either.)
 fn has_stopped(p: &Value) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let shell = p["pid"].to_string();
     let t = Instant::now();
     loop {
