@@ -10,6 +10,8 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
   everywhere (`.`, an empty one, `node_modules/.bin`), and a server or an `lb` started in that project. The server asks git about the
   folder of every pane by itself, so nobody had to type anything. Now `git`, `gh`, `ssh`, the opener and everything else that Ladybird starts by
   name are looked for only in entries of `PATH` that are the same folder from everywhere.
+- Fixed: a file made for that purpose could keep a pane busy for minutes when it was shown, because a few bytes can ask the terminal to repeat
+  a character 65,535 times. That now stops after a screenful.
 
 ### Agents
 - Fixed: an agent in a shell that finds no conversation to go on with is typed once more without that, after a restart or an update of the

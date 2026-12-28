@@ -349,6 +349,23 @@ impl RunHandler for Counting<'_> {
         self.gfx.dcs_cancel();
     }
 
+    /// A few bytes of output could keep the terminal busy with 65,535 characters. After a screenful of the same one
+    /// nothing changes on the screen any more but the column of the cursor. Where each of them is dear, because it
+    /// moves the rest of the line or is translated, a line is enough.
+    fn repeats(&self, n: usize) -> usize {
+        let cols = self.term.columns();
+        let set = self.term.grid().cursor.charsets[self.mode.active_charset];
+        let dear = self.term.mode().contains(TermMode::INSERT)
+            || self.mode.xt.special
+            || set != StandardCharset::Ascii;
+        let rows = if dear { 1 } else { self.term.screen_lines() };
+        let most = (cols * rows).max(crate::xterm::REPEATS);
+        match n > most {
+            true => most + (n - most) % cols,
+            false => n,
+        }
+    }
+
     fn soft_reset(&mut self) {
         crate::xterm::soft_reset(self);
     }

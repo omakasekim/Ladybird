@@ -62,6 +62,12 @@ pub(crate) trait RunHandler: Handler {
     #[inline]
     fn dcs_cancel(&mut self) {}
 
+    /// How often REP (`CSI Ps b`) prints the character when it asks for `n`. Default: as often, as in vte.
+    #[inline]
+    fn repeats(&self, n: usize) -> usize {
+        n
+    }
+
     /// OSC 1337 (iTerm2), parameters after `1337` (split on `;`).
     #[inline]
     fn osc_1337(&mut self, _params: &[&[u8]]) {}
@@ -479,6 +485,25 @@ impl<T: Timeout> Processor<T> {
     }
 }
 
+/// Fork: print `c` `n` times, the short way where there is one ([`RunHandler::input_text`]).
+fn print_times<H: RunHandler>(handler: &mut H, c: char, mut n: usize) {
+    let len = c.len_utf8();
+    let mut text = [0; 256];
+    for one in text.chunks_exact_mut(len) {
+        c.encode_utf8(one);
+    }
+    while n > 0 {
+        let bytes = n.min(text.len() / len) * len;
+        match handler.input_text(&text[..bytes]).0 / len {
+            0 => {
+                handler.input(c);
+                n -= 1;
+            }
+            done => n -= done,
+        }
+    }
+}
+
 /// Helper type that implements `Perform`.
 ///
 /// Processor creates a Performer when running advance and passes the Performer
@@ -868,9 +893,8 @@ where
             ('B', []) => handler.move_down(next_param_or(1) as usize),
             ('b', []) => {
                 if let Some(c) = self.state.preceding_char {
-                    for _ in 0..next_param_or(1) {
-                        handler.input(c);
-                    }
+                    let n = handler.repeats(next_param_or(1).into());
+                    print_times(&mut **handler, c, n);
                 } else {
                     debug!("tried to repeat with no preceding char");
                 }

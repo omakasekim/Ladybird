@@ -1123,6 +1123,10 @@ fn sgr_report(t: &Cell) -> String {
     s
 }
 
+/// REP prints its character at least so often if it asks for it, however small the screen is
+/// (`RunHandler::repeats`).
+pub(crate) const REPEATS: usize = 200;
+
 // ---- differential-test support -----------------------------------------------------------
 
 /// Is a character or sequence in `data` cut off by the start of a synchronized update? The fork
@@ -1150,7 +1154,7 @@ pub fn cut_by_sync(data: &[u8]) -> bool {
 /// (see `vt/ansi.rs`)? LNM set (`CSI 20 h`: LF then also returns), DECSTR (`CSI ! p`),
 /// SS2/SS3/LS2/LS3 (`ESC N`/`O`/`n`/`o`), left and right margins, protection, rectangles,
 /// column functions, reverse wraparound, saved modes, VPR, national sets and the colour specs
-/// vte reads differently, an OSC cancelled by CAN or SUB, sixel images (they move the cursor). An OSC that `input` leaves unfinished counts as if it ended there.
+/// vte reads differently, an OSC cancelled by CAN or SUB, a REP that asks for more than [`REPEATS`], sixel images (they move the cursor). An OSC that `input` leaves unfinished counts as if it ended there.
 /// Differential tests that compare against upstream vte only check such inputs for panics.
 /// Replies (XTVERSION, DEC DSR) don't change the grid and are not counted.
 #[doc(hidden)]
@@ -1179,6 +1183,10 @@ pub fn fork_semantics(input: &[u8]) -> bool {
                     }
                 }
                 ('p', [b'!']) => self.0 = true,
+                ('b', []) => {
+                    let n = params.iter().next().and_then(|p| p.first().copied());
+                    self.0 |= n.is_some_and(|n| usize::from(n) > REPEATS);
+                }
                 // Reverse wraparound, national sets, left and right margins (alone they only
                 // move the cursor), saved modes.
                 ('h' | 'l', [b'?']) => {

@@ -135,6 +135,61 @@ fn osc52_is_write_only_and_capped() {
     assert!(!ev.iter().any(|e| matches!(e, TermEvent::ClipboardSet(_))));
 }
 
+/// REP takes a count of up to 65,535 in a few bytes. More than a screenful changes nothing that can be seen.
+#[test]
+fn a_repetition_ends_with_the_screen() {
+    let screen = |t: &Terminal| {
+        let rows: Vec<String> = (0..usize::from(t.rows())).map(|r| t.row_text(r)).collect();
+        (rows, t.cursor())
+    };
+    let new = |begin: &str| {
+        let mut t = Terminal::new(80, 24, 10_000);
+        t.feed(b"first line\r\nsecond line\r\n");
+        t.feed(begin.as_bytes());
+        t
+    };
+    for (begin, c) in [
+        ("", 'x'),
+        ("\x1b[9;33H", 'x'),
+        ("\x1b[?7l", 'x'),
+        ("\x1b[31m", '한'),
+    ] {
+        for n in [
+            1,
+            79,
+            80,
+            81,
+            200,
+            80 * 24,
+            80 * 24 + 1,
+            5000,
+            40_000,
+            65_535,
+        ] {
+            let (mut t, mut written) = (new(begin), new(begin));
+            t.feed(format!("{c}\x1b[{n}b").as_bytes());
+            written.feed(c.to_string().repeat(n + 1).as_bytes());
+            assert_eq!(screen(&t), screen(&written), "{begin:?} {c} {n}");
+            if n <= 80 * 24 {
+                assert_eq!(t.text(true, None), written.text(true, None));
+            }
+        }
+    }
+    // Wherever it is asked for, it is over after a screenful, or after a line where every character is work.
+    for (begin, lines) in [
+        ("", 48),
+        ("\x1b[4h", 5),
+        ("\x1b(0", 5),
+        ("\x1b[?69h\x1b[5;44s", 10),
+    ] {
+        let mut t = new(&format!("{begin}\x1b[24;1H"));
+        let before = t.history_size();
+        t.feed(b"x\x1b[65535b");
+        let printed = t.history_size() - before;
+        assert!(printed <= lines, "{begin:?}: {printed} lines");
+    }
+}
+
 #[test]
 fn mirror_terminals_never_reply() {
     let mut t = Terminal::new(80, 24, 0);

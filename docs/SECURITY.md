@@ -191,6 +191,14 @@ percent-decoding) is ignored. Test: `program_controlled_text_is_cleaned`.
 The fuzzer found one more bug here: a title made of DEL could not survive `snapshot()`, so it
 didn't replay. Fixed by the same cleaning.
 
+### Output that takes long
+- **v2.2.1 (REP):** `CSI Ps b` prints the last character up to 65,535 times, for eight bytes of output. A file of one megabyte
+  that has nothing else in it kept its pane busy for minutes when it was shown, and in insert mode for an hour. Now it stops after a
+  screenful, where nothing changes on the screen any more, and after a line in insert mode, between left and right margins and with
+  another character set, where each character is more work. No other control sequence takes longer than 0.1 ms on a screen of
+  200 x 50. Test: `lb-term/tests/security.rs`, `a_repetition_ends_with_the_screen`; every night the fuzz target `cold` looks for
+  inputs that take long.
+
 ### Resume commands (new, the most serious finding)
 `OSC 7711 ; resume=<cmd>` sets the command that **restore** (after a restart or crash) and
 **`pane.fork`** run. It is program output, so `cat evil.txt` could plant

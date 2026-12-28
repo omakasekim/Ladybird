@@ -271,7 +271,7 @@ fn control(rng: &mut Rng, out: &mut Vec<u8>, cols: usize, rows: usize) {
         25 => format!("\x1b[{}P", rng.range(0, 4)),
         26 => format!("\x1b[{}L", rng.range(0, 3)),
         27 => format!("\x1b[{}M", rng.range(0, 3)),
-        28 => format!("\x1b[{}b", rng.range(0, 6)), // REP
+        28 => format!("\x1b[{}b", rng.pick(&[0, 1, 2, 3, 5, 30, 200])), // REP
         29 => rng.pick(&["\x1b7", "\x1b8", "\x1b[s", "\x1b[u"]).to_string(),
         30 => rng.pick(&["\x1bD", "\x1bM", "\x1bE", "\x1bH", "\x1b[3g", "\x1b[g"]).to_string(),
         31 => format!("\x1b[{}S", rng.range(0, 3)),
@@ -298,7 +298,8 @@ fn control(rng: &mut Rng, out: &mut Vec<u8>, cols: usize, rows: usize) {
                     _ => s.push_str(&rng.below(300).to_string()),
                 }
             }
-            s.push(*rng.pick(&['m', 'H', 'r', 'X', '@', 'b', 'J']));
+            // Not `b`: so many are not printed here (`RunHandler::repeats`).
+            s.push(*rng.pick(&['m', 'H', 'r', 'X', '@', 'G', 'J']));
             s
         }
         40 => rng.pick(&["\x1b[;5H", "\x1b[;m", "\x1b[;;1m", "\x1b[99999C", "\x1b[0;0r", "\x1b[5;3;m", "\x1b[1\x08;2H", "\x1b[1\x7fm", "\x1b[2;3 q"]).to_string(),
