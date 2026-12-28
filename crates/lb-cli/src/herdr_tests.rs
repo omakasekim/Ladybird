@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::json;
+use std::process::Command;
 
 const EMPTY: &str = include_str!("../tests/fixtures/herdr/empty.json");
 const ONE: &str = include_str!("../tests/fixtures/herdr/one.json");

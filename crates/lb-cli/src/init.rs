@@ -259,7 +259,7 @@ fn man_dir_needed() -> Option<PathBuf> {
     if !man.join("man1/lb.1").is_file() {
         return None;
     }
-    let found = std::process::Command::new("man")
+    let found = lb_common::program::command("man")
         .args(["-w", "lb"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

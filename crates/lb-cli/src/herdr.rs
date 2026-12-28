@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -302,7 +302,7 @@ impl Herdr {
 
     /// The `result` of an answer, or all of it when it has none.
     fn ask(&self, args: &[&str]) -> std::result::Result<Value, Trouble> {
-        let mut c = Command::new("herdr");
+        let mut c = lb_common::program::command("herdr");
         if let Some(s) = &self.session {
             c.args(["--session", s]);
         }

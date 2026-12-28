@@ -93,6 +93,11 @@ impl Server {
 
     /// With more in its environment.
     pub fn spawn_with(&mut self, env: &[(&str, &str)]) {
+        self.spawn_in(Path::new("/"), env);
+    }
+
+    /// And in another folder than `/`, as when `lb` starts it there.
+    pub fn spawn_in(&mut self, dir: &Path, env: &[(&str, &str)]) {
         let _ = std::fs::remove_file(self.home.join("server.json"));
         let mut server = match &self.bins {
             Some(bins) => {
@@ -123,6 +128,7 @@ impl Server {
             .env_remove("LADYBIRD_PANE")
             .env_remove("LADYBIRD_SERVER")
             .envs(env.iter().copied())
+            .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

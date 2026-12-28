@@ -3,6 +3,17 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## Unreleased
+
+### Security
+- Fixed: Ladybird could start a `git` that a project brings along instead of yours. That took an entry in `PATH` that is another folder
+  everywhere (`.`, an empty one, `node_modules/.bin`), and a server or an `lb` started in that project. The server asks git about the
+  folder of every pane by itself, so nobody had to type anything. Now `git`, `gh`, `ssh`, the opener and everything else that Ladybird starts by
+  name are looked for only in entries of `PATH` that are the same folder from everywhere.
+
+### Systems
+- Fixed: the server type-checks for FreeBSD again, which it had not since 2.0.0. Nobody has run it there yet.
+
 ## 2.2.0 (2026-12-27)
 
 ### Keys and Korean

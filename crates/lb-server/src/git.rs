@@ -1,5 +1,6 @@
 //! Read-only git metadata per pane, computed off-thread and throttled (Addendum 1).
 
+use lb_common::program;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -146,12 +147,13 @@ fn fallback_from_head(root: &Path) -> Option<GitInfo> {
 }
 
 fn build_git_command(root: &Path) -> Command {
+    let git = program::place("git");
     let mut cmd = if Path::new(NICE_PATH).exists() {
         let mut c = Command::new(NICE_PATH);
-        c.args(["-n", "10", "git"]);
+        c.args(["-n", "10"]).arg(git);
         c
     } else {
-        Command::new("git")
+        Command::new(git)
     };
     cmd.arg("-C")
         .arg(root)
@@ -172,6 +174,7 @@ fn build_git_command(root: &Path) -> Command {
             "-uno",
         ])
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("PATH", program::path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

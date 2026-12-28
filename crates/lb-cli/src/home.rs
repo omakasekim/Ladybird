@@ -48,7 +48,8 @@ pub fn try_connect_local(home: &Path) -> Option<Conn> {
     Conn::unix(&p).ok()
 }
 
-/// `ladybirdd` next to this executable (app bundle / cargo target dir), else on PATH.
+/// `ladybirdd` next to this executable (app bundle / cargo target dir), else on PATH, always as a whole path. It need
+/// not be there.
 pub fn find_sibling(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -59,7 +60,7 @@ pub fn find_sibling(name: &str) -> PathBuf {
             }
         }
     }
-    PathBuf::from(name)
+    lb_common::program::place(name)
 }
 
 /// A server that was just started.

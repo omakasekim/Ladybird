@@ -236,6 +236,13 @@ Now:
 - Test: `git::security_tests::planted_repo_config_never_runs_programs`. It plants a fsmonitor
   hook and a filter driver and asserts that git is not spawned and the marker file never
   appears. It also checks that the `-c` override alone stops the hook.
+- **v2.2.1 (which git):** a program that Ladybird starts by its name (`git`, `gh`, `ssh`, `man`, the opener, `ladybirdd`) is looked for
+  only in the absolute entries of `PATH` (`lb_common::program`). An empty entry, `.` and `node_modules/.bin` are another folder everywhere.
+  With one of them before the real git, a server that had been started in a project ran the `git` of that project for every pane,
+  and `lb` ran that of the folder it was called in. Where git only reads, it also gets `PATH` without these entries for what it starts
+  itself. Where it does what you asked for (a worktree, a merge, a push), it keeps yours, because your hooks may need it. What you
+  type into a pane is found as your shell finds it.
+  Tests: `program::tests`, `worktree_edges::programs_that_a_project_brings_along_are_not_started`.
 
 ### Second-review fixes
 A separate review of api.rs, the CLI, the GUI net code, shellint, tcpfwd and tls led to these

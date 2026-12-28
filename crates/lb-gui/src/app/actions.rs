@@ -1474,7 +1474,7 @@ fn spawn_detached(argv: &[String]) {
     let Some((prog, args)) = argv.split_first() else {
         return;
     };
-    let mut cmd = std::process::Command::new(prog);
+    let mut cmd = lb_common::program::command(prog);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

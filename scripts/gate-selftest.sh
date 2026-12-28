@@ -31,7 +31,7 @@ for d in "$ROOT"/target/gate-selftest.??????; do
     [ ! -s "$d/pid" ] || kill -0 "$(cat "$d/pid")" 2>/dev/null || rm -rf -- "$d"
 done
 
-QUICK="fmt stubs switched_off placeholder names ignored archive notices client lockfile guard empty_run no_docker
+QUICK="fmt stubs switched_off plain_name placeholder names ignored archive notices client lockfile guard empty_run no_docker
     changed_meanwhile locked stopped killed sweep selftest"
 SLOW="clippy tests silent skipped interrupted own_home limits browser browser_skipped release packages"
 case "${1:-}" in
@@ -154,6 +154,13 @@ case_switched_off() {
     change crates/lb-common/src/testdir.rs '1,/#\[test\]/s/^\( *\)#\[test\]$/&\
 \1#[ignore = "slow"]/'
     expect switched_off 1 '^FAIL +stubs .*testdir.rs:[0-9]+: switches off a test that was there: [a-z_]+$' --only stubs
+}
+case_plain_name() {
+    # In a test it is nobody's problem.
+    printf 'fn f() {\n    std::process::Command::new("/usr/bin/git");\n}\n#[cfg(test)]\nmod tests {\n    fn g() {\n        std::process::Command::new("git");\n    }\n}\n' >crates/lb-common/src/new.rs
+    expect plain_name-allowed 0 '^PASSED' --only stubs
+    printf 'fn f() {\n    std::process::Command::new("git");\n}\n' >crates/lb-common/src/new.rs
+    expect plain_name 1 '^FAIL +stubs .*lb-common/src/new.rs:2: a program by its plain name' --only stubs
 }
 case_placeholder() {
     # The four that are allowed, and one that is not.

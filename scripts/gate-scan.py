@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Checks of scripts/gate.sh. None changes anything.
 
-  scripts/gate-scan.py stubs [TAG]     unfinished code in what was added since TAG (default: the last tag), and
-                                       tests that were there and are switched off now (#[ignore])
+  scripts/gate-scan.py stubs [TAG]     unfinished code in what was added since TAG (default: the last tag),
+                                       tests that were there and are switched off now (#[ignore]), and programs
+                                       that are started by their plain name (docs/SECURITY.md, "which git")
   scripts/gate-scan.py names [PATH...] this computer's names in the sources, or in PATH: files and folders,
                                        archives (.tar.gz, .zip, .gz) included. Among the sources also files
                                        that git ignores: they would be missing from the release
@@ -47,6 +48,9 @@ REPLACE = re.compile(r"\bREPLACE_[A-Z][A-Z0-9_]*\b")
 # A line of its own.
 PYTHON_STUBS = re.compile(r"^\s*(pass|\.\.\.|raise NotImplementedError.*)\s*(#.*)?$")
 IGNORE = re.compile(r"\s*#\[ignore\b")
+# `PATH` may lead into the folder one is in. lb_common::program looks only where that cannot be.
+PLAIN_NAME = re.compile(r"""\bCommand::new\("[^"/]+"\)""")
+TESTS = re.compile(r"^#\[cfg\(.*\btest\b.*\)\]$")
 FUNCTION = re.compile(r"\s*(?:pub(?:\(\w+\))? )?(?:async )?(?:unsafe )?fn (\w+)")
 # These quote the rules, or are other people's code.
 NOT_OURS = re.compile(rf"^(vendor/|{re.escape(SELF)}$|scripts/gate-selftest\.sh$)")
@@ -104,6 +108,14 @@ def test_below(name, at):
     return next(((i, m[1]) for i, l in enumerate(lines[at:], at + 1) if (m := FUNCTION.match(l))), None)
 
 
+def in_program(name, at):
+    """Whether line `at` belongs to the program, and not to its tests or to a command line that clap describes."""
+    if re.search(r"(^|/)tests?/|tests\.rs$", name):
+        return False
+    lines = (REPO / name).read_text(errors="replace").split("\n")
+    return not any(TESTS.match(l) for l in lines[:at]) and not any(re.search(r"\buse clap::.*\bCommand\b", l) for l in lines)
+
+
 def stubs(tag):
     if not tag:
         tag = git("describe", "--tags", "--abbrev=0").decode().strip()
@@ -119,6 +131,8 @@ def stubs(tag):
             why = "an empty body"
         if why is None and any(p not in ALLOWED for p in REPLACE.findall(l)):
             why = "a placeholder that is not one of the four"
+        if why is None and name.endswith(".rs") and PLAIN_NAME.search(l) and in_program(name, at):
+            why = "a program by its plain name (lb_common::program)"
         if why:
             found += 1
             print(f"{name}:{at}: {why}: {l.strip()[:160]}")
@@ -129,7 +143,7 @@ def stubs(tag):
             found += 1
             print(f"{name}:{at}: switches off a test that was there: {test[1]}")
     if not found:
-        print(f"{lines} new lines since {tag}, no stubs, no forbidden placeholders, no test switched off")
+        print(f"{lines} new lines since {tag}, no stubs, no forbidden placeholders, no test switched off, no plain names")
     return 1 if found else 0
 
 

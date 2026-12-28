@@ -58,7 +58,7 @@ pub struct SshSpec {
 pub fn ssh_bin() -> OsString {
     std::env::var_os("LADYBIRD_SSH")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ssh".into())
+        .unwrap_or_else(|| lb_common::program::place("ssh").into())
 }
 
 /// POSIX single-quote a string.

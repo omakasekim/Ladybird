@@ -23,14 +23,8 @@ pub fn how_to_upgrade(info: &Value) -> &'static str {
 
 /// The server that belongs to this `lb`, as a whole path.
 fn installed() -> Result<PathBuf> {
-    let p = home::find_sibling("ladybirdd");
-    if p.is_absolute() {
-        return Ok(p);
-    }
-    let dirs = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&dirs)
-        .map(|d| d.join(&p))
-        .find(|p| p.is_absolute() && p.is_file())
+    Some(home::find_sibling("ladybirdd"))
+        .filter(|p| p.is_file())
         .context("ladybirdd is not next to this lb and not in PATH: name it with --program")
 }
 

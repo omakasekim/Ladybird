@@ -653,7 +653,7 @@ fn send_osascript_notification(title: &str, body: &str) {
     let _ = std::thread::Builder::new()
         .name("lb-notify".to_owned())
         .spawn(move || {
-            let _ = Command::new("osascript")
+            let _ = Command::new("/usr/bin/osascript")
                 .args(["-e", &script])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

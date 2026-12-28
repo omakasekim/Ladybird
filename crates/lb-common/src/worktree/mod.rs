@@ -26,6 +26,7 @@ pub use merge::{
     check_main, left_outcome, left_pick, main_state, merge_branch, merge_files,
 };
 
+use crate::program;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -138,7 +139,7 @@ pub fn clean_env(c: &mut Command) {
 
 /// `git -C dir`, with the user's config and hooks, never asking anything.
 pub fn command(dir: &Path) -> Command {
-    let mut c = Command::new("git");
+    let mut c = program::command("git");
     c.arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -151,7 +152,7 @@ pub fn command(dir: &Path) -> Command {
 
 /// `git -C dir` for reading only. Command-line config wins over the repository's: no fsmonitor,
 /// hooks, pager or external diff, unquoted UTF-8 paths, and no optional locks (an agent may be
-/// using the index).
+/// using the index). What git starts itself is not looked for in the repository either.
 pub fn read_command(dir: &Path) -> Command {
     let mut c = command(dir);
     c.args([
@@ -168,7 +169,8 @@ pub fn read_command(dir: &Path) -> Command {
         "--no-optional-locks",
     ])
     .env("GIT_OPTIONAL_LOCKS", "0")
-    .env("GIT_PAGER", "cat");
+    .env("GIT_PAGER", "cat")
+    .env("PATH", program::path());
     for k in [
         "GIT_EXTERNAL_DIFF",
         "GIT_CONFIG_PARAMETERS",

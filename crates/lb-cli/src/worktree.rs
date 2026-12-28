@@ -324,7 +324,8 @@ pub fn finish(ctx: &Ctx, target: &str, o: &FinishOpts) -> Result<(Value, i32)> {
                 Path::new(from),
                 &["push", "--quiet", "-u", "--", &o.remote, &w.branch],
             )?;
-            let mut gh = std::process::Command::new("gh");
+            let mut gh = lb_common::program::command("gh");
+            gh.env("PATH", lb_common::program::path());
             wt::clean_env(&mut gh);
             let out = gh
                 .current_dir(from)

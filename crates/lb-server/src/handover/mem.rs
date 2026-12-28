@@ -29,8 +29,13 @@ fn create() -> io::Result<OwnedFd> {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = std::ffi::CString::new(format!("/ladybirdd.{}.{n}", std::process::id()))?;
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
-    // SAFETY: `name` is NUL-terminated. The mode is a variadic argument, which a C int fits.
-    let fd = cvt(unsafe { libc::shm_open(name.as_ptr(), flags, 0o600 as libc::c_int) })?;
+    // Apple's is a variadic argument, which a C int fits. The others take a `mode_t`.
+    #[cfg(target_vendor = "apple")]
+    let mode: libc::c_int = 0o600;
+    #[cfg(not(target_vendor = "apple"))]
+    let mode: libc::mode_t = 0o600;
+    // SAFETY: `name` is NUL-terminated, and the mode has the type that this system takes.
+    let fd = cvt(unsafe { libc::shm_open(name.as_ptr(), flags, mode) })?;
     // SAFETY: just opened, nobody else has it.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     // Nobody can open it from here on.

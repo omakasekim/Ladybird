@@ -122,6 +122,68 @@ fn odd_paths_names_and_prompts() {
     assert!(!wt.exists());
 }
 
+/// `PATH` may have entries that are another folder everywhere: `.`, an empty one, `node_modules/.bin`. The programs that a
+/// project has there were asked for by nobody: neither the server nor `lb` starts them.
+#[test]
+fn programs_that_a_project_brings_along_are_not_started() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut srv = Server::prepare("we-planted");
+    let repo = repo(&srv, "r");
+    let remote = srv.user.join("remote.git");
+    git(
+        &srv,
+        &repo,
+        &["init", "-q", "--bare", path_str(&remote), "-b", "main"],
+    );
+    git(&srv, &repo, &["remote", "add", "origin", path_str(&remote)]);
+    // The real one, in a folder of its own.
+    let gh = srv.script("gh", "#!/bin/sh\necho https://pr.example/1\n");
+    let ran = srv.home.join("ran");
+    for dir in [repo.clone(), repo.join("node_modules/.bin")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["git", "gh"] {
+            let body = format!("#!/bin/sh\necho \"$0 $*\" >>'{}'\nexit 1\n", ran.display());
+            std::fs::write(dir.join(name), body).unwrap();
+            std::fs::set_permissions(dir.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        }
+    }
+    // They are part of the project, so its worktrees have them too.
+    git(&srv, &repo, &["add", "--force", "."]);
+    git(&srv, &repo, &["commit", "-qm", "programs"]);
+    let started = || std::fs::read_to_string(&ran).unwrap_or_default();
+    let path = format!(
+        ".::node_modules/.bin:{}:{}",
+        gh.parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let env = [("PATH", path.as_str())];
+
+    // The server asks git about the folder of every pane, without being told to.
+    srv.spawn_in(&repo, &env);
+    let r = srv.call("session.create", json!({ "cwd": path_str(&repo) }));
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    srv.until(20, "the branch of the pane", || {
+        (srv.pane(&id)["git"]["branch"] == "main").then_some(())
+    });
+    assert_eq!(started(), "", "started by the server");
+
+    // `lb` in the project, and in the worktree it makes there.
+    let res = spawn_env(&srv, &repo, &["--label", "p", "--worktree"], &env);
+    assert_eq!(started(), "", "started for the worktree");
+    let wt = wt_of(&res);
+    commit_file(&srv, &wt, "new", "new\n");
+    assert!(wt.join("git").is_file() && wt.join("node_modules/.bin/gh").is_file());
+    let out = lb_in(
+        &srv,
+        &wt,
+        &["--json", "agent", "finish", "p", "--pr", "--force"],
+        &env,
+    );
+    assert_eq!(started(), "", "started for the pull request");
+    let r = ok_json(&out, "a pull request");
+    assert_eq!(r["pr"], "https://pr.example/1");
+}
+
 #[test]
 fn git_variables_of_a_hook_do_not_redirect_it() {
     let srv = Server::start("we-env");

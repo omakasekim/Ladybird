@@ -490,7 +490,7 @@ fn spawn_daemon(home: &std::path::Path) -> std::io::Result<std::sync::mpsc::Rece
         .filter(|p| p.is_file());
     let mut cmd = match beside {
         Some(p) => Command::new(p),
-        None => Command::new("ladybirdd"),
+        None => lb_common::program::command("ladybirdd"),
     };
     let log_path = home.join("server.log");
     let log = std::fs::create_dir_all(home).and_then(|()| {

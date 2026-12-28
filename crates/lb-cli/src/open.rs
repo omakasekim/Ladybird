@@ -11,7 +11,7 @@ fn spawn_detached(argv: &[String]) -> Result<()> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| anyhow!("open_handler is empty"))?;
-    let mut cmd = Command::new(prog);
+    let mut cmd = lb_common::program::command(prog);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -114,10 +114,10 @@ pub fn open_gui(ctx: &Ctx, browser: bool) -> Result<i32> {
     }
     let gui = home::find_sibling("ladybird");
     #[cfg(target_os = "macos")]
-    let mut cmd = if gui.is_absolute() {
+    let mut cmd = if gui.is_file() {
         Command::new(&gui)
     } else {
-        let mut c = Command::new("open");
+        let mut c = Command::new("/usr/bin/open");
         c.args(["-b", "dev.ladybird.app"]);
         c
     };

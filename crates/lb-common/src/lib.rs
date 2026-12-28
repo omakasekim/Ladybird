@@ -2,7 +2,8 @@
 //! local crash reports, RFC 3339 timestamps, private directories, atomic file writes, SHA-256,
 //! the file/URL open policy shared by the GUI and `lb open` (`open`), the Markdown runbook
 //! parser (`lb runbook`, the GUI runbook panel, plan runbook tasks), and git worktrees for agents
-//! (`worktree`: `lb agent`, plans, review, fleets), and moments another program can read (`mono`).
+//! (`worktree`: `lb agent`, plans, review, fleets), moments another program can read (`mono`), and where the
+//! programs are that are started by name (`program`).
 //! Only serde/serde_json (and libc on Unix) as dependencies (no Lua), no global state beyond the crash hook.
 
 pub mod child;
@@ -13,6 +14,7 @@ pub mod fs;
 pub mod hash;
 pub mod mono;
 pub mod open;
+pub mod program;
 pub mod runbook;
 pub mod settings;
 #[cfg(unix)]

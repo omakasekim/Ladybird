@@ -16,6 +16,7 @@ ssh = ["tokio", "dep:russh", "dep:zeroize", "dep:pkcs8", "dep:aes", "dep:cbc", "
 test-server = ["ssh"]
 
 [dependencies]
+lb_common = { path = "../lb-common" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -37,5 +38,4 @@ des = { version = "0.9", optional = true }
 md5 = { version = "0.8", optional = true }
 
 [dev-dependencies]
-lb_common = { path = "../lb-common" }
 tempfile = "3"

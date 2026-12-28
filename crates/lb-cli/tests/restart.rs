@@ -621,7 +621,10 @@ fn real_older_programs_and_a_change_of_servers() {
         let version = old.file_name().into_string().unwrap();
         let (lb, ladybirdd) = (old.path().join("lb"), old.path().join("ladybirdd"));
         an_older_server(&version, &ladybirdd);
-        an_older_successor(&version, &ladybirdd);
+        // The released program of this very version is not older: it may take over.
+        if version != lb_proto::VERSION {
+            an_older_successor(&version, &ladybirdd);
+        }
         older_clients(&version, &lb);
     }
     assert!(tried > 0, "no VERSION/ladybirdd in LB_OLD_BINS");
