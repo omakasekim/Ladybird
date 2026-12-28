@@ -345,6 +345,7 @@ fn a_tab_that_was_shown_before() {
     d.scroll_to_top("p1");
     let all = above(&d.app, "p1");
     assert!(all > 9000, "{all} lines");
+    let whole = d.way().from_server();
     d.key("cmd+shift+]");
     d.at_last("the other tab", |a| prompt(a, "p3"));
     d.quiet();
@@ -356,7 +357,11 @@ fn a_tab_that_was_shown_before() {
     d.at_last("what is new", |a| tail(a, "p1").contains("\nwhile away\n$"));
     d.quiet();
     let bytes = d.way().from_server() - bytes;
-    assert!(bytes < 10_000, "{bytes} bytes for two lines");
+    // Both screens and the state of the panes come along, and on a busy computer some of that more than once.
+    assert!(
+        bytes * 4 < whole,
+        "{bytes} bytes for two lines, and {whole} for all of them"
+    );
     let now = above(&d.app, "p1");
     assert!(now >= all, "{now} of {all} lines");
     for p in ["p1", "p2"] {

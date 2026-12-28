@@ -237,6 +237,36 @@ fn one_agent_after_another() {
     }
 }
 
+/// Waits until every process of the agent in the shell of pane `p` has stopped. The shell is back as soon as the first
+/// one has. On Linux another one that was reading a line still takes the next one that is typed before it stops: the
+/// kernel looks for input before it looks for the signal, and no terminal can change that.
+fn has_stopped(p: &Value) {
+    let shell = p["pid"].to_string();
+    let t = Instant::now();
+    loop {
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-axo", "ppid=,pgid=,stat="])
+            .output()
+            .unwrap();
+        let ps = String::from_utf8_lossy(&ps.stdout);
+        let rows: Vec<Vec<&str>> = ps.lines().map(|l| l.split_whitespace().collect()).collect();
+        let stopped = |r: &[&str]| r.len() == 3 && r[2].starts_with('T');
+        let agent = rows.iter().find(|r| stopped(r) && r[0] == shell);
+        if agent.is_some_and(|a| {
+            rows.iter()
+                .filter(|r| r.get(1) == a.get(1))
+                .all(|r| stopped(r))
+        }) {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "not stopped: {p}\n{ps}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// ctrl+z, and an agent that reads the key itself and stops itself: neither finished nor failed, and no agent is
 /// at the shell's prompt. `fg` brings it back.
 #[test]
@@ -266,6 +296,7 @@ fn an_agent_that_is_put_aside_comes_back() {
             assert_eq!(state(&p), "idle", "{shell} {aside:?}: {p}");
             assert!(p["attention"].get("finished").is_none(), "{shell}: {p}");
             assert!(p["attention"].get("unread").is_none(), "{shell}: {p}");
+            has_stopped(&p);
             types(&mut c, &id, "echo in between");
             until(&mut c, &id, "after a command", |p| {
                 state(p) == "done" && p["attention"]["finished"] == 0
