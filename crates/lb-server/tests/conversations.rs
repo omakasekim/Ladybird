@@ -845,6 +845,25 @@ fn where_nothing_was_said_a_new_conversation_is_typed() {
     });
 }
 
+/// A function of that name does something else first, so the agent is not there yet when somebody looks, and has ended
+/// before the next look.
+#[test]
+fn an_agent_that_nobody_has_seen_is_typed_anew_too() {
+    in_all_shells(|shell| {
+        let mut w = World::with("cv-typed-late", shell);
+        let mut c = w.client();
+        let a = w.typed(&mut c, "proj", "claude --verbose", &[]);
+        w.opened(1);
+        w.shells_read("claude() { sleep 0.25; command claude \"$@\"; }");
+        drop(c);
+        let mut c = w.restart();
+        assert_eq!(w.opened(1).len(), 1);
+        let new = since_restart(&mut c, &a);
+        assert!(new.contains("No conversation found to continue"), "{new}");
+        until(&mut c, &a, "claude", |p| p["agent"] == "claude");
+    });
+}
+
 /// Nobody can tell when a shell without its integration is ready, so the pane only says what to type.
 #[test]
 fn without_shell_integration_the_line_is_only_shown() {
@@ -1080,6 +1099,8 @@ mod next_server {
         let slow = agent.replacen("\nhow=new", waits, 1);
         assert_ne!(slow, agent);
         w.its.agent("claude", &slow).unwrap();
+        // Typed, it starts only after the first look at who is there.
+        w.shells_read("claude() { sleep 0.1; command claude \"$@\"; }");
         drop(c);
         let mut c = w.restart();
         for id in [&a, &b] {

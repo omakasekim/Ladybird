@@ -11,6 +11,10 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
   folder of every pane by itself, so nobody had to type anything. Now `git`, `gh`, `ssh`, the opener and everything else that Ladybird starts by
   name are looked for only in entries of `PATH` that are the same folder from everywhere.
 
+### Agents
+- Fixed: an agent in a shell that finds no conversation to go on with is typed once more without that, after a restart or an update of the
+  server. That was left out when it took a moment to start and then ended at once, so that nobody had seen it running.
+
 ### Systems
 - Fixed: the server type-checks for FreeBSD again, which it had not since 2.0.0. Nobody has run it there yet.
 

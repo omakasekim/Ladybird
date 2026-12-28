@@ -255,6 +255,17 @@ impl Server {
         }
     }
 
+    fn take_since(&self, num: u32) -> Option<(Instant, Go)> {
+        let mut list = self.going_on.lock();
+        match list.remove(&num)? {
+            Going::Since(at, go) => Some((at, go)),
+            soon => {
+                list.insert(num, soon);
+                None
+            }
+        }
+    }
+
     fn has_no_agent(&self, num: u32) {
         let mut m = self.model.lock();
         let had = m.typed.remove(&num).is_some();
@@ -277,18 +288,20 @@ impl Server {
 
     /// A command has ended in this shell, and with it the agent that it was.
     pub fn agent_ended(&self, rt: &Arc<PaneRt>, code: Option<i32>) {
-        let typed = {
+        let (known, typed) = {
             let m = self.model.lock();
             let agent = m.panes.get(&rt.num).and_then(|p| p.agent);
             let typed = m.typed.get(&rt.num).cloned();
-            if agent.is_none() && typed.is_none() {
-                return;
-            }
-            typed
+            (agent.is_some() || typed.is_some(), typed)
         };
-        self.check_foreground(rt, Instant::now());
-        let Some(typed) = typed else { return };
-        let Some(Going::Since(at, go)) = self.going_on.lock().remove(&rt.num) else {
+        if known {
+            self.check_foreground(rt, Instant::now());
+        }
+        let Some((at, go)) = self.take_since(rt.num) else {
+            return;
+        };
+        // Whoever looked before the shell had started it, or just after its end, has found nobody there.
+        let Some(typed) = typed.or_else(|| self.ended_since(rt.num, at)) else {
             return;
         };
         // It was told to go on with a conversation and there is none: a new one, at the prompt that comes now.
@@ -312,8 +325,15 @@ impl Server {
             resume,
         };
         let mut list = self.ended.lock();
-        list.retain(|_, e| e.at.elapsed() < SAME_END);
+        list.retain(|_, e| e.at.elapsed() < NOTHING_THERE);
         list.insert(num, ended);
+    }
+
+    /// The agent in the shell of pane `num`, if it is gone since `then`.
+    fn ended_since(&self, num: u32, then: Instant) -> Option<Typed> {
+        let list = self.ended.lock();
+        let ended = list.get(&num).filter(|e| e.at >= then);
+        ended.map(|e| e.typed.clone())
     }
 
     /// A signal ends the server, as when the computer shuts down. Agents that ended a moment ago got the same one,
