@@ -876,9 +876,17 @@ fn shell_integration_blocks_and_git() {
         out.contains("second-out") && !out.contains("first-out"),
         "{out:?}"
     );
-    // OSC 133 exit status drives the pane status.
-    let st = c.call("state.get", json!({}));
-    assert_eq!(st["panes"][&id]["status"]["state"], "failed");
+    // OSC 133 exit status drives the pane status, which the server publishes a moment after the block.
+    let t = Instant::now();
+    loop {
+        let st = c.call("state.get", json!({}));
+        let s = &st["panes"][&id]["status"]["state"];
+        if s == "failed" {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "{s}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Git info, computed off-thread.
     let t = Instant::now();
     loop {

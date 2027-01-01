@@ -54,8 +54,9 @@ if [[ -o interactive && -z "${__lb_zsh_installed:-}" ]]; then
     __lb_precmd() {
         local __lb_status=$?
         emulate -L zsh
-        # zsh/zle is not yet loaded during .zshenv, so register the zle hook once it is.
-        if (( ! ${__lb_zle_installed:-0} )) && zmodload -e zsh/zle; then
+        # zsh/zle is not yet loaded during .zshenv, and zsh itself loads it only after this hook when nothing in
+        # .zshrc did (bindkey, compinit): the first line would have no mark, and its command no text.
+        if (( ! ${__lb_zle_installed:-0} )) && [[ -o zle ]] && zmodload zsh/zle 2>/dev/null; then
             if autoload -Uz add-zle-hook-widget 2>/dev/null; then
                 add-zle-hook-widget line-init __lb_line_init 2>/dev/null && __lb_zle_installed=1
             fi

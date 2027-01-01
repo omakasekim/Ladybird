@@ -62,12 +62,12 @@ fn run(c: &mut Client, id: &str, line: &str) {
     );
 }
 
-fn shell_records(shell: &str) {
-    let home = Home::new(&format!("hist-{shell}"));
+fn shell_records(name: &str, shell: &str) {
+    let home = Home::new(&format!("hist-{name}"));
     std::fs::write(
         home.dir.join("init.lua"),
         format!(
-            r#"ladybird.set {{ shell = {{ "/bin/{shell}", "-l" }}, history = {{ exclude = {{ "^deploy-prod" }} }} }}"#
+            r#"ladybird.set {{ shell = {{ {shell} }}, history = {{ exclude = {{ "^deploy-prod" }} }} }}"#
         ),
     )
     .unwrap();
@@ -169,12 +169,18 @@ fn shell_records(shell: &str) {
 
 #[test]
 fn zsh_history_records_blocks() {
-    shell_records("zsh");
+    shell_records("zsh", r#""/bin/zsh", "-l""#);
+}
+
+/// Nothing loads zsh's line editor before its first prompt: no /etc/zshrc with its bindkey and no .zshrc.
+#[test]
+fn a_bare_zsh_records_its_first_command() {
+    shell_records("zsh-bare", r#""/bin/zsh", "-d", "-l""#);
 }
 
 #[test]
 fn bash_history_records_blocks() {
-    shell_records("bash");
+    shell_records("bash", r#""/bin/bash", "-l""#);
 }
 
 #[test]
