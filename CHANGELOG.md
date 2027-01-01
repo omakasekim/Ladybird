@@ -3,6 +3,12 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 2.2.2 (2027-01-02)
+
+### Agents
+- Fixed: `lb review` and the review in the window counted the files that an agent had made, but not their lines. A
+  worktree with one changed line and a new file of 300 lines said `+1 -1  2 files`. Now it says `+301 -1`, as fleets always did.
+
 ## 2.2.1 (2026-12-28)
 
 ### Security

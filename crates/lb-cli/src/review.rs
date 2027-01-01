@@ -154,34 +154,6 @@ pub(crate) struct Stats {
     pub deletions: u64,
 }
 
-/// `git diff --numstat -z` output: `INS\tDEL\tPATH\0`, or `INS\tDEL\t\0OLD\0NEW\0` for a rename;
-/// binary files have `-` counts (a file with 0/0).
-pub(crate) fn parse_numstat(b: &[u8]) -> Stats {
-    let mut s = Stats::default();
-    let mut it = b.split(|&c| c == 0);
-    while let Some(tok) = it.next() {
-        if tok.is_empty() {
-            continue;
-        }
-        let mut parts = tok.splitn(3, |&c| c == b'\t');
-        let num = |p: Option<&[u8]>| -> u64 {
-            p.and_then(|x| std::str::from_utf8(x).ok())
-                .and_then(|x| x.parse().ok())
-                .unwrap_or(0)
-        };
-        let ins = num(parts.next());
-        let del = num(parts.next());
-        if parts.next().is_none_or(<[u8]>::is_empty) {
-            it.next();
-            it.next();
-        }
-        s.files += 1;
-        s.insertions += ins;
-        s.deletions += del;
-    }
-    s
-}
-
 /// Entries of `git status --porcelain=v1 -z` (a rename or copy carries its old name as an extra
 /// field).
 pub(crate) fn count_status(b: &[u8]) -> u64 {
@@ -270,12 +242,14 @@ fn facts(w: &Worktree, into: Option<&str>, f: &mut Facts) -> Result<()> {
         &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
         &[],
     )?);
-    let mut args: Vec<&str> = vec!["diff", "--numstat", "-z"];
-    args.extend_from_slice(PATCH_FLAGS);
-    args.extend([mb.as_str(), "--"]);
-    f.stats = parse_numstat(&git_bytes(wt, &args, &[])?);
+    // With the lines of new files, as fleets count them: they are most of what an agent writes.
+    let c = lb_common::worktree::changes(w, &mb)?;
+    f.stats = Stats {
+        files: c.files.len() as u64,
+        insertions: c.insertions,
+        deletions: c.deletions,
+    };
     f.untracked = untracked(wt)?;
-    f.stats.files += f.untracked.len() as u64;
     Ok(())
 }
 
@@ -722,17 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn numstat_and_status_parsing() {
-        let b =
-            b"1\t2\ta.txt\0-\t-\tbin.png\x000\t0\t\0old.txt\0new.txt\x005\t0\t\xed\x95\x9c.txt\0";
-        assert_eq!(
-            parse_numstat(b),
-            Stats {
-                files: 4,
-                insertions: 6,
-                deletions: 2
-            }
-        );
+    fn status_parsing() {
         assert_eq!(count_status(b" M a\0R  new\0old\0?? u\0"), 3);
         assert_eq!(count_status(b""), 0);
     }

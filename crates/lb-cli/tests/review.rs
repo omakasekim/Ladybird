@@ -106,7 +106,8 @@ fn lists_stats_and_shows_the_full_diff() {
     assert_eq!(w["dirty"], 3);
     // committed.txt, crlf.txt, bin.dat, README -> README.md, 한글.txt, esc.txt.
     assert_eq!(w["files"], 6);
-    assert_eq!(w["insertions"], 4);
+    // Two in committed.txt, two in crlf.txt, and one in each of the new files.
+    assert_eq!(w["insertions"], 6);
     assert_eq!(w["deletions"], 0);
 
     // Human table.
@@ -115,7 +116,7 @@ fn lists_stats_and_shows_the_full_diff() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(t.contains("w1") && t.contains("lb/w1"), "{t}");
     assert!(
-        t.contains("+4 -0") && t.contains("6 files") && t.contains("ahead 1"),
+        t.contains("+6 -0") && t.contains("6 files") && t.contains("ahead 1"),
         "{t}"
     );
     assert!(
