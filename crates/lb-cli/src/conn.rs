@@ -36,8 +36,19 @@ impl NetStream {
 impl Read for NetStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            NetStream::Plain(s) => s.read(buf),
-            NetStream::Tls(s) => s.read(buf),
+            NetStream::Plain(s) => again(|| s.read(buf)),
+            NetStream::Tls(s) => again(|| s.read(buf)),
+        }
+    }
+}
+
+/// Reads once more when a signal has cut the last time short. Linux does that to every read with a time limit
+/// when a program that was suspended (ctrl+z) goes on, and the connection is as good as before.
+fn again(mut read: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
+    loop {
+        match read() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            r => return r,
         }
     }
 }
@@ -146,9 +157,8 @@ impl FrameReader {
             }
             let len = self.buf.len();
             self.buf.resize(len + 64 * 1024, 0);
-            let n = match r.read(&mut self.buf[len..]) {
+            let n = match again(|| r.read(&mut self.buf[len..])) {
                 Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => 0,
                 Err(e) => {
                     self.buf.truncate(len);
                     return Err(e.into());
@@ -595,6 +605,30 @@ mod tests {
             (FRAME_BINARY, &[1, 2, 0, 0, 0, b'x'][..])
         );
         assert!(fr.read(&mut r).unwrap().is_none());
+    }
+
+    /// A signal in the middle of a wait is not the end of the connection.
+    #[test]
+    fn an_interrupted_read_goes_on() {
+        struct Signals(Vec<u8>, bool);
+        impl Read for Signals {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let n = self.0.len().min(3);
+                b[..n].copy_from_slice(&self.0[..n]);
+                self.0.drain(..n);
+                Ok(n)
+            }
+        }
+        let mut wire = Vec::new();
+        encode_frame(FRAME_JSON, br#"{"a":1}"#, &mut wire);
+        let (mut r, mut fr) = (Signals(wire, false), FrameReader::new());
+        let (_, p) = fr.read(&mut r).unwrap().unwrap();
+        assert_eq!(p, br#"{"a":1}"#);
+        assert!(fr.read(&mut r).unwrap().is_none(), "the real end");
     }
 
     #[test]

@@ -361,6 +361,45 @@ fn agents_of_the_user_are_kinds_like_the_others() {
     wait_for_capture(&srv, &id, "fake-agent argv: [run] [--continue]");
 }
 
+/// ctrl+z and `fg` while a command waits for an agent: on Linux its read ends early then, which is not the server's end.
+#[test]
+fn a_wait_that_was_suspended_goes_on() {
+    let srv = Server::start("susp");
+    let res = srv.call(
+        "run",
+        json!({ "command": ["sleep", "600"], "agent": "claude" }),
+    );
+    let id = res["pane"]["id"].as_str().unwrap().to_string();
+    let file = std::fs::read(srv.home.join("server.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+    let url = format!("ws://127.0.0.1:{}", file["port"]);
+    let token = file["token"].as_str().unwrap();
+    for way in [&[][..], &["--server", &url, "--token", token]] {
+        let mut args = way.to_vec();
+        args.extend(["agent", "wait", &id, "--state", "failed", "--timeout", "3"]);
+        let t = std::time::Instant::now();
+        let wait = srv
+            .lb_cmd()
+            .args(args)
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let mut wait = wait.unwrap();
+        let pid = i32::try_from(wait.id()).unwrap();
+        for signal in [libc::SIGSTOP, libc::SIGCONT] {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            assert!(wait.try_wait().unwrap().is_none(), "it waits");
+            // SAFETY: a signal to a child that has not been waited for.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        }
+        let out = wait.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("closed"), "{way:?}: {err}");
+        assert_eq!(out.status.code(), Some(124), "{way:?}: {err}");
+        let took = t.elapsed();
+        assert!(took.as_secs_f64() < 4.5, "{way:?}: {took:?}");
+    }
+}
+
 #[test]
 fn agent_ls_filters_plain_panes() {
     let srv = Server::start("als");

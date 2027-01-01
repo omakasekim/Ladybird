@@ -78,6 +78,17 @@ export async function push({ ok, bin, tmp, env, out, work, chrome, freePort, ext
       for (let i = 0; i < 100; i++) { m = await menu(pg); if (!m.busy && want(m)) break; await sleep(50); }
       return m;
     };
+    // Opens the menu anew: where its last button is at once, and when the server has answered.
+    const opened = (pg) => pg.evaluate(async () => {
+      const q = (id) => document.getElementById(id);
+      const at = () => Math.round(q('m-fleets').getBoundingClientRect().top);
+      if (!q('menu').hidden) q('more').click();
+      q('more').click();
+      const first = at();
+      for (let i = 0; i < 100 && q('m-push-on').disabled; i++) await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 100));
+      return [first, at()];
+    });
     const press = (pg, id) => pg.evaluate((i) => document.getElementById(i).click(), id);
 
     // ---- a guest has none of it, and nothing is asked before the box is ticked ---------------
@@ -88,7 +99,8 @@ export async function push({ ok, bin, tmp, env, out, work, chrome, freePort, ext
     ok('push: a guest sees nothing of it', !(await menu(g)).shown);
     await g.close();
     const p = await page(`${origin}/app/#token=${token}`);
-    await press(p, 'more');
+    const off = await opened(p);
+    ok('push: the menu stands still when it opens', off[0] === off[1] && off[0] > 0, JSON.stringify(off));
     let m = await settled(p, (x) => x.note);
     ok('push: off at first', m.shown && !m.on && !m.askRow && !m.test && m.note.startsWith('Off. Alerts would go from your computer, encrypted'), JSON.stringify(m));
     ok('push: nothing was asked for yet', (await p.evaluate(() => window.__asked.length)) === 0 && !existsSync(join(home, 'push.json')));
@@ -108,6 +120,8 @@ export async function push({ ok, bin, tmp, env, out, work, chrome, freePort, ext
     m = await settled(p, (x) => x.note.endsWith('locked screen.'));
     ok('push: with the question only when asked for', m.ask && m.note.endsWith('and what it asks, also on a locked screen.') && JSON.parse(lb('alerts', '--json')).devices[0].details === true, JSON.stringify(m));
     await p.screenshot({ path: join(out, 'push-menu.png') });
+    const on = await opened(p);
+    ok('push: also with everything in it', on[0] === on[1] && on[0] > off[0], JSON.stringify([off, on]));
 
     // ---- what the service worker shows -------------------------------------------------------
     // Not every headless Chrome can show notifications, so what would be shown is written down.

@@ -1962,6 +1962,8 @@ const PUSH = 'PushManager' in window && 'Notification' in window && 'serviceWork
 const PUSH_TAG = 'lb-waits'; // as in sw.js
 // A browser that takes its permission back drops the subscription too, so that says whether they are on.
 let pushBusy = false;
+// What the server said last. The menu opens with it, so that nothing in it moves away from under a finger.
+let pushKnown = null;
 
 const b64url = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
@@ -2012,7 +2014,8 @@ async function pushCheck() {
   if (!PUSH || !was || S.role !== 'owner') return;
   const sub = await pushSub();
   if (!sub) { store('lb.push', null); return; }
-  if (await pushHere()) return;
+  pushKnown = await pushHere();
+  if (pushKnown) return;
   if (sub.endpoint === was) { store('lb.push', null); await sub.unsubscribe(); } else await pushOn(false);
 }
 
@@ -2038,11 +2041,14 @@ async function pushDo(fn) {
   try { d = await pushHere(); } catch { /* not connected: the note says so */ }
   pushBusy = false;
   for (const id of ['m-push-on', 'm-push-ask', 'm-push-test']) $(id).disabled = false;
+  pushKnown = d;
   drawPush(d, note ?? undefined);
 }
 function showPush() {
   $('m-push').hidden = !PUSH || S.role !== 'owner';
-  if (!$('m-push').hidden) pushDo(async () => {});
+  if ($('m-push').hidden) return;
+  if (!pushBusy) drawPush(pushKnown);
+  pushDo(async () => {});
 }
 $('m-push-on').addEventListener('change', (e) => {
   const on = e.target.checked;

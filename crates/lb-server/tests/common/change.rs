@@ -12,10 +12,20 @@ use std::time::{Duration, Instant};
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_ladybirdd");
 
+/// A computer with more to do than it can may keep the server busy for so long that it refuses and says to try again,
+/// which is what this does.
 pub fn restart(c: &mut Client) -> Value {
-    let done = c.call("server.restart", json!({}));
-    assert_eq!(done["version"], lb_proto::VERSION, "{done}");
-    done
+    let t = std::time::Instant::now();
+    loop {
+        let v = c.call_raw("server.restart", json!({}));
+        let why = v["error"]["message"].as_str().unwrap_or_default();
+        if why.contains("the server is busy") && t.elapsed().as_secs() < 30 {
+            continue;
+        }
+        let done = &v["result"];
+        assert_eq!(done["version"], lb_proto::VERSION, "{v}");
+        return done.clone();
+    }
 }
 
 pub fn refused(c: &mut Client, params: Value) -> String {

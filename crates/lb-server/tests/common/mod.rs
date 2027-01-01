@@ -380,7 +380,11 @@ impl Client {
                 return f;
             }
             let mut tmp = [0u8; 65536];
-            let n = self.s.read(&mut tmp).expect("read");
+            let n = match self.s.read(&mut tmp) {
+                // Linux does that to a read with a time limit when a child of this process ends.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                n => n.expect("read"),
+            };
             assert!(n > 0, "server closed connection");
             self.buf.extend_from_slice(&tmp[..n]);
         }
@@ -397,6 +401,7 @@ impl Client {
                 Ok(0) => panic!("server closed connection"),
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => panic!("read: {e}"),
             }
         }

@@ -3,14 +3,14 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
-## 2.5.2 (2027-01-02)
+## 2.5.3 (2027-01-02)
 
-### Remote
-- Fixed: when the connection of `lb attach` or `lb ssh` broke right after the first screen had come, "Connection lost, trying again" and the
-  old screen stayed in the terminal's history after it was back. Terminals that keep a cleared screen showed it, such as
-  Ladybird itself.
+### Commands
+- Fixed: `lb agent wait --timeout` said "server closed the connection" after ctrl+z and `fg` on Linux, also in a script that was suspended.
+  It goes on waiting now, and no longer than it was told to.
 
 ### New since 2.2.1
+- 2.5.2: a connection that breaks leaves no message behind in the terminal's history.
 - 2.5.1: the first command of a pane with a bare zsh is in the history.
 - 2.5.0: any agent can be a kind of its own, OpenCode for example ([docs/mcp.md](docs/mcp.md#3-agent-supervisor)).
 - 2.4.1: many panes that print at once take 0.6 GB at the peak, not 3.8 GB.
@@ -21,9 +21,16 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
 - 2.2.2: the review counts the lines of new files.
 
 ### Not tried yet
-- 2.3.0 has run its tests on a Mac with Apple silicon: 3,488 passed, and the two that did not are explained by the first fix above and by a
+- 2.3.0 has run its tests on a Mac with Apple silicon: 3,488 passed, and the two that did not are explained by the fix in 2.5.2 and by a
   test that measured memory too early. The versions after it were tested on Linux and type-check for a Mac. Nobody has used the window of any
   of them on a Mac yet, with the number at the Dock and the notifications. Alerts have not been to a real phone.
+
+## 2.5.2 (2027-01-02)
+
+### Remote
+- Fixed: when the connection of `lb attach` or `lb ssh` broke right after the first screen had come, "Connection lost, trying again" and the
+  old screen stayed in the terminal's history after it was back. Terminals that keep a cleared screen showed it, such as
+  Ladybird itself.
 
 ## 2.5.1 (2027-01-02)
 

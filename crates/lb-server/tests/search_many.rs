@@ -6,7 +6,7 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,10 +74,13 @@ fn a_hundred_panes_with_output_and_closing_panes() {
     let stop = Arc::new(AtomicBool::new(false));
     // When a pane was closed: an answer to a question from before that may still have it.
     let closed: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::default();
+    // Those that are being closed: from then on an answer may be without it.
+    let closing: Arc<Mutex<BTreeSet<String>>> = Arc::default();
     let searchers: Vec<_> = (0..4)
         .map(|_| {
             let (mut c, stop, closed, ids) =
                 (srv.client(), stop.clone(), closed.clone(), ids.clone());
+            let closing = closing.clone();
             std::thread::spawn(move || {
                 let mut done = 0;
                 let mut slowest = Duration::ZERO;
@@ -90,12 +93,13 @@ fn a_hundred_panes_with_output_and_closing_panes() {
                     slowest = slowest.max(began.elapsed());
                     let found = hits(&r);
                     let gone = closed.lock().unwrap().clone();
+                    let going = closing.lock().unwrap().clone();
                     for (i, id) in ids.iter().enumerate() {
                         match (found.get(id), gone.get(id)) {
                             // Closed before the question was asked.
                             (Some(_), Some(at)) => assert!(*at >= began, "{id} is closed"),
                             (None, Some(_)) => {}
-                            (None, None) => panic!("{id} is missing"),
+                            (None, None) => assert!(going.contains(id), "{id} is missing"),
                             (Some((n, texts)), None) => {
                                 assert_eq!(texts.len(), NEWEST, "{id}");
                                 if i % 3 == 0 {
@@ -121,6 +125,7 @@ fn a_hundred_panes_with_output_and_closing_panes() {
     let mut typed = Duration::ZERO;
     for k in 0..25 {
         let gone = &ids[k * 4];
+        closing.lock().unwrap().insert(gone.clone());
         c.call("pane.close", json!({ "target": gone }));
         closed.lock().unwrap().insert(gone.clone(), Instant::now());
         let to = ids[k * 4 + 1..]

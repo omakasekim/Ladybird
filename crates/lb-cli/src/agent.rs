@@ -1388,15 +1388,13 @@ fn wait(ctx: &Ctx, target: String, states: Vec<String>, timeout: Option<f64>) ->
 
     loop {
         if let Some(dl) = deadline {
-            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                eprintln!("lb: timed out waiting for {pane_id}");
-                return Ok(124);
-            };
+            let rem = dl.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 eprintln!("lb: timed out waiting for {pane_id}");
                 return Ok(124);
             }
-            let _ = sub.set_read_timeout(Some(rem));
+            // Not all of it: a read that a signal cuts short starts anew.
+            let _ = sub.set_read_timeout(Some(rem.min(Duration::from_secs(1))));
         }
 
         let msg = match sub.recv() {
@@ -1405,10 +1403,7 @@ fn wait(ctx: &Ctx, target: String, states: Vec<String>, timeout: Option<f64>) ->
                 eprintln!("lb: server closed the connection while waiting for {pane_id}");
                 return Ok(1);
             }
-            Err(e) if is_timeout_err(&e) => {
-                eprintln!("lb: timed out waiting for {pane_id}");
-                return Ok(124);
-            }
+            Err(e) if is_timeout_err(&e) => continue,
             Err(e) => return Err(e),
         };
 
