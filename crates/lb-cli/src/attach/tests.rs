@@ -304,6 +304,34 @@ fn a_pane_that_ended_meanwhile() {
     assert!(matches!(rig.ends(&mut new), End::Detached));
 }
 
+/// The connection breaks when the screen is there and its history is not: the message about it is not left behind in
+/// the terminal's own history.
+#[test]
+fn a_break_before_the_history_came() {
+    let (mut old, conn) = Old::new();
+    old.pane.feed(b"here");
+    let (next, back) = way_back();
+    let mut rig = Rig::start(conn, Some(back));
+    while !old.asked.iter().any(|a| a.starts_with("pane.attach")) {
+        old.answer();
+    }
+    // It asks for the rest now, and gets no answer.
+    let t = Instant::now();
+    while rig.text() != "here" {
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", rig.text());
+    }
+    drop(old);
+    while !rig.text().contains("Connection lost") {
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", rig.text());
+    }
+    let (mut new, conn) = Old::new();
+    new.pane.feed(numbers(1, 9).as_bytes());
+    next.send(conn).unwrap();
+    rig.shows(&mut new, &numbers(1, 9).replace('\r', ""));
+    rig.to.send(Event::Detach).unwrap();
+    assert!(matches!(rig.end(), End::Detached));
+}
+
 /// Nobody needs to be told why, but a server that breaks off is not a pane that ended.
 #[test]
 fn a_connection_without_a_way_back() {

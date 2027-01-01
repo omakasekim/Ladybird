@@ -849,16 +849,25 @@ fn nothing_is_left_behind() {
     for _ in 0..3 {
         restart(&mut c);
     }
-    std::thread::sleep(Duration::from_secs(1));
-    let before = srv.rss_kb();
+    // The old output of a pane is compressed about two seconds after a change, and then takes a third. Looked at once,
+    // one time before that and one time after it, the same server would seem to have grown.
+    let settled = || {
+        let t = Instant::now();
+        let mut least = srv.rss_kb();
+        while t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(100));
+            least = least.min(srv.rss_kb());
+        }
+        least
+    };
+    let before = settled();
     for _ in 0..20 {
         restart(&mut c);
     }
     until("the guards to go", 10, || {
         children(srv.pid()).len() == panes.len()
     });
-    std::thread::sleep(Duration::from_secs(1));
-    let after = srv.rss_kb();
+    let after = settled();
     eprintln!("{before} KiB after 3 changes, {after} KiB after 23");
     assert!(after < before + before / 4, "{before} -> {after} KiB");
     assert!(!Path::new(&home.dir).join(".ladybirdd-before").exists());

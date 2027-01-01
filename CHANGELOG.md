@@ -3,14 +3,15 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
-## 2.5.1 (2027-01-02)
+## 2.5.2 (2027-01-02)
 
-### Terminal
-- Fixed: in a zsh whose configuration sets no key and no completion, the first command of every new pane was missing in the history and in
-  `lb blocks`. zsh loads its line editor late then, and Ladybird's mark came too late for the first line. The zshrc that macOS and Ubuntu have
-  for everybody sets keys, so there it did not happen; a system without one, or `zsh -d`, had it.
+### Remote
+- Fixed: when the connection of `lb attach` or `lb ssh` broke right after the first screen had come, "Connection lost, trying again" and the
+  old screen stayed in the terminal's history after it was back. Terminals that keep a cleared screen showed it, such as
+  Ladybird itself.
 
 ### New since 2.2.1
+- 2.5.1: the first command of a pane with a bare zsh is in the history.
 - 2.5.0: any agent can be a kind of its own, OpenCode for example ([docs/mcp.md](docs/mcp.md#3-agent-supervisor)).
 - 2.4.1: many panes that print at once take 0.6 GB at the peak, not 3.8 GB.
 - 2.4.0: the phone says when an agent waits, also with the page closed. It is off until you tick it
@@ -20,8 +21,16 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
 - 2.2.2: the review counts the lines of new files.
 
 ### Not tried yet
-- All of these were made and tested on Linux. Nobody has used them on a Mac so far, and the number at the Dock and the notifications there
-  have not been looked at with them. Alerts have not been to a real phone.
+- 2.3.0 has run its tests on a Mac with Apple silicon: 3,488 passed, and the two that did not are explained by the first fix above and by a
+  test that measured memory too early. The versions after it were tested on Linux and type-check for a Mac. Nobody has used the window of any
+  of them on a Mac yet, with the number at the Dock and the notifications. Alerts have not been to a real phone.
+
+## 2.5.1 (2027-01-02)
+
+### Terminal
+- Fixed: in a zsh whose configuration sets no key and no completion, the first command of every new pane was missing in the history and in
+  `lb blocks`. zsh loads its line editor late then, and Ladybird's mark came too late for the first line. The zshrc that macOS and Ubuntu have
+  for everybody sets keys, so there it did not happen; a system without one, or `zsh -d`, had it.
 
 ## 2.5.0 (2027-01-02)
 

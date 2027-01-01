@@ -971,7 +971,9 @@ impl<W: Write> Session<W> {
 
     /// The first screen of a connection. `join`: which of the lines that are here the server has too.
     fn first(&mut self, s: Snapshot, join: Option<(Held, Same)>) -> Result<()> {
-        if !self.filled {
+        if !self.seen {
+            // What the terminal showed before goes into its history. After that the screen is the pane's, and what a
+            // break of the connection left on it goes nowhere.
             self.sink.buf.extend_from_slice(b"\x1b[H\x1b[2J");
         }
         if !self.slow() {
