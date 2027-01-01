@@ -161,3 +161,6 @@ What clients of versions up to 0.7.0 have to know is summed up in docs/contract-
 - [alerts] New owner-only methods `push.status { device? }` → `{ devices, this }`, `push.key {}` → `{ key }`, `push.subscribe { endpoint, p256dh, auth, name?, details?, lang? }` → `{ device }`, `push.unsubscribe { device }`, `push.test { device }`. New file `push.json` in the home. Additive.
 - [alerts] lb-web: `#pane=p3` in the address of the page, without a token, opens that pane and its question; a message `{ lbPane }` from the service worker does the same in an open page. `LB_E2E_ONLY=push` runs these checks alone.
 - [alerts] lb-server Cargo.toml: `rustls` with `tls12`. tls.rs and lb-remote name 1.3 as the only version, so nothing changes there.
+
+## v2.4.1
+- [memory] lb-term compact.rs: new `Terminal::hot_bytes()`. lb-server: while all panes hold more than `HOT_LIMIT` (256 MiB) of scrollback that is not compressed, the parser compresses a pane after its output (20 ms at most), and `hot_memory_saver` the others. Below that nothing changes.

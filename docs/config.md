@@ -57,7 +57,7 @@ All functions live on the global `ladybird` table:
 | `padding` | number | `8` | Space around the text of a pane in logical px (range 0..=64); the sides get 2 px more, for the command marks. |
 | `line_height` | number | `1.0` | Line height as a multiple of the font's own (range 0.8..=3.0). |
 | `scrollback_lines` | number | `10000` | Lines of scrollback kept per pane (0..=1000000). New panes only. |
-| `scrollback_compress` | bool | `true` | Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Output is never slowed down by it: lines are compressed once a pane has paused, and only then. |
+| `scrollback_compress` | bool | `true` | Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Lines are compressed once a pane has paused. Only when all panes together hold more than 256 MiB that is not compressed yet, the server does it at once. |
 | `shell` | argv\|null | `nil` | Default pane command as an argv table; nil launches $SHELL as a login shell. |
 | `shell_integration` | bool | `true` | Enable shell integration hooks for prompts, cwd and command blocks. |
 | `paste_confirm_bytes` | number | `5242880` | Confirm pastes larger than this many bytes (>= 0). |

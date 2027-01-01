@@ -3,6 +3,13 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 2.4.1 (2027-01-02)
+
+### Speed
+- Many panes that print a lot at once need far less memory for that moment. 200 panes with 10,000 lines each took 3.8 GB for about 10 seconds
+  before the server had compressed them; now they take 0.6 GB at most, and 254 MB after that, as before. Measured on a small Linux computer
+  with 4 cores. The output is read as fast as before.
+
 ## 2.4.0 (2027-01-02)
 
 ### Browser and phone

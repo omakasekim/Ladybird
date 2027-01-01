@@ -53,6 +53,12 @@ const PARSE_BATCH: usize = 1 << 20;
 /// A pane that got more output than this since the last look (about 2 s ago) is busy: its old
 /// scrollback is compressed later.
 const COMPACT_QUIET: u64 = 256 * 1024;
+/// The same between two looks of [`Server::save_hot_memory`], which come sooner after one another.
+const HOT_QUIET: u64 = 16 * 1024;
+/// A pane asks for that look each time its old scrollback has grown by so many bytes.
+const HOT_STEP: u64 = 1 << 20;
+/// For so long the parser compresses a pane itself after its output, while all panes together hold too much.
+const HOT_SHARE: Duration = Duration::from_millis(20);
 /// Rows compressed per hold of the pane's lock (well under a millisecond).
 const COMPACT_ROWS: usize = 256;
 /// How long [`PaneRt::renew`] waits for the old output to be parsed. After that the cursor stays
@@ -234,8 +240,13 @@ pub struct PaneRt {
     /// more and not in `feed` yet ([`PaneRt::behind`]).
     reading: AtomicBool,
     /// Bytes parsed so far, and how many there were at the last [`compact`](PaneRt::compact).
-    fed: AtomicU64,
+    pub(crate) fed: AtomicU64,
     fed_seen: AtomicU64,
+    /// The same at the last [`compact_hot`](PaneRt::compact_hot).
+    fed_hot: AtomicU64,
+    /// Bytes of scrollback that is not compressed, and how many there were when that was told to the server.
+    pub(crate) hot: AtomicU64,
+    hot_told: AtomicU64,
     /// (last scrollback flush, its cost): expensive snapshots back off.
     flush: Mutex<(Option<Instant>, Duration)>,
     /// Turns kitty graphics file transmissions into direct ones before anything sees the
@@ -320,6 +331,9 @@ impl PaneRt {
             reading: AtomicBool::new(false),
             fed: AtomicU64::new(0),
             fed_seen: AtomicU64::new(0),
+            fed_hot: AtomicU64::new(0),
+            hot: AtomicU64::new(0),
+            hot_told: AtomicU64::new(0),
             flush: Mutex::new((None, Duration::ZERO)),
             gfx_files: Mutex::new(lb_term::graphics::FileRewriter::default()),
             gfx_q: Mutex::new(gfxread::GfxQ::default()),
@@ -413,6 +427,43 @@ impl PaneRt {
         if fed - self.fed_seen.swap(fed, Ordering::Relaxed) > COMPACT_QUIET {
             return None;
         }
+        self.compact_now(compress, None)
+    }
+
+    /// The same for when all panes together hold much that is not compressed.
+    pub(crate) fn compact_hot(&self) -> Option<bool> {
+        let fed = self.fed.load(Ordering::Relaxed);
+        if fed - self.fed_hot.swap(fed, Ordering::Relaxed) > HOT_QUIET {
+            return None;
+        }
+        self.compact_now(true, None)
+    }
+
+    /// The same from the parser, which has just read all that the pane had printed. What floods in
+    /// then pays for itself, instead of leaving it to one other thread that cannot keep up.
+    fn compact_own(&self, srv: &Server, hot: u64) {
+        if hot > crate::server::HOT_PANE
+            && srv.hot_over.load(Ordering::Relaxed)
+            && srv.setting_bool("scrollback_compress", true)
+        {
+            self.compact_now(true, Some(Instant::now() + HOT_SHARE));
+        }
+    }
+
+    /// What the parser has left behind: the server hears of it at every [`HOT_STEP`].
+    fn note_hot(&self, srv: &Server, hot: u64) {
+        self.hot.store(hot, Ordering::Relaxed);
+        let told = self.hot_told.load(Ordering::Relaxed);
+        if hot < told {
+            self.hot_told.store(hot, Ordering::Relaxed);
+        } else if hot - told >= HOT_STEP {
+            self.hot_told.store(hot, Ordering::Relaxed);
+            srv.hot_grew.notify_one();
+        }
+    }
+
+    /// `until`: no longer than that, and the rest later.
+    fn compact_now(&self, compress: bool, until: Option<Instant>) -> Option<bool> {
         let mut did = false;
         loop {
             let mut g = self.inner.lock();
@@ -427,8 +478,9 @@ impl PaneRt {
             }
             did = true;
             let more = g.term.compact_step(COMPACT_ROWS);
+            self.hot.store(g.term.hot_bytes() as u64, Ordering::Relaxed);
             parking_lot::MutexGuard::unlock_fair(g);
-            if !more {
+            if !more || until.is_some_and(|t| Instant::now() >= t) {
                 return Some(did);
             }
         }
@@ -1218,7 +1270,7 @@ fn worker(p: &'static Pool) {
 /// pane stays scheduled and goes to the back of the queue, so one flood can't starve others).
 fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     let srv = rt.srv.get().and_then(Weak::upgrade);
-    let (now, status, attn, due) = {
+    let (now, status, attn, due, hot) = {
         let mut g = rt.inner.lock();
         // Not before: somebody else may have kept the lock for long, and the screen has settled when nothing
         // came for a while after this.
@@ -1303,7 +1355,8 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
             _ => None,
         };
         let status = changed.then(|| crate::server::tracked(inner));
-        (now, status, attn, inner.look_due())
+        let hot = inner.term.hot_bytes() as u64;
+        (now, status, attn, inner.look_due(), hot)
     };
     rt.feed.lock().parsing = false;
     rt.feed_cv.notify_all();
@@ -1316,6 +1369,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
     if !rt.dirty.swap(true, Ordering::Relaxed) {
         srv.scroll_dirty.notify_one();
     }
+    rt.note_hot(&srv, hot);
     srv.look_by(due);
     if status.is_some() {
         srv.tick.notify_one();
@@ -1331,6 +1385,7 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
         drop(f);
         // For `settle`.
         rt.feed_cv.notify_all();
+        rt.compact_own(&srv, hot);
     }
     more
 }

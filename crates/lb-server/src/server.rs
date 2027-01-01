@@ -343,6 +343,10 @@ pub struct Server {
     pub journal: Arc<crate::journal::Journal>,
     /// Wakes [`scroll_flusher`]: scrollback to save or to compress.
     pub scroll_dirty: Notify,
+    /// The old scrollback of a pane has grown a lot ([`hot_memory_saver`]).
+    pub(crate) hot_grew: Notify,
+    /// All panes together hold more than [`HOT_LIMIT`].
+    pub(crate) hot_over: AtomicBool,
     /// A pane was closed: give its memory back at the next round of [`scroll_flusher`].
     freed: AtomicBool,
     pub tick: Notify,
@@ -475,6 +479,8 @@ impl Server {
             state_dirty: Notify::new(),
             journal,
             scroll_dirty: Notify::new(),
+            hot_grew: Notify::new(),
+            hot_over: AtomicBool::new(false),
             freed: AtomicBool::new(false),
             tick: Notify::new(),
             ticker_until: AtomicU64::new(NO_END),
@@ -1817,6 +1823,45 @@ impl Server {
         later
     }
 
+    /// Bytes of scrollback that is not compressed, in all panes.
+    fn hot_memory(&self) -> u64 {
+        let panes = self.panes.lock();
+        panes.values().map(|p| p.hot.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Compress the old scrollback of panes that are quiet just now, the largest first, until all together
+    /// hold no more than `limit` that is not compressed, or `time` is over. Returns whether it did anything, and whether
+    /// a busy pane may be quiet at the next look.
+    fn save_hot_memory(&self, limit: u64, time: Duration) -> (bool, bool) {
+        let until = Instant::now() + time;
+        let mut rts: Vec<(u64, Arc<PaneRt>)> = {
+            let panes = self.panes.lock();
+            let all = panes
+                .values()
+                .map(|p| (p.hot.load(Ordering::Relaxed), p.clone()));
+            all.filter(|p| p.0 > HOT_PANE).collect()
+        };
+        rts.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let mut sum = self.hot_memory();
+        let (mut did, mut busy) = (false, false);
+        for (had, rt) in rts {
+            if sum <= limit || Instant::now() >= until {
+                // Not a busy one, but not done either.
+                busy |= sum > limit;
+                break;
+            }
+            match rt.compact_hot() {
+                Some(d) => did |= d,
+                None => busy = true,
+            }
+            sum = sum.saturating_sub(had.saturating_sub(rt.hot.load(Ordering::Relaxed)));
+        }
+        if did {
+            crate::limits::release_free_memory();
+        }
+        (did, busy)
+    }
+
     /// Rebuild sessions from the last snapshot plus the journal, and respawn panes. `made`: the
     /// backup of what is restored here, if there is a new one.
     pub fn restore(self: &Arc<Self>, made: Option<&Path>) {
@@ -2366,6 +2411,41 @@ pub async fn scroll_flusher(srv: Arc<Server>) {
     }
 }
 
+/// So much scrollback may wait for [`scroll_flusher`], which compresses it once it has saved it: about 2 s after
+/// the output, and later when many panes have printed a lot. Above this it is compressed at once.
+const HOT_LIMIT: u64 = 256 << 20;
+/// A pane that holds less is not worth a look then.
+pub(crate) const HOT_PANE: u64 = 2 << 20;
+/// For one round of it, and between two.
+const HOT_ROUND: Duration = Duration::from_millis(250);
+const HOT_GAP: Duration = Duration::from_millis(50);
+
+/// Keeps many panes that print a lot at once from needing gigabytes for a while. Nothing wakes it otherwise.
+pub async fn hot_memory_saver(srv: Arc<Server>) {
+    loop {
+        srv.hot_grew.notified().await;
+        while srv.hot_memory() > HOT_LIMIT && !srv.shutting.load(Ordering::SeqCst) {
+            if !srv.setting_bool("scrollback_compress", true) {
+                break;
+            }
+            srv.hot_over.store(true, Ordering::Relaxed);
+            let pass = srv.gate.enter_unhurried("saving memory").await;
+            let s = srv.clone();
+            let round = move || {
+                let _pass = pass;
+                s.save_hot_memory(HOT_LIMIT, HOT_ROUND)
+            };
+            let (did, busy) = tokio::task::spawn_blocking(round).await.unwrap_or_default();
+            if !did && !busy {
+                // What is left cannot be compressed, for example because somebody has scrolled up there.
+                break;
+            }
+            tokio::time::sleep(HOT_GAP).await;
+        }
+        srv.hot_over.store(false, Ordering::Relaxed);
+    }
+}
+
 /// [`ticker`] has no time to wake up at, or is looking at the panes right now.
 const NO_END: u64 = u64::MAX;
 /// The least time between two looks. The parser asks for one after every batch, and without a pause
@@ -2642,6 +2722,54 @@ mod publish_tests {
         let p = PaneRt::new(1, 80, 24, false);
         srv.panes.lock().insert(1, p.clone());
         (rt, srv, p, home)
+    }
+
+    /// When all panes together hold too much, the largest quiet ones are compressed first, and no more than is needed.
+    #[test]
+    fn too_much_scrollback_is_compressed_at_once() {
+        let (_rt, srv, p, _home) = pane("hot");
+        let print = |p: &Arc<PaneRt>, from: usize, lines: usize| {
+            let text: String = (from..from + lines)
+                .map(|i| format!("line {i} 한국어\r\n"))
+                .collect();
+            let mut g = p.inner.lock();
+            g.term.feed(text.as_bytes());
+            p.hot.store(g.term.hot_bytes() as u64, Ordering::Relaxed);
+            p.fed.fetch_add(text.len() as u64, Ordering::Relaxed);
+        };
+        let small = PaneRt::new(2, 80, 24, false);
+        srv.panes.lock().insert(2, small.clone());
+        print(&p, 0, 9000);
+        print(&small, 0, 3000);
+        let text = |p: &PaneRt| p.inner.lock().term.text(true, None);
+        let (before, all, time) = (text(&p), srv.hot_memory(), Duration::from_secs(60));
+        assert!(all > 20 << 20, "{all}");
+        assert_eq!(
+            srv.save_hot_memory(all, time),
+            (false, false),
+            "not too much"
+        );
+        assert_eq!(
+            srv.save_hot_memory(0, time),
+            (false, true),
+            "both have just printed"
+        );
+        // The large one is enough.
+        let limit = small.hot.load(Ordering::Relaxed) + (1 << 20);
+        assert_eq!(srv.save_hot_memory(limit, time), (true, false));
+        assert!(srv.hot_memory() <= limit);
+        assert!(p.hot.load(Ordering::Relaxed) < HOT_PANE);
+        assert_eq!(text(&p), before, "nobody sees it");
+        // Somebody has scrolled up in the small one: nothing to do, and no reason to look again.
+        small.inner.lock().term.scroll_to_top();
+        assert_eq!(srv.save_hot_memory(0, time), (false, false));
+        small.inner.lock().term.scroll_to_bottom();
+        assert_eq!(srv.save_hot_memory(0, time), (true, false));
+        assert!(srv.hot_memory() < 2 * HOT_PANE);
+        // No time: it says that there is more to do.
+        print(&p, 9000, 9000);
+        srv.save_hot_memory(0, time);
+        assert_eq!(srv.save_hot_memory(0, Duration::ZERO), (false, true));
     }
 
     /// What a closed pane printed must not stay on the disk, whichever comes first: the flusher

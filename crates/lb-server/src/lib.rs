@@ -392,6 +392,7 @@ async fn serve(parts: Parts) -> anyhow::Result<()> {
     }
     tokio::spawn(server::persister(srv.clone()));
     tokio::spawn(server::scroll_flusher(srv.clone()));
+    tokio::spawn(server::hot_memory_saver(srv.clone()));
     tokio::spawn(server::ticker(srv.clone()));
     tokio::spawn(share::presence_broadcaster(srv.clone()));
     tokio::spawn(share::reaper(srv.clone()));

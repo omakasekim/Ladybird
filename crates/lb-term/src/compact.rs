@@ -146,6 +146,19 @@ impl Terminal {
         }
     }
 
+    /// Bytes that the history takes which is not compressed (memory decisions). A few operations.
+    ///
+    /// ```
+    /// let mut t = lb_term::Terminal::new(80, 24, 10_000);
+    /// t.feed("line\r\n".repeat(5000).as_bytes());
+    /// let before = t.hot_bytes();
+    /// while t.compact_step(256) {}
+    /// assert!(before > 5_000_000 && t.hot_bytes() < before / 10);
+    /// ```
+    pub fn hot_bytes(&self) -> usize {
+        self.hot_history() * self.term.columns() * size_of::<Cell>()
+    }
+
     /// Whether the rows on screen or selected pin the history (scrolled back, folded, selected).
     fn pinned(&self) -> bool {
         self.term.selection.is_some()

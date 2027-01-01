@@ -145,7 +145,7 @@ pub static SETTINGS: &[SettingDoc] = &[
         key: "scrollback_compress",
         kind: "bool",
         default: "true",
-        doc: "Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Output is never slowed down by it: lines are compressed once a pane has paused, and only then.",
+        doc: "Keep the older scrollback of quiet panes compressed in memory, in the server and in the GUI. Lines are compressed once a pane has paused. Only when all panes together hold more than 256 MiB that is not compressed yet, the server does it at once.",
     },
     SettingDoc {
         key: "shell",
