@@ -128,8 +128,11 @@ export async function push({ ok, bin, tmp, env, out, work, chrome, freePort, ext
     const regs = [];
     p.s.on('ServiceWorker.workerRegistrationUpdated', (e) => regs.push(...e.registrations));
     await p.s.send('ServiceWorker.enable');
-    for (let i = 0; i < 100 && !regs.length; i++) await sleep(50);
-    const registrationId = regs.at(-1).registrationId;
+    // A whole Chrome can have a worker of its own in the same list, before or after the page's.
+    const ours = () => regs.findLast((r) => r.scopeURL.startsWith(`${origin}/`) && !r.isDeleted);
+    for (let i = 0; i < 100 && !ours(); i++) await sleep(50);
+    ok('push: the page has its worker', !!ours(), JSON.stringify(regs));
+    const { registrationId } = ours();
     const { targetInfos } = await browser.conn.call('Target.getTargets', {});
     const sw = targetInfos.find((t) => t.type === 'service_worker' && t.url.startsWith(origin));
     const { sessionId } = await browser.conn.call('Target.attachToTarget', { targetId: sw.targetId, flatten: true });
