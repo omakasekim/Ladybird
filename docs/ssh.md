@@ -24,8 +24,9 @@ servers, the `Host` entries of `~/.ssh/config`, and **Other host…**.
 `direct-streamlocal` channel to the server's socket. Panes live on the host: if the connection
 drops, `lb ssh` reconnects with backoff (0.25 s doubling to 8 s per try) for up to
 `--reconnect-for` seconds (default 600) and attaches the same pane again. Meanwhile the pane stays on the
-screen, and the last line says what is going on: `host: reconnecting in 2.0 s (attempt 3)`. What you type then goes
-nowhere, except ctrl+c, which ends the waiting. A changed host key or a refused login ends it at once. If it
+screen, and the last line says what is going on:
+`Connection lost, trying again (ctrl+c: do not wait): host, in 2.0 s (attempt 3)`.
+What you type then goes nowhere, except ctrl+c, which ends the waiting. A changed host key or a refused login ends it at once. If it
 gives up, the pane keeps running: `lb ssh HOST --attach PANE`. If the program in the pane has ended meanwhile, you see
 its last words, and `lb ssh` ends as well.
 `lb --server NAME attach PANE` comes back in the same way, for ten minutes, unless the server was connected with

@@ -324,12 +324,33 @@ fn a_break_before_the_history_came() {
     while !rig.text().contains("Connection lost") {
         assert!(t.elapsed() < Duration::from_secs(20), "{:?}", rig.text());
     }
+    rig.to.send(Event::Next("in 1.0 s".into())).unwrap();
     let (mut new, conn) = Old::new();
     new.pane.feed(numbers(1, 9).as_bytes());
     next.send(conn).unwrap();
     rig.shows(&mut new, &numbers(1, 9).replace('\r', ""));
     rig.to.send(Event::Detach).unwrap();
     assert!(matches!(rig.end(), End::Detached));
+}
+
+/// The line of a broken connection keeps how to stop waiting, whatever else there is to say about it. With a pane that is
+/// there nothing is said about tries.
+#[test]
+fn the_next_try_stands_behind_the_way_out() {
+    assert_eq!(
+        lost("box", Some("in 1.0 s (attempt 3)")),
+        "Connection lost, trying again (ctrl+c: do not wait): box, in 1.0 s (attempt 3)"
+    );
+    let (mut old, conn) = Old::new();
+    old.pane.feed(b"here");
+    let (_next, back) = way_back();
+    let mut rig = Rig::start(conn, Some(back));
+    rig.shows(&mut old, "here");
+    rig.to.send(Event::Next("in 1.0 s".into())).unwrap();
+    old.prints("!");
+    rig.shows(&mut old, "here!");
+    rig.to.send(Event::Detach).unwrap();
+    assert!(matches!(rig.ends(&mut old), End::Detached));
 }
 
 /// Nobody needs to be told why, but a server that breaks off is not a pane that ended.

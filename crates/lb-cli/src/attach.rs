@@ -133,6 +133,12 @@ fn terminal() -> std::io::Result<std::io::Stdout> {
     Ok(std::io::stdout())
 }
 
+/// What matters first: a phone has room for half of it. `when`: of the next try, if that is known.
+fn lost(name: &str, when: Option<&str>) -> String {
+    let when = when.map(|w| format!(", {w}")).unwrap_or_default();
+    format!("Connection lost, trying again (ctrl+c: do not wait): {name}{when}")
+}
+
 /// Whether the terminal is on another computer than this command, and can be asked how far it is
 /// ([`keys::Pace`]). Not with `--raw`: the pane gets all answers then.
 fn far_terminal(raw: bool) -> bool {
@@ -177,6 +183,8 @@ enum Event {
     Size,
     /// Something to tell the user.
     Notice(String),
+    /// The connection could not be made again yet: when it is tried next.
+    Next(String),
 }
 
 /// Where messages for the user go while a pane has the terminal.
@@ -191,6 +199,13 @@ pub(crate) fn notice(text: &str) -> bool {
     let to = notices();
     to.as_ref()
         .is_some_and(|to| to.send(Event::Notice(text.to_owned())).is_ok())
+}
+
+/// Says when the connection is tried next, in the line that says that it is lost. False when no pane has the terminal.
+pub(crate) fn next_try(when: &str) -> bool {
+    let to = notices();
+    to.as_ref()
+        .is_some_and(|to| to.send(Event::Next(when.to_owned())).is_ok())
 }
 
 /// Whether a pane has the terminal, so that nobody can be asked anything.
@@ -691,11 +706,7 @@ impl<W: Write> Session<W> {
                 };
                 self.stage = Stage::Away;
                 self.notice = None;
-                // What matters first: a phone has room for half of it.
-                self.tell(&format!(
-                    "Connection lost, trying again (ctrl+c: do not wait): {}",
-                    back.name
-                ))?;
+                self.tell(&lost(&back.name, None))?;
                 let to = self.to.clone();
                 std::thread::Builder::new()
                     .name("lb-again".into())
@@ -718,6 +729,12 @@ impl<W: Write> Session<W> {
                 if size != self.size {
                     self.size = size;
                     self.resized()?;
+                }
+            }
+            Event::Next(when) => {
+                if let (Stage::Away, Some(back)) = (&self.stage, &self.back) {
+                    let text = lost(&back.name, Some(&when));
+                    self.tell(&text)?;
                 }
             }
             Event::Notice(text) => {

@@ -171,10 +171,14 @@ fn session_options(no_agent: bool, forward_agent: bool, label: &str) -> ConnectO
     let label = label.to_string();
     o.events = Some(Arc::new(move |e| {
         let text = match e {
-            DomainEvent::Reconnecting { attempt, delay, .. } => format!(
-                "{label}: reconnecting in {:.1} s (attempt {attempt})",
-                delay.as_secs_f32()
-            ),
+            DomainEvent::Reconnecting { attempt, delay, .. } => {
+                let when = format!("in {:.1} s (attempt {attempt})", delay.as_secs_f32());
+                // A pane says itself that the connection is lost, and how to stop waiting. That stays.
+                if crate::attach::next_try(&when) {
+                    return;
+                }
+                format!("{label}: reconnecting {when}")
+            }
             DomainEvent::Connected { connects } if connects > 1 => format!("{label}: reconnected"),
             DomainEvent::Connected { .. } => return,
             DomainEvent::ForwardFailed { forward, error } => format!("{label}: {forward}: {error}"),
