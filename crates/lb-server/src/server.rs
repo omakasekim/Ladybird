@@ -1497,7 +1497,7 @@ impl Server {
                 );
             }
             // Tracker effects were applied by the parser; the status is published from there.
-            TermEvent::Status { .. } => {}
+            TermEvent::Status { .. } | TermEvent::Report(_) | TermEvent::ReportCleared(_) => {}
             TermEvent::CommandStart { .. } => {
                 self.command_starts(rt);
                 if let Some(h) = self.history.get() {

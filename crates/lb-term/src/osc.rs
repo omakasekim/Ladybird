@@ -1,4 +1,4 @@
-//! Light pre-scan for the OSC sequences alacritty_terminal drops (7, 9, 777, 7711).
+//! Light pre-scan for the OSC sequences alacritty_terminal drops (7, 9, 777, 7501, 7711).
 //!
 //! The scanner only looks at bytes following an `ESC`, found with `memchr`, so plain text costs a
 //! single vectorised search. It keeps its state across `feed` calls, so a sequence split over two
@@ -8,6 +8,7 @@
 use lb_proto::model::StatusState;
 
 use crate::TermEvent;
+use crate::report::{self, Said};
 
 /// Longest OSC payload we collect. Longer ones are ignored (they are not ours).
 const MAX_PAYLOAD: usize = 4096;
@@ -55,6 +56,8 @@ pub(crate) struct OscScanner {
     buf: Vec<u8>,
     /// The command that runs was announced by a mark with [`OWN`].
     own: bool,
+    /// What programs said with OSC 7501, and how far the fed chunk was then. The caller takes it.
+    pub(crate) said: Vec<(usize, Said)>,
 }
 
 /// What Ladybird's shell integration adds to its marks where a shell has marks of its own (`aid`: the id of an
@@ -69,6 +72,7 @@ impl Default for OscScanner {
             num_len: 0,
             buf: Vec::new(),
             own: false,
+            said: Vec::new(),
         }
     }
 }
@@ -86,7 +90,7 @@ fn string_end(b: &[u8]) -> Option<usize> {
 }
 
 fn interesting(num: u32) -> bool {
-    matches!(num, 7 | 9 | 133 | 777 | 7711)
+    matches!(num, 7 | 9 | 133 | 777 | 7501 | 7711)
 }
 
 impl OscScanner {
@@ -152,7 +156,7 @@ impl OscScanner {
                             i += p + 1;
                             match b {
                                 0x07 => {
-                                    self.finish(out, marks, i);
+                                    self.finish(out, marks, i, 1);
                                     self.state = State::Ground;
                                 }
                                 0x1b => self.state = State::BodyEsc,
@@ -169,7 +173,7 @@ impl OscScanner {
                     let b = bytes[i];
                     i += 1;
                     if b == b'\\' {
-                        self.finish(out, marks, i);
+                        self.finish(out, marks, i, 2);
                         self.state = State::Ground;
                     } else if b == b']' {
                         // Aborted by a new OSC.
@@ -235,12 +239,28 @@ impl OscScanner {
         true
     }
 
-    fn finish(&mut self, out: &mut Vec<TermEvent>, marks: &mut Vec<Mark>, offset: usize) {
+    /// The sequence has ended at `offset`, with so many bytes.
+    fn finish(
+        &mut self,
+        out: &mut Vec<TermEvent>,
+        marks: &mut Vec<Mark>,
+        offset: usize,
+        end: usize,
+    ) {
         if self.num == 133 {
             if let Some(kind) = parse_133(&self.buf)
                 && self.counts(kind)
             {
                 marks.push(Mark { offset, kind });
+            }
+            self.buf.clear();
+            return;
+        }
+        if self.num == 7501 {
+            if report::HEAD_LEN + self.buf.len() + end <= report::MAX_SEQUENCE
+                && let Some(said) = report::read(&self.buf)
+            {
+                self.said.push((offset, said));
             }
             self.buf.clear();
             return;

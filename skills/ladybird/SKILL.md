@@ -91,7 +91,9 @@ printf '\033]7711;resume=claude --continue\007'
 printf '\033]7711;label=my-worker\007'
 ```
 
-Supported keys: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored. `resume=` is accepted only when it names the program running in the pane, so an agent can set its own but a `printf` from a shell prompt is ignored; `lb agent spawn` sets it for you.
+Ladybird also reads OSC 7501, the Program Status Protocol, which works in other terminals too (docs/attention.md, "What a program says about itself").
+
+Supported keys of OSC 7711: `status=`, `reason=`, `resume=` (shell-quoted command used to respawn after server restart), and `label=`. Unknown keys are ignored. `resume=` is accepted only when it names the program running in the pane, so an agent can set its own but a `printf` from a shell prompt is ignored; `lb agent spawn` sets it for you.
 
 ## MCP (if your client has the `ladybird` MCP server)
 

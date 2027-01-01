@@ -1089,3 +1089,91 @@ fn fuzz_snapshot_round_trip_extended() {
         assert_round_trip(cols, rows, scrollback, &stream, &ctx);
     }
 }
+
+/// What a program says of itself (OSC 7501) counts where it stands between the marks of the shell and a reset.
+#[test]
+fn reports_keep_their_place() {
+    let kinds = |bytes: &[u8]| -> Vec<String> {
+        let mut t = Terminal::new(40, 5, 100);
+        let name = |e: &TermEvent| match e {
+            TermEvent::Report(r) => format!("{:?}", r.doing),
+            TermEvent::ReportCleared(id) => format!("clear {id:?}"),
+            TermEvent::Prompt => "prompt".into(),
+            TermEvent::CommandStart { .. } => "start".into(),
+            TermEvent::CommandEnd { .. } => "end".into(),
+            e => format!("{e:?}"),
+        };
+        t.feed(bytes).iter().map(name).collect()
+    };
+    let s = b"\x1b]133;A\x07$ \x1b]133;B\x07x\r\n\x1b]7501;state=idle\x07\x1b]133;C\x07a\x1b]7501;state=working\x1b\\b\
+\x1b]7501;state=done\x07\x1b]133;D;0\x07\x1bc\x1b]7501;state=clear:id=a\x07\x1b]7501;state=error\x07";
+    let want = [
+        "prompt",
+        "Idle",
+        "start",
+        "Working",
+        "Done",
+        "end",
+        "clear \"\"",
+        "clear \"a\"",
+        "Error",
+    ];
+    assert_eq!(kinds(s), want);
+    assert_eq!(kinds(b"x\x1bcy"), ["clear \"\""]);
+    // The text around them is where it belongs.
+    let mut t = Terminal::new(40, 5, 100);
+    t.feed(s);
+    t.feed(b"ab\x1b]7501;state=done\x07cd");
+    assert_eq!(t.row_text(0).trim_end(), "abcd");
+    // In pieces of any size it is the same.
+    for cut in 1..40 {
+        let mut t = Terminal::new(40, 5, 100);
+        let n = |t: &mut Terminal, b: &[u8]| {
+            let report =
+                |e: &TermEvent| matches!(e, TermEvent::Report(_) | TermEvent::ReportCleared(_));
+            t.feed(b).iter().filter(|e| report(e)).count()
+        };
+        let all: usize = s.chunks(cut).map(|c| n(&mut t, c)).sum();
+        assert_eq!(all, 6, "{cut}");
+    }
+}
+
+/// Whoever asks gets one answer, before that to a question that came after it, and never anything that was reported.
+#[test]
+fn whether_reports_are_known_is_answered() {
+    let replies = |t: &mut Terminal, b: &[u8]| -> Vec<Vec<u8>> {
+        let reply = |e| match e {
+            TermEvent::Reply(r) => Some(r),
+            _ => None,
+        };
+        t.feed(b).into_iter().filter_map(reply).collect()
+    };
+    let mut t = Terminal::new(40, 5, 100);
+    t.feed(b"\x1b]7501;state=working:title=QnVpbGQ=\x07");
+    for ask in [&b"\x1b]7501;?\x1b\\"[..], b"\x1b]7501;?\x07"] {
+        let got = replies(&mut t, &[ask, b"\x1b[c"].concat());
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+        );
+        // The answer, printed by somebody, is no question.
+        let echoed = got[0].clone();
+        assert!(replies(&mut t, &echoed).is_empty());
+    }
+    t.set_replies(false);
+    assert!(replies(&mut t, b"\x1b]7501;?\x07").is_empty());
+}
+
+/// 4096 bytes for all of it, from ESC to the last one.
+#[test]
+fn a_report_has_its_limit() {
+    for (end, room) in [("\x07", 4088), ("\x1b\\", 4087)] {
+        for (more, want) in [(0, 1), (1, 0)] {
+            let mut t = Terminal::new(40, 5, 100);
+            let body = format!("state=done:x={}", "y".repeat(room + more - 13));
+            let n = t.feed(format!("\x1b]7501;{body}{end}").as_bytes()).len();
+            assert_eq!(n, want, "{} bytes", 7 + body.len() + end.len());
+        }
+    }
+}

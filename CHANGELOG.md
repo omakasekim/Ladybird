@@ -3,6 +3,18 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 2.3.0 (2027-01-02)
+
+### Agents
+- **An agent that thinks is at work, however quiet it is.** Claude Code (since 2.1.295), the Antigravity CLI (since 1.4.0) and others say
+  themselves whether they work, wait or are done, in every terminal that answers their question for it: OSC 7501, the Program Status
+  Protocol. Ladybird answers now, and believes them. Until now an agent that printed nothing for 4 seconds was taken to be
+  done, so `lb agent wait`, plans and the number at the Dock could be too early. There is nothing to set up, and an agent that says
+  nothing is watched as before.
+- A pane tells a question from a permission when the agent does: it *asks for input* or *needs approval*. The reason is what the agent
+  says, and a helper of the agent that waits makes the pane wait, with its name.
+- Any program can report its state that way, a build for example ([docs/attention.md](docs/attention.md#what-a-program-says-about-itself)).
+
 ## 2.2.2 (2027-01-02)
 
 ### Agents

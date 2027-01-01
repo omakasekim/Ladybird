@@ -133,7 +133,7 @@ The interface speaks English and Korean.
 | [Agents](docs/mcp.md), [fleets](docs/fleet.md), [plans](docs/plans.md), [runbooks](docs/runbooks.md) | Agents that drive Ladybird, and work in parallel |
 | [SSH](docs/ssh.md), [browser](docs/web.md), [sharing](docs/sharing.md) | Other computers, phones, other people |
 | [Security](docs/SECURITY.md) | What is protected, how, and what is not |
-| [Architecture](docs/ARCHITECTURE.md) | The parts, the protocol, and how a program can [report its own status](docs/ARCHITECTURE.md#program-status-protocol-osc-7711) |
+| [Architecture](docs/ARCHITECTURE.md) | The parts, the protocol, and how a program can [report its own status](docs/attention.md#what-a-program-says-about-itself) |
 | [Platforms](docs/platforms.md) | Systems, graphics, packages |
 | [Measurements](bench/RESULTS.md) | Speed and memory, beside other terminals |
 | [Changelog](CHANGELOG.md) | What is new |

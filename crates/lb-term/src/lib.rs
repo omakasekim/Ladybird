@@ -2,7 +2,8 @@
 //!
 //! [`Terminal`] wraps `alacritty_terminal` and adds what a multiplexer needs on top of it:
 //! - events for title, cwd (OSC 7), notifications (OSC 9 / 777), clipboard writes (OSC 52), bell,
-//!   shell-integration command blocks (OSC 133) and the Ladybird status protocol (OSC 7711);
+//!   shell-integration command blocks (OSC 133) and what a program says of itself (OSC 7501 and Ladybird's
+//!   own OSC 7711);
 //! - [`Terminal::snapshot`]: bytes that rebuild the same screen and scrollback in a fresh terminal;
 //! - plain-text capture;
 //! - cheap read access for the GUI renderer (rows of cells, cursor, damage, selection, modes,
@@ -39,6 +40,7 @@ pub mod process;
 pub mod question;
 mod rect;
 mod reflow;
+pub mod report;
 pub mod search;
 mod snapshot;
 pub mod status;
@@ -96,6 +98,11 @@ pub enum TermEvent {
         state: StatusState,
         reason: Option<String>,
     },
+    /// OSC 7501: the program reports what it, or a part of it, is doing.
+    Report(report::Report),
+    /// OSC 7501 `state=clear`: a record of these is gone, with all below it. Empty = all of them; a full reset of
+    /// the terminal (RIS) does that too.
+    ReportCleared(String),
     /// OSC 7711 `resume=`; empty = cleared.
     Resume(Vec<String>),
     /// OSC 7711 `label=`; empty = cleared.
@@ -603,24 +610,39 @@ impl Terminal {
         let mut marks = std::mem::take(&mut self.marks);
         marks.clear();
         self.scanner.scan(bytes, out, &mut marks);
-        if marks.is_empty() {
+        let mut said = std::mem::take(&mut self.scanner.said);
+        if marks.is_empty() && said.is_empty() {
             self.advance(bytes);
         } else {
-            // Split the parse at OSC 133 markers so each sees the cursor where it was printed.
+            // Split the parse at OSC 133 markers so each sees the cursor where it was printed, and at OSC 7501:
+            // what a program says counts after the start of its command, and until a reset.
             let mut start = 0;
-            for &mark in &marks {
-                let end = mark.offset.min(bytes.len());
+            let mut up_to = |t: &mut Self, offset: usize| {
+                let end = offset.min(bytes.len());
                 if end > start {
-                    self.advance(&bytes[start..end]);
+                    t.advance(&bytes[start..end]);
                     start = end;
                 }
+            };
+            let mut reports = said.drain(..).peekable();
+            for &mark in &marks {
+                while let Some((at, what)) = reports.next_if(|(at, _)| *at <= mark.offset) {
+                    up_to(self, at);
+                    self.on_said(what, out);
+                }
+                up_to(self, mark.offset);
+                self.on_reset(out);
                 self.on_mark(mark.kind, out);
             }
-            if start < bytes.len() {
-                self.advance(&bytes[start..]);
+            for (at, what) in reports {
+                up_to(self, at);
+                self.on_said(what, out);
             }
+            up_to(self, bytes.len());
         }
         self.marks = marks;
+        // Its memory is used again. Most programs never say anything.
+        self.scanner.said = said;
         self.after_graphics();
         if std::mem::take(&mut self.extra.mok_report) && self.replies {
             out.push(TermEvent::Reply(
@@ -628,6 +650,27 @@ impl Terminal {
             ));
         }
         self.drain_events(out);
+    }
+
+    /// A program said something with OSC 7501.
+    fn on_said(&mut self, said: report::Said, out: &mut Vec<TermEvent>) {
+        self.on_reset(out);
+        match said {
+            report::Said::Report(r) => out.push(TermEvent::Report(r)),
+            report::Said::Clear(id) => out.push(TermEvent::ReportCleared(id)),
+            report::Said::Question if self.replies => {
+                out.push(TermEvent::Reply(report::ANSWER.to_vec()));
+            }
+            report::Said::Question => {}
+        }
+    }
+
+    /// A full reset takes away what programs said of themselves.
+    #[inline]
+    fn on_reset(&mut self, out: &mut Vec<TermEvent>) {
+        if std::mem::take(&mut self.extra.was_reset) {
+            out.push(TermEvent::ReportCleared(String::new()));
+        }
     }
 
     /// Graphics pruning after a parse. Free when no image was ever sent.
@@ -820,6 +863,7 @@ impl Terminal {
     }
 
     fn drain_events(&mut self, out: &mut Vec<TermEvent>) {
+        self.on_reset(out);
         let mut q = match self.listener.queue.lock() {
             Ok(q) => q,
             Err(p) => p.into_inner(),

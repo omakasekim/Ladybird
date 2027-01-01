@@ -34,6 +34,8 @@ pub(crate) struct Extra {
     pub line_max: usize,
     /// The primary scrollback was cleared (ED 3, RIS) during this parse.
     pub history_cleared: bool,
+    /// The terminal was fully reset (RIS) during this parse.
+    pub was_reset: bool,
     /// How often that happened.
     pub clears: u64,
     /// The view was scrolled back when this parse began: lines the primary screen had stored and
@@ -538,6 +540,7 @@ impl Handler for Counting<'_> {
         self.extra.evicted += self.extra.main_history as u64;
         self.extra.main_history = 0;
         self.extra.history_cleared = true;
+        self.extra.was_reset = true;
         self.gfx.reset();
         self.mode.reset();
         self.term.reset_state();

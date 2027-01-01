@@ -288,9 +288,15 @@ Added in v0.7
 `{ "name", "appearance": "dark"|"light", "background", "foreground", "cursor", "selection",
    "ansi": [16 hex colors], "ui": { "accent", "sidebar", "border", "muted", "working", "waiting", "done", "failed" } }`
 
-## Program Status Protocol (OSC 7711)
+## What programs say about themselves (OSC 7501, OSC 7711)
 
-A program can say what it does by printing a sequence. It needs no library for that:
+`lb-term/src/report.rs` reads OSC 7501, the Program Status Protocol that Claude Code and others use in every terminal
+(docs/attention.md, "What a program says about itself"). `OscScanner` finds the sequences, `Terminal` puts them between the marks of
+the shell and a reset in the order in which they were printed, and `StatusTracker` keeps the records of a pane and turns them into its state,
+with the source "protocol".
+
+Ladybird's own OSC 7711 is older and can do two things more: give the pane a name, and say how to start the program again. It needs no library
+either:
 
 ```sh
 printf '\033]7711;status=working;reason=indexing\007'

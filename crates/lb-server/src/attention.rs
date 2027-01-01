@@ -5,7 +5,7 @@
 //! something can have changed (an OSC 133 marker, a bell, a status change, a quiet deadline),
 //! never per output chunk, and published as `Pane.attention` plus a `pane.attention` event.
 //!
-//! - `need`: approval (the tracker's agent prompt patterns, OSC 7711 waiting, OSC 9/777),
+//! - `need`: approval (the tracker's agent prompt patterns, OSC 7501 blocked, OSC 7711 waiting, OSC 9/777),
 //!   bell, input (a running OSC 133 command is quiet with a prompt-looking cursor line),
 //!   stalled (a running command is quiet for `attention.stall_after`), prompt (a shell idle at
 //!   its OSC 133 prompt).
@@ -227,7 +227,7 @@ impl Attn {
         }
     }
 
-    /// The program said what it does (OSC 7711, `status.set`).
+    /// The program said what it does (OSC 7501, OSC 7711, `status.set`).
     pub fn on_status(&mut self, state: StatusState) {
         if state != StatusState::Waiting {
             self.question.clear();
@@ -388,7 +388,13 @@ impl Attn {
         let need = if self.exited {
             None
         } else if state == StatusState::Waiting && !(bell && input) {
-            Some(if bell { Need::Bell } else { Need::Approval })
+            Some(if bell {
+                Need::Bell
+            } else if tracker.asks_for_input() {
+                Need::Input
+            } else {
+                Need::Approval
+            })
         } else if running {
             if input {
                 Some(Need::Input)
@@ -930,6 +936,16 @@ mod tests {
                     TermEvent::Bell => tracker.on_bell(self.now),
                     TermEvent::Notify { body, .. } => tracker.on_notify(self.now, &body),
                     TermEvent::Status { state, reason } => tracker.on_protocol(state, reason),
+                    TermEvent::Report(r) => {
+                        let changed = tracker.on_program_report(r);
+                        attn.on_status(tracker.state());
+                        changed
+                    }
+                    TermEvent::ReportCleared(id) => {
+                        let changed = tracker.on_report_cleared(self.now, &id);
+                        attn.on_status(tracker.state());
+                        changed
+                    }
                     _ => false,
                 };
             }
@@ -1332,6 +1348,43 @@ mod tests {
         // It goes on by itself.
         let gone = l.prints("\x1b]7711;status=working\x07").unwrap();
         assert_eq!((gone.state.need, l.row()), (None, json!({})));
+    }
+
+    /// An agent that reports its state (OSC 7501): it is at work however long it says nothing, and its question
+    /// is offered like one that was found on the screen.
+    #[test]
+    fn what_an_agent_reports_decides() {
+        let mut l = Lab::new(true);
+        l.prints("\x1b]7501;state=working\x07thinking");
+        assert!(l.passes(60_000).is_empty());
+        let state = |l: &Lab| l.rt.inner.lock().tracker.state();
+        assert_eq!((state(&l), l.need()), (StatusState::Working, None));
+        for (kind, need) in [
+            ("", Need::Approval),
+            (":kind=permission", Need::Approval),
+            (":kind=question", Need::Input),
+            (":kind=auth", Need::Input),
+        ] {
+            let now = l.prints(&format!("\x1b]7501;state=blocked{kind}\x07{ASKS}"));
+            assert_eq!(now.unwrap().state.need, Some(need), "{kind}");
+            l.passes(400);
+            let id = l.id();
+            assert!(id.is_some(), "{kind}");
+            l.types("1");
+            assert_eq!(l.row(), json!({ "answered": true }), "{kind}");
+            let gone = l
+                .prints("\x1b[H\x1b[2J\x1b]7501;state=working\x07")
+                .unwrap();
+            assert_eq!((gone.state.need, l.row()), (None, json!({})), "{kind}");
+        }
+        // The first look at what came out is news at once, and not 4 s later.
+        let done = l.prints("\x1b]7501;state=done\x07").unwrap();
+        assert!(done.state.unread && done.state.need.is_none());
+        // A part of it that waits makes the pane wait. Without it, nothing does.
+        l.prints("\x1b]7501;state=blocked:id=helper\x07");
+        assert_eq!(l.need(), Some(Need::Approval));
+        l.prints("\x1b]7501;state=clear:id=helper\x07");
+        assert_eq!((l.need(), state(&l)), (None, StatusState::Done));
     }
 
     #[test]

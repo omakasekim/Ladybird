@@ -389,3 +389,70 @@ fn a_shell_in_the_place_of_a_missing_agent_is_a_shell() {
     c.call("pane.input", json!({ "target": id, "data": "false\n" }));
     wait_attn(&mut c, &id, "its command", |a| a["finished"] == 1);
 }
+
+/// A program that reports its state with OSC 7501, as Claude Code does: it asks whether the terminal knows that,
+/// and is then believed, however quiet it is and whatever a pane with an agent otherwise looks like.
+#[test]
+fn an_agent_that_reports_its_state() {
+    let home = Home::new("reports");
+    let agent = home.dir.join("claude");
+    // "Overwrite config.toml?"; then a minute of thinking would begin.
+    std::fs::write(
+        &agent,
+        "#!/bin/sh
+stty raw -echo
+printf '\\033]7501;?\\033\\\\'
+got=$(dd bs=1 count=80 2>/dev/null | tr '\\033' E)
+stty sane
+echo \"got $got\"
+printf '\\033]7501;state=blocked:kind=question:app=demo:msg=T3ZlcndyaXRlIGNvbmZpZy50b21sPw==\\033\\\\'
+read x
+printf '\\033]7501;state=working\\033\\\\'
+echo thinking
+read x
+printf '\\033]7501;state=done:msg=QWxsIHdyaXR0ZW4=\\033\\\\'
+read x
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let srv = Server::start(&home);
+    let mut c = srv.client();
+    let r = c.call(
+        "session.create",
+        json!({ "command": [agent.to_str().unwrap()] }),
+    );
+    let id = r["pane"]["id"].as_str().unwrap().to_string();
+    c.wait_text(
+        &id,
+        "got E]7501;?:states=idle,working,done,blocked,error",
+        10,
+    );
+    wait_attn(&mut c, &id, "the question", |a| a["need"] == "input");
+    let status = |c: &mut Client| c.call("state.get", json!({}))["panes"][&id]["status"].clone();
+    let s = status(&mut c);
+    assert_eq!(
+        (&s["state"], &s["reason"], &s["source"]),
+        (
+            &json!("waiting"),
+            &json!("Overwrite config.toml?"),
+            &json!("protocol")
+        ),
+        "{s}"
+    );
+    let enter = json!({ "target": id, "data": "\r" });
+    c.call("pane.input", enter.clone());
+    wait_attn(&mut c, &id, "at work", |a| a.get("need").is_none());
+    // Longer than the silence after which an agent is taken to be done.
+    std::thread::sleep(Duration::from_millis(4600));
+    let s = status(&mut c);
+    assert_eq!(s["state"], "working", "{s}");
+    c.call("pane.input", enter);
+    wait_attn(&mut c, &id, "done", |a| a["unread"] == true);
+    let s = status(&mut c);
+    assert_eq!(
+        (&s["state"], &s["reason"]),
+        (&json!("done"), &json!("All written")),
+        "{s}"
+    );
+}

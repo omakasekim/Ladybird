@@ -22,8 +22,8 @@ Each pane has `attention` next to its `status` (`state.get`, `state.changed`, an
 
 | need | When |
 |---|---|
-| `approval` | An agent CLI asks something: there is a question on the screen (see "What counts as a question"), or one of your own `attention.patterns`; OSC 7711 `status=waiting`, or OSC 9 / OSC 777 notifications |
-| `input` | A running shell command (OSC 133 C, no D yet) has been quiet for `attention.input_after` and the text left of the cursor looks like a question: `Password:`, `Continue?`, `[y/N]`, `(yes/no)` |
+| `approval` | An agent CLI asks something: there is a question on the screen (see "What counts as a question"), or one of your own `attention.patterns`; it reports `blocked` (OSC 7501) or `status=waiting` (OSC 7711), or sends an OSC 9 / OSC 777 notification |
+| `input` | A running shell command (OSC 133 C, no D yet) has been quiet for `attention.input_after` and the text left of the cursor looks like a question: `Password:`, `Continue?`, `[y/N]`, `(yes/no)`. Or a program reports that it needs an answer or a login (OSC 7501 `blocked` with `kind=question` or `kind=auth`) |
 | `stalled` | A running shell command has printed nothing for `attention.stall_after` |
 | `bell` | The program rang the bell and is still waiting |
 | `prompt` | A shell sits idle at its OSC 133 prompt. This has the lowest priority and never gets a badge |
@@ -61,9 +61,48 @@ then after new output, twice a second at most. While the same command goes on wi
 often: every 2 s after 5 s, every 5 s after 30 s. A quiet pane costs nothing. Without shell integration there is only
 the output to go by, so the end of an agent is noticed with the shell's next prompt.
 
+The table is what Ladybird finds out by looking. An agent that says itself what it does is believed instead: see the
+next chapter.
+
 An agent is not seen when it has another terminal in between or runs somewhere else: in `tmux`, behind `ssh`, in a
-container, as another user. There only the program itself can report its state (OSC 7711). On FreeBSD a script has
+container, as another user. There only the program itself can report its state (OSC 7501 or OSC 7711). On FreeBSD a script has
 to become the agent (`exec claude`); one that has it as a child is not recognised.
+
+## What a program says about itself
+
+Silence can mean that an agent has finished, or that it thinks. Only the agent knows, and some say so, with OSC 7501, the
+*Program Status Protocol* (revision 0.4). Nothing has to be set up for that: a program asks the terminal whether it knows
+the protocol, Ladybird answers, and from then on the program reports. Claude Code asks since 2.1.295 and the Antigravity CLI
+since 1.4.0. Any other program can do it too:
+
+```sh
+printf '\033]7501;state=working\033\\'
+printf '\033]7501;state=blocked:kind=question:msg=%s\033\\' "$(printf 'Overwrite config.toml?' | base64)"
+printf '\033]7501;state=clear\033\\'       # from now on it is guessed again
+```
+
+| `state=` | The pane is |
+|---|---|
+| `working` | `working`, however long it prints nothing |
+| `blocked` | `waiting`, and needs `approval`; with `kind=question` or `kind=auth` it needs `input` |
+| `done` | `done` at once, without 4 s of silence |
+| `error` | `failed` |
+| `idle` | `done` if it is an agent, whose turn is over then, else `idle` |
+
+- While there is a report, nothing is guessed. The screen is read only for the question and its choices, which a report does not
+  have, so a pane is answered as described below.
+- `msg=` is shown as the reason, or `title=` where there is none. Both are base64 of UTF-8.
+- A program can report for its parts: `id=build/test`. A part that is blocked makes the pane wait, also when the program works
+  on or is done; its reason begins with the name of the part. Otherwise the program itself counts, and only when it says
+  nothing of itself, its parts do. `state=clear:id=build` takes away `build` and all below it.
+- The reports of a program end with it: with its command (OSC 133 D), the next prompt (OSC 133 A), its pane, or a reset of the terminal.
+  The result stays: after `done` or `error` and exit code 0 the pane is `done` or `failed` with that message until the next
+  command starts. Any other exit code counts for more than what was said before.
+- OSC 7711 and `lb status` do the same in Ladybird only. Of both, the last one counts.
+- `progress=` and `app=` are read over: no part of Ladybird shows them.
+
+Not every report is believed. One with a control character in its text, with bad base64, an `id` that is none, or more than 4096
+bytes does not count at all, and of a text 200 characters are kept ([SECURITY.md](SECURITY.md#program-controlled-text)).
 
 ## What counts as a question
 

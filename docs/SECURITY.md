@@ -188,6 +188,13 @@ survive OSC parsing, but C1 controls (U+009B is CSI for some terminals), DEL and
 (`osc::clean_text`). An OSC 7 cwd that contains control characters (for example `%1b` after
 percent-decoding) is ignored. Test: `program_controlled_text_is_cleaned`.
 
+- **v2.3.0 (program status, OSC 7501):** a report with a control character in `msg=` or `title=` does not count at all, as the
+  protocol wants it, and bidi overrides are stripped from the others. 200 characters of a text are kept, and 256 records for a pane:
+  the oldest one makes room. Anything that can print in a pane can say that the pane waits, works or is done, as with OSC 7711 and OSC 9
+  before. It cannot answer a question, name a command or reach another pane. To `OSC 7501 ; ?` the server answers with a text that is always
+  the same, so nothing of a report comes back to the program; what begins like that answer is never taken for a question. `lb attach`
+  lets neither through. Tests: `lb-term/src/report.rs` and `whether_reports_are_known_is_answered`.
+
 The fuzzer found one more bug here: a title made of DEL could not survive `snapshot()`, so it
 didn't replay. Fixed by the same cleaning.
 

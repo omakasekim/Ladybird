@@ -1277,6 +1277,8 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                     TermEvent::Status { state, reason } => {
                         inner.tracker.on_protocol(*state, reason.clone())
                     }
+                    TermEvent::Report(r) => inner.tracker.on_program_report(r.clone()),
+                    TermEvent::ReportCleared(id) => inner.tracker.on_report_cleared(now, id),
                     TermEvent::Prompt => inner.tracker.on_prompt(),
                     TermEvent::CommandStart { .. } => inner.tracker.on_command_start(now),
                     TermEvent::CommandEnd { exit_code, .. } => {
@@ -1284,6 +1286,10 @@ fn parse_turn(rt: &Arc<PaneRt>, s: &mut Scratch) -> bool {
                     }
                     _ => false,
                 };
+                if matches!(ev, TermEvent::Report(_) | TermEvent::ReportCleared(_)) {
+                    // Only the tracker knows what all reports together come to.
+                    inner.attn.on_status(inner.tracker.state());
+                }
             }
             changed |= inner.tracker.on_output(now, &c);
             inner.attn.on_output(now, &c);

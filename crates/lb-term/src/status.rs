@@ -2,7 +2,8 @@
 //!
 //! Precedence, strongest first:
 //! 1. process exit (done / failed),
-//! 2. OSC 7711 `status=` from the program (heuristics then stay off for that program),
+//! 2. what the program says of itself, OSC 7501 ([`crate::report`]) or OSC 7711 `status=`: the one that came last
+//!    (heuristics then stay off for that program),
 //! 3. OSC 133 command blocks for plain shells (C → working, D → done / failed by exit code),
 //! 4. the screen ([`crate::question`]: a question → waiting; "esc to interrupt" → working),
 //! 5. output timing (output → working, quiet 4 s → done for agents / idle for shells),
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Terminal;
 use crate::question::{self, Question};
+use crate::report::{Kind, Records, Report};
 
 /// Tunable timings.
 #[derive(Clone, Copy, Debug)]
@@ -179,6 +181,10 @@ pub struct StatusTracker {
     protocol: bool,
     /// It has done so since the running command started.
     reported: bool,
+    /// What the program says with OSC 7501. While there is anything, nothing is guessed.
+    records: Records,
+    /// What it needs, when it is such a report that says that it waits.
+    kind: Option<Kind>,
     /// The shell speaks OSC 133 and a command is running.
     command_running: bool,
     /// When that command started.
@@ -231,6 +237,8 @@ impl StatusTracker {
             shell: false,
             protocol: false,
             reported: false,
+            records: Records::default(),
+            kind: None,
             command_running: false,
             command_at: None,
             look_who: None,
@@ -287,8 +295,12 @@ impl StatusTracker {
         self.is_agent = is_agent;
         // What was reported since the command started came from the agent itself.
         self.protocol &= is_agent && self.command_running && self.reported;
+        if !is_agent {
+            self.records.clear();
+        }
         if is_agent || !self.shell || self.exited {
-            return false;
+            // "idle" means something else of an agent.
+            return self.stand();
         }
         // The agent has ended, and the shell goes on.
         if self.command_running {
@@ -344,9 +356,14 @@ impl StatusTracker {
         self.state == StatusState::Working && (self.is_agent || !self.command_running)
     }
 
-    /// Whether the current state came from the program itself (OSC 7711 / manual).
+    /// Whether the current state came from the program itself (OSC 7501, OSC 7711 / manual).
     pub fn from_protocol(&self) -> bool {
-        self.protocol
+        self.protocol || !self.records.is_empty()
+    }
+
+    /// The program waits for a word of the user, not for a permission: it said so itself.
+    pub fn asks_for_input(&self) -> bool {
+        self.state == StatusState::Waiting && matches!(self.kind, Some(Kind::Question | Kind::Auth))
     }
 
     fn set(&mut self, s: StatusState, reason: Option<String>) -> bool {
@@ -356,13 +373,14 @@ impl StatusTracker {
         self.ended_since_input |= matches!(self.state, StatusState::Working | StatusState::Waiting)
             && matches!(s, StatusState::Done | StatusState::Failed);
         self.asked &= s == StatusState::Waiting;
+        self.kind = None;
         self.state = s;
         self.reason = reason;
         true
     }
 
     fn heuristics_on(&self) -> bool {
-        !self.exited && !self.protocol
+        !self.exited && !self.from_protocol()
     }
 
     /// When the user typed into the pane last.
@@ -398,10 +416,15 @@ impl StatusTracker {
 
     /// Enter was pressed in the agent's list of conversations. It shows the chosen one now.
     pub fn on_chosen(&mut self, now: Instant) -> bool {
-        if !self.asks_which() || !self.heuristics_on() {
+        if !self.asks_which() || self.exited || self.protocol {
             return false;
         }
         self.waiting_for_input = false;
+        if !self.records.is_empty() {
+            self.set(StatusState::Working, None);
+            self.stand();
+            return true;
+        }
         self.last_output = Some(now);
         self.set(StatusState::Working, None)
     }
@@ -489,6 +512,68 @@ impl StatusTracker {
         self.set(state, reason)
     }
 
+    /// OSC 7501: the program reports what it, or a part of it, is doing.
+    pub fn on_program_report(&mut self, r: Report) -> bool {
+        if self.exited {
+            return false;
+        }
+        self.records.put(r);
+        self.stand()
+    }
+
+    /// OSC 7501 `state=clear`: the program takes back what it said, all of it when there is no `id`.
+    pub fn on_report_cleared(&mut self, now: Instant, id: &str) -> bool {
+        if self.exited || self.records.is_empty() {
+            return false;
+        }
+        self.records.remove(id);
+        if !self.records.is_empty() {
+            return self.stand();
+        }
+        if !self.heuristics_on() {
+            return false;
+        }
+        // From here on it is guessed again, by what is on the screen and by how long it is quiet.
+        self.stirred = Some(now);
+        self.printed = true;
+        self.last_output = Some(now);
+        self.waiting_for_input = false;
+        if self.state != StatusState::Waiting {
+            return false;
+        }
+        self.set(StatusState::Working, None)
+    }
+
+    /// Takes on the state that the program's reports add up to.
+    fn stand(&mut self) -> bool {
+        let Some(mut s) = self.records.standing() else {
+            return false;
+        };
+        if self.is_agent && s.state == StatusState::Idle {
+            // It waits for a task, as an agent does whose turn is over. Whoever waits for its turn to end is told
+            // by `done`, and by whether the user has seen it.
+            s.state = StatusState::Done;
+            s.reason = s.reason.or(self.restored.then(|| RESTORED.to_owned()));
+        }
+        if self.asks_which() && matches!(s.state, StatusState::Idle | StatusState::Done) {
+            // It has nothing to do before the user has chosen the conversation.
+            return false;
+        }
+        self.waiting_for_input = s.state == StatusState::Waiting;
+        let another = self.kind != s.kind;
+        let changed = self.set(s.state, s.reason);
+        self.kind = s.kind;
+        changed || another
+    }
+
+    /// The program has ended, and what it said of itself with it. What came out of it stays said, until the user
+    /// does something else here.
+    fn last_word(&mut self) -> Option<(StatusState, Option<String>)> {
+        let s = self.records.result();
+        self.records.clear();
+        s.map(|s| (s.state, s.reason))
+    }
+
     /// Manual override (`status.set`), same effect as the protocol.
     pub fn set_manual(&mut self, state: StatusState, reason: Option<String>) -> bool {
         self.on_protocol(state, reason)
@@ -503,6 +588,12 @@ impl StatusTracker {
         self.command_running = false;
         self.command_at = None;
         self.look_who = None;
+        if !self.records.is_empty() {
+            // Nothing that runs in front of the prompt can say more.
+            let (state, reason) = self.last_word().unwrap_or((StatusState::Idle, None));
+            self.waiting_for_input = false;
+            return !self.protocol && self.set(state, reason);
+        }
         if !self.heuristics_on() || self.state != StatusState::Working {
             return false;
         }
@@ -518,6 +609,8 @@ impl StatusTracker {
         self.look_who = self.shell.then(|| now + LOOKS[0]);
         self.front = None;
         self.waiting_for_input = false;
+        // Said by something before this command.
+        self.records.clear();
         if !self.heuristics_on() {
             return false;
         }
@@ -535,13 +628,17 @@ impl StatusTracker {
         if !was_running || self.exited {
             return false;
         }
-        // Whatever ran in the shell (maybe an agent speaking 7711) has ended.
+        // Whatever ran in the shell (maybe an agent that said what it does) has ended.
         self.protocol = false;
         self.waiting_for_input = false;
+        let said = self.last_word();
         match exit_code {
             code if is_stopped(code) => self.set(StatusState::Idle, None),
             Some(c) if c != 0 => self.set(StatusState::Failed, Some(format!("exit {c}"))),
-            _ => self.set(StatusState::Done, None),
+            _ => {
+                let (state, reason) = said.unwrap_or((StatusState::Done, None));
+                self.set(state, reason)
+            }
         }
     }
 
@@ -549,8 +646,10 @@ impl StatusTracker {
     pub fn on_exit(&mut self, code: i32) -> StatusState {
         self.exited = true;
         self.look_who = None;
+        let said = self.last_word();
         if code == 0 {
-            self.set(StatusState::Done, None);
+            let (state, reason) = said.unwrap_or((StatusState::Done, None));
+            self.set(state, reason);
         } else {
             self.set(StatusState::Failed, Some(format!("exit {code}")));
         }
@@ -867,6 +966,230 @@ mod tests {
             s.tick(at(60_000));
             assert_eq!(s.state(), then, "reported before: {before}");
         }
+    }
+
+    /// `state=…` as a program prints it (OSC 7501).
+    fn says(s: &mut StatusTracker, now: Instant, body: &str) -> bool {
+        match crate::report::read(body.as_bytes()).expect(body) {
+            crate::report::Said::Report(r) => s.on_program_report(r),
+            crate::report::Said::Clear(id) => s.on_report_cleared(now, &id),
+            crate::report::Said::Question => false,
+        }
+    }
+
+    /// An agent that thinks for a minute without a word is at work, and one that says that it is done is done
+    /// without 4 s of silence.
+    #[test]
+    fn what_an_agent_reports_is_not_guessed() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StatusTracker::new(true);
+        s.on_output(at(0), b"Welcome");
+        assert!(says(&mut s, at(10), "state=idle"));
+        assert_eq!((s.state(), s.from_protocol()), (StatusState::Done, true));
+        s.on_input(at(1000));
+        assert!(says(&mut s, at(1100), "state=working"));
+        assert_eq!(s.next_deadline(), None);
+        assert_eq!(s.tick(at(61_000)), None);
+        assert!(!s.on_bell(at(61_000)) && !s.on_notify(at(61_000), "look"));
+        assert_eq!(s.state(), StatusState::Working);
+        // "Overwrite?"
+        assert!(says(
+            &mut s,
+            at(62_000),
+            "state=blocked:kind=permission:msg=T3ZlcndyaXRlPw=="
+        ));
+        assert_eq!(
+            (s.state(), s.reason(), s.asks_for_input()),
+            (StatusState::Waiting, Some("Overwrite?"), false)
+        );
+        // The same words for something else that it needs are another wait.
+        assert!(says(
+            &mut s,
+            at(62_500),
+            "state=blocked:kind=question:msg=T3ZlcndyaXRlPw=="
+        ));
+        assert!(s.asks_for_input());
+        assert!(says(&mut s, at(63_000), "state=done"));
+        assert_eq!((s.state(), s.reason()), (StatusState::Done, None));
+        assert!(s.ended_since_input() && !s.asks_for_input());
+        assert!(says(&mut s, at(64_000), "state=error:msg=T3ZlcndyaXRlPw=="));
+        assert_eq!(s.state(), StatusState::Failed);
+    }
+
+    /// A program that is no agent says what it does too, and then it is idle when it says so.
+    #[test]
+    fn what_a_program_reports_ends_with_its_command() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let start = || {
+            let mut s = StatusTracker::new(false);
+            s.set_shell(true);
+            s.on_prompt();
+            s.on_command_start(at(0));
+            s
+        };
+        let mut s = start();
+        says(&mut s, at(1), "state=idle");
+        assert_eq!(s.state(), StatusState::Idle);
+        for (body, code, state, reason) in [
+            // "Upgraded 12"
+            (
+                "state=done:msg=VXBncmFkZWQgMTI=",
+                0,
+                StatusState::Done,
+                Some("Upgraded 12"),
+            ),
+            (
+                "state=error:msg=VXBncmFkZWQgMTI=",
+                0,
+                StatusState::Failed,
+                Some("Upgraded 12"),
+            ),
+            (
+                "state=done:msg=VXBncmFkZWQgMTI=",
+                3,
+                StatusState::Failed,
+                Some("exit 3"),
+            ),
+            (
+                "state=working:msg=VXBncmFkZWQgMTI=",
+                0,
+                StatusState::Done,
+                None,
+            ),
+            ("state=blocked", 148, StatusState::Idle, None),
+        ] {
+            let mut s = start();
+            says(&mut s, at(1), body);
+            s.on_command_end(at(2), Some(code));
+            s.on_prompt();
+            assert_eq!((s.state(), s.reason()), (state, reason), "{body} {code}");
+            assert!(!s.from_protocol(), "{body}");
+            s.on_command_start(at(5000));
+            assert_eq!(
+                (s.state(), s.reason()),
+                (StatusState::Working, None),
+                "{body}"
+            );
+        }
+        // As the program of the pane itself.
+        let mut s = StatusTracker::new(false);
+        says(&mut s, at(1), "state=done:msg=VXBncmFkZWQgMTI=");
+        assert_eq!(
+            (s.on_exit(0), s.reason()),
+            (StatusState::Done, Some("Upgraded 12"))
+        );
+        assert!(!says(&mut s, at(3), "state=working"), "it has ended");
+        // A shell that only marks its prompt: what runs is over then, what came out is not.
+        for (body, state) in [
+            ("state=working", StatusState::Idle),
+            ("state=done", StatusState::Done),
+        ] {
+            let mut s = StatusTracker::new(false);
+            s.set_shell(true);
+            says(&mut s, at(1), body);
+            s.on_prompt();
+            assert_eq!(s.state(), state, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_program_that_takes_its_report_back_is_guessed_at_again() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StatusTracker::new(true);
+        s.on_output(at(0), b"x");
+        says(&mut s, at(0), "state=working");
+        says(
+            &mut s,
+            at(0),
+            "state=blocked:id=helper:title=T3ZlcndyaXRlPw==",
+        );
+        assert_eq!(
+            (s.state(), s.reason()),
+            (StatusState::Waiting, Some("Overwrite?"))
+        );
+        // Only the helper: the agent goes on as it said.
+        assert!(says(&mut s, at(9000), "state=clear:id=helper"));
+        assert_eq!(s.state(), StatusState::Working);
+        says(&mut s, at(9000), "state=blocked");
+        assert!(says(&mut s, at(10_000), "state=clear"));
+        assert_eq!(
+            (s.state(), s.from_protocol()),
+            (StatusState::Working, false)
+        );
+        assert_eq!(s.tick(at(13_999)), None);
+        assert_eq!(s.tick(at(14_000)), Some(StatusState::Done));
+        assert!(
+            !says(&mut s, at(15_000), "state=clear"),
+            "there is nothing left"
+        );
+    }
+
+    /// Before it is known that the program is an agent, and after it has ended without a word in a shell that tells
+    /// nothing.
+    #[test]
+    fn a_report_waits_for_the_agent_to_be_known() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for integration in [true, false] {
+            let mut s = StatusTracker::new(false);
+            s.set_shell(true);
+            if integration {
+                s.on_prompt();
+                s.on_command_start(at(0));
+            }
+            says(&mut s, at(10), "state=idle");
+            assert_eq!(s.state(), StatusState::Idle);
+            assert!(s.set_agent(true));
+            assert_eq!(s.state(), StatusState::Done, "{integration}");
+            says(&mut s, at(20), "state=blocked");
+            s.set_agent(false);
+            assert!(!s.from_protocol());
+            assert_ne!(s.state(), StatusState::Waiting, "{integration}");
+        }
+    }
+
+    /// After a restart the agent shows its conversations. That it has nothing to do does not end that wait.
+    #[test]
+    fn a_report_does_not_choose_the_conversation() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut s = StatusTracker::new(true);
+        s.set_restored();
+        s.on_notify(at(0), WHICH);
+        assert!(!says(&mut s, at(10), "state=idle"));
+        assert_eq!((s.state(), s.reason()), (StatusState::Waiting, Some(WHICH)));
+        s.on_input(at(20));
+        assert!(s.on_chosen(at(20)));
+        assert_eq!(s.state(), StatusState::Done);
+        let mut s = StatusTracker::new(true);
+        s.set_restored();
+        says(&mut s, at(10), "state=idle");
+        assert_eq!((s.state(), s.reason()), (StatusState::Done, Some(RESTORED)));
+    }
+
+    /// Two ways to say it: the last one counts, and a new server goes on with both.
+    #[test]
+    fn whoever_spoke_last_is_right() {
+        let now = Instant::now();
+        let mut s = StatusTracker::new(true);
+        says(&mut s, now, "state=working");
+        assert!(s.set_manual(StatusState::Waiting, Some("by hand".into())));
+        assert_eq!(s.state(), StatusState::Waiting);
+        assert!(says(&mut s, now, "state=blocked:kind=auth:id=a/b"));
+        let text = serde_json::to_string(&s).unwrap();
+        let mut b: StatusTracker = serde_json::from_str(&text).unwrap();
+        assert_eq!(format!("{s:?}"), format!("{b:?}"));
+        assert!(b.asks_for_input());
+        assert!(says(&mut b, now, "state=clear:id=a"));
+        assert_eq!(b.state(), StatusState::Working);
+        // One from before this was known.
+        let mut old = serde_json::to_value(StatusTracker::new(true)).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("records").is_some() && fields.remove("kind").is_some());
+        assert!(serde_json::from_value::<StatusTracker>(old).is_ok());
     }
 
     #[test]
