@@ -72,10 +72,11 @@ button.pill:hover { color: var(--fg); }
   width: min(300px, calc(100vw - 16px)); display: flex; flex-direction: column; gap: 10px;
 }
 #menu label, #menu .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#menu select, #menu .row button, #m-install, #m-fleets, #clip button {
+#menu select, #menu .row button, #m-install, #m-fleets, #m-push-test, #clip button {
   font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border);
   border-radius: 6px; height: 28px; padding: 0 8px;
 }
+#m-push:not([hidden]) { display: flex; flex-direction: column; gap: 10px; }
 #menu .row span { display: flex; gap: 4px; }
 #menu b { font-weight: inherit; }
 #menu p { margin: 0; color: var(--muted); }
@@ -223,7 +224,7 @@ body.kb #keys { padding-bottom: 4px; }
 /* iOS zooms the page when a field below 16 px gets the focus, and stays zoomed. */
 @media (pointer: coarse) {
   #login input, #menu select { font-size: 16px; }
-  #menu .row button, #menu select, #m-install, #m-fleets, #clip button { height: 36px; }
+  #menu .row button, #menu select, #m-install, #m-fleets, #m-push-test, #clip button { height: 36px; }
   #menu input[type=checkbox], #login .remember input { width: 22px; height: 22px; }
 }
 #login .remember { color: var(--muted); display: flex; gap: 6px; align-items: center; justify-content: center; }

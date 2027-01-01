@@ -110,7 +110,7 @@ pub struct SearchArgs {
     pub jump: Option<usize>,
 }
 
-fn now_s() -> f64 {
+pub fn now_s() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

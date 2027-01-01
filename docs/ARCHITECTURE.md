@@ -37,7 +37,7 @@ what and why). Which version knows what, up to 0.7: `docs/contract-history.md`.
   - `init.lua`: user config (optional). `settings.lua`: overrides written by the GUI and `config.set`. `themes/*.json`: user themes (optional).
   - (v0.2+) `logs/ladybirdd.log` (rotated JSON lines), `crashes/` (local crash reports, `lb doctor`), `tls/` (self-signed cert for wss),
     `history.db` (command history, 0600), `shares.json` (share tokens), `servers.json` / `known_servers.json` (remote servers, pinned certs),
-    `plans/` (`lb plan` state), `trusted.json` (trust-on-first-use for per-repo `.ladybird.lua` / `ladybird.toml`), `shell/` (shell integration snippets).
+    `plans/` (`lb plan` state), `push.json` (v2.4: devices that get alerts, and the key for them, 0600), `trusted.json` (trust-on-first-use for per-repo `.ladybird.lua` / `ladybird.toml`), `shell/` (shell integration snippets).
 - Server listens on `127.0.0.1:<port>` (default 7711, `--port`, 0 = pick) for HTTP + WebSocket (remote clients).
   - `GET /ws?token=<token>` WebSocket. Wrong or missing token: HTTP 401. (v0.4) The token may also come as
     `Authorization: Bearer` or, for browsers, as the subprotocol `lb.token.<token>` next to `ladybird`.

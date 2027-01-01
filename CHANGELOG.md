@@ -3,6 +3,19 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 2.4.0 (2027-01-02)
+
+### Browser and phone
+- **The phone says when an agent waits, also with the page closed.** Tick **Alert this device when a pane waits** in the ⋯ menu of the page.
+  An alert comes when a pane has waited for 8 seconds and nobody types at the computer, at most once a minute, and a tap
+  on it opens the question with its buttons. It is off until you tick it.
+- Your own server sends the alerts, encrypted for that one browser, through the service of its maker (Apple, Google, Mozilla or Microsoft).
+  The service cannot read them. They say which pane waits; what it asks only if you tick that too. There is no account and no server
+  of Ladybird in between ([docs/web.md](docs/web.md#alerts-on-the-phone)).
+- `lb alerts` lists the devices and how their last alert went, `lb alerts test` sends one, and `lb alerts rm` takes a lost phone off the list.
+- It needs the page over https, and on an iPhone the page on the Home Screen. Not tried yet: a real iPhone or Android phone, and the
+  services of the four makers themselves. The encryption is checked against the example in its standard, and the page in a headless Chrome.
+
 ## 2.3.0 (2027-01-02)
 
 ### Agents

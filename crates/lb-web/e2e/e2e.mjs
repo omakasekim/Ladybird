@@ -15,6 +15,7 @@ import { remove, stop } from './stop.mjs';
 import { v8 } from './v8.mjs';
 import { v9 } from './v9.mjs';
 import { change } from './change.mjs';
+import { push } from './push.mjs';
 
 const [chrome, bins, out] = process.argv.slice(2);
 const bin = (n) => join(bins, n);
@@ -124,6 +125,7 @@ main: try {
   const ctx = { ok, bin, tmp, env, out, work, chrome, freePort, extra, only: sections?.split(',') };
   if (part === 'v8') { await v8(ctx); break main; }
   if (part === 'v9') { await v9(ctx); break main; }
+  if (part === 'push') { await push(ctx); break main; }
   if (part === 'change') { await change(ctx); break main; }
 
   // ---- controller (share token) --------------------------------------------------------
@@ -236,6 +238,7 @@ main: try {
   await v8(ctx);
   await v9(ctx);
   await change(ctx);
+  await push(ctx);
 
   // ---- TLS: https page, wss socket, same-origin check on the secure scheme ---------------
   {

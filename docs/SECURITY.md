@@ -947,7 +947,27 @@ How it works: docs/ARCHITECTURE.md, "Replacing the server while programs run".
 
 Tests: `lb-server/tests/handover.rs`, `handover_state.rs`, and `share.rs` for guests.
 
+## Review for v2.4
+
+### Alerts on a phone (`push.*`, docs/web.md "Alerts on the phone")
+- **Off until the owner ticks it on a device.** Without a device there is no key, no file, no connection and no wake-up.
+- **Who may.** The methods `push.*` are for the owner. Share guests get `unauthorized`, like for every method that is not on their list
+  (share.rs `scoped_method`).
+- **Where it connects to.** An address comes from a page, so it is an input like any other. The server sends only over https, on port
+  443, to hosts under `push.apple.com`, `push.services.mozilla.com` and `notify.windows.com` and to `fcm.googleapis.com`
+  (push/post.rs `service`). It follows no redirect. So nobody can make it talk to a computer in your network. The certificate has to be
+  valid for that name by the system's list.
+- **What it says.** The head of a request has the address, how long to keep the message (30 minutes) and a signature made for that service
+  alone, good for 12 hours. Its contact is the address of this project, never yours. The body is encrypted with a new key for each
+  message (RFC 8291, `ring`) and filled up to 1,024 bytes, so its length says nothing. Names and questions are
+  cut, and lose their control characters.
+- **What stays.** `push.json` (0600) has the private key of the server and the addresses and keys of the browsers. Whoever reads it
+  could send false alerts to these devices, and read none. `push.status` and `lb alerts` never show an address or a key.
+- **A false alert** can only show text and open the page's own address at a pane. It answers nothing.
+- **TLS 1.2** is allowed for these connections only. Ladybird's own port and its clients stay at 1.3.
+
 ## Dependencies
+- (v2.4) No new crates. `rustls` has its `tls12` feature on, for the services that carry alerts.
 - (v0.8) No new crates. `lb-remote` now names `pkcs8`, `aes`, `cbc`, `des` and `md5` itself, for key files.
 - (v0.5) `russh` 0.66 (with `ssh-key` 0.7, `rsa` 0.10, RustCrypto ciphers/curves) for the native
   SSH client: `default-features = false`, `ring` backend, AES-GCM/CTR, ChaCha20-Poly1305,

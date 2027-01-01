@@ -143,6 +143,8 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
   offer Install (also in the ⋯ menu); on iOS use Share, Add to Home Screen. A home-screen app
   starts without a link, so the token form and the ⋯ menu offer **Remember on this device**
   (off by default; see Security).
+- **Alerts on the phone** (owner only, off until you turn them on): a notification when a pane waits for an
+  answer, also with the page closed. See the next section.
 - **Size.** A pane is drawn at the server's columns and rows, in a font scaled to fit (8–13 px).
   Below 8 px the pane scrolls. Guests never resize: the owner's layout wins. The owner gets a
   **Fit** button that resizes the visible panes to the browser window. The desktop app resizes
@@ -180,6 +182,37 @@ when the proxy renews it. For them ssh or `--listen` with TLS is the better way.
 - **Language.** English or Korean: the owner's `locale` setting, else the browser's language.
 - **Program clipboard writes (OSC 52).** Owner only, and only by the user's choice: see
   Security.
+
+## Alerts on the phone
+
+An agent asks something while you are away from the computer: the phone can say so. Tick **Alert this device when a pane waits** in
+the ⋯ menu of the page, on every device that should get them. The browser asks for its own permission then, and **Send a test alert**
+shows at once whether they arrive.
+
+- **What you need.** The page over https, for example with `tailscale serve` ("Behind a reverse proxy"), and a browser with Web Push:
+  Chrome, Edge, Firefox or Safari. On an iPhone or iPad the page has to be on the Home Screen first (Share, Add to Home
+  Screen), and is then opened from there. Tick **Remember this link on this device** too: a tap on an alert opens the page, which
+  otherwise asks for the link. The computer has to be awake and on the network.
+- **When one comes.** A pane `needs approval` or `asks for input` (docs/attention.md) for 8 seconds, and nobody has typed at the computer
+  or in the page for 30. There is one alert for a question, and at most one in a minute: it names all panes that wait, and
+  replaces the one before. What you answer at the computer in time leads to none.
+- **A tap** opens the page at the pane, with its question and the buttons to answer.
+- **What leaves the computer.** Nothing at all while no device is ticked. After that your own server sends each alert
+  straight to the service of that browser's maker, as Web Push works: Apple for Safari, Google for Chrome and most others, Mozilla for
+  Firefox, Microsoft for Edge on Windows. There is no server of Ladybird in between, and no account.
+  - The text is encrypted for that one browser (RFC 8291) and always has the same length. The service cannot read it. It sees that your
+    computer's address sent something to that browser, and when.
+  - The text says which pane waits: its number, the name you gave it, and which agent runs there. **Show the question in the alert** adds
+    up to 120 characters of what it asks. That may hold a command, a path or a file name, and a locked screen shows it too, so it
+    is off at first.
+- **Which devices.** `lb alerts` lists them, where their alerts go and how the last one went. `lb alerts test d1` sends one, and
+  `lb alerts rm d1` takes a device off the list, for example a phone that is lost. Its page does not put itself back. A browser that has
+  ended its subscription goes off the list by itself.
+- **When an alert cannot go out** it is tried twice more, 10 and 60 seconds later, while the pane still waits. The menu and `lb alerts`
+  say what was wrong. The server connects by itself and uses no `HTTPS_PROXY`. It trusts the certificates of the system;
+  where it finds no list of them (Windows, some small Linux systems), name one with `SSL_CERT_FILE` in the environment of
+  `ladybirdd`.
+- The devices and the key of the server are in `$LADYBIRD_HOME/push.json` (0600).
 
 ## Roles
 

@@ -3,6 +3,7 @@
 
 mod advice;
 mod agent;
+mod alerts;
 mod ask;
 mod attach;
 mod attention;
@@ -428,6 +429,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: share::ShareCmd,
     },
+    /// Devices that get an alert when a pane waits for an answer. None does until its owner turns them on
+    /// in the page of that device (docs/web.md, "Alerts on the phone").
+    Alerts {
+        #[command(subcommand)]
+        action: Option<alerts::AlertsCmd>,
+    },
     /// Record a pane to an asciicast v2 file (asciinema-compatible).
     Record(record::RecordArgs),
     /// Replay an asciicast v2 file into a new pane (sanitized like session import).
@@ -742,6 +749,7 @@ fn real_main(cli: Cli) -> Result<i32> {
         Cmd::Known { cmd } => connect::known(ctx, cmd),
         Cmd::Forward(a) => forward::run(ctx, a),
         Cmd::Share { cmd } => share::run(ctx, cmd),
+        Cmd::Alerts { action } => alerts::run(ctx, action.unwrap_or(alerts::AlertsCmd::Ls)),
         Cmd::Record(a) => record::record(ctx, a),
         Cmd::Replay(a) => record::replay(ctx, a),
         Cmd::Init(a) => init::run(ctx, a),

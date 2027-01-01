@@ -98,6 +98,18 @@ const KO = {
   'Answer in the pane: nobody can tell from here which button is chosen.': '창에서 답하세요. 어느 버튼이 선택되어 있는지 여기서는 알 수 없습니다.',
   'Not all of it is here: the text is too long.': '전부 보이지 않습니다. 글이 너무 깁니다.',
   'Ladybird does not know these choices. Enter takes the marked one.': 'Ladybird가 알지 못하는 선택지입니다. Enter를 누르면 표시된 항목이 선택됩니다.',
+  'Alert this device when a pane waits': '패널이 답을 기다리면 이 기기에 알림', 'Show the question in the alert': '알림에 질문 표시',
+  'Send a test alert': '시험 알림 보내기',
+  'Off. Alerts would go from your computer, encrypted, through the service of this browser\'s maker (Apple, Google, Mozilla or Microsoft). They say which pane waits.':
+    '꺼짐. 켜면 알림이 컴퓨터에서 암호화되어 이 브라우저 제조사(Apple, Google, Mozilla, Microsoft)의 서비스를 거쳐 옵니다. 어느 패널이 기다리는지 알려 줍니다.',
+  'On. Alerts go from your computer, encrypted, through {0}. They say which pane waits.': '켜짐. 알림은 컴퓨터에서 암호화되어 {0}의 서비스를 거쳐 옵니다. 어느 패널이 기다리는지 알려 줍니다.',
+  'On. Alerts go from your computer, encrypted, through {0}. They say which pane waits and what it asks, also on a locked screen.':
+    '켜짐. 알림은 컴퓨터에서 암호화되어 {0}의 서비스를 거쳐 옵니다. 어느 패널이 무엇을 묻는지 잠금 화면에도 표시됩니다.',
+  'Remember this link too, or a tap on an alert asks for it.': '이 링크도 저장하세요. 저장하지 않으면 알림을 누를 때 링크를 묻습니다.',
+  'The last alert did not go out: {0}': '마지막 알림을 보내지 못했습니다: {0}', 'The test alert is on its way.': '시험 알림을 보냈습니다.',
+  'This browser blocks alerts from this page. Allow them in its settings first.': '이 브라우저가 이 페이지의 알림을 차단합니다. 먼저 브라우저 설정에서 허용하세요.',
+  'This did not work: {0}': '실패했습니다: {0}', 'One moment…': '잠시만요…',
+  'Alerts need the installed app: Share, then Add to Home Screen.': '알림을 받으려면 앱을 설치해야 합니다. 공유 버튼을 누른 다음 홈 화면에 추가를 선택하세요.',
   'Agent fleets': '에이전트 플릿', 'No fleets.': '플릿이 없습니다.', 'check {0}': '검사 {0}', 'merged': '병합됨', 'chosen': '선택됨', 'cleaned': '정리됨',
   'queued': '대기열', 'starting': '시작 중', 'running': '실행 중', 'checking': '검사 중', 'finished': '끝남', 'timed out': '시간 초과',
   'stopped': '중지됨', 'interrupted': '중단됨', 'passed': '통과',
@@ -127,7 +139,7 @@ const S = {
   theme: null, palette: null, fit: false, ctrl: false, alt: false,
   nextId: 1, pending: new Map(),
   attempt: 0, retryAt: 0, since: 0, guard: null, blocked: 0, toldOffline: false,
-  speak: load('lb.speak') !== '0',
+  speak: load('lb.speak') !== '0', alerted: null,
   zoom: clamp(Number(load('lb.zoom')) || 1, ZOOM_MIN, ZOOM_MAX), moreKeys: false,
 };
 
@@ -162,10 +174,16 @@ function applyTheme(t) {
 
 function readToken() {
   const h = new URLSearchParams(location.hash.slice(1));
-  const t = h.get('token');
+  const t = h.get('token'), pane = h.get('pane');
+  // An alert was tapped (sw.js): its pane, and its question once it is known.
+  if (!t && /^p\d+$/.test(pane)) {
+    S.alerted = pane;
+    tabStore('lb.pane', pane);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
   if (t) {
     tabStore('lb.token', t);
-    if (h.get('pane')) tabStore('lb.pane', h.get('pane'));
+    if (pane) tabStore('lb.pane', pane);
     // Keep the token out of history, bookmarks and screenshots of the address bar.
     history.replaceState(null, '', location.pathname + location.search);
   }
@@ -263,6 +281,8 @@ async function onOpen(ws) {
   updateChrome();
   for (const v of S.views.values()) v.attached = false;
   applyState(st);
+  pushCheck().catch(() => {});
+  clearAlerts().catch(() => {});
   sheetSoon(0);
   if (!TOUCH && (document.activeElement === document.body || !document.activeElement)) focusInput();
 }
@@ -470,6 +490,7 @@ function applyState(st) {
   renderTabs();
   updateAsk();
   layout();
+  if (S.alerted) { const p = S.alerted; S.alerted = null; showAlerted(p); }
 }
 
 function paneIds(node, out = []) {
@@ -1893,7 +1914,10 @@ function toggleMenu(open) {
   $('m-speak').checked = S.speak;
   $('m-remember').checked = load('lb.token') === S.token;
   $('m-install').hidden = !installEvent || STANDALONE;
-  $('m-ios').hidden = STANDALONE || !/iPhone|iPad|iPod/.test(navigator.userAgent);
+  const ios = !STANDALONE && /iPhone|iPad|iPod/.test(navigator.userAgent);
+  $('m-ios').hidden = !ios;
+  $('m-ios').textContent = tr(ios && S.role === 'owner' ? 'Alerts need the installed app: Share, then Add to Home Screen.' : 'To install: Share, then Add to Home Screen.');
+  showPush();
 }
 $('more').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(); });
 document.addEventListener('pointerdown', (e) => {
@@ -1914,7 +1938,7 @@ document.addEventListener('keydown', (e) => {
   else if (!$('menu').hidden && e.target.closest?.('#menu, #bar')) { toggleMenu(false); $('more').focus(); }
 });
 $('skip').addEventListener('click', focusInput);
-$('m-remember').addEventListener('change', (e) => store('lb.token', e.target.checked ? S.token : null));
+$('m-remember').addEventListener('change', (e) => { store('lb.token', e.target.checked ? S.token : null); showPush(); });
 $('menu').addEventListener('click', (e) => {
   const z = e.target.closest('[data-z]')?.dataset.z;
   if (z === undefined) return;
@@ -1929,6 +1953,139 @@ $('m-install').addEventListener('click', async () => {
   toggleMenu(false);
 });
 $('reconn').addEventListener('click', wake);
+
+// ------------------------------------------------------------------ alerts on this device
+
+// Off until the owner turns it on here. The browser gives an address at its maker's service and two keys; the
+// server sends there, and sw.js shows what comes. Nothing of it is asked for before the box is ticked.
+const PUSH = 'PushManager' in window && 'Notification' in window && 'serviceWorker' in navigator && window.isSecureContext;
+const PUSH_TAG = 'lb-waits'; // as in sw.js
+// A browser that takes its permission back drops the subscription too, so that says whether they are on.
+let pushBusy = false;
+
+const b64url = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const pushReg = async () => (await navigator.serviceWorker.getRegistration()) ?? navigator.serviceWorker.ready;
+const pushSub = async () => (await pushReg()).pushManager.getSubscription();
+const deviceName = () => {
+  const ua = navigator.userAgent;
+  for (const [re, name] of [[/iPhone/, 'iPhone'], [/iPad/, 'iPad'], [/Android/, 'Android'], [/Macintosh/, 'Mac'], [/Windows/, 'Windows PC']]) {
+    if (re.test(ua)) return name === 'Mac' && navigator.maxTouchPoints > 1 ? 'iPad' : name;
+  }
+  return 'Linux';
+};
+
+// What the server knows of this device, or null.
+async function pushHere() {
+  const sub = await pushSub();
+  if (!sub) return null;
+  const r = await call('push.status', { device: sub.endpoint });
+  return r.devices.find((d) => d.id === r.this) ?? null;
+}
+
+async function pushOn(details) {
+  const { key } = await call('push.key');
+  const reg = await pushReg();
+  let sub = await reg.pushManager.getSubscription();
+  const old = sub?.options?.applicationServerKey;
+  // One that was made for another server is of no use to this one.
+  if (sub && old && b64url(old) !== key) { await sub.unsubscribe(); sub = null; }
+  sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64url(key) });
+  const { device } = await call('push.subscribe', {
+    endpoint: sub.endpoint, p256dh: b64url(sub.getKey('p256dh')), auth: b64url(sub.getKey('auth')),
+    name: deviceName(), details, lang,
+  });
+  store('lb.push', sub.endpoint);
+  return device;
+}
+
+async function pushOff() {
+  const sub = await pushSub();
+  store('lb.push', null);
+  if (!sub) return;
+  try { await call('push.unsubscribe', { device: sub.endpoint }); } finally { await sub.unsubscribe(); }
+}
+
+// The address of a browser can change, and the owner can take a device off the list on the computer.
+async function pushCheck() {
+  const was = load('lb.push');
+  if (!PUSH || !was || S.role !== 'owner') return;
+  const sub = await pushSub();
+  if (!sub) { store('lb.push', null); return; }
+  if (await pushHere()) return;
+  if (sub.endpoint === was) { store('lb.push', null); await sub.unsubscribe(); } else await pushOn(false);
+}
+
+function drawPush(d, note) {
+  $('m-push-on').checked = !!d;
+  $('m-push-ask-row').hidden = $('m-push-test').hidden = !d;
+  $('m-push-ask').checked = !!d?.details;
+  const on = d?.details ? 'On. Alerts go from your computer, encrypted, through {0}. They say which pane waits and what it asks, also on a locked screen.'
+    : 'On. Alerts go from your computer, encrypted, through {0}. They say which pane waits.';
+  $('m-push-note').textContent = note ?? (d?.last?.error ? tr('The last alert did not go out: {0}', d.last.error)
+    : d ? tr(on, d.service) + (load('lb.token') ? '' : ' ' + tr('Remember this link too, or a tap on an alert asks for it.'))
+      : tr('Off. Alerts would go from your computer, encrypted, through the service of this browser\'s maker (Apple, Google, Mozilla or Microsoft). They say which pane waits.'));
+}
+
+// One thing at a time; whatever went wrong, the boxes show what is true in the end.
+async function pushDo(fn) {
+  if (pushBusy) return;
+  pushBusy = true;
+  for (const id of ['m-push-on', 'm-push-ask', 'm-push-test']) $(id).disabled = true;
+  let note;
+  try { note = await fn(); } catch (e) { note = tr('This did not work: {0}', String(e?.message || e)); }
+  let d = null;
+  try { d = await pushHere(); } catch { /* not connected: the note says so */ }
+  pushBusy = false;
+  for (const id of ['m-push-on', 'm-push-ask', 'm-push-test']) $(id).disabled = false;
+  drawPush(d, note ?? undefined);
+}
+function showPush() {
+  $('m-push').hidden = !PUSH || S.role !== 'owner';
+  if (!$('m-push').hidden) pushDo(async () => {});
+}
+$('m-push-on').addEventListener('change', (e) => {
+  const on = e.target.checked;
+  pushDo(async () => {
+    if (!on) { await pushOff(); return undefined; }
+    $('m-push-note').textContent = tr('One moment…');
+    // First of all: browsers ask only as long as the tap is fresh.
+    if (await Notification.requestPermission() !== 'granted') {
+      return tr('This browser blocks alerts from this page. Allow them in its settings first.');
+    }
+    await pushOn(false);
+    return undefined;
+  });
+});
+$('m-push-ask').addEventListener('change', (e) => {
+  const details = e.target.checked;
+  pushDo(async () => { await pushOn(details); });
+});
+$('m-push-test').addEventListener('click', () => pushDo(async () => {
+  await call('push.test', { device: (await pushSub())?.endpoint ?? '' });
+  return tr('The test alert is on its way.');
+}));
+
+// Whoever looks at the page needs no alert any more.
+async function clearAlerts() {
+  if (!PUSH || document.hidden) return;
+  const reg = await navigator.serviceWorker.getRegistration();
+  for (const n of await reg?.getNotifications({ tag: PUSH_TAG }) ?? []) n.close();
+}
+document.addEventListener('visibilitychange', () => { clearAlerts().catch(() => {}); });
+
+// An alert was tapped: its pane, and its question when it still waits.
+function showAlerted(pane) {
+  showPane(pane);
+  if (waits(S.model?.panes?.[pane]) && !$('sheet').open) openSheet('asks');
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    const pane = e.data?.lbPane;
+    if (!/^p\d+$/.test(pane)) return;
+    if (S.model) showAlerted(pane); else S.alerted = pane;
+  });
+}
 
 // ------------------------------------------------------------------ who waits, and the fleets
 

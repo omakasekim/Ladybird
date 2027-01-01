@@ -777,6 +777,7 @@ pub async fn call(
         | "share.hosts" | "share.host_add" | "share.host_remove" | "pane.tap" | "pane.feed" => {
             crate::share::call(srv, conn, method, &p).await
         }
+        m if m.starts_with("push.") => crate::push::call(srv, conn, m, &p).await,
         "close.undo" => crate::closed::call(srv, method, &p),
         m if m.starts_with("layout.") && crate::workspace::METHODS.iter().any(|x| x.0 == m) => {
             let (srv, m) = (srv.clone(), m.to_string());
@@ -804,7 +805,7 @@ async fn server_call(
 ) -> ApiResult<Value> {
     match method {
         "api.list" => Ok(
-            json!({ "methods": METHODS.iter().chain(crate::workspace::METHODS).chain(crate::closed::METHODS).chain(crate::fleet::METHODS).map(|(n, s, params)| json!({
+            json!({ "methods": METHODS.iter().chain(crate::workspace::METHODS).chain(crate::closed::METHODS).chain(crate::fleet::METHODS).chain(crate::push::METHODS).map(|(n, s, params)| json!({
             "name": n, "summary": s, "params": serde_json::from_str::<Value>(params).unwrap_or(Value::Null)
         })).collect::<Vec<_>>() }),
         ),
@@ -1843,7 +1844,7 @@ async fn data_call(
     }
 }
 
-fn unknown_method(method: &str) -> ApiErr {
+pub(crate) fn unknown_method(method: &str) -> ApiErr {
     ApiErr::not_found(format!("unknown method {method}"))
 }
 

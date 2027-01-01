@@ -110,7 +110,8 @@ version, `lb server restart` puts it in place, and your programs run on. To stop
   waiting, questions. ([Agents](docs/mcp.md))
 - **Other computers.** `lb ssh devbox` opens panes on a server and finds them again after a lost connection. On a slow
   line a pane begins with its screen, and older lines come when you look for them. ([SSH](docs/ssh.md))
-- **From the phone.** A small browser client shows the same panes, and answers the agents. A link can be limited to one
+- **From the phone.** A small browser client shows the same panes, and answers the agents. If you want, the phone
+  gets an alert when one waits, encrypted and without an account. A link can be limited to one
   pane, to reading, and to an hour. ([Browser](docs/web.md), [sharing](docs/sharing.md))
 - **Find it again.** Search in one pane or in all, and in the history of commands with their folder, exit status and
   output. Each command is a block that you can copy, fold or run again.

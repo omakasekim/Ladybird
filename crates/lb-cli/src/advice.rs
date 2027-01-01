@@ -188,6 +188,7 @@ const RULES: &[Rule] = &[
     (&["colour in the"], "add it to the file and import it again"),
     // Shares, addresses, files sent.
     (&["no share "], "lb share ls lists them"),
+    (&["no device "], "lb alerts lists them"),
     (
         &["is not on the list"],
         "lb share host ls lists them; lb share host add allows one",

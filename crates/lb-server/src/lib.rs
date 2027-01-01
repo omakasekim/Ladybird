@@ -22,6 +22,7 @@ pub mod luahost;
 pub mod net;
 pub mod procinfo;
 pub mod pty;
+mod push;
 pub mod resume;
 pub mod search;
 pub mod server;
@@ -395,6 +396,7 @@ async fn serve(parts: Parts) -> anyhow::Result<()> {
     tokio::spawn(share::presence_broadcaster(srv.clone()));
     tokio::spawn(share::reaper(srv.clone()));
     tokio::spawn(share::page_beat(srv.clone()));
+    tokio::spawn(push::run(srv.clone()));
     // Shares from before 0.7.1 get their second clock now, not when the first five minutes are over.
     srv.shares.checkpoint();
     tokio::spawn(share::keep_time(srv.clone()));

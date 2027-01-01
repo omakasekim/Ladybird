@@ -39,6 +39,12 @@
   </div>
   <label class="row"><b data-t="Announce output to screen readers">Announce output to screen readers</b> <input id="m-speak" type="checkbox"></label>
   <label class="row"><b data-t="Remember this link on this device">Remember this link on this device</b> <input id="m-remember" type="checkbox"></label>
+  <div id="m-push" hidden>
+    <label class="row"><b data-t="Alert this device when a pane waits">Alert this device when a pane waits</b> <input id="m-push-on" type="checkbox" aria-describedby="m-push-note"></label>
+    <label class="row" id="m-push-ask-row" hidden><b data-t="Show the question in the alert">Show the question in the alert</b> <input id="m-push-ask" type="checkbox"></label>
+    <button id="m-push-test" type="button" hidden data-t="Send a test alert">Send a test alert</button>
+    <p id="m-push-note" role="status"></p>
+  </div>
   <button id="m-fleets" type="button" aria-haspopup="dialog" hidden data-t="Agent fleets">Agent fleets</button>
   <button id="m-install" type="button" hidden data-t="Install app">Install app</button>
   <p id="m-ios" hidden data-t="To install: Share, then Add to Home Screen.">To install: Share, then Add to Home Screen.</p>

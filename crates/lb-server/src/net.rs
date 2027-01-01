@@ -160,6 +160,11 @@ async fn handle_binary(
                 return;
             }
             if let Some(rt) = srv.pane_rt(pane) {
+                if conn.grant.get().is_none()
+                    && crate::ask::Keys::of(data) != crate::ask::Keys::Report
+                {
+                    srv.push.typed();
+                }
                 crate::attention::on_input(srv, &rt, data);
                 srv.may_choose(&rt, data);
                 srv.shares.tap(pane, data);

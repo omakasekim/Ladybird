@@ -363,6 +363,8 @@ pub struct Server {
     pub shares: crate::share::Shares,
     /// Names of a reverse proxy that may ask for the web client (hosts.rs, v0.8).
     pub hosts: crate::hosts::Hosts,
+    /// Devices that get an alert when a pane waits (push).
+    pub(crate) push: crate::push::Push,
     pub shutting: AtomicBool,
     pub shutdown: Notify,
     pub rt: tokio::runtime::Handle,
@@ -451,6 +453,7 @@ impl Server {
             uploads: upload::Uploads::new(home.join("uploads")),
             shares: crate::share::Shares::load(&home),
             hosts: crate::hosts::Hosts::load(&home),
+            push: crate::push::Push::load(&home),
             fleets: crate::fleet::Fleets::load(&home),
             going_on: Mutex::default(),
             ended: Mutex::default(),
@@ -1317,6 +1320,7 @@ impl Server {
                 "pane.attention",
                 json!({ "pane": rt.id, "attention": a.state }),
             );
+            self.push.poke();
         }
         if status.is_some() || news {
             self.changed();
