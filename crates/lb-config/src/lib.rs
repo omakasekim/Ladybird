@@ -104,6 +104,8 @@ pub fn default_settings() -> Map<String, Value> {
         // Built-in quick-select kinds (hints.rs) and user regex patterns added to them.
         "hint_kinds": keyboard::HINT_KINDS,
         "hint_patterns": [],
+        // Agents of the user's own (lb_common::agents).
+        "agents": {},
         // Agent awareness (docs/attention.md): seconds of quiet before a running command's
         // cursor line is checked for an input prompt / before it counts as stalled, and extra
         // case-insensitive "the agent asks you something" substrings.

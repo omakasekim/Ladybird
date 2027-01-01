@@ -534,7 +534,12 @@ fn the_settings_schema_covers_every_default() {
     let defaults = Value::Object(default_settings());
     // Every default is an option (or a table of options), and its value passes its own check.
     for (k, v) in default_settings() {
-        if lb_common::settings::TABLES.contains(&k.as_str()) {
+        if k == "agents" {
+            // Its keys are names that the user chooses, and it has a check of its own.
+            assert_eq!(lb_common::agents::check(&v), Vec::<String>::new());
+            assert!(check::validate("agents", &json!({ "goose": { "prompt": "-t" } })).is_ok());
+            assert!(check::validate("agents", &json!({ "goose": { "prompt": "t" } })).is_err());
+        } else if lb_common::settings::TABLES.contains(&k.as_str()) {
             let keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
             for s in keys {
                 assert!(

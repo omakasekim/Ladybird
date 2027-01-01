@@ -3,6 +3,15 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
+## 2.5.0 (2027-01-02)
+
+### Agents
+- **Any agent can be a kind of its own.** `agents = { opencode = { prompt = "--prompt", resume = { "--continue" } } }` in `init.lua`, and
+  `lb agent spawn opencode`, fleets, plans and the MCP tools start it with a prompt, and it goes on with its conversation after a
+  restart. Until now that was only for Claude Code, Codex, Gemini CLI and the Antigravity CLI
+  ([docs/mcp.md](docs/mcp.md#3-agent-supervisor)).
+- A plan with an agent that nobody knows is refused before its first task starts.
+
 ## 2.4.1 (2027-01-02)
 
 ### Speed

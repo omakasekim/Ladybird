@@ -21,7 +21,7 @@ the list, its pane or its worktree.
 ## Starting one
 
 `-a KIND[*N] [ARGS]` adds agents: `-a claude`, `-a 'claude*3'`, `-a 'codex --model X'`. Kinds are
-those of `lb agent spawn` (claude, codex, gemini, agy). At most 16 attempts.
+those of `lb agent spawn` (claude, codex, gemini, agy, and [your own](mcp.md#3-agent-supervisor)). At most 16 attempts.
 
 | Option | |
 |---|---|

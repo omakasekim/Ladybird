@@ -164,3 +164,6 @@ What clients of versions up to 0.7.0 have to know is summed up in docs/contract-
 
 ## v2.4.1
 - [memory] lb-term compact.rs: new `Terminal::hot_bytes()`. lb-server: while all panes hold more than `HOT_LIMIT` (256 MiB) of scrollback that is not compressed, the parser compresses a pane after its output (20 ms at most), and `hot_memory_saver` the others. Below that nothing changes.
+
+## v2.5.0
+- [agents] New setting `agents` and module `lb_common::agents`. `Kind` in lb-cli agent.rs is a struct and not an enum; `find_kind` asks the server's settings. `fleet.run` takes digits in `kind` (a letter first, 16 at most). The MCP tools have `kind` as a text, no longer as a list of four. Additive.

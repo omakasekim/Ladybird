@@ -151,7 +151,7 @@ pub struct Want {
 }
 
 /// `claude`, `claude*3`, `codex --model X`.
-fn parse_agent(s: &str) -> Result<Want> {
+fn parse_agent(s: &str, find: impl Fn(&str) -> Result<Kind>) -> Result<Want> {
     let mut words = split_shell_words(s).into_iter();
     let first = words.next().unwrap_or_default();
     let (name, count) = match first.split_once('*') {
@@ -164,8 +164,7 @@ fn parse_agent(s: &str) -> Result<Want> {
         ),
         None => (first.as_str(), 1),
     };
-    let kind = agent::parse_kind(name)
-        .with_context(|| format!("--agent {s:?}: unknown agent (claude, codex, gemini, agy)"))?;
+    let kind = find(name).with_context(|| format!("--agent {s:?}"))?;
     Ok(Want {
         kind,
         count,
@@ -178,13 +177,13 @@ fn parse_agent(s: &str) -> Result<Want> {
 pub const MAX_ATTEMPTS: usize = 16;
 
 /// The `attempts` parameter of `fleet.run`.
-pub fn attempts_json(wants: &[Want], prompt: &str) -> Vec<Value> {
+pub fn attempts_json(wants: &[Want], prompt: &str) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for w in wants {
         let (command, resume, agent) =
-            agent::build_spawn_cmd(w.kind, w.bin.as_deref(), &w.args, Some(prompt));
+            agent::build_spawn_cmd(&w.kind, w.bin.as_deref(), &w.args, Some(prompt))?;
         let one = json!({
-            "kind": agent::kind_name(w.kind),
+            "kind": w.kind.name(),
             "command": command,
             "resume": resume,
             "agent": agent,
@@ -192,7 +191,7 @@ pub fn attempts_json(wants: &[Want], prompt: &str) -> Vec<Value> {
         });
         out.extend(std::iter::repeat_n(one, w.count));
     }
-    out
+    Ok(out)
 }
 
 /// A prompt an agent can be started with.
@@ -286,17 +285,20 @@ fn start(ctx: &Ctx, a: RunArgs) -> Result<i32> {
     let mut wants = a
         .agents
         .iter()
-        .map(|s| parse_agent(s))
+        .map(|s| parse_agent(s, |name| agent::find_kind(ctx, name)))
         .collect::<Result<Vec<_>>>()?;
     for b in &a.bin {
         let kind = b.split_once('=').and_then(|(k, p)| {
-            let k = agent::parse_kind(k)?;
-            (!p.is_empty()).then_some((k, p))
+            // One of the four may also be named for a fleet without it: scripts give them all.
+            let fits = wants.iter().any(|w| w.kind.name() == k) || Kind::known(k).is_some();
+            (fits && !p.is_empty()).then_some((k, p))
         });
         let Some((kind, path)) = kind else {
-            bail!("--bin {b:?}: use KIND=PATH, e.g. claude=/opt/bin/claude");
+            bail!(
+                "--bin {b:?}: use KIND=PATH for an agent of this fleet, e.g. claude=/opt/bin/claude"
+            );
         };
-        for w in wants.iter_mut().filter(|w| w.kind == kind) {
+        for w in wants.iter_mut().filter(|w| w.kind.name() == kind) {
             w.bin = Some(path.to_string());
         }
     }
@@ -311,7 +313,7 @@ fn start(ctx: &Ctx, a: RunArgs) -> Result<i32> {
     let root = a.worktree_root.or_else(env_root);
     let mut p = json!({
         "prompt": prompt,
-        "attempts": attempts_json(&wants, &prompt),
+        "attempts": attempts_json(&wants, &prompt)?,
         "cwd": cwd,
     });
     insert_opt(&mut p, "name", a.name.map(Value::String));
@@ -879,12 +881,16 @@ fn cleaned(v: &Value) -> String {
 mod tests {
     use super::*;
 
+    fn known(s: &str) -> Result<Want> {
+        parse_agent(s, |name| Kind::known(name).context("nobody knows it"))
+    }
+
     #[test]
     fn agents_have_counts_and_options() {
-        let w = parse_agent("claude").unwrap();
-        assert_eq!((w.kind, w.count, w.args.len()), (Kind::Claude, 1, 0));
-        let w = parse_agent("codex*3 --model 'a b'").unwrap();
-        assert_eq!((w.kind, w.count), (Kind::Codex, 3));
+        let w = known("claude").unwrap();
+        assert_eq!((w.kind.name(), w.count, w.args.len()), ("claude", 1, 0));
+        let w = known("codex*3 --model 'a b'").unwrap();
+        assert_eq!((w.kind.name(), w.count), ("codex", 3));
         assert_eq!(w.args, ["--model", "a b"]);
         for bad in [
             "",
@@ -895,15 +901,13 @@ mod tests {
             "claude*",
             "*2",
         ] {
-            assert!(parse_agent(bad).is_err(), "{bad:?}");
+            assert!(known(bad).is_err(), "{bad:?}");
         }
         let v = attempts_json(
-            &[
-                parse_agent("claude*2").unwrap(),
-                parse_agent("codex -m 'x y'").unwrap(),
-            ],
+            &[known("claude*2").unwrap(), known("codex -m 'x y'").unwrap()],
             "-fix\nit",
-        );
+        )
+        .unwrap();
         assert_eq!(v.len(), 3);
         assert_eq!(v[0], v[1]);
         assert_eq!(v[0]["command"], json!(["claude", "--", "-fix\nit"]));

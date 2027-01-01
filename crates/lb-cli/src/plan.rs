@@ -466,8 +466,10 @@ pub fn resolve(f: PlanFile, base: &Path, stem: &str) -> Result<Plan> {
             (Some(CommandSpec::Line(l)), None) => Some(json!(l)),
             (Some(CommandSpec::Argv(v)), None) => Some(json!(v)),
             (None, Some(a)) => {
-                if agent::parse_kind(a).is_none() {
-                    bail!("task {id}: agent must be claude, codex, gemini or agy");
+                if !lb_common::agents::is_name(a) {
+                    bail!(
+                        "task {id}: agent must be claude, codex, gemini, agy or one of your own (`agents` in init.lua)"
+                    );
                 }
                 None
             }
@@ -883,6 +885,14 @@ fn newest(ctx: &Ctx) -> Result<Option<String>> {
 }
 
 fn create_state(ctx: &Ctx, plan: Plan, hooks: Hooks, file: Option<String>) -> Result<PlanState> {
+    // An agent that nobody knows would only fail once its turn comes.
+    for t in &plan.tasks {
+        if let Some(a) = &t.agent {
+            let kind = agent::find_kind(ctx, a).with_context(|| format!("task {}", t.id))?;
+            agent::build_spawn_cmd(&kind, t.bin.as_deref(), &t.args, t.prompt.as_deref())
+                .with_context(|| format!("task {}", t.id))?;
+        }
+    }
     let dir = plans_dir(ctx)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     // A fresh id: the name, else name-2, name-3...
@@ -1813,13 +1823,13 @@ fn start_inner(r: &mut Runner, st: &mut PlanState, i: usize) -> Result<String> {
     match (&spec.command, &spec.agent) {
         (Some(c), _) => p["command"] = c.clone(),
         (None, Some(a)) => {
-            let kind = agent::parse_kind(a).ok_or_else(|| anyhow!("unknown agent {a}"))?;
+            let kind = agent::find_kind(ctx, a)?;
             let (command, resume, agent_name) = agent::build_spawn_cmd(
-                kind,
+                &kind,
                 spec.bin.as_deref(),
                 &spec.args,
                 spec.prompt.as_deref(),
-            );
+            )?;
             p["command"] = json!(command);
             p["resume"] = json!(resume);
             p["agent"] = json!(agent_name);
@@ -2076,7 +2086,7 @@ mod tests {
                 "[[task]]\nid='a'\ncommand='x'\ndepends_on=['b']\n[[task]]\nid='b'\ncommand='y'\ndepends_on=['a']\n",
                 "cycle among: a, b",
             ),
-            ("[[task]]\nid='a'\nagent='vim'\n", "agent must be"),
+            ("[[task]]\nid='a'\nagent='Vim'\n", "agent must be"),
             ("[[task]]\nid='a b'\ncommand='x'\n", "task id"),
             (
                 "[[task]]\nid='a'\ncommand='x'\nsuccess={regex='('}\n",

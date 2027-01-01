@@ -296,6 +296,71 @@ fn spawn_gemini_and_codex_rules() {
     wait_for_capture(&srv, cid, "fake-agent argv: [--full-auto] [hello codex]");
 }
 
+/// `agents` in init.lua: started with a prompt alone, in a fleet and in a plan, and after a restart without it.
+#[test]
+fn agents_of_the_user_are_kinds_like_the_others() {
+    let mut srv = Server::prepare("own");
+    let bin = srv.script("opencode", common::FAKE_AGENT);
+    let b = path_str(&bin);
+    let init = format!(
+        "ladybird.set {{ agents = {{ opencode = {{ command = {{ {b:?}, \"run\" }}, prompt = \"--prompt\", \
+         resume = {{ \"--continue\" }} }}, broken = {{ prompt = 1 }} }} }}"
+    );
+    std::fs::write(srv.home.join("init.lua"), init).unwrap();
+    srv.spawn();
+
+    let res = srv.json(&[
+        "agent", "spawn", "opencode", "-l", "o1", "--prompt", "-v fails",
+    ]);
+    let id = res["pane"]["id"].as_str().unwrap().to_string();
+    let p = srv.pane(&id);
+    assert_eq!(str_vec(&p["command"]), [b, "run", "--prompt=-v fails"]);
+    assert_eq!(str_vec(&p["resume"]), [b, "run", "--continue"]);
+    wait_for_capture(&srv, &id, "fake-agent argv: [run] [--prompt=-v fails]");
+    wait_for_state(&srv, &id, "waiting");
+
+    for (name, says) in [
+        (
+            "nobody",
+            "there are claude, codex, gemini, agy, broken, opencode",
+        ),
+        ("broken", "setting agents.broken: prompt must be"),
+        ("Not-a-name", "possible values: claude, codex, gemini, agy"),
+    ] {
+        let out = srv.lb(&["agent", "spawn", name]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(says), "{name}: {err}");
+    }
+
+    let plan = srv.user.join("p.toml");
+    let task = |agent: &str| {
+        format!("name = \"p\"\n[[task]]\nid = \"t\"\nagent = {agent:?}\nprompt = \"go\"\n")
+    };
+    std::fs::write(&plan, task("nobody")).unwrap();
+    let out = srv.lb(&["plan", "run", path_str(&plan)]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("task t") && err.contains("unknown agent nobody"),
+        "before anything starts: {err}"
+    );
+    std::fs::write(&plan, task("opencode")).unwrap();
+    assert!(
+        srv.lb(&["plan", "run", "--detach", path_str(&plan)])
+            .status
+            .success()
+    );
+    srv.until(20, "the plan's agent", || {
+        let all = srv.call("state.get", json!({}));
+        let all = all["panes"].as_object()?.values();
+        all.map(|p| str_vec(&p["command"]))
+            .find(|c| *c == [b, "run", "--prompt", "go"])
+    });
+    assert!(srv.lb(&["plan", "cancel"]).status.success());
+
+    srv.restart();
+    wait_for_capture(&srv, &id, "fake-agent argv: [run] [--continue]");
+}
+
 #[test]
 fn agent_ls_filters_plain_panes() {
     let srv = Server::start("als");

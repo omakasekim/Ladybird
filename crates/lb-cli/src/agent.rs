@@ -6,7 +6,7 @@
 use crate::conn::{Incoming, ServerError};
 use crate::{Ctx, SplitArg, insert_opt, local_cwd, overview, pane_line, send_bytes, str_of, text};
 use anyhow::{Context as _, Result, anyhow, bail};
-use clap::{Subcommand, ValueEnum};
+use clap::Subcommand;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
@@ -41,58 +41,117 @@ const ALL_CUES: &[&str] = &[
     "> 1.",
 ];
 
-struct Rule {
-    kind: Kind,
-    bin: &'static str,
+/// An agent that can be started: one of those Ladybird knows, or one of the user's own (`agents` in init.lua).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kind {
+    name: String,
+    /// The program, with what it always gets.
+    command: Vec<String>,
+    /// What the server calls it.
     agent: &'static str,
-    prompt_flag: Option<&'static str>,
-    resume_args: &'static [&'static str],
+    /// The option before the prompt, and the one that takes it after a `=`. `None`: the prompt is the last word.
+    prompt: Option<(String, Option<String>)>,
+    /// What opens the last conversation.
+    resume: Vec<String>,
 }
 
-const RULES: &[Rule] = &[
-    Rule {
-        kind: Kind::Claude,
-        bin: "claude",
-        agent: "claude",
-        prompt_flag: None,
-        resume_args: &["--continue"],
-    },
-    Rule {
-        kind: Kind::Codex,
-        bin: "codex",
-        agent: "codex",
-        prompt_flag: None,
-        resume_args: &["resume", "--last"],
-    },
-    Rule {
-        kind: Kind::Gemini,
-        bin: "gemini",
-        agent: "gemini",
-        prompt_flag: Some("-i"),
-        resume_args: &["--resume", "latest"],
-    },
-    Rule {
-        kind: Kind::Agy,
-        bin: "agy",
-        agent: "gemini",
-        prompt_flag: Some("-i"),
-        resume_args: &["--continue"],
-    },
-];
+impl Kind {
+    /// One that Ladybird knows.
+    pub fn known(name: &str) -> Option<Kind> {
+        let interactive = || Some(("-i".into(), Some("--prompt-interactive".into())));
+        let (agent, prompt, resume): (_, _, &[&str]) = match name {
+            "claude" => ("claude", None, &["--continue"]),
+            "codex" => ("codex", None, &["resume", "--last"]),
+            "gemini" => ("gemini", interactive(), &["--resume", "latest"]),
+            "agy" => ("gemini", interactive(), &["--continue"]),
+            _ => return None,
+        };
+        Some(Kind {
+            name: name.into(),
+            command: vec![name.into()],
+            agent,
+            prompt,
+            resume: resume.iter().map(|w| (*w).into()).collect(),
+        })
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum Kind {
-    Claude,
-    Codex,
-    Gemini,
-    Agy,
+    fn own(a: lb_common::agents::Agent) -> Kind {
+        Kind {
+            name: a.name,
+            command: a.command,
+            agent: "other",
+            prompt: a.prompt.map(|p| {
+                let long = p.starts_with("--").then(|| p.clone());
+                (p, long)
+            }),
+            resume: a.resume,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Look up a name: what Ladybird knows, then `agents` in the settings of the server, where the agent will run.
+pub(crate) fn find_kind(ctx: &Ctx, name: &str) -> Result<Kind> {
+    if let Some(k) = Kind::known(name) {
+        return Ok(k);
+    }
+    let cfg = ctx.call("config.get", json!({}))?;
+    kind_in(&cfg["settings"], name)
+}
+
+fn kind_in(settings: &Value, name: &str) -> Result<Kind> {
+    let found = lb_common::agents::find(settings, name).map_err(|e| anyhow!(e))?;
+    found.map(Kind::own).ok_or_else(|| {
+        let mut all: Vec<&str> = lb_common::agents::KNOWN.to_vec();
+        all.extend(lb_common::agents::names(settings));
+        anyhow!(
+            "unknown agent {}: there are {}",
+            crate::text::clean(name),
+            crate::text::clean(&all.join(", "))
+        )
+    })
+}
+
+/// Takes any name that an agent can have, and offers those Ladybird knows to the shell's completion and the help.
+#[derive(Clone)]
+pub struct KindName;
+
+impl clap::builder::TypedValueParser for KindName {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        let name = value.to_string_lossy();
+        if lb_common::agents::is_name(&name) {
+            return Ok(name.into_owned());
+        }
+        // The usual message, with the names there are.
+        clap::builder::PossibleValuesParser::new(lb_common::agents::KNOWN)
+            .parse_ref(cmd, arg, value)
+    }
+
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        let all = lb_common::agents::KNOWN.iter();
+        Some(Box::new(all.map(clap::builder::PossibleValue::new)))
+    }
 }
 
 #[derive(Subcommand)]
 pub enum AgentCmd {
     /// Start an agent in a new pane with its resume rule; prints the pane id.
     Spawn {
-        kind: Kind,
+        /// The agent: one of these, or one of your own from `agents` in init.lua (docs/mcp.md).
+        #[arg(value_parser = KindName)]
+        kind: String,
         /// Initial prompt from a file.
         #[arg(long, value_name = "FILE", conflicts_with = "prompt")]
         prompt_file: Option<PathBuf>,
@@ -247,7 +306,7 @@ pub fn run(ctx: &Ctx, cmd: Option<AgentCmd>) -> Result<i32> {
             let res = spawn_agent(
                 ctx,
                 &Spawn {
-                    kind,
+                    kind: find_kind(ctx, &kind)?,
                     prompt,
                     label,
                     split,
@@ -351,32 +410,24 @@ pub fn run(ctx: &Ctx, cmd: Option<AgentCmd>) -> Result<i32> {
     }
 }
 
-fn rule_for(kind: Kind) -> &'static Rule {
-    RULES.iter().find(|r| r.kind == kind).unwrap_or(&RULES[0])
-}
-
+/// The command that starts an agent, the one with which it goes on after a restart, and what the server calls it.
 pub(crate) fn build_spawn_cmd(
-    kind: Kind,
+    kind: &Kind,
     bin_override: Option<&str>,
     args: &[String],
     prompt: Option<&str>,
-) -> (Vec<String>, Vec<String>, &'static str) {
-    let r = rule_for(kind);
-    let bin = bin_override.filter(|s| !s.is_empty()).unwrap_or(r.bin);
-
-    let mut command = Vec::with_capacity(1 + args.len() + 2);
-    command.push(bin.to_string());
-    command.extend(args.iter().cloned());
-    if let Some(p) = prompt {
-        push_prompt(&mut command, r.prompt_flag, p);
+) -> Result<(Vec<String>, Vec<String>, &'static str)> {
+    let mut command = kind.command.clone();
+    if let Some(bin) = bin_override.filter(|s| !s.is_empty()) {
+        command[0] = bin.to_string();
     }
-
-    let mut resume = Vec::with_capacity(1 + args.len() + r.resume_args.len());
-    resume.push(bin.to_string());
-    resume.extend(args.iter().cloned());
-    resume.extend(r.resume_args.iter().map(|s| (*s).to_string()));
-
-    (command, resume, r.agent)
+    command.extend(args.iter().cloned());
+    let mut resume = command.clone();
+    if let Some(p) = prompt {
+        push_prompt(&mut command, kind, p)?;
+    }
+    resume.extend(kind.resume.iter().cloned());
+    Ok((command, resume, kind.agent))
 }
 
 /// Append the initial prompt so the agent never reads it as a flag, even when it starts with `-`.
@@ -385,12 +436,16 @@ pub(crate) fn build_spawn_cmd(
 /// standard parsers (commander, clap) that honour it. Flag prompts (gemini's yargs, agy's Go
 /// `flag`) would take a leading-dash value for another flag after `-i`, so the long form
 /// `--prompt-interactive=PROMPT` is used there instead. Ordinary prompts keep the plain shape.
-fn push_prompt(command: &mut Vec<String>, flag: Option<&str>, prompt: &str) {
+fn push_prompt(command: &mut Vec<String>, kind: &Kind, prompt: &str) -> Result<()> {
     let dashed = prompt.starts_with('-');
-    match flag {
-        Some(_) if dashed => command.push(format!("--prompt-interactive={prompt}")),
-        Some(flag) => {
-            command.push(flag.to_string());
+    match &kind.prompt {
+        Some((_, Some(long))) if dashed => command.push(format!("{long}={prompt}")),
+        Some((flag, None)) if dashed => bail!(
+            "{} would read a prompt that starts with - as an option after {flag}",
+            kind.name
+        ),
+        Some((flag, _)) => {
+            command.push(flag.clone());
             command.push(prompt.to_string());
         }
         None => {
@@ -406,6 +461,7 @@ fn push_prompt(command: &mut Vec<String>, flag: Option<&str>, prompt: &str) {
             command.push(format!("{prompt}{}", if word { " " } else { "" }));
         }
     }
+    Ok(())
 }
 
 pub(crate) fn read_prompt_file(path: &Path) -> Result<String> {
@@ -454,18 +510,10 @@ pub(crate) struct Spawn {
     pub env: Vec<(String, String)>,
 }
 
-pub(crate) fn kind_name(kind: Kind) -> &'static str {
-    rule_for(kind).bin
-}
-
-pub(crate) fn parse_kind(s: &str) -> Option<Kind> {
-    RULES.iter().find(|r| r.bin == s).map(|r| r.kind)
-}
-
 /// Start an agent; returns the `run` result plus `worktree` when one was created.
 pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
     let (command, resume, agent) =
-        build_spawn_cmd(sp.kind, sp.bin.as_deref(), &sp.args, sp.prompt.as_deref());
+        build_spawn_cmd(&sp.kind, sp.bin.as_deref(), &sp.args, sp.prompt.as_deref())?;
 
     let mut p = json!({
         "command": command,
@@ -494,9 +542,7 @@ pub(crate) fn spawn_agent(ctx: &Ctx, sp: &Spawn) -> Result<Value> {
             let name = if !name.is_empty() {
                 name.clone()
             } else {
-                sp.label
-                    .clone()
-                    .unwrap_or_else(|| kind_name(sp.kind).to_string())
+                sp.label.clone().unwrap_or_else(|| sp.kind.name.clone())
             };
             let mut w = crate::worktree::create(
                 &dir,
@@ -1405,19 +1451,24 @@ fn wait(ctx: &Ctx, target: String, states: Vec<String>, timeout: Option<f64>) ->
 mod tests {
     use super::*;
 
+    fn kind(name: &str) -> Kind {
+        Kind::known(name).unwrap()
+    }
+
     #[test]
     fn prompts_starting_with_a_dash_stay_prompts() {
         let extra = vec!["--model".to_string(), "opus".to_string()];
-        let (cmd, _, _) = build_spawn_cmd(Kind::Claude, None, &extra, Some("--help me"));
+        let (cmd, _, _) =
+            build_spawn_cmd(&kind("claude"), None, &extra, Some("--help me")).unwrap();
         assert_eq!(cmd, ["claude", "--model", "opus", "--", "--help me"]);
-        let (cmd, _, _) = build_spawn_cmd(Kind::Codex, None, &[], Some("-v is broken"));
+        let (cmd, _, _) = build_spawn_cmd(&kind("codex"), None, &[], Some("-v is broken")).unwrap();
         assert_eq!(cmd, ["codex", "--", "-v is broken"]);
-        let (cmd, _, _) = build_spawn_cmd(Kind::Gemini, None, &[], Some("--yolo"));
+        let (cmd, _, _) = build_spawn_cmd(&kind("gemini"), None, &[], Some("--yolo")).unwrap();
         assert_eq!(cmd, ["gemini", "--prompt-interactive=--yolo"]);
-        let (cmd, _, _) = build_spawn_cmd(Kind::Agy, None, &[], Some("-x"));
+        let (cmd, _, _) = build_spawn_cmd(&kind("agy"), None, &[], Some("-x")).unwrap();
         assert_eq!(cmd, ["agy", "--prompt-interactive=-x"]);
         // A plain prompt keeps the old shape.
-        let (cmd, _, _) = build_spawn_cmd(Kind::Claude, None, &[], Some("fix -v"));
+        let (cmd, _, _) = build_spawn_cmd(&kind("claude"), None, &[], Some("fix -v")).unwrap();
         assert_eq!(cmd, ["claude", "fix -v"]);
     }
 
@@ -1489,32 +1540,32 @@ mod tests {
     fn rules_all_kinds_without_prompt() {
         let cases = [
             (
-                Kind::Claude,
+                kind("claude"),
                 &["claude"][..],
                 &["claude", "--continue"][..],
                 "claude",
             ),
             (
-                Kind::Codex,
+                kind("codex"),
                 &["codex"][..],
                 &["codex", "resume", "--last"][..],
                 "codex",
             ),
             (
-                Kind::Gemini,
+                kind("gemini"),
                 &["gemini"][..],
                 &["gemini", "--resume", "latest"][..],
                 "gemini",
             ),
             (
-                Kind::Agy,
+                kind("agy"),
                 &["agy"][..],
                 &["agy", "--continue"][..],
                 "gemini",
             ),
         ];
         for (kind, exp_cmd, exp_res, exp_agent) in cases {
-            let (cmd, res, agent) = build_spawn_cmd(kind, None, &[], None);
+            let (cmd, res, agent) = build_spawn_cmd(&kind, None, &[], None).unwrap();
             assert_eq!(cmd, exp_cmd, "cmd for {kind:?}");
             assert_eq!(res, exp_res, "resume for {kind:?}");
             assert_eq!(agent, exp_agent, "agent for {kind:?}");
@@ -1525,25 +1576,71 @@ mod tests {
     fn rules_all_kinds_with_prompt_and_extra_args() {
         let extra = vec!["--model".to_string(), "opus".to_string()];
 
-        let (cmd, res, agent) = build_spawn_cmd(Kind::Claude, None, &extra, Some("fix tests"));
+        let (cmd, res, agent) =
+            build_spawn_cmd(&kind("claude"), None, &extra, Some("fix tests")).unwrap();
         assert_eq!(cmd, ["claude", "--model", "opus", "fix tests"]);
         assert_eq!(res, ["claude", "--model", "opus", "--continue"]);
         assert_eq!(agent, "claude");
 
-        let (cmd, res, agent) = build_spawn_cmd(Kind::Codex, None, &extra, Some("fix tests"));
+        let (cmd, res, agent) =
+            build_spawn_cmd(&kind("codex"), None, &extra, Some("fix tests")).unwrap();
         assert_eq!(cmd, ["codex", "--model", "opus", "fix tests"]);
         assert_eq!(res, ["codex", "--model", "opus", "resume", "--last"]);
         assert_eq!(agent, "codex");
 
-        let (cmd, res, agent) = build_spawn_cmd(Kind::Gemini, None, &extra, Some("fix tests"));
+        let (cmd, res, agent) =
+            build_spawn_cmd(&kind("gemini"), None, &extra, Some("fix tests")).unwrap();
         assert_eq!(cmd, ["gemini", "--model", "opus", "-i", "fix tests"]);
         assert_eq!(res, ["gemini", "--model", "opus", "--resume", "latest"]);
         assert_eq!(agent, "gemini");
 
-        let (cmd, res, agent) = build_spawn_cmd(Kind::Agy, Some("/opt/my-agy"), &extra, Some("go"));
+        let (cmd, res, agent) =
+            build_spawn_cmd(&kind("agy"), Some("/opt/my-agy"), &extra, Some("go")).unwrap();
         assert_eq!(cmd, ["/opt/my-agy", "--model", "opus", "-i", "go"]);
         assert_eq!(res, ["/opt/my-agy", "--model", "opus", "--continue"]);
         assert_eq!(agent, "gemini");
+    }
+
+    /// What `agents` in init.lua says, from the settings to the command line.
+    #[test]
+    fn agents_of_the_user() {
+        let settings = json!({ "agents": {
+            "opencode": { "prompt": "--prompt", "resume": ["--continue"] },
+            "goose": { "command": ["goose", "run", "-s"], "prompt": "-t" },
+            "amp": { "command": ["/opt/amp"] },
+            "Bad": {}, "broken": { "prompt": 1 },
+        } });
+        let own = |name: &str| kind_in(&settings, name).unwrap();
+        let extra = ["--model".to_string(), "x".into()];
+        let (cmd, res, agent) =
+            build_spawn_cmd(&own("opencode"), None, &extra, Some("fix it")).unwrap();
+        assert_eq!(cmd, ["opencode", "--model", "x", "--prompt", "fix it"]);
+        assert_eq!(res, ["opencode", "--model", "x", "--continue"]);
+        assert_eq!(agent, "other");
+        let (cmd, ..) = build_spawn_cmd(&own("opencode"), None, &[], Some("--help")).unwrap();
+        assert_eq!(cmd, ["opencode", "--prompt=--help"]);
+        let (cmd, res, _) =
+            build_spawn_cmd(&own("goose"), Some("/x/goose"), &[], Some("go")).unwrap();
+        assert_eq!(cmd, ["/x/goose", "run", "-s", "-t", "go"]);
+        assert_eq!(
+            res,
+            ["/x/goose", "run", "-s"],
+            "the prompt is not sent twice"
+        );
+        // A short option gives no way to say that what follows is no option.
+        let e = build_spawn_cmd(&own("goose"), None, &[], Some("-x")).unwrap_err();
+        assert!(e.to_string().contains("as an option after -t"), "{e}");
+        let (cmd, ..) = build_spawn_cmd(&own("amp"), None, &[], Some("-x")).unwrap();
+        assert_eq!(cmd, ["/opt/amp", "--", "-x "], "no subcommand either");
+
+        let e = kind_in(&settings, "nobody").unwrap_err().to_string();
+        assert!(
+            e.contains("there are claude, codex, gemini, agy, amp, broken, goose, opencode"),
+            "{e}"
+        );
+        let e = kind_in(&settings, "broken").unwrap_err().to_string();
+        assert!(e.starts_with("setting agents.broken: prompt"), "{e}");
+        assert!(kind_in(&json!({}), "nobody").is_err());
     }
 
     #[test]

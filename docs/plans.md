@@ -184,7 +184,7 @@ retries = 1                            # extra attempts after a failure
 
 [[task]]
 id = "fix"
-agent = "claude"                       # claude, codex, gemini, agy (their resume rules apply)
+agent = "claude"                       # claude, codex, gemini, agy or your own (their resume rules apply)
 prompt = "Fix the failing test in parser.rs, commit, then: lb status done"
 # prompt_file = "fix.md"
 # bin = "/path/to/wrapper"; args = ["--model", "x"]

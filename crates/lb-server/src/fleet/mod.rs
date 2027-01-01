@@ -739,8 +739,11 @@ fn attempts(p: &Value) -> ApiResult<Vec<Attempt>> {
     let mut out: Vec<Attempt> = Vec::new();
     for a in list {
         let kind = text(a, "kind")?.unwrap_or("agent").to_ascii_lowercase();
-        if kind.is_empty() || kind.len() > 16 || !kind.bytes().all(|c| c.is_ascii_lowercase()) {
-            return Err(ApiErr::bad("kind must be 1 to 16 letters"));
+        if !lb_common::agents::is_name(&kind) {
+            return Err(ApiErr::bad(format!(
+                "kind must be {}",
+                lb_common::agents::NAME_RULE
+            )));
         }
         let n = out.iter().filter(|x| x.kind == kind).count() + 1;
         let agent = match a.get("agent") {

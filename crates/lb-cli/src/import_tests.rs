@@ -196,13 +196,9 @@ fn every_agent_goes_on_with_its_own_conversation() {
 #[test]
 fn the_last_conversation_is_opened_as_by_our_resume_rules() {
     use crate::agent::{Kind, build_spawn_cmd};
-    for (kind, name) in [
-        (Kind::Claude, "claude"),
-        (Kind::Codex, "codex"),
-        (Kind::Gemini, "gemini"),
-        (Kind::Agy, "agy"),
-    ] {
-        let (_, resume, _) = build_spawn_cmd(kind, None, &[], None);
+    for name in lb_common::agents::KNOWN {
+        let kind = Kind::known(name).unwrap();
+        let (_, resume, _) = build_spawn_cmd(&kind, None, &[], None).unwrap();
         let k = AGENTS.iter().find(|k| k.name == name).unwrap();
         assert_eq!(resume, argv(k.program, k.last, ""));
     }

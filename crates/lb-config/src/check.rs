@@ -73,6 +73,10 @@ pub fn check(home: &Path) -> CheckReport {
             continue;
         }
 
+        if key == "agents" {
+            errors.extend(lb_common::agents::check(val));
+        }
+
         if TABLES.contains(&key)
             && let Value::Object(t) = val
         {
@@ -304,6 +308,12 @@ fn check_value(o: &settings::Opt, v: &Value) -> Result<(), String> {
 /// assert!(lb_config::check::validate("my_plugin", &json!("x")).is_ok());
 /// ```
 pub fn validate(key: &str, value: &Value) -> Result<(), String> {
+    if key == "agents" {
+        return match lb_common::agents::check(value).into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+    }
     let Some(o) = settings::find(key).or_else(|| settings::find_flat(key)) else {
         if TABLES.contains(&key) && !(value.is_object() || value.is_null()) {
             return Err(format!("setting {key}: expected a table"));

@@ -256,6 +256,12 @@ pub static SETTINGS: &[SettingDoc] = &[
         doc: "Desktop (OS) notifications when a background pane needs you or fails. Off by default; in-app badges, the activity list and the agents overview work either way. See attention.md.",
     },
     SettingDoc {
+        key: "agents",
+        kind: "table",
+        default: "{}",
+        doc: "Agents of your own for `lb agent spawn`, fleets and plans: `{ opencode = { command = {\"opencode\"}, prompt = \"--prompt\", resume = {\"--continue\"} } }`. `command` is the name when it is left out, `prompt` the option before the prompt (left out: the prompt comes last), `resume` what opens the last conversation after a restart (left out: a new one starts). See mcp.md.",
+    },
+    SettingDoc {
         key: "attention",
         kind: "table",
         default: "{ input_after = 2, stall_after = 30, patterns = {} }",

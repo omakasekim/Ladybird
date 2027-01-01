@@ -314,7 +314,11 @@ const RULES: &[Rule] = &[
         &["worktree tasks need a local server"],
         "run the plan on that computer, or without worktree",
     ),
-    (&["unknown agent"], "it is claude, codex, gemini or agy"),
+    (
+        &["unknown agent"],
+        "the setting agents in init.lua adds others; lb config check looks at it",
+    ),
+    (&["a prompt that starts with -"], "put another word first"),
     (
         &["plan: "],
         "correct that line; lb plan run --dry-run checks the file",
@@ -581,6 +585,7 @@ fn says_it(text: &str) -> bool {
         ": pass ",
         "pass --",
         ": use ",
+        ": turn ",
         "; use ",
         ". Use ",
         "usage:",

@@ -310,6 +310,8 @@ fn enum_s(t: &str, vals: &[&str]) -> Value {
     json!({ "type": "string", "enum": vals, "description": t })
 }
 
+const KINDS: &str =
+    "Agent: claude, codex, gemini, agy, or one from `agents` in the user's init.lua";
 const TARGET: &str = "Pane id (p3) or label";
 const STATES: &[&str] = &["idle", "working", "waiting", "done", "failed"];
 
@@ -520,7 +522,7 @@ const TOOLS: &[Tool] = &[
             finish_agent.",
         props: || {
             json!({
-                "kind": enum_s("Agent", &["claude", "codex", "gemini", "agy"]),
+                "kind": s(KINDS),
                 "prompt": s("First prompt"),
                 "label": s("Unique pane label"),
                 "split": enum_s("Where (default tab)", &["right", "left", "below", "above", "tab"]),
@@ -648,7 +650,7 @@ const TOOLS: &[Tool] = &[
                     "items": {
                         "type": "object",
                         "properties": {
-                            "kind": enum_s("Agent", &["claude", "codex", "gemini", "agy"]),
+                            "kind": s(KINDS),
                             "count": int("How many of it (default 1)"),
                             "args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments, e.g. a model" },
                             "bin": s("Executable to run instead of the agent's default name (wrappers)"),
@@ -1287,8 +1289,7 @@ fn fleet_run_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("agents must be a list of {{kind, count?, args?, bin?}}"))?;
     let mut wants = Vec::new();
     for w in list {
-        let kind = crate::agent::parse_kind(need_str(w, "kind")?)
-            .ok_or_else(|| anyhow!("kind must be claude, codex, gemini or agy"))?;
+        let kind = crate::agent::find_kind(ctx, need_str(w, "kind")?)?;
         let count = match w.get("count") {
             None | Some(Value::Null) => 1,
             Some(n) => n
@@ -1320,7 +1321,7 @@ fn fleet_run_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
     };
     let mut p = json!({
         "prompt": prompt,
-        "attempts": crate::fleet::attempts_json(&wants, prompt),
+        "attempts": crate::fleet::attempts_json(&wants, prompt)?,
         "cwd": cwd,
     });
     for k in [
@@ -1349,9 +1350,7 @@ fn fleet_run_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
 }
 
 fn spawn_agent_tool(ctx: &Ctx, a: &Value) -> Result<Value> {
-    let kind_s = need_str(a, "kind")?;
-    let kind = crate::agent::parse_kind(kind_s)
-        .ok_or_else(|| anyhow!("kind must be claude, codex, gemini or agy"))?;
+    let kind = crate::agent::find_kind(ctx, need_str(a, "kind")?)?;
     let split = match arg_str(a, "split") {
         None => None,
         Some(x) => Some(

@@ -6,6 +6,7 @@
 //! programs are that are started by name (`program`).
 //! Only serde/serde_json (and libc on Unix) as dependencies (no Lua), no global state beyond the crash hook.
 
+pub mod agents;
 pub mod child;
 pub mod clock;
 pub mod contrast;

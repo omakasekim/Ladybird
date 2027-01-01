@@ -218,6 +218,31 @@ that starts with `-` is passed after `--` (claude, codex) or as `--prompt-intera
 | gemini | `gemini ARGS [-i PROMPT]` | `gemini ARGS --resume latest` |
 | agy | `agy ARGS [-i PROMPT]` | `agy ARGS --continue` |
 
+**Agents of your own.** Any other program becomes a kind with a few words in `init.lua`. Fleets, plans, MCP and the restart after a
+reboot then treat it like the four:
+
+```lua
+ladybird.set {
+  agents = {
+    opencode = { prompt = "--prompt", resume = { "--continue" } },
+    goose = { command = { "goose", "run", "-s" }, prompt = "-t" },
+  },
+}
+```
+
+```bash
+lb agent spawn opencode --prompt "fix the failing test"   # opencode --prompt "fix the failing test"
+```
+
+- `command` is the program with what it always gets; left out, it is the name. The name has 1 to 16 small letters and digits.
+- `prompt` is the option before the prompt. Left out, the prompt is the last word, after `--` if it starts with `-`. An option
+  with two dashes gets such a prompt as `--prompt=-v …`; with a short one it is refused, because the program would read it as an option.
+- `resume` is added to the command after a restart, to open the last conversation. Left out, the program starts without the
+  prompt, so no task is ever given twice.
+- The two lines above are examples: see `--help` of your version for its options. With `--server` the `init.lua` of that server counts.
+- Whether it works, waits or is done comes from the program itself when it says so (OSC 7501, docs/attention.md), else from its
+  screen.
+
 These commands pick the newest conversation of the folder. Where several agents of one kind share it, each
 goes on with its own instead, or asks which one that is (docs/sessions.md, "Agents and their
 conversations"). With a folder of its own no agent has to ask, and none edits the files of
