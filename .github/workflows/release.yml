@@ -1,7 +1,10 @@
 # A tag vX.Y.Z becomes the packages of a release: the Mac app and both Linux archives are built, and each is
 # installed and used in a new home. What comes out, with checksums, the text from CHANGELOG.md and the Homebrew
-# files, is the artifact `release-X.Y.Z` of the run. Nothing is published here, and this workflow has no right
-# to: packaging/publish.sh does that, for whoever makes the release and under their name.
+# files, is the artifact `release-X.Y.Z` of the run. Nothing is published here: packaging/publish.sh does that, for
+# whoever makes the release and under their name.
+#
+# Started by hand with the name of a draft (`draft: v1.2.3`), the last job puts the packages on that draft, for somebody
+# who makes the release on GitHub's page. Only that job may write, and it leaves a release that is public alone.
 #
 # Started by hand ("Run workflow") it is a rehearsal: everything the same, without a tag.
 #
@@ -12,6 +15,10 @@ on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
+    inputs:
+      draft:
+        description: The draft of a release that the packages go to, such as v1.2.3. Empty for a rehearsal
+        default: ""
 
 permissions:
   contents: read
@@ -194,3 +201,35 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
+
+  draft:
+    name: On the draft
+    if: inputs.draft != ''
+    needs: [text, together]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      DRAFT: ${{ inputs.draft }}
+      VERSION: ${{ needs.text.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.text.outputs.version }}
+          path: dist
+      - name: Only a draft of this version
+        run: |
+          [ "$DRAFT" = "v$VERSION" ] || { echo "::error::this is $VERSION, not $DRAFT"; exit 1; }
+          [ "$(gh release view "$DRAFT" --json isDraft --jq .isDraft)" = true ] || { echo "::error::$DRAFT is not a draft"; exit 1; }
+      - name: Send them, and compare what has arrived
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release upload "$DRAFT" ./*.zip ./*.tar.gz SHA256SUMS ladybird-terminal.rb ladybird-cli.rb
+          gh release view "$DRAFT" --json assets \
+            --jq '.assets[] | select(.name | test("^[Ll]adybird-[0-9]")) | "\(.digest | sub("sha256:"; ""))  \(.name)"' |
+            sort >"$RUNNER_TEMP/arrived"
+          sort SHA256SUMS | diff - "$RUNNER_TEMP/arrived"

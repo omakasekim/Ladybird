@@ -23,13 +23,16 @@ fonts and SSH server of the tests. A push to a branch `ci/...` runs `ci.yml` as 
 3. `packaging/publish.sh v1.2.3`
 
 GitHub compares tag, version and changelog, builds, and tries the packages: the app on macOS, the archives in the oldest
-Linux they are for and in a new one, and the window on a virtual screen. It has no right to publish anything.
+Linux they are for and in a new one, and the window on a virtual screen. It publishes nothing.
 `publish.sh` waits for it, about a quarter of an hour. Then it makes the release with the login of `gh`: first a draft
 with the packages, `SHA256SUMS`, the Homebrew files and the changelog's section as its text; it compares the checksums of
 what has arrived, and only then is the release public. If something goes wrong before that, nothing is.
 
 - **A rehearsal** does the same without a tag: `gh workflow run release.yml --ref BRANCH`, then
   `packaging/publish.sh --rehearse ID` with the number of that run. Its draft is deleted again.
+- **Without `gh` at hand**, the release is made on GitHub's page: a draft for the tag `v1.2.3` on `main`, then the workflow
+  Release with that name as `draft`. Its last job puts the packages on the draft and compares the checksums; it is the
+  only one that may write. Then the draft is published there, which makes the tag.
 - A job for which GitHub has no Mac waits for a quarter of an hour and ends with "The job was not acquired by Runner".
   `publish.sh` asks for another one after a minute; elsewhere `again.yml` does so when the job has ended.
 
