@@ -37,9 +37,15 @@ fn blocks(c: &mut Client, pane: &str) -> Vec<Value> {
 }
 
 /// Everything about sessions and panes, without the time of the question.
+/// What a change must leave alone. Not in it: the time, and whether a pane counts as busy. That goes by when it last
+/// printed, and can turn in the very moment of a look.
 fn state(c: &mut Client) -> Value {
     let mut v = c.call("state.get", json!({}));
     v.as_object_mut().unwrap().remove("now");
+    for pane in v["panes"].as_object_mut().unwrap().values_mut() {
+        assert_eq!(pane["status"]["source"], "heuristic", "{pane}");
+        pane["status"].as_object_mut().unwrap().remove("state");
+    }
     v
 }
 

@@ -4,7 +4,8 @@
   packaging/release-text.py            for the version in Cargo.toml
   packaging/release-text.py v1.2.3     the same, and an error if Cargo.toml has another version
 
-GitHub shows every line break of such a text. The changelog is wrapped, so its lines are joined first.
+GitHub shows every line break of such a text. The changelog is wrapped, so its lines are joined first. Its links to other
+files of this repository lead nowhere from the page of a release, so they get their whole address.
 Exit 1: the versions differ, or the changelog has no dated section with something in it.
 """
 
@@ -16,6 +17,8 @@ REPO = Path(__file__).resolve().parent.parent
 URL = "https://github.com/omakasekim/Ladybird"
 # What begins a line of its own: a heading, an item of a list, a table, a quotation.
 BEGINS = re.compile(r"\s*([-*+]\s|\d+[.)]\s|#{1,6}\s|\||>)")
+# The start of a link to a file of this repository: no address with a scheme, and no place on the same page.
+RELATIVE = re.compile(r"(\]\()(?![a-z][a-z0-9+.-]*:|[#/])", re.I)
 
 
 def version():
@@ -55,7 +58,7 @@ def text(v):
     if len(changes) < 40:
         sys.exit(f'CHANGELOG.md has no section "## {v} (year-month-day)", or nothing is in it')
     return "\n".join([
-        changes,
+        RELATIVE.sub(rf"\1{URL}/blob/v{v}/", changes),
         "",
         "## Downloads",
         "",

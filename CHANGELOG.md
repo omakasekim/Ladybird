@@ -22,9 +22,8 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
 - 2.2.2: the review counts the lines of new files.
 
 ### Not tried yet
-- 2.3.0 has run its tests on a Mac with Apple silicon: 3,488 passed, and the two that did not are explained by the fix in 2.5.2 and by a
-  test that measured memory too early. The versions after it were tested on Linux and type-check for a Mac. Nobody has used the window of any
-  of them on a Mac yet, with the number at the Dock and the notifications. Alerts have not been to a real phone.
+- All tests pass on a Mac with Apple silicon, and the app was unpacked and used there. Nobody has sat at its window on a Mac since 2.2.1, so
+  the number at the Dock and the notifications are untried. Alerts have not been to a real phone.
 
 ## 2.5.3 (2027-01-02)
 
