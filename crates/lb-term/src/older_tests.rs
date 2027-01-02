@@ -497,6 +497,34 @@ fn a_search_goes_on_above() {
     }
 }
 
+/// Lines come above twice and more often while what is new below is still being searched: no lines
+/// in between are left out.
+#[test]
+fn a_search_leaves_out_no_lines_that_came_meanwhile() {
+    use crate::search::Search;
+    for times in 1..5 {
+        let mut s = server(30, 6, 3000, 700);
+        let mut c = Client::new(&mut s, 10);
+        let mut found = Search::new("er", None).unwrap();
+        found.run(&c.t);
+        let from = c.t.top_line();
+        for t in [&mut s, &mut c.t] {
+            t.feed(&corpus(1, 90));
+        }
+        found.refresh(&c.t, Some(from));
+        for _ in 0..times {
+            assert!(!found.step(&c.t, 1));
+            let below = c.t.place().line;
+            assert!(c.more(&mut s, 90));
+            found.more_above(&c.t, below);
+        }
+        found.run(&c.t);
+        let mut new = Search::new("er", None).unwrap();
+        new.run(&c.t);
+        assert_eq!(found.matches(), new.matches(), "{times} times");
+    }
+}
+
 /// Clearing a blank screen moves nothing up, however many lines there are above it, and wherever.
 #[test]
 fn a_blank_screen_is_cleared() {

@@ -124,8 +124,8 @@ impl Search {
         self.done
     }
 
-    /// Searches again what output may have changed since the last time: the lines from `from` (absolute)
-    /// to the end, or all of them (`None`: the lines were numbered anew, by another width say). The
+    /// Searches again, once it is done, what output may have changed since the last time: the lines from
+    /// `from` (absolute) to the end, or all of them (`None`: the lines were numbered anew, by another width say). The
     /// matches above stay. Goes on with [`step`](Self::step).
     pub fn refresh(&mut self, t: &Terminal, from: Option<i64>) {
         self.scratch = None;
@@ -188,7 +188,8 @@ impl Search {
         if self.done {
             self.go_above(end);
         } else if self.floor != self.scope {
-            self.rest = Some(end);
+            // Lines that came before these may still wait: they are further down.
+            self.rest = self.rest.max(Some(end));
         }
     }
 

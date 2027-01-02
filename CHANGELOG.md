@@ -3,13 +3,14 @@
 All notable changes to Ladybird. Since 1.0.0 the first number stands for a big update, the middle one for fixes
 and improvements, and the last one for small changes. Before, it was 0.X.0 for features and 0.0.X for fixes.
 
-## 2.5.4 (2027-01-02)
+## 2.5.5 (2027-01-02)
 
-### Remote
-- Fixed: when the connection of `lb ssh` broke, "Connection lost, trying again (ctrl+c: do not wait)" was there for a moment only. A count of
-  the tries came in its place and said nothing about ctrl+c. Now the line stays until the pane is back, and the count stands behind it.
+### Window
+- Fixed: a search in a pane of another computer could leave out lines while the pane printed. Its older lines come as they are needed, and when
+  they came twice before the newest ones were searched, those in between were never searched: fewer matches than there are, with no sign of it.
 
 ### New since 2.2.1
+- 2.5.4: `lb ssh` says all the time that ctrl+c ends the waiting for a broken connection.
 - 2.5.3: `lb agent wait --timeout` goes on after ctrl+z and `fg` on Linux.
 - 2.5.2: a connection that breaks leaves no message behind in the terminal's history.
 - 2.5.1: the first command of a pane with a bare zsh is in the history.
@@ -22,8 +23,14 @@ and improvements, and the last one for small changes. Before, it was 0.X.0 for f
 - 2.2.2: the review counts the lines of new files.
 
 ### Not tried yet
-- All tests pass on a Mac with Apple silicon, and the app was unpacked and used there. Nobody has sat at its window on a Mac since 2.2.1, so
-  the number at the Dock and the notifications are untried. Alerts have not been to a real phone.
+- Nobody has sat at its window on a Mac since 2.2.1, so the number at the Dock and the notifications are untried. Alerts have not been to
+  a real phone.
+
+## 2.5.4 (2027-01-02)
+
+### Remote
+- Fixed: when the connection of `lb ssh` broke, "Connection lost, trying again (ctrl+c: do not wait)" was there for a moment only. A count of
+  the tries came in its place and said nothing about ctrl+c. Now the line stays until the pane is back, and the count stands behind it.
 
 ## 2.5.3 (2027-01-02)
 
