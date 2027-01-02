@@ -5,7 +5,7 @@ mod common;
 
 use common::{Home, Server};
 use serde_json::json;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
 
 const WS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
@@ -18,7 +18,7 @@ fn get(port: u16, path: &str, headers: &str) -> (String, Vec<u8>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 65536];
     loop {
-        match s.read(&mut chunk) {
+        match common::read_on(&mut s, &mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }

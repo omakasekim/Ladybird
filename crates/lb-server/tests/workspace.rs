@@ -7,7 +7,7 @@ mod common;
 use common::{Home, Server};
 use lb_proto::frame::{self, FRAME_JSON};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -365,7 +365,7 @@ impl Raw {
                 }
             }
             let mut tmp = [0u8; 65536];
-            match self.s.read(&mut tmp) {
+            match common::read_on(&mut self.s, &mut tmp) {
                 Ok(0) | Err(_) => return None,
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
             }

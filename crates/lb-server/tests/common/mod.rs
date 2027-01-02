@@ -13,6 +13,30 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+/// Reads like `from.read`, but goes on when a signal came in between. A socket with a time limit is not restarted by the
+/// system itself then, so a test that takes such an error for an end fails now and then on a busy computer.
+pub fn read_on(from: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match from.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            read => return read,
+        }
+    }
+}
+
+/// The next message of a WebSocket, in the same way.
+#[cfg(feature = "web")]
+pub fn message<S: Read + Write>(
+    ws: &mut tungstenite::WebSocket<S>,
+) -> tungstenite::Result<tungstenite::Message> {
+    loop {
+        match ws.read() {
+            Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            read => return read,
+        }
+    }
+}
+
 pub fn b64(d: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(d)
 }

@@ -21,7 +21,7 @@ struct Guest {
 }
 
 fn http_status(port: u16, token: &str) -> String {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(
@@ -30,7 +30,7 @@ fn http_status(port: u16, token: &str) -> String {
     )
     .unwrap();
     let mut buf = [0u8; 256];
-    let n = s.read(&mut buf).unwrap_or(0);
+    let n = common::read_on(&mut s, &mut buf).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n])
         .lines()
         .next()
@@ -61,7 +61,7 @@ impl Guest {
             ))
             .unwrap();
         loop {
-            match self.ws.read().unwrap() {
+            match common::message(&mut self.ws).unwrap() {
                 Message::Text(t) => {
                     let v: Value = serde_json::from_str(t.as_str()).unwrap();
                     if v["id"] == id {
@@ -96,7 +96,7 @@ impl Guest {
         let t = Instant::now();
         loop {
             assert!(t.elapsed() < Duration::from_secs(secs), "no {kind} event");
-            if let Message::Text(t) = self.ws.read().unwrap() {
+            if let Message::Text(t) = common::message(&mut self.ws).unwrap() {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap();
                 if v["event"] == kind {
                     return v;
@@ -117,7 +117,7 @@ impl Guest {
     fn closed_within(&mut self, secs: u64) -> bool {
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(secs) {
-            match self.ws.read() {
+            match common::message(&mut self.ws) {
                 Ok(Message::Close(_)) | Err(_) => return true,
                 Ok(_) => {}
             }
@@ -773,7 +773,7 @@ fn a_page_that_went_silent_leaves_the_presence_list() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(4600));
     loop {
-        match phone.ws.read() {
+        match common::message(&mut phone.ws) {
             Ok(Message::Close(_)) | Err(_) => break,
             Ok(_) => assert!(t.elapsed() < Duration::from_secs(15), "never closed"),
         }

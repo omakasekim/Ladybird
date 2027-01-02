@@ -86,9 +86,7 @@ impl Raw {
                 }
             }
             let mut b = [0; 65536];
-            let n = self
-                .s
-                .read(&mut b)
+            let n = common::read_on(&mut self.s, &mut b)
                 .unwrap_or_else(|e| panic!("no answer to {req}: {e}"));
             assert!(n > 0, "the server hung up on {req}");
             self.buf.extend_from_slice(&b[..n]);

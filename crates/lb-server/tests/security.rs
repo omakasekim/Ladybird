@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Home, Server};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
 
 const WS: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
@@ -15,7 +15,7 @@ fn get(port: u16, path: &str, headers: &str) -> String {
     // Whoever is refused early finds the connection closed while it still writes.
     let _ = write!(s, "GET {path} HTTP/1.1\r\n{headers}\r\n");
     let mut buf = vec![0u8; 4096];
-    let n = s.read(&mut buf).unwrap_or(0);
+    let n = common::read_on(&mut s, &mut buf).unwrap_or(0);
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }
 

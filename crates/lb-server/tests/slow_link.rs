@@ -12,7 +12,7 @@ use lb_proto::frame::{KIND_OUTPUT, KIND_SNAPSHOT, KIND_SNAPSHOT_Z, decode_data};
 use lb_term::Terminal;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -84,7 +84,7 @@ impl Page {
         let end = Instant::now() + d;
         let mut tmp = [0u8; 4096];
         while Instant::now() < end {
-            match self.c.s.read(&mut tmp) {
+            match common::read_on(&mut self.c.s, &mut tmp) {
                 Ok(0) => panic!("server closed the connection"),
                 Ok(n) => {
                     self.c.buf_extend(&tmp[..n]);

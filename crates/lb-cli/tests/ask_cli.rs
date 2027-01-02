@@ -5,7 +5,7 @@ mod common;
 
 use common::Server;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,7 +37,7 @@ fn fake_model(answer_parts: &'static [&'static str]) -> (String, Arc<Mutex<Vec<S
             let mut req = Vec::new();
             let mut tmp = [0u8; 8192];
             let body = loop {
-                let n = s.read(&mut tmp).unwrap_or(0);
+                let n = common::read_on(&mut s, &mut tmp).unwrap_or(0);
                 if n == 0 {
                     break String::new();
                 }

@@ -7,7 +7,7 @@ use common::*;
 use lb_proto::frame::{self, FRAME_JSON};
 use lb_proto::model::Pane;
 use serde_json::{Value, json};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
@@ -621,7 +621,7 @@ fn import_sanitizes_scrollback() {
             continue;
         }
         let mut tmp = [0u8; 4096];
-        match sub.s.read(&mut tmp) {
+        match common::read_on(&mut sub.s, &mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);

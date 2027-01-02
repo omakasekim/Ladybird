@@ -57,7 +57,7 @@ fn guest_call(
     ))
     .unwrap();
     loop {
-        if let tungstenite::Message::Text(t) = ws.read().unwrap() {
+        if let tungstenite::Message::Text(t) = common::message(ws).unwrap() {
             let v: Value = serde_json::from_str(t.as_str()).unwrap();
             if v["id"] == id {
                 return v;

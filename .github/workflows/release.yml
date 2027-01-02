@@ -224,11 +224,12 @@ jobs:
         run: |
           [ "$DRAFT" = "v$VERSION" ] || { echo "::error::this is $VERSION, not $DRAFT"; exit 1; }
           [ "$(gh release view "$DRAFT" --json isDraft --jq .isDraft)" = true ] || { echo "::error::$DRAFT is not a draft"; exit 1; }
+      # Those of an earlier try are replaced.
       - name: Send them, and compare what has arrived
         working-directory: dist
         run: |
           sha256sum -c SHA256SUMS
-          gh release upload "$DRAFT" ./*.zip ./*.tar.gz SHA256SUMS ladybird-terminal.rb ladybird-cli.rb
+          gh release upload "$DRAFT" --clobber ./*.zip ./*.tar.gz SHA256SUMS ladybird-terminal.rb ladybird-cli.rb
           gh release view "$DRAFT" --json assets \
             --jq '.assets[] | select(.name | test("^[Ll]adybird-[0-9]")) | "\(.digest | sub("sha256:"; ""))  \(.name)"' |
             sort >"$RUNNER_TEMP/arrived"

@@ -25,7 +25,7 @@ fn read_head(s: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
             let rest = buf.split_off(i + 4);
             return Some((buf, rest));
         }
-        match s.read(&mut b) {
+        match common::read_on(s, &mut b) {
             Ok(0) | Err(_) => return None,
             Ok(n) => buf.extend_from_slice(&b[..n]),
         }
@@ -430,7 +430,7 @@ fn ends(mut s: TcpStream) -> bool {
     let t = Instant::now();
     let mut b = [0u8; 4096];
     while t.elapsed() < Duration::from_secs(5) {
-        match s.read(&mut b) {
+        match common::read_on(&mut s, &mut b) {
             Ok(0) => return true,
             Ok(_) => {}
             Err(e) => return e.kind() == std::io::ErrorKind::ConnectionReset,
@@ -476,7 +476,7 @@ fn removing_a_name_cuts_its_connections_and_only_the_owner_edits_the_list() {
             ws.send(tungstenite::Message::text(req.to_string()))
                 .unwrap();
             let r: Value = loop {
-                let m = ws.read().unwrap();
+                let m = common::message(&mut ws).unwrap();
                 if let Ok(t) = m.to_text()
                     && let Ok(v) = serde_json::from_str::<Value>(t)
                     && v["id"] == 1

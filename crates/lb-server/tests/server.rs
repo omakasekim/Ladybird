@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 fn pane_num(id: &str) -> u32 {
@@ -95,7 +95,7 @@ fn ws_auth_and_health() {
         };
         write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}\r\n").unwrap();
         let mut buf = vec![0u8; 4096];
-        let n = s.read(&mut buf).unwrap();
+        let n = common::read_on(&mut s, &mut buf).unwrap();
         String::from_utf8_lossy(&buf[..n]).into_owned()
     };
     let h = get("/health", false);
@@ -281,7 +281,7 @@ fn flow_control_bounds_unacked_pane() {
         let t = Instant::now();
         while t.elapsed() < d {
             let mut tmp = [0u8; 65536];
-            match c.s.read(&mut tmp) {
+            match common::read_on(&mut c.s, &mut tmp) {
                 Ok(0) => panic!("server closed"),
                 Ok(n) => c.buf_extend(&tmp[..n]),
                 Err(_) => {}
@@ -774,7 +774,7 @@ fn websocket_json_and_binary() {
         ))
         .unwrap();
         loop {
-            if let Message::Text(t) = ws.read().unwrap() {
+            if let Message::Text(t) = common::message(ws).unwrap() {
                 let v: Value = serde_json::from_str(t.as_str()).unwrap();
                 if v["id"] == id {
                     return v["result"].clone();
@@ -793,7 +793,7 @@ fn websocket_json_and_binary() {
     ws.send(Message::binary(input)).unwrap();
     let mut got = Vec::new();
     while !String::from_utf8_lossy(&got).contains("ws-9") {
-        if let Message::Binary(b) = ws.read().unwrap() {
+        if let Message::Binary(b) = common::message(&mut ws).unwrap() {
             assert_eq!(b[0], 1);
             got.extend_from_slice(&b[5..]);
         }

@@ -323,7 +323,7 @@ fn echo_server() -> u16 {
 }
 
 fn echo_through(port: u16, msg: &[u8]) -> Option<Vec<u8>> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
     c.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .ok()?;
@@ -331,7 +331,7 @@ fn echo_through(port: u16, msg: &[u8]) -> Option<Vec<u8>> {
     let mut got = Vec::new();
     let mut b = [0u8; 256];
     while got.len() < msg.len() + 5 {
-        let n = c.read(&mut b).ok()?;
+        let n = common::read_on(&mut c, &mut b).ok()?;
         if n == 0 {
             return None;
         }

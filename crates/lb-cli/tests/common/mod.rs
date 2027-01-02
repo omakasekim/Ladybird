@@ -27,6 +27,17 @@ use std::time::{Duration, Instant};
 static N: AtomicU32 = AtomicU32::new(0);
 
 /// Called by each test file's ignored `__serve` test.
+/// Reads like `from.read`, but goes on when a signal came in between. A socket with a time limit is not restarted by the
+/// system itself then, so a test that takes such an error for an end fails now and then on a busy computer.
+pub fn read_on(from: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match from.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            read => return read,
+        }
+    }
+}
+
 pub fn serve_if_asked() {
     let Some(home) = std::env::var_os("LB_TEST_SERVE_HOME") else {
         return;

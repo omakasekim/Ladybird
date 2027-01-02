@@ -338,7 +338,7 @@ fn ask(ws: &mut WebSocket<TcpStream>, method: &str, params: Value) -> Value {
     let m = json!({ "id": 1, "method": method, "params": params });
     ws.send(Message::text(m.to_string())).unwrap();
     loop {
-        if let Message::Text(t) = ws.read().unwrap() {
+        if let Message::Text(t) = common::message(ws).unwrap() {
             let v: Value = serde_json::from_str(t.as_str()).unwrap();
             if v["id"] == 1 {
                 return v;
@@ -372,7 +372,7 @@ fn guests_come_back_with_what_they_have() {
     restart(&mut c);
     // It is told at once, and does not have to find out.
     let t = Instant::now();
-    while !matches!(ws.read(), Err(_) | Ok(Message::Close(_))) {}
+    while !matches!(common::message(&mut ws), Err(_) | Ok(Message::Close(_))) {}
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     assert_eq!(std::fs::read(home.dir.join("server.json")).unwrap(), file);
     let mut ws = guest(port, &token).unwrap();
