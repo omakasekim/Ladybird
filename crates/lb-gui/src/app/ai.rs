@@ -254,7 +254,10 @@ mod tests {
             let mut req = Vec::new();
             let mut tmp = [0u8; 4096];
             loop {
-                let n = s.read(&mut tmp).unwrap_or(0);
+                let n = match s.read(&mut tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    read => read.unwrap_or(0),
+                };
                 if n == 0 {
                     break;
                 }

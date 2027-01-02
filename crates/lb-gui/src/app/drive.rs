@@ -575,7 +575,11 @@ impl Direct {
                 }
             }
             let mut some = [0u8; 65536];
-            let n = self.s.read(&mut some).unwrap();
+            let n = match self.s.read(&mut some) {
+                // A signal came in between: the system does not go on by itself with a socket that has a time limit.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.unwrap(),
+            };
             assert_ne!(n, 0, "the server closed the connection");
             self.buf.extend_from_slice(&some[..n]);
         }

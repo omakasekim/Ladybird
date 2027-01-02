@@ -28,7 +28,10 @@ fn serve(script: Script) -> (String, mpsc::Receiver<String>) {
         let mut tmp = [0u8; 4096];
         // Headers, then Content-Length bytes of body.
         loop {
-            let n = s.read(&mut tmp).unwrap_or(0);
+            let n = match s.read(&mut tmp) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read.unwrap_or(0),
+            };
             if n == 0 {
                 break;
             }
