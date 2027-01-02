@@ -1,8 +1,8 @@
 # Local cask for Ladybird.app. Not published: there is no tap. Refresh version and sha256 with
 # packaging/homebrew/update.sh after building the release assets.
 cask "ladybird-terminal" do
-  version "2.2.1"
-  sha256 "faf910375ad36996c90d4dc672863bd0676f6cc76f103600811b8a9616f3a50a"
+  version "2.5.4"
+  sha256 "ad57f8ee60b461423fffc63c2f2a71b0bedea8d4c6758f89ff81f1a39db4a196"
 
   url "https://github.com/omakasekim/Ladybird/releases/download/v#{version}/Ladybird-#{version}-macos-arm64.zip"
   name "Ladybird"
@@ -28,6 +28,10 @@ cask "ladybird-terminal" do
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-agent-watch.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-agent-worktrees.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-agent.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-alerts-ls.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-alerts-rm.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-alerts-test.1"
+  manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-alerts.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-api.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-ask.1"
   manpage "#{appdir}/Ladybird.app/Contents/Resources/man/man1/lb-attach.1"
