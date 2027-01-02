@@ -468,7 +468,7 @@ async function v5(base, sf, open) {
     // A share link: shares.json survives the restart (the owner token is new every start).
     const link = rlb('share', 'create', '--pane', 'keep', '--web').match(/browser: (\S+)/)?.[1];
     const pg = await open(link, 800, 500);
-    await pg.waitForFunction(() => navigator.serviceWorker && navigator.serviceWorker.controller !== undefined, { timeout: 3000 }).catch(() => {});
+    await pg.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration('/app/')), { timeout: 5000 }).catch(() => {});
     const swState = await pg.evaluate(async () => { const r = await navigator.serviceWorker.getRegistration('/app/'); return r ? (r.active || r.waiting || r.installing)?.state || 'registered' : null; });
     ok('PWA: the service worker registers', !!swState, String(swState));
     const manifest = await pg.evaluate(async () => (await fetch('/app/manifest.json')).json());
